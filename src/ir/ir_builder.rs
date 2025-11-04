@@ -11,28 +11,25 @@ use super::{
 
 
 pub struct FunctionIrBuilder {
-    next_ssa_id: u32,
     next_block_id: u32,
     current_block: BlockId,
     blocks: Vec<BasicBlock>,
 }
 const ENTRY_BLOCK_ID: u32 = 0;
-const FIRST_SSA_ID: u32 = 0;
 
 impl FunctionIrBuilder {
     pub fn new() -> Self {
         let entry_bb_id = BlockId(ENTRY_BLOCK_ID);
         Self {
-            next_ssa_id: FIRST_SSA_ID,
             next_block_id: ENTRY_BLOCK_ID + 1,
             current_block: entry_bb_id,
             blocks: vec![empty_block(entry_bb_id)],
         }
     }
 
-    pub fn fresh_ssa(&mut self, ty: Type) -> TypedValue {
-        let id = SsaId(self.next_ssa_id);
-        self.next_ssa_id += 1;
+    pub fn fresh_ssa(&mut self, global_ssa_counter: &mut u32, ty: Type) -> TypedValue {
+        let id = SsaId(*global_ssa_counter);
+        *global_ssa_counter += 1;
 
         TypedValue { id, ty }
     }
@@ -105,7 +102,7 @@ pub struct IrLoweringContext {
 macro_rules! emit_collection {
     ($self:expr, $collection_type:path, $instruction_type:ident, $elements_exprs:expr) => {{
             let elements = $self.lower_sequence($elements_exprs)?;
-            let dest = $self.builder.fresh_ssa($collection_type);
+            let dest = $self.builder.fresh_ssa(&mut $self.namespace.next_ssa_id, $collection_type);
             let dest_id = dest.id;
             let bb = $self.current_block()?;
             bb.emit(Instruction::$instruction_type { dest: dest, elements: elements });
@@ -221,7 +218,7 @@ impl IrLoweringContext {
             .unwrap_or(Type::Any);
 
         let var_id = self.emit_constant(Type::String, Constant::String(sym.clone()))?;
-        let dest = self.builder.fresh_ssa(dest_type);
+        let dest = self.builder.fresh_ssa(&mut self.namespace.next_ssa_id, dest_type);
         let dest_id = dest.id;
 
         // Get the runtime function ID before borrowing
@@ -247,7 +244,7 @@ impl IrLoweringContext {
         self.namespace.add_def(sym_id, TypedValue { id:val_id, ty: val_type});
 
         let sym_name_const = self.emit_constant(Type::String, Constant::String(sym.to_string()))?;
-        let dest = self.builder.fresh_ssa(Type::Any);
+        let dest = self.builder.fresh_ssa(&mut self.namespace.next_ssa_id, Type::Any);
         let dest_id = dest.id;
 
         // Get the runtime function ID before borrowing
@@ -267,7 +264,7 @@ impl IrLoweringContext {
     }
 
     fn emit_constant(&mut self, ty: Type, v: Constant) -> Result<SsaId> {
-        let dest = self.builder.fresh_ssa(ty);
+        let dest = self.builder.fresh_ssa(&mut self.namespace.next_ssa_id, ty);
         let dest_id = dest.id;
         let bb = self.current_block()?;
         bb.emit(Instruction::Const { dest: dest, value: v });
@@ -322,7 +319,7 @@ impl IrLoweringContext {
 
         // merge with Phi node
         self.builder.switch_block(merge_bb);
-        let result = self.builder.fresh_ssa(Type::Any);
+        let result = self.builder.fresh_ssa(&mut self.namespace.next_ssa_id, Type::Any);
         let result_id = result.id;
         let merge_block = self.current_block()?;
         merge_block.emit(Instruction::Phi { dest: result, incoming: vec![
@@ -390,7 +387,7 @@ impl IrLoweringContext {
 
         let typed_params: Vec<TypedValue> = params.iter().map(|p| match p {
             SExpr::Symbol(sym) => {
-                let id = self.builder.fresh_ssa(Type::Any);
+                let id = self.builder.fresh_ssa(&mut self.namespace.next_ssa_id, Type::Any);
                 self.env.insert(sym.clone(), id.id);
                 Ok(id)
             },
@@ -462,7 +459,7 @@ impl IrLoweringContext {
              return_type: Box::new(return_type)
          };
 
-         let dest = self.builder.fresh_ssa(func_type);
+         let dest = self.builder.fresh_ssa(&mut self.namespace.next_ssa_id, func_type);
          let dest_id = dest.id;
          let bb = self.current_block()?;
          bb.emit(Instruction::MakeClosure { dest, func: fun_id, captures: captured_env });
@@ -500,7 +497,7 @@ impl IrLoweringContext {
                 .map(|a| self.lower_expr(a))
                 .collect();
         let arg_vals = arg_vals?;
-        let dest = self.builder.fresh_ssa(return_type);
+        let dest = self.builder.fresh_ssa(&mut self.namespace.next_ssa_id, return_type);
         let dest_id = dest.id;
         let bb = self.current_block()?;
         bb.emit(Instruction::Call { dest, func: func_val, args: arg_vals });
@@ -521,7 +518,7 @@ impl IrLoweringContext {
             .collect();
 
         let result_type = prim_op.result_type(&arg_types);
-        let dest = self.builder.fresh_ssa(result_type);
+        let dest = self.builder.fresh_ssa(&mut self.namespace.next_ssa_id, result_type);
         let dest_id = dest.id;
         let bb = self.current_block()?;
         bb.emit(Instruction::PrimOp { dest: dest, op: prim_op, args: arg_vals });
@@ -554,7 +551,7 @@ impl IrLoweringContext {
     }
     
     fn emit_box(&mut self, value: SsaId) -> Result<SsaId> {
-        let dest = self.builder.fresh_ssa(Type::BoxedLispVal);
+        let dest = self.builder.fresh_ssa(&mut self.namespace.next_ssa_id, Type::BoxedLispVal);
         let dest_id = dest.id;
         let bb = self.current_block()?;
         bb.emit(Instruction::Box{dest, value});
@@ -563,7 +560,7 @@ impl IrLoweringContext {
     
 
     fn emit_unbox(&mut self, value: SsaId, expected_type: Type) -> Result<SsaId> {
-        let dest = self.builder.fresh_ssa(Type::BoxedLispVal);
+        let dest = self.builder.fresh_ssa(&mut self.namespace.next_ssa_id, Type::BoxedLispVal);
         let dest_id = dest.id;
         let bb = self.current_block()?;
         bb.emit(Instruction::Unbox {dest, value, expected_type});

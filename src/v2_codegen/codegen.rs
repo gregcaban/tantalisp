@@ -298,6 +298,11 @@ impl<'ctx> CodeGen<'ctx> {
     }
 
     fn emit_ns(&mut self, ns: Namespace) -> Result<String> {
+        // Clear state from previous compilation
+        self.functions.clear();
+        self.ssa_values.clear();
+        self.basic_blocks.clear();
+
         // Two-pass compilation to handle forward references:
         // Pass 1: Declare all function signatures and register them
         for (_id, f) in &ns.functions {
@@ -324,6 +329,13 @@ impl<'ctx> CodeGen<'ctx> {
             .ok_or(anyhow!("Function {:?} not declared in pass 1", f.id))?;
 
         self.current_function = Some(fn_val);
+
+        // Register function parameters in SSA map
+        for (i, param) in f.params.iter().enumerate() {
+            let llvm_param = fn_val.get_nth_param(i as u32)
+                .ok_or(anyhow!("Parameter {} not found in LLVM function", i))?;
+            self.ssa_values.insert(param.id, (param.ty.clone(), llvm_param));
+        }
 
         for bb in &f.blocks {
             self.emit_basic_block(&f, bb)?;
@@ -412,27 +424,12 @@ impl<'ctx> CodeGen<'ctx> {
             let fn_type = self.compute_fn_signature(&params, &*return_type)?;
             let lisp_val_ptr = func_val.into_pointer_value();
             let func_val_ptr = self.unbox_lambda(lisp_val_ptr)?;
-    
+
             let call_val = self.builder.build_indirect_call(fn_type, func_val_ptr, &args_metadata, "indirect_function_call")?;
             let call_result = call_val.try_as_basic_value().left().ok_or(anyhow!("Failed to get call result as basic value"))?;
-    
-            // Release the lambda itself (caller owns it)
-            self.release_value(lisp_val_ptr.into())?;
-    
-            // Lookup argument values with their types
-            let arg_vals_with_types: Vec<(Type, BasicValueEnum)> = args.iter()
-                .map(|a| {
-                    let (ty, val) = self.lookup_ssa_id_with_type(a)?;
-                    Ok((ty.clone(), *val))
-                })
-                .collect::<Result<Vec<_>>>()?;
 
-            // Release only arguments that need refcounting
-            for (ty, arg) in arg_vals_with_types {
-                if ty.needs_rc() {  // Only String, List, Vector, Function
-                    self.release_value(arg)?;
-                }
-            }
+            // NOTE: Don't release lambda or arguments here - the IR builder
+            // inserts explicit Release instructions where needed
     
             self.ssa_values.insert(dest.id, (dest.ty.clone(), call_result));
             Ok(())
@@ -451,21 +448,9 @@ impl<'ctx> CodeGen<'ctx> {
         let call_val = self.builder.build_call(*func_val, &args_metadata, "direct_function_call")?;
         let call_result = call_val.try_as_basic_value().left().ok_or(anyhow!("Failed to get call result as basic value"))?;
 
-          // Lookup argument values with their types
-        let arg_vals_with_types: Vec<(Type, BasicValueEnum)> = args.iter()
-            .map(|a| {
-                let (ty, val) = self.lookup_ssa_id_with_type(a)?;
-                Ok((ty.clone(), *val))
-            })
-            .collect::<Result<Vec<_>>>()?;
+        // NOTE: Don't release arguments here - the IR builder
+        // inserts explicit Release instructions where needed
 
-        // Release only arguments that need refcounting
-        for (ty, arg) in arg_vals_with_types {
-            if ty.needs_rc() {  // Only String, List, Vector, Function
-                self.release_value(arg)?;
-            }
-        }
-  
         self.ssa_values.insert(dest.id, (dest.ty.clone(), call_result));
         Ok(())
     }
@@ -1046,7 +1031,7 @@ mod codegen_test {
     use crate::{ir::lower_to_ir, lexer::tokenize, parser::parse};
     use super::*;
 
-    const DEBUG_MODE: bool = true;
+    const DEBUG_MODE: bool = false;
 
     fn source_to_ir(source: &str) -> Result<Namespace> {
         let tokens = tokenize(source)?;

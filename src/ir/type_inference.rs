@@ -225,7 +225,8 @@ impl TypeInference {
     }
 
     fn initalize_types(&mut self, f: &Function) {
-        self.types.clear();
+        // SSA IDs are now globally unique (managed by Namespace), so we don't clear types
+        // between functions - they accumulate across the entire compilation
 
         for param in &f.params {
             self.types.insert(param.id, param.ty.clone());

@@ -227,6 +227,7 @@ impl Function {
 pub struct Namespace {
     pub functions: HashMap<FunctionId, Function>,
     pub next_function_id: u32,
+    pub next_ssa_id: u32,  // Global SSA ID counter (unique across all functions)
     pub global_env: HashMap<SymbolId, TypedValue>,
     pub symbols: HashMap<String, SymbolId>,
     next_symbol_id: u32,
@@ -244,6 +245,7 @@ impl Namespace {
             global_env: HashMap::new(),
             symbols: HashMap::new(),
             next_function_id: 0,
+            next_ssa_id: 0,
             next_symbol_id: 0,
             runtime_get_var: FunctionId(0),  // Placeholder
             runtime_set_var: FunctionId(0),  // Placeholder
