@@ -11,6 +11,8 @@ pub struct TypeInference {
     module_functions: HashMap<FunctionId, Type>,
     dirty_functions: HashSet<FunctionId>,
     closure_to_function: HashMap<SsaId, FunctionId>,
+    // Reverse mapping: which functions create closures to a given function
+    function_to_creators: HashMap<FunctionId, HashSet<FunctionId>>,
     iterations_done: usize
 }
 
@@ -24,12 +26,16 @@ impl TypeInference {
             module_functions: HashMap::new(),
             dirty_functions: HashSet::new(),
             closure_to_function: HashMap::new(),
+            function_to_creators: HashMap::new(),
             iterations_done: 0
         }
     }
 
     pub fn process(&mut self, ns: &mut Namespace) -> Result<()> {
-        //first add return_types of all module functions 
+        // Clear types from previous compilation (SSA IDs are reused across compilations)
+        self.types.clear();
+
+        //first add return_types of all module functions
         for (id, f) in &ns.functions {
             self.module_functions.insert(*id, Type::Function { params: f.params.iter()
                                 .map(|tv| &tv.ty).cloned().collect(), return_type: Box::new(f.return_type.clone()) });
@@ -99,7 +105,14 @@ impl TypeInference {
         for bb in &f.blocks {
             for instr in &bb.instructions {
                 if let Instruction::MakeClosure { dest, func, .. } = instr {
+                    // Forward mapping: closure SSA ID -> function ID
                     self.closure_to_function.insert(dest.id, *func);
+
+                    // Reverse mapping: function ID -> set of creator function IDs
+                    self.function_to_creators
+                        .entry(*func)
+                        .or_insert_with(HashSet::new)
+                        .insert(f.id);
                 }
             }
         }
@@ -142,10 +155,19 @@ impl TypeInference {
                 match i {
                     Instruction::Call {  func, args, .. } => {
                         if let (true, new_type) = self.refine_function_type( self.types.get(func).cloned(), args)? {
-                            self.types.insert(*func, new_type);
+                            self.types.insert(*func, new_type.clone());
                               // mark function as dirty
                             let callee_function_id = self.closure_to_function.get(func).ok_or(anyhow!("Failed to find FunctionId for SsaId: {}", func))?;
+                            self.module_functions.insert(*callee_function_id, new_type);
+
                             self.dirty_functions.insert(*callee_function_id);
+
+                            // Mark all creator functions as dirty (they have MakeClosure for this function)
+                            if let Some(creators) = self.function_to_creators.get(callee_function_id) {
+                                for creator_id in creators {
+                                    self.dirty_functions.insert(*creator_id);
+                                }
+                            }
                         }
 
 
@@ -162,6 +184,13 @@ impl TypeInference {
                         if let (true, new_type) = self.refine_function_type(self.module_functions.get(func).cloned(), args)? {
                             self.module_functions.insert(*func, new_type);
                             self.dirty_functions.insert(*func);
+
+                            // Mark all creator functions as dirty (they have MakeClosure for this function)
+                            if let Some(creators) = self.function_to_creators.get(func) {
+                                for creator_id in creators {
+                                    self.dirty_functions.insert(*creator_id);
+                                }
+                            }
                         }
                     },
                     _ => {}
