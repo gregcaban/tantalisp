@@ -8,6 +8,8 @@ pub struct TypeInference {
     types: HashMap<SsaId, Type>,
     // worklist of Blocks to process
     worklist: VecDeque<BlockId>,
+    // Track which blocks have been visited to ensure all reachable blocks are processed
+    visited: HashSet<BlockId>,
     module_functions: HashMap<FunctionId, Type>,
     dirty_functions: HashSet<FunctionId>,
     closure_to_function: HashMap<SsaId, FunctionId>,
@@ -23,6 +25,7 @@ impl TypeInference {
         Self {
             types: HashMap::new(),
             worklist: VecDeque::new(),
+            visited: HashSet::new(),
             module_functions: HashMap::new(),
             dirty_functions: HashSet::new(),
             closure_to_function: HashMap::new(),
@@ -236,11 +239,17 @@ impl TypeInference {
 
         self.initalize_types(f);
 
+        // Clear visited set for this function
+        self.visited.clear();
+
         // init worklist with the entry BB id
         self.worklist.push_back(f.entry_block);
 
         // Iterate over worklist Blocks until fixed point or max iterations is reached
         while let Some(bb_id) = self.worklist.pop_front() {
+            // Mark this block as visited
+            self.visited.insert(bb_id);
+
             self.process_block(f, bb_id, runtime_get_var, global_env)?;
 
             self.iterations_done += 1;
@@ -297,13 +306,13 @@ impl TypeInference {
             }
         }
 
-        // if any of the type changed, we want to schedule this Blocks successors for another round
-        if type_changed {
-            bb.terminator
-                .successors()
-                .iter()
-                .for_each(|bb_id|
-                     self.worklist.push_back(*bb_id));
+        // Add successors to worklist if:
+        // 1. They haven't been visited yet (ensures all reachable blocks are processed)
+        // 2. OR types changed (ensures convergence for dataflow analysis)
+        for successor_id in &bb.terminator.successors() {
+            if !self.visited.contains(successor_id) || type_changed {
+                self.worklist.push_back(*successor_id);
+            }
         }
 
         Ok(())

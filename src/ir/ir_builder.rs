@@ -162,7 +162,7 @@ impl IrLoweringContext {
         // Entry point must always return BoxedLispVal for REPL
         // Box everything except values that are already boxed
         match return_type {
-            Type::BoxedLispVal | Type::Any => {
+            Type::BoxedLispVal => {
                 // Already boxed, no need to box again
             }
             _ => {

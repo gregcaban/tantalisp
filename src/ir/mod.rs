@@ -26,6 +26,7 @@ pub fn lower_to_ir_with_starting_ids(ast: &[SExpr], starting_function_id: u32, s
     let ctx = IrLoweringContext::new_with_starting_ids(starting_function_id, starting_ssa_id);
 
     let mut ir = ctx.lower_program(&ast)?;
+    // println!("IR:\n{}", ir); // TODO - print in debug_mode
 
     let mut ref_count_opto = RefCountOptimizer::new();
     ref_count_opto.process(&mut ir)?;
