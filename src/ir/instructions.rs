@@ -240,12 +240,18 @@ pub struct Namespace {
 
 impl Namespace {
     pub fn new() -> Self {
+        Self::new_with_starting_id(0, 0)
+    }
+
+    /// Create a new namespace with specified starting IDs for functions and SSA values.
+    /// Used by REPL to maintain globally unique IDs across compilations.
+    pub fn new_with_starting_id(starting_function_id: u32, starting_ssa_id: u32) -> Self {
         let mut ns = Self {
             functions: HashMap::new(),
             global_env: HashMap::new(),
             symbols: HashMap::new(),
-            next_function_id: 0,
-            next_ssa_id: 0,
+            next_function_id: starting_function_id,
+            next_ssa_id: starting_ssa_id,
             next_symbol_id: 0,
             runtime_get_var: FunctionId(0),  // Placeholder
             runtime_set_var: FunctionId(0),  // Placeholder
@@ -265,7 +271,7 @@ impl Namespace {
             Type::BoxedLispVal       // Returns the value set
         );
 
-        // Now next_function_id is 2, first user function gets ID 2
+        // Now next_function_id is starting_function_id + 2, first user function gets that ID
         ns
     }
 

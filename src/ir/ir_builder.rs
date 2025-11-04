@@ -118,7 +118,13 @@ fn needs_boxing(ty: &Type) -> bool {
 
 impl IrLoweringContext {
     pub fn new() -> Self {
-        let namespace = Namespace::new();
+        Self::new_with_starting_ids(0, 0)
+    }
+
+    /// Create a new IR lowering context with specified starting IDs.
+    /// Used by REPL to maintain globally unique IDs across compilations.
+    pub fn new_with_starting_ids(starting_function_id: u32, starting_ssa_id: u32) -> Self {
+        let namespace = Namespace::new_with_starting_id(starting_function_id, starting_ssa_id);
 
         // First user function ID comes after runtime functions
         let first_user_function_id = FunctionId(namespace.next_function_id);

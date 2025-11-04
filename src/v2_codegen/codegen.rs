@@ -64,6 +64,10 @@ pub struct CodeGen<'ctx> {
     ssa_values: HashMap<SsaId, (Type, BasicValueEnum<'ctx>)>,
     basic_blocks: HashMap<BlockId, BasicBlock<'ctx>>,
     functions: HashMap<FunctionId, FunctionValue<'ctx>>,
+
+    // Global counters for REPL - maintain unique IDs across compilations
+    pub next_global_function_id: u32,
+    pub next_global_ssa_id: u32,
 }
 
 macro_rules! emit_int_binop {
@@ -94,12 +98,18 @@ impl<'ctx> CodeGen<'ctx> {
     // compile_and_run version for REPL, doesn't create fresh execution engine each time,
     // thus allows defining global vars and re-using them in subsequent executions
     pub fn repl_compile(&mut self, ns: Namespace) -> Result<String> {
-
-        if let Some(old_entry_point_fn)  =  ns.get_entry_fn().and_then(|f| self.module.get_function(&f.name)) {
+        // Only delete the entry point function (recreated each REPL line)
+        // Preserve user-defined lambda functions across REPL compilations
+        if let Some(old_entry_point_fn) = ns.get_entry_fn().and_then(|f| self.module.get_function(&f.name)) {
             unsafe {
                 old_entry_point_fn.delete();
             }
         }
+
+        // Update global counters after compilation (for next REPL line)
+        // This ensures function IDs remain globally unique across the REPL session
+        self.next_global_function_id = ns.next_function_id;
+        self.next_global_ssa_id = ns.next_ssa_id;
 
         if self.debug {
             // Print SSA IR before LLVM codegen
@@ -255,6 +265,8 @@ impl<'ctx> CodeGen<'ctx> {
             ssa_values: HashMap::new(),
             basic_blocks: HashMap::new(),
             functions: HashMap::new(),
+            next_global_function_id: 0,
+            next_global_ssa_id: 0,
         }
     }
 

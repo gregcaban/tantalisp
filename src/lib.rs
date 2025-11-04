@@ -7,7 +7,7 @@ pub mod v2_codegen;
 
 use anyhow::{anyhow, Result};
 use inkwell::context::Context;
-use ir::lower_to_ir;
+use ir::{lower_to_ir, lower_to_ir_with_starting_ids};
 use rustyline::error::ReadlineError;
 use rustyline::DefaultEditor;
 use lexer::tokenize;
@@ -63,7 +63,7 @@ impl<'l> Tantalisp<'l> {
         println!("Mode: {} | Debug: {}", mode, debug);
 
         // Load prelude (standard library)
-        //self.load_prelude()?;
+        // self.load_prelude()?;
 
         println!("Type expressions to evaluate.");
         println!("Exit: Ctrl+C, Ctrl+D, or type :quit");
@@ -180,7 +180,12 @@ impl<'l> Tantalisp<'l> {
         } else {
             let codegen = self.codegen.as_mut().ok_or(anyhow!("compiled_mode but empty codegen"))?;
 
-            let ir = lower_to_ir(&ast)?;
+            // Use global counters to ensure function IDs are unique across REPL session
+            let ir = lower_to_ir_with_starting_ids(
+                &ast,
+                codegen.next_global_function_id,
+                codegen.next_global_ssa_id
+            )?;
 
             let result = codegen.repl_compile(ir)?;
             println!("{}", result);
@@ -215,7 +220,13 @@ impl<'l> Tantalisp<'l> {
                 } else {
                     let codegen = self.codegen.as_mut()
                         .ok_or(anyhow!("compiled_mode but empty codegen"))?;
-                    let ir = lower_to_ir(&ast)?;
+
+                    // Use global counters to ensure function IDs are unique across REPL session
+                    let ir = lower_to_ir_with_starting_ids(
+                        &ast,
+                        codegen.next_global_function_id,
+                        codegen.next_global_ssa_id
+                    )?;
 
                     let _ = codegen.repl_compile(ir)?;
                 }

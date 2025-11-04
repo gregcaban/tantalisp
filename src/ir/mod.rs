@@ -17,7 +17,13 @@ mod ir_builder_tests;
 
 
 pub fn lower_to_ir(ast: &[SExpr]) -> Result<Namespace> {
-    let ctx = IrLoweringContext::new();
+    lower_to_ir_with_starting_ids(ast, 0, 0)
+}
+
+/// Lower AST to IR with specified starting IDs for functions and SSA values.
+/// Used by REPL to maintain globally unique IDs across compilations.
+pub fn lower_to_ir_with_starting_ids(ast: &[SExpr], starting_function_id: u32, starting_ssa_id: u32) -> Result<Namespace> {
+    let ctx = IrLoweringContext::new_with_starting_ids(starting_function_id, starting_ssa_id);
 
     let mut ir = ctx.lower_program(&ast)?;
 
