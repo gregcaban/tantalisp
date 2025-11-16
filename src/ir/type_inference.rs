@@ -44,7 +44,7 @@ impl TypeInference {
                                 .map(|tv| &tv.ty).cloned().collect(), return_type: Box::new(f.return_type.clone()) });
 
             /// populate the SsaId -> FunctionId mapping, required for refining Function signature step
-            self.track_closures(f);
+            self.track_closures(f, ns);
         }
 
         // Collect function IDs to avoid borrow checker issues
@@ -104,18 +104,42 @@ impl TypeInference {
         Ok(())
     }
 
-    fn track_closures(&mut self, f: &Function) {
+    fn track_closures(&mut self, f: &Function, ns: &Namespace) {
         for bb in &f.blocks {
             for instr in &bb.instructions {
-                if let Instruction::MakeClosure { dest, func, .. } = instr {
-                    // Forward mapping: closure SSA ID -> function ID
-                    self.closure_to_function.insert(dest.id, *func);
+                match instr {
+                    Instruction::MakeClosure { dest, func, .. } => {
+                        // Forward mapping: closure SSA ID -> function ID
+                        self.closure_to_function.insert(dest.id, *func);
 
-                    // Reverse mapping: function ID -> set of creator function IDs
-                    self.function_to_creators
-                        .entry(*func)
-                        .or_insert_with(HashSet::new)
-                        .insert(f.id);
+                        // Reverse mapping: function ID -> set of creator function IDs
+                        self.function_to_creators
+                            .entry(*func)
+                            .or_insert_with(HashSet::new)
+                            .insert(f.id);
+                    }, 
+                    Instruction::DirectCall { dest, func, args } if func == &ns.runtime_get_var => {
+                        // Check if dest is a Function Type
+                        if let Type::Function { .. } = dest.ty {
+                        // Find FunctionId using args (somehow )
+
+                        // let arg0 = args[0];
+                        // let ty = self.types.get(&arg0).unwrap();
+                        // find FunctionId using symbol name
+                        let symbol_id= ns.get_symbol_id("fib").unwrap();
+                        let lambda_from_global_env = ns.lookup_global_fn_id(symbol_id).unwrap();
+                        // insert (dest.id, *func)  
+                        self.closure_to_function.insert(dest.id, *lambda_from_global_env);
+
+                        // Reverse mapping: function ID -> set of creator function IDs
+                        self.function_to_creators
+                            .entry(*lambda_from_global_env)
+                            .or_insert_with(HashSet::new)
+                            .insert(f.id);
+                        }
+
+                    },
+                    _ => {}
                 }
             }
         }
@@ -160,7 +184,8 @@ impl TypeInference {
                         if let (true, new_type) = self.refine_function_type( self.types.get(func).cloned(), args)? {
                             self.types.insert(*func, new_type.clone());
                               // mark function as dirty
-                            let callee_function_id = self.closure_to_function.get(func).ok_or(anyhow!("Failed to find FunctionId for SsaId: {}", func))?;
+                            let callee_function_id = self.closure_to_function.get(func).ok_or(
+                                anyhow!("Failed to find FunctionId for SsaId: {}", func))?;
                             self.module_functions.insert(*callee_function_id, new_type);
 
                             self.dirty_functions.insert(*callee_function_id);

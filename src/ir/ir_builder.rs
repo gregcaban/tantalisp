@@ -247,6 +247,11 @@ impl IrLoweringContext {
         // try to find the type of this value
         let val_type = self.get_ssa_type(val_id)?;
 
+
+        if let Type::Function { .. } = val_type {
+            let fn_id = self.namespace.function_lookup.get(&val_id).ok_or(anyhow!("Undefined function ssa_id: {}", val_id))?;
+            self.namespace.add_fn_def(sym_id, *fn_id);
+        }
         self.namespace.add_def(sym_id, TypedValue { id:val_id, ty: val_type});
 
         let sym_name_const = self.emit_constant(Type::String, Constant::String(sym.to_string()))?;
@@ -442,6 +447,7 @@ impl IrLoweringContext {
              typed_params.clone(),
              return_type.clone()
          );
+         let func_id = func.id;
          self.namespace.add_function(func);
 
          let param_names: HashSet<String> = params.iter().filter_map(|p| match p {
@@ -470,6 +476,7 @@ impl IrLoweringContext {
          let bb = self.current_block()?;
          bb.emit(Instruction::MakeClosure { dest, func: fun_id, captures: captured_env });
 
+         self.namespace.function_lookup.insert(dest_id, func_id);
          Ok(dest_id)
 
     }

@@ -1329,7 +1329,7 @@ mod codegen_test {
     // Lambda and Recursion
     // ============================================================================
 
-    #[ignore = "recursion not implemented yet"]
+    // #[ignore = "recursion not implemented yet"]
     #[test]
     fn test_fibonacci_recursive() {
         // Test: (def fib (fn [x] (if (<= x 1) 1 (+ (fib (- x 1)) (fib (- x 2))))))
@@ -1337,7 +1337,7 @@ mod codegen_test {
         let mut codegen = CodeGen::new(&mut ctx, DEBUG_MODE);
 
         // Define fib
-        let ir = source_to_ir("(def fib (fn [x] (if (<= x 1) 1 (+ (fib (- x 1)) (fib (- x 2))))))")
+        let ir = source_to_ir("(def fib (fn [x] (if (<= x 1) 1 (+ (fib (- x 1)) (fib (- x 2)))))) (fib 1)")
             .expect("failed to parse");
         let result = codegen.repl_compile(ir);
         assert!(result.is_ok(), "Failed to define fib: {:?}", result.err());

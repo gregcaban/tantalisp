@@ -226,9 +226,11 @@ impl Function {
 /// Namespace (module) containing all functions in current compilation unit
 pub struct Namespace {
     pub functions: HashMap<FunctionId, Function>,
+    pub function_lookup: HashMap<SsaId, FunctionId>,
     pub next_function_id: u32,
     pub next_ssa_id: u32,  // Global SSA ID counter (unique across all functions)
     pub global_env: HashMap<SymbolId, TypedValue>,
+    pub global_fn_env: HashMap<SymbolId, FunctionId>,
     pub symbols: HashMap<String, SymbolId>,
     next_symbol_id: u32,
 
@@ -248,6 +250,8 @@ impl Namespace {
     pub fn new_with_starting_id(starting_function_id: u32, starting_ssa_id: u32) -> Self {
         let mut ns = Self {
             functions: HashMap::new(),
+            function_lookup: HashMap::new(),
+            global_fn_env: HashMap::new(),
             global_env: HashMap::new(),
             symbols: HashMap::new(),
             next_function_id: starting_function_id,
@@ -331,6 +335,11 @@ impl Namespace {
         self.global_env.get(&sym_id)
     }
 
+        /// Look up a global variable's type info
+    pub fn lookup_global_fn_id(&self, sym_id: SymbolId) -> Option<&FunctionId> {
+        self.global_fn_env.get(&sym_id)
+    }
+
     /// Reverse lookup: SymbolId → String (useful for debugging)
     pub fn get_symbol_name(&self, id: SymbolId) -> Option<&str> {
         self.symbols.iter()
@@ -344,6 +353,10 @@ impl Namespace {
 
     pub(crate) fn get_entry_fn(&self) -> Option<&Function> {
         self.entry_fn_id.map(|id| self.functions.get(&id)).flatten()
+    }
+    
+    pub(crate) fn add_fn_def(&mut self, sym_id: SymbolId, fn_id: FunctionId)  {
+        self.global_fn_env.insert(sym_id, fn_id);
     }
 
 
