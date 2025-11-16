@@ -226,7 +226,8 @@ impl Function {
 /// Namespace (module) containing all functions in current compilation unit
 pub struct Namespace {
     pub functions: HashMap<FunctionId, Function>,
-    pub function_lookup: HashMap<SsaId, FunctionId>,
+    pub function_lookup: HashMap<SsaId, FunctionId>, // TODO - really need to unify all those function lookups 
+    pub function_bindings: HashMap<SymbolId, FunctionId>,
     pub next_function_id: u32,
     pub next_ssa_id: u32,  // Global SSA ID counter (unique across all functions)
     pub global_env: HashMap<SymbolId, TypedValue>,
@@ -251,6 +252,7 @@ impl Namespace {
         let mut ns = Self {
             functions: HashMap::new(),
             function_lookup: HashMap::new(),
+            function_bindings: HashMap::new(),
             global_fn_env: HashMap::new(),
             global_env: HashMap::new(),
             symbols: HashMap::new(),

@@ -1,5 +1,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use anyhow::{anyhow, bail, Result};
+use crate::ir::ir_types::Constant;
+
 use super::{instructions::{Function, Instruction, Namespace, Terminator}, ir_types::{BlockId, FunctionId, SsaId, SymbolId, Type, TypedValue}};
 
 
@@ -176,6 +178,8 @@ impl TypeInference {
         None
     }
 
+
+
     fn check_call_sites(&mut self, f: &Function, ns: &Namespace) -> Result<()> {
         for bb in &f.blocks {
             for i in &bb.instructions {
@@ -201,7 +205,18 @@ impl TypeInference {
 
 
                     },
-                    Instruction::DirectCall {  func, args, .. } => {
+                    Instruction::DirectCall {  func, args, dest} => {
+                        // if runtime_get_var is called for a SymbolId that's a lambda, we need to update function lookup
+                        if func == &ns.runtime_get_var {
+                            if let Some(Instruction::Const { value: Constant::String(sym), .. }) = 
+                                get_instruction(f, &args[0]) {
+                                if let Some(sym_id) = ns.get_symbol_id(sym) {
+                                    if let Some(func_id) = ns.function_bindings.get(&sym_id) {
+                                        self.closure_to_function.insert(dest.id, *func_id);
+                                    }
+                                }
+                            }
+                        }
                         // Skip runtime stub functions - don't try to refine their types
                         if let Some(callee) = ns.functions.get(func) {
                             if callee.blocks.is_empty() {
@@ -429,6 +444,19 @@ impl TypeInference {
 
 }
 
+
+fn get_instruction<'a>(f: &'a Function, id: &SsaId) -> Option<&'a Instruction> {
+    for bb in &f.blocks {
+        for i in &bb.instructions {
+            match  i.dest() {
+                Some(dest) if &dest.id == id => return Some(i),
+                None => {}
+                _ => {}
+            }
+        }
+    }
+    None
+}
 
 #[cfg(test)] 
 mod type_inference_tests {

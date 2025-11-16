@@ -250,7 +250,11 @@ impl IrLoweringContext {
 
         if let Type::Function { .. } = val_type {
             let fn_id = self.namespace.function_lookup.get(&val_id).ok_or(anyhow!("Undefined function ssa_id: {}", val_id))?;
-            self.namespace.add_fn_def(sym_id, *fn_id);
+            let fn_id_cpy = fn_id.clone();
+            self.namespace.add_fn_def(sym_id, fn_id_cpy);
+            
+            // keep track of SymbolId -> FunctionId 
+            self.namespace.function_bindings.insert(sym_id, fn_id_cpy);
         }
         self.namespace.add_def(sym_id, TypedValue { id:val_id, ty: val_type});
 
@@ -267,6 +271,7 @@ impl IrLoweringContext {
             func: runtime_set_var,
             args: vec![sym_name_const, val_id]
         });
+
         Ok(dest_id)
     }
     
