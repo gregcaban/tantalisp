@@ -602,6 +602,7 @@ fn parse_primop(name: &str) -> Option<Operator> {
         "<=" => Some(Operator::Le),
         ">=" => Some(Operator::Ge),
         "!=" => Some(Operator::Ne),
+        "list" => Some(Operator::ListNew),
         _ => None,
     }
 }

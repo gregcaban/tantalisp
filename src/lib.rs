@@ -157,7 +157,7 @@ impl<'l> Tantalisp<'l> {
             println!("Result:\n{}", result);
         } else {
             let codegen = self.codegen.as_mut().ok_or(anyhow!("compiled_mode but empty codegen"))?;
-            let ir = lower_to_ir(&ast)?;
+            let ir = lower_to_ir(&ast, self.debug_mode)?;
 
             let result = codegen.compile_and_run(ir)?;
             println!("Result:\n{}", result);
@@ -184,7 +184,8 @@ impl<'l> Tantalisp<'l> {
             let ir = lower_to_ir_with_starting_ids(
                 &ast,
                 codegen.next_global_function_id,
-                codegen.next_global_ssa_id
+                codegen.next_global_ssa_id,
+                self.debug_mode
             )?;
 
             let result = codegen.repl_compile(ir)?;
@@ -225,7 +226,8 @@ impl<'l> Tantalisp<'l> {
                     let ir = lower_to_ir_with_starting_ids(
                         &ast,
                         codegen.next_global_function_id,
-                        codegen.next_global_ssa_id
+                        codegen.next_global_ssa_id,
+                        self.debug_mode
                     )?;
 
                     let _ = codegen.repl_compile(ir)?;

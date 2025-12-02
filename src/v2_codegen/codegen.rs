@@ -504,6 +504,8 @@ impl<'ctx> CodeGen<'ctx> {
     
     fn emit_box(&mut self, dest: &TypedValue, value: &SsaId) -> Result<()> {
         let (ty, val) = self.lookup_ssa_id_with_type(value)?;
+        let ty = ty.clone();
+        let val = *val;
         let boxed = match ty {
             Type::Int => {
                 let int_val = val.into_int_value();
@@ -514,7 +516,9 @@ impl<'ctx> CodeGen<'ctx> {
                 self.box_bool(bool_val)?
             }
             Type::String | Type::List | Type::Vector | Type::BoxedLispVal | Type::Any => {
+                self.emit_retain(value)?;
                 // Already a boxed pointer, just pass through
+
                 val.into_pointer_value()
             }
             _ => bail!("Cannot box type: {:?}", ty)
@@ -564,7 +568,31 @@ impl<'ctx> CodeGen<'ctx> {
                 let res = self.builder.build_not(val, "not")?;
                 Ok(res.into())
             },
-            Operator::ListNew => todo!(),
+            Operator::ListNew => {
+                let ptr_vals: Result<Vec<PointerValue>> =  args.iter().map(|ssa_id| { 
+                    let (ty, v) = self.lookup_ssa_id_with_type(ssa_id)?;
+                    let ty = ty.clone();
+                    let v = v.clone();
+                    match ty {
+                        Type::Int => self.box_int(v.into_int_value()),
+                        Type::Bool => self.box_bool(v.into_int_value()),
+                        Type::String => Ok(v.into_pointer_value()),
+                        Type::List => { 
+                            self.emit_retain(ssa_id)?;
+                            Ok(v.into_pointer_value())},
+                        Type::Vector => Ok(v.into_pointer_value()),
+                        Type::BoxedLispVal => Ok(v.into_pointer_value()),
+                        Type::Function { .. } => Ok(v.into_pointer_value()),
+                        Type::Any => Ok(v.into_pointer_value()),
+                        Type::Union(..) => todo!(),
+                        Type::Bottom => todo!(),
+                    }
+                }
+                ).collect();
+                let ptr_vals = ptr_vals?;
+                let list_ptr =   self.box_list(&ptr_vals)?;
+                Ok(list_ptr.as_basic_value_enum())
+            },
             Operator::ListHead => todo!(),
             Operator::ListTail => todo!(),
             Operator::ListLen => todo!(),
@@ -717,6 +745,24 @@ impl<'ctx> CodeGen<'ctx> {
         Ok(new_lisp_val_ptr)
     }
 
+     fn box_list(&mut self, exprs: &[PointerValue<'ctx>]) -> Result<PointerValue<'ctx>> {
+        // Build list from right to left so tails can be LispVals
+        // (1 2 3) = cons(1, cons(2, cons(3, nil)))
+
+        let mut tail = self.box_nil()?;  // Start with nil LispVal
+
+        // Iterate backwards through elements
+        for e in exprs.iter().rev() {
+            let cons_cell = self.alloc_cons_cell()?;
+            self.cons_set_head(cons_cell, *e)?;
+            self.cons_set_tail(cons_cell, tail)?;  // tail is a LispVal
+
+            // Wrap this cons cell in a LispVal for the next iteration
+            tail = self.cons_into_lisp_val(cons_cell)?;
+        }
+
+        Ok(tail)  // The final tail is the complete list
+    }
 
     fn unbox_int(&mut self, lisp_val_ptr: PointerValue<'ctx>) -> Result<IntValue<'ctx>>  {
         self.lisp_val_check_tag(lisp_val_ptr, TAG_INT)?;
@@ -843,7 +889,7 @@ impl<'ctx> CodeGen<'ctx> {
             Type::Vector => Ok(self.ctx.bool_type().const_int(1, false)),
             Type::BoxedLispVal => self.lisp_val_to_truthy(pred_val.into_pointer_value()),
             Type::Function { .. } => Ok(self.ctx.bool_type().const_int(1, false)),
-            Type::Any => todo!(),
+            Type::Any => self.lisp_val_to_truthy(pred_val.into_pointer_value()),
             Type::Union(items) => todo!(),
             Type::Bottom => todo!(),
         }
@@ -1016,6 +1062,35 @@ impl<'ctx> CodeGen<'ctx> {
         self.builder.build_store(data_ptr, ptr_as_int)?;
         Ok(())
     }
+
+    fn cons_set_head(&mut self, cons_cell: PointerValue<'ctx>, value: PointerValue<'ctx> ) -> Result<()> {
+        let head_ptr = self.builder
+            .build_struct_gep(self.cons_cell_type, cons_cell, 0, "cons_head_ptr")?;
+        self.builder.build_store(head_ptr, value)?;
+
+        Ok(())
+    }
+
+    fn cons_set_tail(&mut self, cons_cell: PointerValue<'ctx>, value: PointerValue<'ctx>) -> Result<()> {
+        let head_ptr = self.builder
+        .build_struct_gep(self.cons_cell_type, cons_cell, 1, "cons_head_ptr")?;
+        self.builder.build_store(head_ptr, value)?;
+
+        Ok(())
+    }
+
+
+    fn cons_into_lisp_val(&mut self, value: PointerValue<'ctx>) -> Result<PointerValue<'ctx>> {
+        let lisp_val = self.alloc_lisp_val()?;
+        // write LIST_TAG 
+        self.lisp_val_set_tag(lisp_val, TAG_LIST)?;
+
+        let data_ptr = self.builder
+            .build_struct_gep(self.lisp_val_type, lisp_val, 1, "data_ptr")?;
+        self.builder.build_store(data_ptr, value)?;
+
+        Ok(lisp_val)
+    }
     // ^^ Candidates for a separate type (struct) for LispValue related operations, but need access &mut self
 
 }
@@ -1113,7 +1188,7 @@ mod codegen_test {
     fn source_to_ir(source: &str) -> Result<Namespace> {
         let tokens = tokenize(source)?;
         let ast = parse(&tokens)?;
-        lower_to_ir(&ast)
+        lower_to_ir(&ast, DEBUG_MODE)
     }
 
     // ============================================================================

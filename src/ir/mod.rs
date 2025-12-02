@@ -16,17 +16,19 @@ mod ir_builder_tests;
 
 
 
-pub fn lower_to_ir(ast: &[SExpr]) -> Result<Namespace> {
-    lower_to_ir_with_starting_ids(ast, 0, 0)
+pub fn lower_to_ir(ast: &[SExpr], debug_mode: bool) -> Result<Namespace> {
+    lower_to_ir_with_starting_ids(ast, 0, 0, debug_mode)
 }
 
 /// Lower AST to IR with specified starting IDs for functions and SSA values.
 /// Used by REPL to maintain globally unique IDs across compilations.
-pub fn lower_to_ir_with_starting_ids(ast: &[SExpr], starting_function_id: u32, starting_ssa_id: u32) -> Result<Namespace> {
+pub fn lower_to_ir_with_starting_ids(ast: &[SExpr], starting_function_id: u32, starting_ssa_id: u32, debug_mode: bool) -> Result<Namespace> {
     let ctx = IrLoweringContext::new_with_starting_ids(starting_function_id, starting_ssa_id);
 
     let mut ir = ctx.lower_program(&ast)?;
-    // println!("IR:\n{}", ir); // TODO - print in debug_mode
+    if debug_mode {
+        println!("IR:\n{}", ir); 
+    }
 
     // Run type inference first to refine types from Any to concrete types
     let mut type_inference = TypeInference::new();
@@ -36,7 +38,9 @@ pub fn lower_to_ir_with_starting_ids(ast: &[SExpr], starting_function_id: u32, s
     let mut ref_count_opto = RefCountOptimizer::new();
     ref_count_opto.process(&mut ir)?;
 
-    // println!("IR Optimized:\n{}", ir); // TODO - print in debug_mode
+    if debug_mode {
+        println!("IR Optimized:\n{}", ir); 
+    }
 
     Ok(ir)
 }
