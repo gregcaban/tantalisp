@@ -26,13 +26,17 @@ pub fn lower_to_ir_with_starting_ids(ast: &[SExpr], starting_function_id: u32, s
     let ctx = IrLoweringContext::new_with_starting_ids(starting_function_id, starting_ssa_id);
 
     let mut ir = ctx.lower_program(&ast)?;
-    println!("IR:\n{}", ir); // TODO - print in debug_mode
+    // println!("IR:\n{}", ir); // TODO - print in debug_mode
 
+    // Run type inference first to refine types from Any to concrete types
+    let mut type_inference = TypeInference::new();
+    type_inference.process(&mut ir)?;
+
+    // Then run ref count optimizer with accurate type information
     let mut ref_count_opto = RefCountOptimizer::new();
     ref_count_opto.process(&mut ir)?;
 
-    let mut type_inference = TypeInference::new();
-    type_inference.process(&mut ir)?;
+    // println!("IR Optimized:\n{}", ir); // TODO - print in debug_mode
 
     Ok(ir)
 }

@@ -36,6 +36,7 @@ impl<'a> Iterator for Parser<'a> {
         Some(
         match self.peek()? {
             Token::Int(_) => self.consume_int(), 
+            Token::Bool(_) => self.consume_bool(),
             Token::String(_) => self.consume_string(),
             Token::Symbol(_) => self.consume_symbol(),
             Token::LeftBracket => self.consume_vector(),
@@ -186,6 +187,14 @@ impl<'a> Parser<'a> {
             self.close_list_and_return(lambda_expr)
         } else {
             bail!("InvalidLambdaExpr - param list needs to be a vector")
+        }
+    }
+
+    fn consume_bool(&mut self) -> Result<SExpr> {
+        if let Some(Token::Bool(b)) = self.consume() {
+            Ok(SExpr::Bool(*b))
+        } else {
+            bail!("Failed to parse BoolToken, expected bool.")
         }
     }
     
@@ -359,6 +368,13 @@ mod parser_tests {
     fn parse_int() {
         assert_eq!(parse_one(&[Token::Int(42)]), SExpr::Int(42));
     }
+
+    #[test]
+    fn parse_bool() {
+        assert_eq!(parse_one(&[Token::Bool(true)]), SExpr::Bool(true));
+        assert_eq!(parse_one(&[Token::Bool(false)]), SExpr::Bool(false));
+    }
+
 
     #[test]
     fn parse_string() {

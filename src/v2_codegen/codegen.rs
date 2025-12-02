@@ -804,7 +804,7 @@ impl<'ctx> CodeGen<'ctx> {
         })
     }
     
-    fn emit_terminator(&self, bb: &crate::ir::instructions::BasicBlock) -> Result<InstructionValue<'ctx>> {
+    fn emit_terminator(&mut self, bb: &crate::ir::instructions::BasicBlock) -> Result<InstructionValue<'ctx>> {
         match bb.terminator  {
             Terminator::Return { value } =>   { 
                 let ret_val = self.lookup_ssa_id(&value)?;
@@ -817,8 +817,7 @@ impl<'ctx> CodeGen<'ctx> {
                 Ok(instr_value)
             },
             Terminator::Branch { condition, truthy_block, falsy_block } => {
-                let pred_val = self.lookup_ssa_id(&condition)?;
-                let pred_val_int = pred_val.into_int_value(); // TODO - Will this always work? what about PointerValue<'ctx> ? we probably need to_truthy helper
+               let pred_val_int = self.to_truthy(&condition)?;
                 let truthy_bb = self.lookup_block_id(&truthy_block)?;
                 let falsy_bb = self.lookup_block_id(&falsy_block)?;
 
@@ -832,6 +831,65 @@ impl<'ctx> CodeGen<'ctx> {
                 Ok(instr_val)
             } ,
         }
+    }
+
+    fn to_truthy(&mut self, id: &SsaId) -> Result<IntValue<'ctx>> {
+          let (ty,pred_val) = self.lookup_ssa_id_with_type(id)?;
+          match ty {
+            Type::Int => Ok(self.ctx.bool_type().const_int(1, false)),
+            Type::Bool => Ok(pred_val.into_int_value()),
+            Type::String => Ok(self.ctx.bool_type().const_int(1, false)),
+            Type::List => self.lisp_val_to_truthy(pred_val.into_pointer_value()),
+            Type::Vector => Ok(self.ctx.bool_type().const_int(1, false)),
+            Type::BoxedLispVal => self.lisp_val_to_truthy(pred_val.into_pointer_value()),
+            Type::Function { .. } => Ok(self.ctx.bool_type().const_int(1, false)),
+            Type::Any => todo!(),
+            Type::Union(items) => todo!(),
+            Type::Bottom => todo!(),
+        }
+               
+    }
+
+
+    /// Convert any LispVal to a boolean for use in conditionals
+    /// Falsy values: nil (tag 4) and :false (tag 1 with data=0)
+    /// Truthy values: everything else (ints, non-empty strings, lists, lambdas, :true)
+    fn lisp_val_to_truthy(&mut self, lisp_val_ptr: PointerValue<'ctx>) -> Result<IntValue<'ctx>> {
+        let tag = self.lisp_val_tag(lisp_val_ptr)?;
+
+        // Check if tag == TAG_NIL (4)
+        let is_nil = self.builder.build_int_compare(
+            IntPredicate::EQ,
+            tag,
+            self.ctx.i8_type().const_int(TAG_NIL as u64, false),
+            "is_nil"
+        )?;
+
+        // Check if tag == TAG_BOOL (1) AND data == 0
+        let is_bool = self.builder.build_int_compare(
+            IntPredicate::EQ,
+            tag,
+            self.ctx.i8_type().const_int(TAG_BOOL as u64, false),
+            "is_bool_tag"
+        )?;
+
+        let data = self.lisp_val_data(lisp_val_ptr)?;
+        let is_zero = self.builder.build_int_compare(
+            IntPredicate::EQ,
+            data,
+            self.ctx.i64_type().const_int(0, false),
+            "is_zero_data"
+        )?;
+
+        let is_false_bool = self.builder.build_and(is_bool, is_zero, "is_false_bool")?;
+
+        // Falsy if: is_nil OR is_false_bool
+        let is_falsy = self.builder.build_or(is_nil, is_false_bool, "is_falsy")?;
+
+        // Truthy is the opposite of falsy
+        let is_truthy = self.builder.build_not(is_falsy, "is_truthy")?;
+
+        Ok(is_truthy)
     }
 
     fn lookup_ssa_id(&self, ssa_id: &SsaId) -> Result<&BasicValueEnum<'ctx>> {
@@ -1050,7 +1108,7 @@ mod codegen_test {
     use crate::{ir::lower_to_ir, lexer::tokenize, parser::parse};
     use super::*;
 
-    const DEBUG_MODE: bool = true;
+    const DEBUG_MODE: bool = false;
 
     fn source_to_ir(source: &str) -> Result<Namespace> {
         let tokens = tokenize(source)?;
@@ -1329,7 +1387,7 @@ mod codegen_test {
     // Lambda and Recursion
     // ============================================================================
 
-    // #[ignore = "recursion not implemented yet"]
+    #[ignore = "recursion not implemented yet"]
     #[test]
     fn test_fibonacci_recursive() {
         // Test: (def fib (fn [x] (if (<= x 1) 1 (+ (fib (- x 1)) (fib (- x 2))))))

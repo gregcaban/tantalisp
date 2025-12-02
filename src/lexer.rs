@@ -77,10 +77,22 @@ impl<'a> Tokenizer<'a> {
         self.consume();
         Ok(Token::Quote)
     }
+    
+    fn consume_bool(&mut self) -> Result<Token> {
+        self.consume();
+        let str_contents = self.consume_while(|ch| ch != ' ');
+        match str_contents.as_str() {
+            "false" => Ok(Token::Bool(false)),
+            "true" => Ok(Token::Bool(true)),
+            _ => bail!("Expected 'true' or 'false' after ':'")
+        }
+        
+    }
 }
 
 #[derive(PartialEq, Debug)]
 pub enum Token {
+    Bool(bool),
     Int(i32),
     String(String),
     Symbol(String),
@@ -114,6 +126,7 @@ impl<'a> Iterator for Tokenizer<'a> {
             '(' | ')' => self.consume_paren(),
             '[' | ']' => self.consume_bracket(),
             '"' => self.consume_string(),
+            ':' => self.consume_bool(),
             '0'..='9' => self.consume_int(),
             c if is_symbol_char(c) => self.consume_symbol(),
             c => Err(anyhow::anyhow!("Unexpected character: {}", c))
@@ -382,6 +395,20 @@ mod lexer_tests {
     fn symbol_at_start() {
         assert_eq!(tokenize("foo 42").unwrap(),
             vec![Symbol("foo".to_string()), Int(42)])
+    }
+
+    #[test]
+    fn booleans() {
+        assert_eq!(tokenize(":true").unwrap(),
+            vec![Bool(true)]);
+
+        assert_eq!(tokenize(":false").unwrap(),
+            vec![Bool(false)]);
+
+        assert_eq!(tokenize(":true :false").unwrap(),
+            vec![Bool(true), Bool(false)]);
+
+        assert!(tokenize(":NotABool").is_err());
     }
 
     // ===== Known Limitations (TODO) =====

@@ -295,7 +295,7 @@ impl IrLoweringContext {
     fn emit_nil(&mut self) -> Result<SsaId> {
         // TODO - might be that that '() is not Type::Any.. But what instead? List? Bool? 
         // That's a consequential decision, you might want to think about more, but now is not the best time
-        self.emit_constant(Type::List, Constant::Unit)
+        self.emit_constant(Type::List, Constant::Nil)
     }
 
     fn lower_sequence(&mut self, exprs:&[SExpr]) -> Result<Vec<SsaId>> {
