@@ -46,6 +46,8 @@ pub struct CodeGen<'ctx> {
     print_refcount_fn: FunctionValue<'ctx>,
     runtime_get_var_fn: FunctionValue<'ctx>,
     runtime_set_var_fn: FunctionValue<'ctx>,
+    runtime_get_var_fn_id: FunctionId,
+    runtime_set_var_fn_id: FunctionId,
 
     memcpy_fn: FunctionValue<'ctx>,
 
@@ -258,6 +260,8 @@ impl<'ctx> CodeGen<'ctx> {
             memcpy_fn: memcpy,
             runtime_get_var_fn,
             runtime_set_var_fn,
+            runtime_get_var_fn_id: FunctionId(0),
+            runtime_set_var_fn_id: FunctionId(1),
             local_env: HashMap::new(),
             current_function: None,
             runtime_env: Box::into_raw(Box::new(HashMap::new())),
@@ -314,20 +318,28 @@ impl<'ctx> CodeGen<'ctx> {
         self.functions.clear();
         self.ssa_values.clear();
         self.basic_blocks.clear();
+        
+        self.runtime_get_var_fn_id = ns.runtime_get_var;
+        self.runtime_set_var_fn_id = ns.runtime_set_var;
 
         // Two-pass compilation to handle forward references:
         // Pass 1: Declare all function signatures and register them
-        for (_id, f) in &ns.functions {
-            let param_types: Vec<_> = f.params.iter().map(|p|p.ty.clone()).collect();
-            let fn_type = self.compute_fn_signature(&param_types, &f.return_type)?;
-            let fn_val = self.module.add_function(&f.name, fn_type, None);
-            self.functions.insert(f.id, fn_val);  // Register early for MakeClosure lookups
+        for (id, f) in &ns.functions {
+            if *id != ns.runtime_get_var && *id != ns.runtime_set_var {
+                let param_types: Vec<_> = f.params.iter().map(|p|p.ty.clone()).collect();
+                let fn_type = self.compute_fn_signature(&param_types, &f.return_type)?;
+                let fn_val = self.module.add_function(&f.name, fn_type, None);
+                self.functions.insert(f.id, fn_val);  // Register early for MakeClosure lookups
+            } 
+
         }
 
     
         // Pass 2: Emit function bodies (now all functions are registered)
-        for (_id, f) in &ns.functions {
-            self.emit_fn_body(f)?;
+        for (id, f) in &ns.functions {
+            if *id != ns.runtime_get_var && *id != ns.runtime_set_var {
+                self.emit_fn_body(f)?;
+            }
         }
 
         let entry_fn = ns
@@ -406,10 +418,13 @@ impl<'ctx> CodeGen<'ctx> {
         Ok(())
     }
 
+    fn is_runtime_env_fn(&mut self, func_id: &FunctionId) -> bool {
+        self.runtime_get_var_fn_id == *func_id || self.runtime_set_var_fn_id == *func_id
+    }
             
     fn emit_instruction(&mut self, bb: &instructions::BasicBlock, i: &instructions::Instruction) -> Result<()> {
         match i {
-            crate::ir::instructions::Instruction::Const { dest, value } => {
+            instructions::Instruction::Const { dest, value } => {
                         let val = self.emit_constant(value)?;
                         self.ssa_values.insert(dest.id, (dest.ty.clone(), val) );
                         Ok(())
@@ -419,6 +434,9 @@ impl<'ctx> CodeGen<'ctx> {
                         self.ssa_values.insert(dest.id, (dest.ty.clone(), val));
                         Ok(())
                     },
+            instructions::Instruction::DirectCall { dest, func, args } if  self.is_runtime_env_fn(func)
+             => self.emit_runtime_env_call(dest, func, args),
+            
             instructions::Instruction::DirectCall { dest, func, args } => self.emit_direct_call(dest, func, args),
             instructions::Instruction::Call { dest, func, args } => self.emit_call(dest, func, args),
             instructions::Instruction::MakeClosure { dest, func, captures } => self.emit_lambda(dest, func, captures),
@@ -432,7 +450,45 @@ impl<'ctx> CodeGen<'ctx> {
         }
     }
 
-    fn emit_call(&mut self, dest: &TypedValue, func: &SsaId, args: &Vec<SsaId>) -> std::result::Result<(), anyhow::Error> {
+    fn emit_runtime_env_call(&mut self, dest: &TypedValue, func: &FunctionId, args: &Vec<SsaId>) -> Result<()> {
+        let func_val = if *func == self.runtime_get_var_fn_id {
+            // let runtime_get_val_fn = self.module.get_function("runtime_get_var")
+            //     .ok_or(anyhow!("cannot find `runtime_get_var` function"))?;
+            self.runtime_get_var_fn
+        } else if *func  == self.runtime_set_var_fn_id {
+            // let runtime_set_val_fn = self.module.get_function("runtime_set_var")
+            //     .ok_or(anyhow!("cannot find `runtime_set_var` function"))?;
+            self.runtime_set_var_fn
+        }  else {
+            bail!("Unknown runtime_env_call, FunctionId: {:?}", func)
+        };
+        // Lookup argument values (copy them to avoid holding references)
+        let arg_vals: Result<Vec<_>> = args.iter().map(|a| self.lookup_ssa_id(a).copied()).collect();
+        let arg_vals = arg_vals?;
+
+        // Convert to metadata for call
+        let mut args_metadata: Vec<_> = arg_vals.iter().map(|&a| a.into()).collect();
+
+        // pointer to runtime_env that need to be injected 
+        let env_addr = self.runtime_env as u64;
+        let env_ptr = self.builder.build_int_to_ptr(
+            self.ctx.i64_type().const_int(env_addr, false), 
+            self.ptr_type,
+                "env_ptr")?;
+
+        args_metadata.insert(0, env_ptr.into());
+
+        let call_val = self.builder.build_call(func_val, &args_metadata, "direct_function_call")?;
+        let call_result = call_val.try_as_basic_value().left().ok_or(anyhow!("Failed to get call result as basic value"))?;
+
+        // NOTE: Don't release arguments here - the IR builder
+        // inserts explicit Release instructions where needed
+
+        self.ssa_values.insert(dest.id, (dest.ty.clone(), call_result));
+        Ok(())
+    }
+
+    fn emit_call(&mut self, dest: &TypedValue, func: &SsaId, args: &Vec<SsaId>) -> Result<()> {
         let (lambda_type, func_val) = self.lookup_ssa_id_with_type(func)?;
         // Lookup argument values (copy them to avoid holding references)
         let arg_vals: Result<Vec<_>> = args.iter().map(|a| self.lookup_ssa_id(a).copied()).collect();
@@ -457,7 +513,7 @@ impl<'ctx> CodeGen<'ctx> {
         }
     }
     
-    fn emit_direct_call(&mut self, dest: &TypedValue, func: &FunctionId, args: &Vec<SsaId>) -> std::result::Result<(), anyhow::Error> {
+    fn emit_direct_call(&mut self, dest: &TypedValue, func: &FunctionId, args: &Vec<SsaId>) -> Result<()> {
         let func_val = self.lookup_function(func)?;
         // Lookup argument values (copy them to avoid holding references)
         let arg_vals: Result<Vec<_>> = args.iter().map(|a| self.lookup_ssa_id(a).copied()).collect();
@@ -548,7 +604,6 @@ impl<'ctx> CodeGen<'ctx> {
     fn emit_prim_op(&mut self, op: &Operator, args: &[SsaId]) -> Result<BasicValueEnum<'ctx>> {
         let arg_vals: Result<Vec<_>> = args.iter().map(|ssa_id| self.lookup_ssa_id(ssa_id)).collect();
         let arg_vals = arg_vals?;
-
         match op {
             Operator::Add => emit_int_binop!(self, arg_vals, build_int_add, "add_int"),
             Operator::Sub => emit_int_binop!(self, arg_vals, build_int_sub, "sub_int"),
@@ -1442,6 +1497,21 @@ mod codegen_test {
         let result2 = codegen.repl_compile(ir);
         assert!(result2.is_ok(), "Failed to read x: {:?}", result2.err());
         assert_eq!(result2.unwrap(), "42");
+    }
+
+
+    #[test]
+    fn test_repl_int_math_with_globals() {
+        // Test: (def x 40) (+ 2 x)
+        // Expected: 42
+        let mut ctx = Context::create();
+        let mut codegen = CodeGen::new(&mut ctx, DEBUG_MODE);
+
+        let ir = source_to_ir("(def x 40) (+ x 2)")
+            .expect("failed to parse");
+        let result = codegen.repl_compile(ir);
+        assert!(result.is_ok(), "Failed: {:?}", result.err());
+        assert_eq!(result.unwrap(), "42");
     }
 
     #[test]

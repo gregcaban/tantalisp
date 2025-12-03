@@ -210,7 +210,7 @@ impl IrLoweringContext {
         }
     }
 
-    fn lower_get_var(&mut self, sym: &String) -> std::result::Result<SsaId, anyhow::Error> {
+    fn lower_get_var(&mut self, sym: &String) -> Result<SsaId> {
         if let Some(local_val) =  self.env.get(sym) {
             return Ok(*local_val);
         }
@@ -223,8 +223,9 @@ impl IrLoweringContext {
             .map(|ty| ty.ty.clone())
             .unwrap_or(Type::Any);
 
+        let expected_type = dest_type.clone();
         let var_id = self.emit_constant(Type::String, Constant::String(sym.clone()))?;
-        let dest = self.builder.fresh_ssa(&mut self.namespace.next_ssa_id, dest_type);
+        let dest = self.builder.fresh_ssa(&mut self.namespace.next_ssa_id, Type::BoxedLispVal);
         let dest_id = dest.id;
 
         // Get the runtime function ID before borrowing
@@ -236,7 +237,12 @@ impl IrLoweringContext {
             func: runtime_get_var,
             args: vec![var_id]
         });
-        Ok(dest_id)
+        if needs_boxing(&dest_type) {
+            let boxed_id = self.emit_unbox(dest_id, expected_type)?;
+            Ok(boxed_id)
+        } else {
+            Ok(dest_id)
+        }
     }
 
     fn lower_def(&mut self, sym: &str,  val_expr: &SExpr) -> Result<SsaId> {
@@ -256,14 +262,24 @@ impl IrLoweringContext {
             // keep track of SymbolId -> FunctionId 
             self.namespace.function_bindings.insert(sym_id, fn_id_cpy);
         }
+        let val_id =if needs_boxing(&val_type) {
+              let boxed_val_id = self.emit_box(val_id)?;
+              boxed_val_id
+        } else {
+            val_id
+        };
+
         self.namespace.add_def(sym_id, TypedValue { id:val_id, ty: val_type});
 
         let sym_name_const = self.emit_constant(Type::String, Constant::String(sym.to_string()))?;
         let dest = self.builder.fresh_ssa(&mut self.namespace.next_ssa_id, Type::Any);
         let dest_id = dest.id;
 
+      
         // Get the runtime function ID before borrowing
         let runtime_set_var = self.namespace.runtime_set_var;
+
+
 
         let bb = self.current_block()?;
         bb.emit(Instruction::DirectCall {
@@ -578,7 +594,7 @@ impl IrLoweringContext {
     
 
     fn emit_unbox(&mut self, value: SsaId, expected_type: Type) -> Result<SsaId> {
-        let dest = self.builder.fresh_ssa(&mut self.namespace.next_ssa_id, Type::BoxedLispVal);
+        let dest = self.builder.fresh_ssa(&mut self.namespace.next_ssa_id, expected_type.clone());
         let dest_id = dest.id;
         let bb = self.current_block()?;
         bb.emit(Instruction::Unbox {dest, value, expected_type});

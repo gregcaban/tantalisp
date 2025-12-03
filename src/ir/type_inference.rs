@@ -45,7 +45,7 @@ impl TypeInference {
             self.module_functions.insert(*id, Type::Function { params: f.params.iter()
                                 .map(|tv| &tv.ty).cloned().collect(), return_type: Box::new(f.return_type.clone()) });
 
-            /// populate the SsaId -> FunctionId mapping, required for refining Function signature step
+            // populate the SsaId -> FunctionId mapping, required for refining Function signature step
             self.track_closures(f, ns);
         }
 
@@ -128,16 +128,16 @@ impl TypeInference {
                         // let arg0 = args[0];
                         // let ty = self.types.get(&arg0).unwrap();
                         // find FunctionId using symbol name
-                        let symbol_id= ns.get_symbol_id("fib").unwrap();
-                        let lambda_from_global_env = ns.lookup_global_fn_id(symbol_id).unwrap();
-                        // insert (dest.id, *func)  
-                        self.closure_to_function.insert(dest.id, *lambda_from_global_env);
+                        // let symbol_id= ns.get_symbol_id("fib").unwrap();
+                        // let lambda_from_global_env = ns.lookup_global_fn_id(symbol_id).unwrap();
+                        // // insert (dest.id, *func)  
+                        // self.closure_to_function.insert(dest.id, *lambda_from_global_env);
 
-                        // Reverse mapping: function ID -> set of creator function IDs
-                        self.function_to_creators
-                            .entry(*lambda_from_global_env)
-                            .or_insert_with(HashSet::new)
-                            .insert(f.id);
+                        // // Reverse mapping: function ID -> set of creator function IDs
+                        // self.function_to_creators
+                        //     .entry(*lambda_from_global_env)
+                        //     .or_insert_with(HashSet::new)
+                        //     .insert(f.id);
                         }
 
                     },

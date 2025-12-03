@@ -392,7 +392,7 @@ impl fmt::Display for Instruction {
                 write!(f, ")")
             }
             Instruction::DirectCall { dest, func, args } => {
-                write!(f, "  {}: {} = call @f{}(", dest.id, dest.ty, func.0)?;
+                write!(f, "  {}: {} = directcall @f{}(", dest.id, dest.ty, func.0)?;
                 for (i, arg) in args.iter().enumerate() {
                     if i > 0 { write!(f, ", ")?; }
                     write!(f, "{}", arg)?;
