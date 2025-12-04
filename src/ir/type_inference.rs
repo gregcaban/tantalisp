@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use anyhow::{anyhow, bail, Result};
-use crate::ir::ir_types::Constant;
+use crate::ir::{instructions::BasicBlock, ir_types::Constant};
 
 use super::{instructions::{Function, Instruction, Namespace, Terminator}, ir_types::{BlockId, FunctionId, SsaId, SymbolId, Type, TypedValue}};
 
@@ -17,6 +17,9 @@ pub struct TypeInference {
     closure_to_function: HashMap<SsaId, FunctionId>,
     // Reverse mapping: which functions create closures to a given function
     function_to_creators: HashMap<FunctionId, HashSet<FunctionId>>,
+    ns_symbol_lookup: HashMap<SsaId, SymbolId>,
+    ns_symbol_type_lookup: HashMap<SymbolId, TypedValue>,
+    ns_symbol_names: HashMap<String, SymbolId>,
     iterations_done: usize
 }
 
@@ -32,13 +35,26 @@ impl TypeInference {
             dirty_functions: HashSet::new(),
             closure_to_function: HashMap::new(),
             function_to_creators: HashMap::new(),
-            iterations_done: 0
+            iterations_done: 0,
+            ns_symbol_lookup: HashMap::new(),
+            ns_symbol_type_lookup: HashMap::new(),
+            ns_symbol_names: HashMap::new()
         }
     }
 
     pub fn process(&mut self, ns: &mut Namespace) -> Result<()> {
         // Clear types from previous compilation (SSA IDs are reused across compilations)
         self.types.clear();
+
+        // TODO - this could likely be done with references, but I don't have time to fight with lifetimes right now
+        // or perhaps it's just easier to make whole Namespace accessible
+        self.ns_symbol_lookup = ns.var_lookup.clone();
+        self.ns_symbol_type_lookup = ns.global_env.clone();
+        self.ns_symbol_names = ns.symbols.clone();
+        println!("Names: {:?}", self.ns_symbol_names);
+        println!("Symbols: {:?}", self.ns_symbol_type_lookup);
+        println!("SsaId: {:?}", self.ns_symbol_lookup);
+
 
         //first add return_types of all module functions
         for (id, f) in &ns.functions {
@@ -61,7 +77,7 @@ impl TypeInference {
 
             self.worklist.clear(); // should really be emptied by a previous function, but just to be sure
             self.iterations_done = 0;
-            self.process_function(f, ns.runtime_get_var, &ns.global_env)?;
+            self.process_function(f, ns.runtime_get_var)?;
         }
 
         let mut refinement_iterations = 0;
@@ -81,7 +97,7 @@ impl TypeInference {
 
             let dirty_fns:Vec<_> = self.dirty_functions.iter().cloned().collect();
 
-            for func_id in dirty_fns{
+            for func_id in dirty_fns {
                 if let Some(f) = ns.functions.get_mut(&func_id) {
                     // Apply refined parameter types from module_functions before reprocessing
                     if let Some(Type::Function { params, return_type }) = self.module_functions.get(&func_id) {
@@ -93,7 +109,7 @@ impl TypeInference {
                         // Also update return type from refinement
                         f.return_type = (**return_type).clone();
                     }
-                    self.process_function(f, ns.runtime_get_var, &ns.global_env)?;
+                    self.process_function(f, ns.runtime_get_var)?;
                 }
             }
 
@@ -121,23 +137,26 @@ impl TypeInference {
                             .insert(f.id);
                     }, 
                     Instruction::DirectCall { dest, func, args } if func == &ns.runtime_get_var => {
-                        // Check if dest is a Function Type
+                        // Check if dest is a Function Type, so if this function returns a function like runtime_get_var
                         if let Type::Function { .. } = dest.ty {
                         // Find FunctionId using args (somehow )
 
-                        // let arg0 = args[0];
-                        // let ty = self.types.get(&arg0).unwrap();
-                        // find FunctionId using symbol name
-                        // let symbol_id= ns.get_symbol_id("fib").unwrap();
-                        // let lambda_from_global_env = ns.lookup_global_fn_id(symbol_id).unwrap();
-                        // // insert (dest.id, *func)  
-                        // self.closure_to_function.insert(dest.id, *lambda_from_global_env);
+                        let arg0 = args[0];
+                        if let Some(symbol_name) = self.find_constant_name( &bb.instructions, arg0) {
+                            // let ty = self.types.get(&arg0).unwrap();
+                            // find FunctionId using symbol name
+                            let symbol_id= ns.get_symbol_id(&symbol_name).unwrap();
+                            let lambda_from_global_env = ns.lookup_global_fn_id(symbol_id).unwrap();
+                            // // insert (dest.id, *func)  
+                            self.closure_to_function.insert(dest.id, *lambda_from_global_env);
 
-                        // // Reverse mapping: function ID -> set of creator function IDs
-                        // self.function_to_creators
-                        //     .entry(*lambda_from_global_env)
-                        //     .or_insert_with(HashSet::new)
-                        //     .insert(f.id);
+                            // // Reverse mapping: function ID -> set of creator function IDs
+                            self.function_to_creators
+                                .entry(*lambda_from_global_env)
+                                .or_insert_with(HashSet::new)
+                                .insert(f.id);
+                            }
+  
                         }
 
                     },
@@ -149,36 +168,12 @@ impl TypeInference {
 
     /// Look up the type of a global variable given its name (as an SSA constant)
     /// Used to infer precise types for runtime_get_var calls
-    fn lookup_global_type(&self, _name_ssa: &SsaId, global_env: &HashMap<SymbolId, TypedValue>) -> Option<Type> {
-        // Find the constant instruction that defines this SSA value
-        // We need to search through all functions to find it
-        // For now, just check if we have the type already computed
-
-        // The name_ssa should be a String constant. We need to find which symbol it refers to.
-        // Then look up that symbol in global_env to find the SSA value stored there.
-        // Then return the type of that SSA value.
-
-        // For now, this is a simplified implementation that doesn't trace back to constants.
-        // A full implementation would need to track constant values through the IR.
-
-        // Instead, let's iterate through global_env and check if we have types for any of the values
-        for (_symbol_id, typed_value) in global_env {
-            // Check if we've inferred a type for this global's value
-            if let Some(ty) = self.types.get(&typed_value.id) {
-                // This is a heuristic: if we're calling runtime_get_var in a function,
-                // and there's a global with a Function type, assume that's what we're getting
-                if matches!(ty, Type::Function { .. }) {
-                    // TODO: This is imprecise - we should match on the actual symbol name
-                    // For now, return the first function type we find
-                    return Some(ty.clone());
-                }
-            }
-        }
-
-        None
+    fn lookup_global_type(&self, symbol_name: &str) -> Option<Type> {
+        let symbol_id = self.ns_symbol_names.get(symbol_name)?;
+        self.ns_symbol_type_lookup.get(symbol_id).map(|tv| {
+            println!("lookup_global_type symbol_name: {}, typed_value: {:?}", symbol_name, tv);
+            tv.ty.clone()})
     }
-
-
 
     fn check_call_sites(&mut self, f: &Function, ns: &Namespace) -> Result<()> {
         for bb in &f.blocks {
@@ -186,7 +181,12 @@ impl TypeInference {
                 match i {
                     Instruction::Call {  func, args, .. } => {
                         if let (true, new_type) = self.refine_function_type( self.types.get(func).cloned(), args)? {
+                            println!("check_call_sites func ssa: {}, new_type: {}", func, new_type);
                             self.types.insert(*func, new_type.clone());
+                            if let Some(sym_id) = self.ns_symbol_lookup.get(func) {
+                                self.ns_symbol_type_lookup.insert(*sym_id,  TypedValue { id: func.clone(), ty: new_type.clone() });
+                                 println!("check_call_sites func ssa: {}, new_type_value: {:?}", func, TypedValue { id: func.clone(), ty: new_type.clone() });
+                            }
                               // mark function as dirty
                             let callee_function_id = self.closure_to_function.get(func).ok_or(
                                 anyhow!("Failed to find FunctionId for SsaId: {}", func))?;
@@ -201,17 +201,20 @@ impl TypeInference {
                                 }
                             }
                         }
-
-
-
                     },
                     Instruction::DirectCall {  func, args, dest} => {
                         // if runtime_get_var is called for a SymbolId that's a lambda, we need to update function lookup
                         if func == &ns.runtime_get_var {
+                            let mut arg = args[0];
+                            if let Some(Instruction::Unbox { value,.. }) = get_instruction(f, &arg) {
+                                arg = *value;
+                            }
+
+
                             if let Some(Instruction::Const { value: Constant::String(sym), .. }) = 
-                                get_instruction(f, &args[0]) {
+                                get_instruction(f, &arg) {
                                 if let Some(sym_id) = ns.get_symbol_id(sym) {
-                                    if let Some(func_id) = ns.function_bindings.get(&sym_id) {
+                                    if let Some(func_id) = ns.lookup_global_fn_id(sym_id) {
                                         self.closure_to_function.insert(dest.id, *func_id);
                                     }
                                 }
@@ -273,7 +276,7 @@ impl TypeInference {
         
     }
 
-    fn process_function(&mut self, f: &mut Function, runtime_get_var: FunctionId, global_env: &HashMap<SymbolId, TypedValue>) -> Result<()> {
+    fn process_function(&mut self, f: &mut Function, runtime_get_var: FunctionId) -> Result<()> {
         // calculate basic block predecessors for each BB
         f.compute_predecessors();
 
@@ -290,7 +293,7 @@ impl TypeInference {
             // Mark this block as visited
             self.visited.insert(bb_id);
 
-            self.process_block(f, bb_id, runtime_get_var, global_env)?;
+            self.process_block(f, bb_id, runtime_get_var)?;
 
             self.iterations_done += 1;
             if self.iterations_done > MAX_ITERATIONS {
@@ -326,13 +329,21 @@ impl TypeInference {
 
     }
     
-    fn process_block(&mut self, f: &Function, bb_id: BlockId, runtime_get_var: FunctionId, global_env: &HashMap<SymbolId, TypedValue>) -> Result<()> {
+    fn find_constant_name(&self, instructions: &[Instruction], ssa_id: SsaId) -> Option<String> {
+        instructions.iter().find_map(|i| match i {
+            Instruction::Const { dest, value: Constant::String(s) } if dest.id == ssa_id => Some(s.clone()),
+            Instruction::Unbox { dest, value, .. } if dest.id == ssa_id => self.find_constant_name(instructions, *value),
+            _ => None
+        })
+    }
+
+    fn process_block(&mut self, f: &Function, bb_id: BlockId, runtime_get_var: FunctionId) -> Result<()> {
         let bb = f.find_bloc(bb_id)
                                 .ok_or(anyhow!("Unknown blockId: {} in FunctionId: {:?}", bb_id, f.id))?;
 
         let mut type_changed = false;
         for i in &bb.instructions {
-            let new_type = self.infer_instruction(i, f, runtime_get_var, global_env)?;
+            let new_type = self.infer_instruction(i, bb, runtime_get_var)?;
             if let Some(dest) = i.dest() {
                 // lookup current type we have to this SSA_ID
                 let old_type = self.types.get(&dest.id);
@@ -358,7 +369,8 @@ impl TypeInference {
         Ok(())
     }
     
-    fn infer_instruction(&self, i: &Instruction, _f: &Function, runtime_get_var: FunctionId, global_env: &HashMap<SymbolId, TypedValue>) -> Result<Type> {
+    fn infer_instruction(&mut self, i: &Instruction,  bb: &BasicBlock, 
+            runtime_get_var: FunctionId) -> Result<Type> {
         match i {
             Instruction::Const { value, .. } => Ok(value.ty()),
             Instruction::PrimOp { op, args , ..} => {
@@ -369,13 +381,23 @@ impl TypeInference {
                                             .collect();
                 Ok(op.result_type(&arg_types))
             },
-            Instruction::DirectCall { func, args, .. } => {
+            Instruction::DirectCall { func, args, dest } => {
                 // Special case: runtime_get_var returns the actual type stored in the global
                 if *func == runtime_get_var && args.len() == 1 {
                     // Try to extract the symbol name from the constant string argument
-                    if let Some(symbol_type) = self.lookup_global_type(&args[0], global_env) {
-                        return Ok(symbol_type);
+                    if let Some(symbol_name) = self.find_constant_name(&bb.instructions, args[0]) {
+                        println!("DirectCall args[0] ssa: {}, symbol_name: {}", &args[0], symbol_name);
+                        if let Some(symbol_id) = self.ns_symbol_names.get(&symbol_name) {
+                            // update the symbol_lookup
+                            self.ns_symbol_lookup.insert(dest.id, *symbol_id);
+                        }
+
+                        if let Some(symbol_type) = self.lookup_global_type(&symbol_name) {
+                            println!("DirectCall args[0] ssa: {}, symbol_type: {}", &args[0], symbol_type);
+                            return Ok(symbol_type);
+                        }
                     }
+      
                 }
 
                 // Default: use the function's return type

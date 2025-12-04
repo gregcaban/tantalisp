@@ -25,6 +25,9 @@ pub fn lower_to_ir(ast: &[SExpr], debug_mode: bool) -> Result<Namespace> {
 pub fn lower_to_ir_with_starting_ids(ast: &[SExpr], starting_function_id: u32, starting_ssa_id: u32, debug_mode: bool) -> Result<Namespace> {
     let ctx = IrLoweringContext::new_with_starting_ids(starting_function_id, starting_ssa_id);
 
+    if debug_mode {
+        println!("AST:\n{}", ast.iter().map(|e| format!("{:?}", e)).collect::<Vec<_>>().join("\n")); 
+    }
     let mut ir = ctx.lower_program(&ast)?;
     if debug_mode {
         println!("IR:\n{}", ir); 
@@ -35,12 +38,9 @@ pub fn lower_to_ir_with_starting_ids(ast: &[SExpr], starting_function_id: u32, s
     type_inference.process(&mut ir)?;
 
     // Then run ref count optimizer with accurate type information
-    let mut ref_count_opto = RefCountOptimizer::new();
-    ref_count_opto.process(&mut ir)?;
+    // let mut ref_count_opto = RefCountOptimizer::new();
+    // ref_count_opto.process(&mut ir)?;
 
-    if debug_mode {
-        println!("IR Optimized:\n{}", ir); 
-    }
 
     Ok(ir)
 }

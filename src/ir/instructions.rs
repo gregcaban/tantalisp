@@ -227,11 +227,12 @@ impl Function {
 pub struct Namespace {
     pub functions: HashMap<FunctionId, Function>,
     pub function_lookup: HashMap<SsaId, FunctionId>, // TODO - really need to unify all those function lookups 
-    pub function_bindings: HashMap<SymbolId, FunctionId>,
+    // pub function_bindings: HashMap<SymbolId, FunctionId>,
+    pub global_fn_env: HashMap<SymbolId, FunctionId>,
     pub next_function_id: u32,
     pub next_ssa_id: u32,  // Global SSA ID counter (unique across all functions)
     pub global_env: HashMap<SymbolId, TypedValue>,
-    pub global_fn_env: HashMap<SymbolId, FunctionId>,
+    pub var_lookup: HashMap<SsaId, SymbolId>,
     pub symbols: HashMap<String, SymbolId>,
     next_symbol_id: u32,
 
@@ -252,16 +253,16 @@ impl Namespace {
         let mut ns = Self {
             functions: HashMap::new(),
             function_lookup: HashMap::new(),
-            function_bindings: HashMap::new(),
             global_fn_env: HashMap::new(),
             global_env: HashMap::new(),
+            var_lookup: HashMap::new(),
             symbols: HashMap::new(),
             next_function_id: starting_function_id,
             next_ssa_id: starting_ssa_id,
             next_symbol_id: 0,
             runtime_get_var: FunctionId(0),  // Placeholder
             runtime_set_var: FunctionId(0),  // Placeholder
-            entry_fn_id: None
+            entry_fn_id: None,
         };
 
         // Register runtime functions
@@ -328,7 +329,8 @@ impl Namespace {
     }
     
     /// Add a global variable definition
-    pub fn add_def(&mut self, sym_id: SymbolId, val_type: TypedValue) {
+    pub fn add_def(&mut self, sym_id: SymbolId, ssa_id: SsaId, val_type: TypedValue) {
+        self.var_lookup.insert(ssa_id, sym_id);
         self.global_env.insert(sym_id, val_type);
     }
 

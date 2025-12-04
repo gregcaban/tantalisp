@@ -43,7 +43,11 @@ pub extern "C" fn runtime_get_var(
         let env = &*(env_ptr as *mut HashMap<String, *mut LispValLayout>);
         let name = std::ffi::CStr::from_ptr(name_ptr).to_str(); //TODO - check errors?
         if let Ok(name) = name {
-            env.get(name).copied().unwrap_or(std::ptr::null_mut())
+            eprintln!("runtime_get_var looking up: {:?}", name);
+            let result =  env.get(name).copied().unwrap_or(std::ptr::null_mut());
+            eprintln!("  found: {:?}", result);
+            result
+            // env.get(name).copied().unwrap_or(std::ptr::null_mut())
         } else {
             std::ptr::null_mut()
         }
@@ -60,7 +64,13 @@ pub extern "C" fn runtime_set_var(
         let env = &mut *(env_ptr as *mut HashMap<String, *mut LispValLayout>);
         let name = std::ffi::CStr::from_ptr(name_ptr).to_str(); //TODO - check errors?
         if let Ok(name) = name {
+            lisp_val_incref(value_ptr);
             env.insert(name.to_string(), value_ptr);
+
+              // In runtime_set_var when storing a lambda:
+            if (*value_ptr).tag == TAG_LAMBDA {
+                eprintln!("Storing lambda with fn_ptr: 0x{:x}", (*value_ptr).data);
+            }
         }
     }
 }

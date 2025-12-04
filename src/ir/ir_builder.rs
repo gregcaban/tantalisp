@@ -223,11 +223,14 @@ impl IrLoweringContext {
             .map(|ty| ty.ty.clone())
             .unwrap_or(Type::Any);
 
+
         let expected_type = dest_type.clone();
         let var_id = self.emit_constant(Type::String, Constant::String(sym.clone()))?;
+        let unboxed_var_id = self.emit_unbox(var_id, Type::String)?;
+
         let dest = self.builder.fresh_ssa(&mut self.namespace.next_ssa_id, Type::BoxedLispVal);
         let dest_id = dest.id;
-
+   
         // Get the runtime function ID before borrowing
         let runtime_get_var = self.namespace.runtime_get_var;
 
@@ -235,7 +238,7 @@ impl IrLoweringContext {
         bb.emit(Instruction::DirectCall {
             dest,
             func: runtime_get_var,
-            args: vec![var_id]
+            args: vec![unboxed_var_id]
         });
         if needs_boxing(&dest_type) {
             let boxed_id = self.emit_unbox(dest_id, expected_type)?;
@@ -258,9 +261,6 @@ impl IrLoweringContext {
             let fn_id = self.namespace.function_lookup.get(&val_id).ok_or(anyhow!("Undefined function ssa_id: {}", val_id))?;
             let fn_id_cpy = fn_id.clone();
             self.namespace.add_fn_def(sym_id, fn_id_cpy);
-            
-            // keep track of SymbolId -> FunctionId 
-            self.namespace.function_bindings.insert(sym_id, fn_id_cpy);
         }
         let val_id =if needs_boxing(&val_type) {
               let boxed_val_id = self.emit_box(val_id)?;
@@ -269,13 +269,14 @@ impl IrLoweringContext {
             val_id
         };
 
-        self.namespace.add_def(sym_id, TypedValue { id:val_id, ty: val_type});
 
         let sym_name_const = self.emit_constant(Type::String, Constant::String(sym.to_string()))?;
+        let unboxed_sym_name = self.emit_unbox(sym_name_const, Type::String)?;
         let dest = self.builder.fresh_ssa(&mut self.namespace.next_ssa_id, Type::Any);
         let dest_id = dest.id;
 
-      
+        self.namespace.add_def(sym_id, dest.id, TypedValue { id:val_id, ty: val_type});
+
         // Get the runtime function ID before borrowing
         let runtime_set_var = self.namespace.runtime_set_var;
 
@@ -285,7 +286,7 @@ impl IrLoweringContext {
         bb.emit(Instruction::DirectCall {
             dest,
             func: runtime_set_var,
-            args: vec![sym_name_const, val_id]
+            args: vec![unboxed_sym_name, val_id]
         });
 
         Ok(dest_id)
@@ -516,15 +517,23 @@ impl IrLoweringContext {
             }
         }
 
-
-
+    
         let func_val = self.lower_expr(fun)?;
         let func_type = self.get_ssa_type(func_val)?;
+
+        println!("func_val SsaId: {}", func_val);
+        println!("instr:\n {}", self.builder
+            .blocks.iter()
+            .flat_map(|bb| &bb.instructions)
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+        );
         // Extract return type from function signature
         let return_type = match &func_type {
             Type::Function { return_type, .. } => return_type.as_ref().clone(),
-            Type::Any => Type::Any,  // Unknown function, assume boxed
-            _ => bail!("Cannot call non-function type")
+            Type::Any | Type::BoxedLispVal => Type::Any,  // Unknown return function, assume boxed
+            _ => bail!("Cannot call non-function type: {}", func_type)
         };
 
         let arg_vals: Result<Vec<_>> = args.iter()
