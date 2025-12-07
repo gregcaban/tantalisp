@@ -38,8 +38,8 @@ pub fn lower_to_ir_with_starting_ids(ast: &[SExpr], starting_function_id: u32, s
     type_inference.process(&mut ir)?;
 
     // Then run ref count optimizer with accurate type information
-    // let mut ref_count_opto = RefCountOptimizer::new();
-    // ref_count_opto.process(&mut ir)?;
+    let mut ref_count_opto = RefCountOptimizer::new();
+    ref_count_opto.process(&mut ir)?;
 
 
     Ok(ir)

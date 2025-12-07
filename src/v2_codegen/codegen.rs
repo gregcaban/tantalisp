@@ -1,27 +1,24 @@
 use std::{
     collections::HashMap,
     ffi::{CStr, c_char},
-    hash::Hash,
-    sync::atomic::{self, AtomicI32},
 };
 
 use crate::{
     ir::{
-        instructions::{self, Function, Namespace, Terminator},
-        ir_types::{BlockId, Constant, FunctionId, Operator, SsaId, Type, TypedValue},
+        instructions::{self, Function, Instruction, Namespace, Terminator}, ir_types::{BlockId, Constant, FunctionId, Operator, SsaId, SymbolId, Type, TypedValue}
     },
     v2_codegen::runtime::{
-        alloc_cons_cell, alloc_lisp_val, alloc_string, lisp_val_decref, lisp_val_incref, lisp_val_print_refcount, runtime_get_var, runtime_set_var, TAG_LIST
+        TAG_LIST, alloc_cons_cell, alloc_lisp_val, alloc_string, lisp_val_decref, lisp_val_incref, lisp_val_print_refcount, runtime_get_var, runtime_set_var
     },
 };
 use anyhow::{Result, anyhow, bail};
 use inkwell::{
-    basic_block::{self, BasicBlock}, builder::Builder, context::Context, execution_engine::{ExecutionEngine, JitFunction}, module::Module, types::{BasicMetadataTypeEnum, BasicTypeEnum, FunctionType, IntType, PointerType, StructType}, values::{BasicMetadataValueEnum, BasicValue, BasicValueEnum, FunctionValue, InstructionValue, IntValue, PointerValue}, AddressSpace, IntPredicate
+    basic_block::BasicBlock, builder::Builder, context::Context, execution_engine::{ExecutionEngine, JitFunction}, module::Module, types::{BasicMetadataTypeEnum, BasicTypeEnum, FunctionType, PointerType, StructType}, values::{BasicMetadataValueEnum, BasicValue, BasicValueEnum, FunctionValue, InstructionValue, IntValue, PointerValue}, AddressSpace, IntPredicate
 };
 
 #[cfg(target_pointer_width = "64")]
 use super::runtime::ConsCellLayout;
-use super::runtime::{self, LispValLayout, TAG_BOOL, TAG_INT, TAG_LAMBDA, TAG_NIL, TAG_STRING};
+use super::runtime::{LispValLayout, TAG_BOOL, TAG_INT, TAG_LAMBDA, TAG_NIL, TAG_STRING};
 
 #[cfg(test)]
 mod codegen_test;
@@ -50,21 +47,15 @@ pub struct CodeGen<'ctx> {
     print_refcount_fn: FunctionValue<'ctx>,
     runtime_get_var_fn: FunctionValue<'ctx>,
     runtime_set_var_fn: FunctionValue<'ctx>,
-    runtime_get_var_fn_id: FunctionId,
-    runtime_set_var_fn_id: FunctionId,
 
     memcpy_fn: FunctionValue<'ctx>,
-
-    //variables in current scope, dummy environment
-    local_env: HashMap<String, PointerValue<'ctx>>,
-
     //track function parameters during lambda compilation
     current_function: Option<FunctionValue<'ctx>>,
     // print debug info like LLVM IR
     debug: bool,
 
     // Runtime symbol table - use raw pointer for stable address
-    runtime_env: *mut HashMap<String, *mut LispValLayout>,
+    runtime_env: *mut Vec<*mut LispValLayout>,
 
     // Mapping IR Ids to LLVM values
     ssa_values: HashMap<SsaId, (Type, BasicValueEnum<'ctx>)>,
@@ -238,14 +229,14 @@ impl<'ctx> CodeGen<'ctx> {
         let print_refcount_fn =
             module.add_function("lisp_val_print_refcount", print_refcount_type, None);
 
-        //declare fn: ptr runtime_get_var(ptr env, ptr name)
-        let get_var_type = ptr_type.fn_type(&[ptr_type.into(), ptr_type.into()], false);
+        //declare fn: ptr runtime_get_var(ptr env, u64 symbol_id)
+        let get_var_type = ptr_type.fn_type(&[ptr_type.into(), ctx.i64_type().into()], false);
 
         let runtime_get_var_fn = module.add_function("runtime_get_var", get_var_type, None);
 
-        // declare: void runtime_set_var(ptr env, ptr name, ptr value)
+        // declare: void runtime_set_var(ptr env, u64 symbol_id, ptr value)
         let set_var_type =
-            ptr_type.fn_type(&[ptr_type.into(), ptr_type.into(), ptr_type.into()], false);
+            ptr_type.fn_type(&[ptr_type.into(), ctx.i64_type().into(), ptr_type.into()], false);
 
         let runtime_set_var_fn = module.add_function("runtime_set_var", set_var_type, None);
 
@@ -265,11 +256,8 @@ impl<'ctx> CodeGen<'ctx> {
             memcpy_fn: memcpy,
             runtime_get_var_fn,
             runtime_set_var_fn,
-            runtime_get_var_fn_id: FunctionId(0),
-            runtime_set_var_fn_id: FunctionId(1),
-            local_env: HashMap::new(),
             current_function: None,
-            runtime_env: Box::into_raw(Box::new(HashMap::new())),
+            runtime_env: Box::into_raw(Box::new(Vec::new())),
             debug: debug_mode,
             ssa_values: HashMap::new(),
             basic_blocks: HashMap::new(),
@@ -324,27 +312,19 @@ impl<'ctx> CodeGen<'ctx> {
         self.ssa_values.clear();
         self.basic_blocks.clear();
         
-        self.runtime_get_var_fn_id = ns.runtime_get_var;
-        self.runtime_set_var_fn_id = ns.runtime_set_var;
-
         // Two-pass compilation to handle forward references:
         // Pass 1: Declare all function signatures and register them
-        for (id, f) in &ns.functions {
-            if *id != ns.runtime_get_var && *id != ns.runtime_set_var {
-                let param_types: Vec<_> = f.params.iter().map(|p|p.ty.clone()).collect();
-                let fn_type = self.compute_fn_signature(&param_types, &f.return_type)?;
-                let fn_val = self.module.add_function(&f.name, fn_type, None);
-                self.functions.insert(f.id, fn_val);  // Register early for MakeClosure lookups
-            } 
-
+        for (_, f) in &ns.functions {
+            let param_types: Vec<_> = f.params.iter().map(|p|p.ty.clone()).collect();
+            let fn_type = self.compute_fn_signature(&param_types, &f.return_type)?;
+            let fn_val = self.module.add_function(&f.name, fn_type, None);
+            self.functions.insert(f.id, fn_val);  // Register early for MakeClosure lookups
         }
 
     
         // Pass 2: Emit function bodies (now all functions are registered)
-        for (id, f) in &ns.functions {
-            if *id != ns.runtime_get_var && *id != ns.runtime_set_var {
-                self.emit_fn_body(f)?;
-            }
+        for (_, f) in &ns.functions {
+            self.emit_fn_body(f)?;
         }
 
         let entry_fn = ns
@@ -401,16 +381,21 @@ impl<'ctx> CodeGen<'ctx> {
                 | Type::BoxedLispVal         
                 | Type::Any => self.ptr_type.fn_type(&param_types, false),
                 // TODO check if Type::Function signature checks out with params and return_type passed? 
-                Type::Function { params, return_type } => todo!(),
+                Type::Function { params, .. } => {
+                    let param_types: Result<Vec<_>> = params
+                        .iter()
+                        .map(|ty| self.type_to_metadata_type(&ty))
+                        .collect();
+                    let param_types = param_types?;
+                    self.ptr_type.fn_type(&param_types, false)
+                },
                 // should we throw an error here? 
-                Type::Union(items) => todo!(),
+                Type::Union(_items) => todo!(),
                 Type::Bottom => todo!(), // I'm sure there is a void type  in LLVM
         })
     }
 
-    fn emit_basic_block(&mut self, f: &Function, bb: &instructions::BasicBlock) -> Result<()> {
-
-        let fn_val = self.curren_fn_val()?;
+    fn emit_basic_block(&mut self, _f: &Function, bb: &instructions::BasicBlock) -> Result<()> {
         let llvm_bb = self.lookup_block_id(&bb.id)?;
 
         self.builder.position_at_end(*llvm_bb);
@@ -422,74 +407,88 @@ impl<'ctx> CodeGen<'ctx> {
         self.emit_terminator(bb)?;
         Ok(())
     }
-
-    fn is_runtime_env_fn(&mut self, func_id: &FunctionId) -> bool {
-        self.runtime_get_var_fn_id == *func_id || self.runtime_set_var_fn_id == *func_id
-    }
-            
-    fn emit_instruction(&mut self, bb: &instructions::BasicBlock, i: &instructions::Instruction) -> Result<()> {
+      
+    fn emit_instruction(&mut self, _bb: &instructions::BasicBlock, i: &instructions::Instruction) -> Result<()> {
         match i {
-            instructions::Instruction::Const { dest, value } => {
+            Instruction::Const { dest, value } => {
                         let val = self.emit_constant(value)?;
                         self.ssa_values.insert(dest.id, (dest.ty.clone(), val) );
                         Ok(())
                     },
-            instructions::Instruction::PrimOp { dest, op, args } => { 
+            Instruction::PrimOp { dest, op, args } => { 
                         let val = self.emit_prim_op(op, args)?;
                         self.ssa_values.insert(dest.id, (dest.ty.clone(), val));
                         Ok(())
                     },
-            instructions::Instruction::DirectCall { dest, func, args } if  self.is_runtime_env_fn(func)
-             => self.emit_runtime_env_call(dest, func, args),
-            
-            instructions::Instruction::DirectCall { dest, func, args } => self.emit_direct_call(dest, func, args),
-            instructions::Instruction::Call { dest, func, args } => self.emit_call(dest, func, args),
-            instructions::Instruction::MakeClosure { dest, func, captures } => self.emit_lambda(dest, func, captures),
-            instructions::Instruction::MakeVector { dest, elements } => todo!(),
-            instructions::Instruction::MakeList { dest, elements } => todo!(),
-            instructions::Instruction::Retain { value } => self.emit_retain(value),
-            instructions::Instruction::Release { value } => self.emit_release(value),
-            instructions::Instruction::Phi { dest, incoming } => self.emit_phi(dest, incoming),
-            instructions::Instruction::Box { dest, value } => self.emit_box(dest, value),
-            instructions::Instruction::Unbox { dest, value, expected_type } => self.emit_unbox(dest, value, expected_type),
+            Instruction::LoadGlobal { dest, sym_id, expected_type } => self.emit_load_global(dest, sym_id, expected_type),
+            Instruction::StoreGlobal { dest, sym_id, val_id, expected_type } => self.emit_store_global(dest, sym_id, val_id, expected_type),
+    
+            Instruction::DirectCall { dest, func, args } => self.emit_direct_call(dest, func, args),
+            Instruction::Call { dest, func, args } => self.emit_call(dest, func, args),
+            Instruction::MakeClosure { dest, func, captures } => self.emit_lambda(dest, func, captures),
+            Instruction::MakeVector { .. } => todo!(),
+            Instruction::MakeList { .. } => todo!(),
+            Instruction::Retain { value } => self.emit_retain(value),
+            Instruction::Release { value } => self.emit_release(value),
+            Instruction::Phi { dest, incoming } => self.emit_phi(dest, incoming),
+            Instruction::Box { dest, value } => self.emit_box(dest, value),
+            Instruction::Unbox { dest, value, expected_type } => self.emit_unbox(dest, value, expected_type),
         }
     }
 
-    fn emit_runtime_env_call(&mut self, dest: &TypedValue, func: &FunctionId, args: &Vec<SsaId>) -> Result<()> {
-        let func_val = if *func == self.runtime_get_var_fn_id {
-            // let runtime_get_val_fn = self.module.get_function("runtime_get_var")
-            //     .ok_or(anyhow!("cannot find `runtime_get_var` function"))?;
-            self.runtime_get_var_fn
-        } else if *func  == self.runtime_set_var_fn_id {
-            // let runtime_set_val_fn = self.module.get_function("runtime_set_var")
-            //     .ok_or(anyhow!("cannot find `runtime_set_var` function"))?;
-            self.runtime_set_var_fn
-        }  else {
-            bail!("Unknown runtime_env_call, FunctionId: {:?}", func)
-        };
-        // Lookup argument values (copy them to avoid holding references)
-        let arg_vals: Result<Vec<_>> = args.iter().map(|a| self.lookup_ssa_id(a).copied()).collect();
-        let arg_vals = arg_vals?;
-
-        // Convert to metadata for call
-        let mut args_metadata: Vec<_> = arg_vals.iter().map(|&a| a.into()).collect();
-
-        // pointer to runtime_env that need to be injected 
+    fn emit_load_global(&mut self, dest: &TypedValue, sym_id: &SymbolId, _expected_type: &Option<Type>) -> Result<()> {
+        let func_val = self.runtime_get_var_fn;
+        // get SymbolId int and use it a index into the slot array
+        let SymbolId(slot_index) = *sym_id;
+        let symbol_index_val = self.ctx.i64_type().const_int(slot_index as u64, false);
+        // runtime_env pointer
         let env_addr = self.runtime_env as u64;
         let env_ptr = self.builder.build_int_to_ptr(
             self.ctx.i64_type().const_int(env_addr, false), 
             self.ptr_type,
                 "env_ptr")?;
 
-        args_metadata.insert(0, env_ptr.into());
-
-        let call_val = self.builder.build_call(func_val, &args_metadata, "direct_function_call")?;
+        let call_val = self.builder.build_call(func_val, &[
+            env_ptr.into(),
+            symbol_index_val.into()
+        ], "load_global")?;
         let call_result = call_val.try_as_basic_value().left().ok_or(anyhow!("Failed to get call result as basic value"))?;
 
-        // NOTE: Don't release arguments here - the IR builder
-        // inserts explicit Release instructions where needed
+        self.ssa_values.insert(dest.id, (dest.ty.clone(), call_result));
+
+        Ok(())
+    }
+
+    fn emit_store_global(&mut self, dest: &TypedValue, sym_id: &SymbolId, val_id: &SsaId, _expected_type: &Option<Type>) -> Result<()> {
+        let func_val = self.runtime_set_var_fn;
+
+        // get SymbolId int and use it a index into the slot array
+        let SymbolId(slot_index) = *sym_id;
+        let symbol_index_val = self.ctx.i64_type().const_int(slot_index as u64, false);
+
+        let arg_val = *self.lookup_ssa_id(val_id)?;
+
+
+        // pointer to runtime_env 
+        let env_addr = self.runtime_env as u64;
+        let env_ptr = self.builder.build_int_to_ptr(
+            self.ctx.i64_type().const_int(env_addr, false), 
+            self.ptr_type,
+                "env_ptr")?;
+
+        let call_val = self.builder.build_call(func_val, &[
+            env_ptr.into(),
+            symbol_index_val.into(),
+            arg_val.into()
+        ], "store_global")?;
+        let call_result = call_val
+                .try_as_basic_value()
+                .left()
+                .ok_or(anyhow!("Failed to get call result as basic value"))?;
 
         self.ssa_values.insert(dest.id, (dest.ty.clone(), call_result));
+
+
         Ok(())
     }
 
@@ -971,7 +970,7 @@ impl<'ctx> CodeGen<'ctx> {
             Type::BoxedLispVal => self.lisp_val_to_truthy(pred_val.into_pointer_value()),
             Type::Function { .. } => Ok(self.ctx.bool_type().const_int(1, false)),
             Type::Any => self.lisp_val_to_truthy(pred_val.into_pointer_value()),
-            Type::Union(items) => todo!(),
+            Type::Union(..) => todo!(),
             Type::Bottom => todo!(),
         }
                

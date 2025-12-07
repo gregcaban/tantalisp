@@ -1,4 +1,4 @@
-use std::{cmp::Ordering, fmt};
+use std::{cmp::Ordering, fmt::{self, Display}};
 
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -29,6 +29,12 @@ pub struct FunctionId(pub u32);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SymbolId(pub u32);
+
+impl Display for SymbolId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "#{}", self.0)
+    }
+}
 
 // Type system
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd)]
@@ -61,6 +67,10 @@ impl Type {
     pub fn is_concrete(&self) -> bool {
         !matches!(self, Type::Any | Type::Bottom | Type::Union(..))
     } 
+
+    pub fn needs_boxing(&self) -> bool {
+        matches!(self, Type::Int | Type::Bool | Type::String)
+    }
 
     pub fn needs_rc(&self) -> bool {
         matches!(self, Type::String | Type::List 

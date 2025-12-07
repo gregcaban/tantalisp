@@ -1,7 +1,7 @@
 use crate::{ir::lower_to_ir, lexer::tokenize, parser::parse};
 use super::*;
 
-const DEBUG_MODE: bool = true;
+const DEBUG_MODE: bool = false;
 
 fn source_to_ir(source: &str) -> Result<Namespace> {
     let tokens = tokenize(source)?;
@@ -24,20 +24,20 @@ fn test_scalar_int_expr() {
     assert_eq!(result.unwrap(), "42");
 }
 
-#[ignore = "Bool parsing not implemented"]
+//#[ignore = "Bool parsing not implemented"]
 #[test]
 fn test_bool_expr() {
     let mut ctx = Context::create();
     let mut codegen = CodeGen::new(&mut ctx, DEBUG_MODE);
 
     // Test false
-    let ir = source_to_ir("false").expect("failed to parse");
+    let ir = source_to_ir(":false").expect("failed to parse");
     let result = codegen.repl_compile(ir);
     assert!(result.is_ok());
     assert_eq!(result.unwrap(), ":false");
 
     // Test true
-    let ir = source_to_ir("true").expect("failed to parse");
+    let ir = source_to_ir(":true").expect("failed to parse");
     let result = codegen.repl_compile(ir);
     assert!(result.is_ok());
     assert_eq!(result.unwrap(), ":true");

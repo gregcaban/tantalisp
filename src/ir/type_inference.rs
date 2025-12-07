@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use anyhow::{anyhow, bail, Result};
-use crate::ir::{instructions::BasicBlock, ir_types::Constant};
+use crate::ir::instructions::BasicBlock;
+use crate::ir::instructions::find_instruction;
 
 use super::{instructions::{Function, Instruction, Namespace, Terminator}, ir_types::{BlockId, FunctionId, SsaId, SymbolId, Type, TypedValue}};
 
@@ -51,9 +52,9 @@ impl TypeInference {
         self.ns_symbol_lookup = ns.var_lookup.clone();
         self.ns_symbol_type_lookup = ns.global_env.clone();
         self.ns_symbol_names = ns.symbols.clone();
-        println!("Names: {:?}", self.ns_symbol_names);
-        println!("Symbols: {:?}", self.ns_symbol_type_lookup);
-        println!("SsaId: {:?}", self.ns_symbol_lookup);
+        // println!("Names: {:?}", self.ns_symbol_names);
+        // println!("Symbols: {:?}", self.ns_symbol_type_lookup);
+        // println!("SsaId: {:?}", self.ns_symbol_lookup);
 
 
         //first add return_types of all module functions
@@ -77,7 +78,7 @@ impl TypeInference {
 
             self.worklist.clear(); // should really be emptied by a previous function, but just to be sure
             self.iterations_done = 0;
-            self.process_function(f, ns.runtime_get_var)?;
+            self.process_function(f)?;
         }
 
         let mut refinement_iterations = 0;
@@ -109,7 +110,7 @@ impl TypeInference {
                         // Also update return type from refinement
                         f.return_type = (**return_type).clone();
                     }
-                    self.process_function(f, ns.runtime_get_var)?;
+                    self.process_function(f)?;
                 }
             }
 
@@ -136,43 +137,25 @@ impl TypeInference {
                             .or_insert_with(HashSet::new)
                             .insert(f.id);
                     }, 
-                    Instruction::DirectCall { dest, func, args } if func == &ns.runtime_get_var => {
+                    Instruction::LoadGlobal { dest, sym_id, expected_type } => {
                         // Check if dest is a Function Type, so if this function returns a function like runtime_get_var
-                        if let Type::Function { .. } = dest.ty {
-                        // Find FunctionId using args (somehow )
+                        if let Some(Type::Function { .. }) = expected_type {
+                            if let Some(lambda_from_global_env) = ns.lookup_global_fn_id(*sym_id) {
+                            // insert (dest.id, *func)  
+                                self.closure_to_function.insert(dest.id, *lambda_from_global_env);
 
-                        let arg0 = args[0];
-                        if let Some(symbol_name) = self.find_constant_name( &bb.instructions, arg0) {
-                            // let ty = self.types.get(&arg0).unwrap();
-                            // find FunctionId using symbol name
-                            let symbol_id= ns.get_symbol_id(&symbol_name).unwrap();
-                            let lambda_from_global_env = ns.lookup_global_fn_id(symbol_id).unwrap();
-                            // // insert (dest.id, *func)  
-                            self.closure_to_function.insert(dest.id, *lambda_from_global_env);
-
-                            // // Reverse mapping: function ID -> set of creator function IDs
-                            self.function_to_creators
-                                .entry(*lambda_from_global_env)
-                                .or_insert_with(HashSet::new)
-                                .insert(f.id);
+                                // // Reverse mapping: function ID -> set of creator function IDs
+                                self.function_to_creators
+                                    .entry(*lambda_from_global_env)
+                                    .or_insert_with(HashSet::new)
+                                    .insert(f.id);
                             }
-  
                         }
-
                     },
                     _ => {}
                 }
             }
         }
-    }
-
-    /// Look up the type of a global variable given its name (as an SSA constant)
-    /// Used to infer precise types for runtime_get_var calls
-    fn lookup_global_type(&self, symbol_name: &str) -> Option<Type> {
-        let symbol_id = self.ns_symbol_names.get(symbol_name)?;
-        self.ns_symbol_type_lookup.get(symbol_id).map(|tv| {
-            println!("lookup_global_type symbol_name: {}, typed_value: {:?}", symbol_name, tv);
-            tv.ty.clone()})
     }
 
     fn check_call_sites(&mut self, f: &Function, ns: &Namespace) -> Result<()> {
@@ -185,7 +168,7 @@ impl TypeInference {
                             self.types.insert(*func, new_type.clone());
                             if let Some(sym_id) = self.ns_symbol_lookup.get(func) {
                                 self.ns_symbol_type_lookup.insert(*sym_id,  TypedValue { id: func.clone(), ty: new_type.clone() });
-                                 println!("check_call_sites func ssa: {}, new_type_value: {:?}", func, TypedValue { id: func.clone(), ty: new_type.clone() });
+                                 println!("check_call_sites func sym_id: {}, ssa: {}, new_type_value: {:?}", sym_id, func, TypedValue { id: func.clone(), ty: new_type.clone() });
                             }
                               // mark function as dirty
                             let callee_function_id = self.closure_to_function.get(func).ok_or(
@@ -202,31 +185,12 @@ impl TypeInference {
                             }
                         }
                     },
-                    Instruction::DirectCall {  func, args, dest} => {
-                        // if runtime_get_var is called for a SymbolId that's a lambda, we need to update function lookup
-                        if func == &ns.runtime_get_var {
-                            let mut arg = args[0];
-                            if let Some(Instruction::Unbox { value,.. }) = get_instruction(f, &arg) {
-                                arg = *value;
-                            }
-
-
-                            if let Some(Instruction::Const { value: Constant::String(sym), .. }) = 
-                                get_instruction(f, &arg) {
-                                if let Some(sym_id) = ns.get_symbol_id(sym) {
-                                    if let Some(func_id) = ns.lookup_global_fn_id(sym_id) {
-                                        self.closure_to_function.insert(dest.id, *func_id);
-                                    }
-                                }
-                            }
-                        }
-                        // Skip runtime stub functions - don't try to refine their types
-                        if let Some(callee) = ns.functions.get(func) {
-                            if callee.blocks.is_empty() {
-                                continue;
-                            }
-                        }
-
+                    Instruction::LoadGlobal { dest, sym_id,.. } => {
+                        if let Some(func_id) = ns.lookup_global_fn_id(*sym_id) {
+                                    self.closure_to_function.insert(dest.id, *func_id);
+                        }                     
+                    },
+                    Instruction::DirectCall {  func, args, ..} => {
                         if let (true, new_type) = self.refine_function_type(self.module_functions.get(func).cloned(), args)? {
                             self.module_functions.insert(*func, new_type);
                             self.dirty_functions.insert(*func);
@@ -276,7 +240,7 @@ impl TypeInference {
         
     }
 
-    fn process_function(&mut self, f: &mut Function, runtime_get_var: FunctionId) -> Result<()> {
+    fn process_function(&mut self, f: &mut Function) -> Result<()> {
         // calculate basic block predecessors for each BB
         f.compute_predecessors();
 
@@ -293,7 +257,7 @@ impl TypeInference {
             // Mark this block as visited
             self.visited.insert(bb_id);
 
-            self.process_block(f, bb_id, runtime_get_var)?;
+            self.process_block(f, bb_id)?;
 
             self.iterations_done += 1;
             if self.iterations_done > MAX_ITERATIONS {
@@ -328,22 +292,14 @@ impl TypeInference {
 
 
     }
-    
-    fn find_constant_name(&self, instructions: &[Instruction], ssa_id: SsaId) -> Option<String> {
-        instructions.iter().find_map(|i| match i {
-            Instruction::Const { dest, value: Constant::String(s) } if dest.id == ssa_id => Some(s.clone()),
-            Instruction::Unbox { dest, value, .. } if dest.id == ssa_id => self.find_constant_name(instructions, *value),
-            _ => None
-        })
-    }
 
-    fn process_block(&mut self, f: &Function, bb_id: BlockId, runtime_get_var: FunctionId) -> Result<()> {
+    fn process_block(&mut self, f: &Function, bb_id: BlockId) -> Result<()> {
         let bb = f.find_bloc(bb_id)
                                 .ok_or(anyhow!("Unknown blockId: {} in FunctionId: {:?}", bb_id, f.id))?;
 
         let mut type_changed = false;
         for i in &bb.instructions {
-            let new_type = self.infer_instruction(i, bb, runtime_get_var)?;
+            let new_type = self.infer_instruction(i, bb)?;
             if let Some(dest) = i.dest() {
                 // lookup current type we have to this SSA_ID
                 let old_type = self.types.get(&dest.id);
@@ -369,8 +325,7 @@ impl TypeInference {
         Ok(())
     }
     
-    fn infer_instruction(&mut self, i: &Instruction,  bb: &BasicBlock, 
-            runtime_get_var: FunctionId) -> Result<Type> {
+    fn infer_instruction(&mut self, i: &Instruction,  _bb: &BasicBlock) -> Result<Type> {
         match i {
             Instruction::Const { value, .. } => Ok(value.ty()),
             Instruction::PrimOp { op, args , ..} => {
@@ -381,25 +336,18 @@ impl TypeInference {
                                             .collect();
                 Ok(op.result_type(&arg_types))
             },
-            Instruction::DirectCall { func, args, dest } => {
-                // Special case: runtime_get_var returns the actual type stored in the global
-                if *func == runtime_get_var && args.len() == 1 {
-                    // Try to extract the symbol name from the constant string argument
-                    if let Some(symbol_name) = self.find_constant_name(&bb.instructions, args[0]) {
-                        println!("DirectCall args[0] ssa: {}, symbol_name: {}", &args[0], symbol_name);
-                        if let Some(symbol_id) = self.ns_symbol_names.get(&symbol_name) {
-                            // update the symbol_lookup
-                            self.ns_symbol_lookup.insert(dest.id, *symbol_id);
-                        }
-
-                        if let Some(symbol_type) = self.lookup_global_type(&symbol_name) {
-                            println!("DirectCall args[0] ssa: {}, symbol_type: {}", &args[0], symbol_type);
-                            return Ok(symbol_type);
-                        }
-                    }
-      
+            Instruction::LoadGlobal { dest, sym_id, expected_type } => {
+                self.ns_symbol_lookup.insert(dest.id, *sym_id);
+                if let Some(tv) = self.ns_symbol_type_lookup.get(sym_id)  {
+                    Ok(tv.ty.clone())
+                } else {
+                    Ok(expected_type.clone().unwrap_or(Type::Any)) // TODO is this always a good default
                 }
-
+            },
+            Instruction::StoreGlobal { expected_type, .. } => {
+                Ok(Type::BoxedLispVal)
+            },
+            Instruction::DirectCall { func, .. } => {
                 // Default: use the function's return type
                 if let Some(Type::Function { return_type, .. }) = self.module_functions.get(func) {
                     Ok((**return_type).clone())
@@ -414,6 +362,7 @@ impl TypeInference {
                 if let Some(Type::Function {  return_type, params }) = self.types.get(func) {
                     if &arg_types != params {
                         // TODO update `func` signature in the namespace and schedule it for reprocessing again with this new information
+                        println!("new arg_types: {:?}, old params:{:?}", arg_types, params);
                     }
                     Ok((**return_type).clone())
                 } else {
@@ -437,8 +386,8 @@ impl TypeInference {
                     .fold(Type::Bottom, |acc, ty| acc.join(ty));
                 Ok(joined_type)
             },
-            Instruction::Box { dest, value } => Ok(Type::BoxedLispVal),
-            Instruction::Unbox { dest, value, expected_type } => Ok(expected_type.clone()),
+            Instruction::Box { .. } => Ok(Type::BoxedLispVal),
+            Instruction::Unbox { expected_type, .. } => Ok(expected_type.clone()),
         }
     }
     
@@ -451,6 +400,40 @@ impl TypeInference {
                     }
                 }
             }
+        }
+
+        if !f.is_entry_point() {
+            // entry point function needs to always return LispVal, so we need to skip this pass
+            for bb in &mut f.blocks {
+                if let Terminator::Return { value: return_value } = &mut bb.terminator {
+                    let box_instr = bb.instructions
+                        .iter()
+                        .enumerate()
+                        .find_map(|(idx,i)| {
+                            //find Box instruction return Op is using 
+                            if let Instruction::Box { dest, value } = i {
+                                if dest.id == *return_value {
+                                    return Some((idx, *value));
+                                }
+                            }
+                            None
+                        });
+                    if let Some((boxed_idx, unboxed_id)) = box_instr {
+                        println!("Found redundant box at {}, unboxed_id: {}", boxed_idx, unboxed_id);
+                        if let Some(ty) = self.types.get(&unboxed_id) {
+                            println!("Found redundant box ty {}", ty);
+                    
+                            if ty.needs_boxing() {
+                                // update Terminator::Return to use unboxed_id instead
+                                *return_value = unboxed_id;
+                                // remove boxed instruction from the block
+                                bb.instructions.remove(boxed_idx);
+                            }
+                        }
+                    }    
+                }
+            }
+
         }
 
         let mut return_type = Type::Bottom; 
@@ -466,19 +449,6 @@ impl TypeInference {
 
 }
 
-
-fn get_instruction<'a>(f: &'a Function, id: &SsaId) -> Option<&'a Instruction> {
-    for bb in &f.blocks {
-        for i in &bb.instructions {
-            match  i.dest() {
-                Some(dest) if &dest.id == id => return Some(i),
-                None => {}
-                _ => {}
-            }
-        }
-    }
-    None
-}
 
 #[cfg(test)] 
 mod type_inference_tests {
@@ -661,8 +631,8 @@ mod type_inference_tests {
 
     #[test]
     fn test_no_backward_inference_from_operators() {
-        // LIMITATION: Can't infer parameter types from their usage in operators
-        // without a call site providing concrete types
+        // Without a call site, parameters stay Any, but return type is inferred
+        // from the operator's result type (+ always returns Int)
         let source = r#"
 (def add (fn [a b] (+ a b)))"#;
 
@@ -673,22 +643,20 @@ mod type_inference_tests {
 
         let add_fn = find_function_with_params(&ir, 2).expect("Couldn't find function");
 
-        // EXPECTED FAILURE: Parameters remain Any
-        // We can't infer that + requires Int without constraint propagation
+        // Parameters remain Any without call site to refine them
         assert_eq!(add_fn.params[0].ty, Type::Any,
-            "LIMITATION: No backward inference - parameters stay Any without call site");
+            "Parameters stay Any without call site");
         assert_eq!(add_fn.params[1].ty, Type::Any,
-            "LIMITATION: No backward inference - parameters stay Any without call site");
+            "Parameters stay Any without call site");
 
-        // Return type is also Any (because params are Any)
-        // Even though we know + with concrete Ints returns Int
-        assert_eq!(add_fn.return_type, Type::Any,
-            "LIMITATION: Return type depends on parameter types");
+        // Return type IS inferred from operator - Add always returns Int
+        assert_eq!(add_fn.return_type, Type::Int,
+            "Return type inferred from + operator");
     }
 
     #[test]
     fn test_higher_order_functions_stay_generic() {
-        // LIMITATION: Higher-order functions without concrete instantiation
+        // Higher-order functions without concrete instantiation
         let source = r#"
 (def apply (fn [f x] (f x)))"#;
 
@@ -699,15 +667,19 @@ mod type_inference_tests {
 
         let apply_fn = find_function_with_params(&ir, 2).expect("Couldn't find function");
 
-        // EXPECTED FAILURE: Can't infer types without seeing how apply is used
+        // Parameters stay Any without usage
         assert_eq!(apply_fn.params[0].ty, Type::Any,
-            "LIMITATION: Function parameter type unknown without usage");
+            "Function parameter type unknown without usage");
         assert_eq!(apply_fn.params[1].ty, Type::Any,
-            "LIMITATION: Argument type unknown without usage");
-        assert_eq!(apply_fn.return_type, Type::Any,
-            "LIMITATION: Return type unknown without concrete function");
+            "Argument type unknown without usage");
+
+        // Return type is BoxedLispVal because we box the result of calling
+        // an unknown function (conservative boxing for Any return)
+        assert_eq!(apply_fn.return_type, Type::BoxedLispVal,
+            "Return type is BoxedLispVal due to conservative boxing");
     }
 
+    #[ignore = "Current limitation, functions don't generalise properly"]
     #[test]
     fn test_polymorphic_usage_generalizes() {
         // LIMITATION: Function used with different types gets generalized

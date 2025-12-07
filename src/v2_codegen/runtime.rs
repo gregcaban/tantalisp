@@ -1,4 +1,4 @@
-use std::{collections::HashMap, ptr};
+use std::ptr;
 pub mod garbage_collector;
 
 pub const TAG_INT: u8 = 0;
@@ -37,41 +37,44 @@ pub struct ConsCellLayout {
 #[unsafe(no_mangle)]
 pub extern "C" fn runtime_get_var(
     env_ptr: *mut std::ffi::c_void,
-    name_ptr: *const std::os::raw::c_char,
+    symbol_id: u64,
 ) -> *mut LispValLayout {
     unsafe {
-        let env = &*(env_ptr as *mut HashMap<String, *mut LispValLayout>);
-        let name = std::ffi::CStr::from_ptr(name_ptr).to_str(); //TODO - check errors?
-        if let Ok(name) = name {
-            eprintln!("runtime_get_var looking up: {:?}", name);
-            let result =  env.get(name).copied().unwrap_or(std::ptr::null_mut());
+        let slots = &*(env_ptr as *mut Vec<*mut LispValLayout>);
+        eprintln!("runtime_get_var looking up SymbolId: {:?}", symbol_id);
+        if let Some(val) = slots.get(symbol_id as usize) {
+            let result =  *val;
             eprintln!("  found: {:?}", result);
             result
-            // env.get(name).copied().unwrap_or(std::ptr::null_mut())
         } else {
+            eprintln!("Not found!");
             std::ptr::null_mut()
         }
+
     }
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn runtime_set_var(
     env_ptr: *mut std::ffi::c_void,
-    name_ptr: *const std::os::raw::c_char,
+    symbol_id: u64,
     value_ptr: *mut LispValLayout,
-) {
+) -> *mut LispValLayout {
     unsafe {
-        let env = &mut *(env_ptr as *mut HashMap<String, *mut LispValLayout>);
-        let name = std::ffi::CStr::from_ptr(name_ptr).to_str(); //TODO - check errors?
-        if let Ok(name) = name {
-            lisp_val_incref(value_ptr);
-            env.insert(name.to_string(), value_ptr);
-
-              // In runtime_set_var when storing a lambda:
-            if (*value_ptr).tag == TAG_LAMBDA {
-                eprintln!("Storing lambda with fn_ptr: 0x{:x}", (*value_ptr).data);
+            let slots = &mut *(env_ptr as *mut Vec<*mut LispValLayout>); 
+            let slot_index = symbol_id as usize;
+            eprintln!("runtime_set_var setting up SymbolId: {:?}, TAG: {}", slot_index, (*value_ptr).tag);            
+            if slot_index >= slots.len() {
+                slots.resize(slot_index+1, Default::default());
             }
-        }
+            if let Some(old_val) = slots.get(slot_index) {
+                // cleanup old value
+                lisp_val_decref(*old_val);
+            } 
+            lisp_val_incref(value_ptr);
+            slots.insert(slot_index, value_ptr);
+            
+            value_ptr
     }
 }
 
@@ -465,8 +468,8 @@ mod tests {
 
     #[test]
     fn test_runtime_get_set_var() {
-        let mut env: HashMap<String, *mut LispValLayout> = HashMap::new();
-        let env_ptr = &mut env as *mut HashMap<String, *mut LispValLayout> as *mut std::ffi::c_void;
+        let mut env: Vec<*mut LispValLayout> = vec![];
+        let env_ptr = &mut env as *mut Vec<*mut LispValLayout> as *mut std::ffi::c_void;
 
         // Create a value
         let val = alloc_lisp_val();
@@ -476,11 +479,11 @@ mod tests {
         }
 
         // Set variable
-        let name = CString::new("x").unwrap();
-        runtime_set_var(env_ptr, name.as_ptr(), val);
+        let symbol_id = 0 as u64;
+        runtime_set_var(env_ptr, symbol_id, val);
 
         // Get variable
-        let retrieved = runtime_get_var(env_ptr, name.as_ptr());
+        let retrieved = runtime_get_var(env_ptr, symbol_id);
         assert!(!retrieved.is_null(), "retrieved value should not be null");
 
         unsafe {
@@ -494,19 +497,19 @@ mod tests {
 
     #[test]
     fn test_runtime_get_nonexistent_var() {
-        let mut env: HashMap<String, *mut LispValLayout> = HashMap::new();
-        let env_ptr = &mut env as *mut HashMap<String, *mut LispValLayout> as *mut std::ffi::c_void;
+        let mut env: Vec<*mut LispValLayout> = vec![];
+        let env_ptr = &mut env as *mut Vec<*mut LispValLayout> as *mut std::ffi::c_void;
 
-        let name = CString::new("nonexistent").unwrap();
-        let result = runtime_get_var(env_ptr, name.as_ptr());
+        let symbol_id = 1771 as u64;
+        let result = runtime_get_var(env_ptr, symbol_id);
 
         assert!(result.is_null(), "nonexistent variable should return null");
     }
 
     #[test]
     fn test_runtime_var_overwrite() {
-        let mut env: HashMap<String, *mut LispValLayout> = HashMap::new();
-        let env_ptr = &mut env as *mut HashMap<String, *mut LispValLayout> as *mut std::ffi::c_void;
+        let mut env: Vec<*mut LispValLayout> = vec![];
+        let env_ptr = &mut env as *mut Vec<*mut LispValLayout> as *mut std::ffi::c_void;
 
         // Set initial value
         let val1 = alloc_lisp_val();
@@ -515,8 +518,8 @@ mod tests {
             (*val1).data = 42;
         }
 
-        let name = CString::new("x").unwrap();
-        runtime_set_var(env_ptr, name.as_ptr(), val1);
+        let symbol_id = 17 as u64;
+        runtime_set_var(env_ptr, symbol_id, val1);
 
         // Overwrite with new value
         let val2 = alloc_lisp_val();
@@ -525,10 +528,10 @@ mod tests {
             (*val2).data = 100;
         }
 
-        runtime_set_var(env_ptr, name.as_ptr(), val2);
+        runtime_set_var(env_ptr, symbol_id, val2);
 
         // Verify new value
-        let retrieved = runtime_get_var(env_ptr, name.as_ptr());
+        let retrieved = runtime_get_var(env_ptr, symbol_id);
         unsafe {
             assert_eq!((*retrieved).data, 100);
 

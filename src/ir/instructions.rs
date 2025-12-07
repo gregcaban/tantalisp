@@ -66,6 +66,17 @@ pub enum Instruction {
         dest: TypedValue,
         value: SsaId, 
         expected_type: Type 
+    },
+    LoadGlobal {
+        dest: TypedValue,
+        sym_id: SymbolId,
+        expected_type: Option<Type>
+    },
+    StoreGlobal {
+        dest: TypedValue,
+        sym_id: SymbolId,
+        val_id: SsaId,
+        expected_type: Option<Type>
     }
 }
 
@@ -81,8 +92,10 @@ impl Instruction {
                     | Instruction::MakeList { dest, ..} 
                     | Instruction::Phi { dest, ..} 
                     | Instruction::Box { dest,.. } 
-                    | Instruction::Unbox { dest,.. }=> Some(dest),
-            Instruction::Retain { .. } | Instruction::Release { .. } => None,
+                    | Instruction::Unbox { dest,.. } 
+                    | Instruction::LoadGlobal { dest, .. }
+                    | Instruction::StoreGlobal { dest, ..} => Some(dest),
+            Instruction::Retain { .. } | Instruction::Release { .. } => None
         }
     }
 
@@ -97,7 +110,9 @@ impl Instruction {
             | Instruction::MakeList { dest, ..} 
             | Instruction::Phi { dest, ..} 
             | Instruction::Box { dest,.. } 
-            | Instruction::Unbox { dest,.. }=> Some(dest),
+            | Instruction::Unbox { dest,.. }
+            | Instruction::LoadGlobal { dest, ..}
+            | Instruction::StoreGlobal { dest, .. }=> Some(dest),
             Instruction::Retain { .. } | Instruction::Release { .. } => None,
         }
     }
@@ -125,6 +140,8 @@ impl Instruction {
                                                                                     .collect(),
             Instruction::Box { value, .. } => vec![*value],
             Instruction::Unbox { value, ..} => vec![*value],
+            Instruction::LoadGlobal { .. } => vec![],
+            Instruction::StoreGlobal { val_id, .. } => vec![val_id.clone()],
         }
     }
 }
@@ -194,12 +211,39 @@ pub struct Function {
 }
 
 impl Function {
+    pub fn is_entry_point(&self) -> bool {
+        // TODO - really need to fix this hack soon
+        self.id == FunctionId(0)
+    }
+
     pub fn find_bloc(&self, id: BlockId) -> Option<&BasicBlock> {
         self.blocks.iter().find(|bb| bb.id == id)
     }
 
     pub fn find_block_mut(&mut self, id: BlockId) -> Option<&mut BasicBlock> {
         self.blocks.iter_mut().find(|bb| bb.id == id)
+    }
+
+    pub fn find_instruction(&self, id: SsaId) -> Option<&Instruction> {
+        for bb in &self.blocks {
+            for i in &bb.instructions {
+                if i.dest().map(|tv| tv.id) == Some(id) {
+                    return Some(i);
+                }
+            }
+        }
+        None
+    }
+
+    pub fn find_instruction_mut(&mut self, id: SsaId) -> Option<&mut Instruction> {
+        for bb in &mut self.blocks {
+            for i in &mut bb.instructions {
+                if i.dest().map(|tv| tv.id) == Some(id) {
+                    return Some(i);
+                }
+            }
+        }
+        None
     }
 
     /// Populate predecessors for each Basic Block in the function
@@ -223,6 +267,30 @@ impl Function {
 }
 
 
+pub fn find_instruction<'a>(blocks: &'a [BasicBlock], id: SsaId) -> Option<&'a Instruction> {
+    for bb in blocks {
+        for i in &bb.instructions {
+            if i.dest().map(|tv| tv.id) == Some(id) {
+                return Some(i);
+            }
+        }
+    }
+    None
+}
+
+pub fn find_instruction_mut<'a>(blocks: &'a mut [BasicBlock], id: SsaId) -> Option<&'a mut Instruction> {
+    for bb in blocks {
+        for i in &mut bb.instructions {
+            if i.dest().map(|tv| tv.id) == Some(id) {
+                return Some(i);
+            }
+        }
+    }
+    None
+}
+
+
+
 /// Namespace (module) containing all functions in current compilation unit
 pub struct Namespace {
     pub functions: HashMap<FunctionId, Function>,
@@ -236,9 +304,6 @@ pub struct Namespace {
     pub symbols: HashMap<String, SymbolId>,
     next_symbol_id: u32,
 
-    // Runtime function IDs (registered during initialization)
-    pub runtime_get_var: FunctionId,
-    pub runtime_set_var: FunctionId,
     pub entry_fn_id: Option<FunctionId>,
 }
 
@@ -250,7 +315,7 @@ impl Namespace {
     /// Create a new namespace with specified starting IDs for functions and SSA values.
     /// Used by REPL to maintain globally unique IDs across compilations.
     pub fn new_with_starting_id(starting_function_id: u32, starting_ssa_id: u32) -> Self {
-        let mut ns = Self {
+        Self {
             functions: HashMap::new(),
             function_lookup: HashMap::new(),
             global_fn_env: HashMap::new(),
@@ -260,51 +325,8 @@ impl Namespace {
             next_function_id: starting_function_id,
             next_ssa_id: starting_ssa_id,
             next_symbol_id: 0,
-            runtime_get_var: FunctionId(0),  // Placeholder
-            runtime_set_var: FunctionId(0),  // Placeholder
             entry_fn_id: None,
-        };
-
-        // Register runtime functions
-        ns.runtime_get_var = ns.register_runtime_function(
-            "runtime_get_var",
-            vec![Type::String],      // Takes symbol name
-            Type::BoxedLispVal       // Returns boxed value
-        );
-
-        ns.runtime_set_var = ns.register_runtime_function(
-            "runtime_set_var",
-            vec![Type::String, Type::BoxedLispVal],  // Takes name + value
-            Type::BoxedLispVal       // Returns the value set
-        );
-
-        // Now next_function_id is starting_function_id + 2, first user function gets that ID
-        ns
-    }
-
-    /// Register a runtime function stub (has signature but no implementation blocks)
-    fn register_runtime_function(&mut self, name: &str, params: Vec<Type>, return_type: Type) -> FunctionId {
-        let func_id = FunctionId(self.next_function_id);
-        self.next_function_id += 1;
-
-        // Create parameter TypedValues
-        let typed_params: Vec<TypedValue> = params.into_iter()
-            .enumerate()
-            .map(|(i, ty)| TypedValue { id: SsaId(i as u32), ty })
-            .collect();
-
-        // Create a stub function (no actual blocks, just signature)
-        let func = Function {
-            id: func_id,
-            name: name.to_string(),
-            params: typed_params,
-            return_type,
-            blocks: vec![],  // Empty - this is a runtime stub
-            entry_block: BlockId(0),
-        };
-
-        self.functions.insert(func_id, func);
-        func_id
+        }
     }
 
     pub fn add_function(&mut self, f: Function) -> FunctionId {
@@ -453,6 +475,12 @@ impl fmt::Display for Instruction {
             Instruction::Unbox { dest, value, expected_type } => {
                 write!(f, "  {}: {} = unbox {} as {}", dest.id, dest.ty, value, expected_type)
             }
+            Instruction::LoadGlobal { dest, sym_id: id, expected_type } =>
+                 write!(f, "  {}: {} = load_global {}{}", dest.id, dest.ty, *id, 
+                    if let Some(ty) = expected_type { format!(" as {}", ty)} else {"".to_string()}),
+            Instruction::StoreGlobal { dest, sym_id: id, val_id: val, expected_type } => 
+                write!(f, "  {}: {} = store_global {}, {} {}", dest.id, dest.ty, *id, val,
+                    if let Some(ty) = expected_type { format!(" as {}", ty)} else {"".to_string()}),
         }
     }
 }
