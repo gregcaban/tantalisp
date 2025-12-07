@@ -1,8 +1,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use anyhow::{anyhow, bail, Result};
 use crate::ir::instructions::BasicBlock;
-use crate::ir::instructions::find_instruction;
-
 use super::{instructions::{Function, Instruction, Namespace, Terminator}, ir_types::{BlockId, FunctionId, SsaId, SymbolId, Type, TypedValue}};
 
 
@@ -344,7 +342,7 @@ impl TypeInference {
                     Ok(expected_type.clone().unwrap_or(Type::Any)) // TODO is this always a good default
                 }
             },
-            Instruction::StoreGlobal { expected_type, .. } => {
+            Instruction::StoreGlobal { .. } => {
                 Ok(Type::BoxedLispVal)
             },
             Instruction::DirectCall { func, .. } => {

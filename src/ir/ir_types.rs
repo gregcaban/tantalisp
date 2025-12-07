@@ -342,6 +342,7 @@ pub enum Operator {
         And, Or, Not,
         // List operations
         ListNew,
+        ListCons,
         ListHead,
         ListTail,
         ListLen,
@@ -377,9 +378,10 @@ impl Operator {
                             Type::Any
                         }
                     },
-            ListHead => Type::Any,
-            ListTail => Type::List,
-            ListNew => Type::List,
+            ListHead => Type::BoxedLispVal,
+            ListTail => Type::BoxedLispVal,
+            ListNew => Type::BoxedLispVal,
+            ListCons => Type::BoxedLispVal,
             ListLen => Type::Int,
             VectorLen => Type::Int,
             VectorGet => Type::Any,

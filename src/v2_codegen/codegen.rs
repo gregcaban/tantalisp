@@ -124,7 +124,7 @@ impl<'ctx> CodeGen<'ctx> {
             println!("--------------------------");
         }
 
-        let engine = self.create_execution_engine_for_repl(&entry_fn_name)?;
+        let engine = self.create_execution_engine_for_repl()?;
 
     
         unsafe {
@@ -273,7 +273,7 @@ impl<'ctx> CodeGen<'ctx> {
             .map_err(|e| anyhow!("Failed to create JIT execution engine: {}", e))
     }
 
-    fn create_execution_engine_for_repl(&mut self, entry_point_fn_name: &str) -> Result<ExecutionEngine<'ctx>> {
+    fn create_execution_engine_for_repl(&mut self) -> Result<ExecutionEngine<'ctx>> {
         // Clone the module so the original isn't consumed
         let module_clone = self.module.clone();
 
@@ -416,7 +416,7 @@ impl<'ctx> CodeGen<'ctx> {
                         Ok(())
                     },
             Instruction::PrimOp { dest, op, args } => { 
-                        let val = self.emit_prim_op(op, args)?;
+                        let val = self.emit_prim_op(op, args, dest)?;
                         self.ssa_values.insert(dest.id, (dest.ty.clone(), val));
                         Ok(())
                     },
@@ -566,25 +566,29 @@ impl<'ctx> CodeGen<'ctx> {
         let (ty, val) = self.lookup_ssa_id_with_type(value)?;
         let ty = ty.clone();
         let val = *val;
-        let boxed = match ty {
+        let boxed = self.box_value(val, &ty)?;
+        self.ssa_values.insert(dest.id, (dest.ty.clone(), boxed.into()));
+        Ok(())
+    }
+
+    fn box_value(&mut self, val: BasicValueEnum<'ctx>, ty: &Type) -> Result<PointerValue<'ctx>> {
+       match ty {
             Type::Int => {
                 let int_val = val.into_int_value();
-                self.box_int(int_val)?
+                self.box_int(int_val)
             }
             Type::Bool => {
                 let bool_val = val.into_int_value();
-                self.box_bool(bool_val)?
+                self.box_bool(bool_val)
             }
             Type::String | Type::List | Type::Vector | Type::BoxedLispVal | Type::Any => {
-                self.emit_retain(value)?;
+                self.call_retain(val)?;
                 // Already a boxed pointer, just pass through
 
-                val.into_pointer_value()
+                Ok(val.into_pointer_value())
             }
             _ => bail!("Cannot box type: {:?}", ty)
-        };
-        self.ssa_values.insert(dest.id, (dest.ty.clone(), boxed.into()));
-        Ok(())
+        }
     }
     
     fn emit_phi(&mut self, dest: &TypedValue, incoming: &Vec<(SsaId, BlockId)>) -> Result<()> {
@@ -605,7 +609,7 @@ impl<'ctx> CodeGen<'ctx> {
         Ok(())
     }
     
-    fn emit_prim_op(&mut self, op: &Operator, args: &[SsaId]) -> Result<BasicValueEnum<'ctx>> {
+    fn emit_prim_op(&mut self, op: &Operator, args: &[SsaId], dest: &TypedValue) -> Result<BasicValueEnum<'ctx>> {
         let arg_vals: Result<Vec<_>> = args.iter().map(|ssa_id| self.lookup_ssa_id(ssa_id)).collect();
         let arg_vals = arg_vals?;
         match op {
@@ -652,8 +656,89 @@ impl<'ctx> CodeGen<'ctx> {
                 let list_ptr =   self.box_list(&ptr_vals)?;
                 Ok(list_ptr.as_basic_value_enum())
             },
-            Operator::ListHead => todo!(),
-            Operator::ListTail => todo!(),
+            Operator::ListHead => {
+                match args {
+                    [xs_ssa_id] => {
+                        let (ty, val) = self.lookup_ssa_id_with_type(xs_ssa_id)?;
+                        match ty {
+                            Type::List | Type::BoxedLispVal=> {
+                                let lst_ptr = self.unbox_list(val.into_pointer_value())?;
+                                let head_elem_ptr = self.emit_list_car(lst_ptr)?;
+                                self.call_retain(head_elem_ptr.as_basic_value_enum())?;
+                                if dest.ty != Type::BoxedLispVal {
+                                    let unboxed_head = self.unbox_list(head_elem_ptr)?;
+                                    Ok(unboxed_head.as_basic_value_enum())
+                                } else {
+                                    Ok(head_elem_ptr.as_basic_value_enum())
+                                }
+                                 
+                            }, 
+                            _ => bail!("Operator::ListHead expects argument of type List!")
+                        }
+                        
+                    },
+                    _ => bail!("ListHead expects exactly one input argument")
+                }
+                
+            },
+            Operator::ListCons => {
+                match args {
+                    [new_elem_id, lst_id] => {
+                        let (new_elem_ty    , new_elem_val) = self.lookup_ssa_id_with_type(new_elem_id)?;
+                        let (lst_ty    , lst_val) = self.lookup_ssa_id_with_type(lst_id)?;
+                        // release those borrowed values above by derefing / cloning, so that we can borrow mut self again below
+                        let new_elem_val = *new_elem_val;
+                        let new_elem_ty = new_elem_ty.clone();
+
+                        let lst_val = *lst_val;
+                        let lst_ty = lst_ty.clone();
+                            match lst_ty {
+                                Type::List | Type::BoxedLispVal=> {
+                                    // box_value checks if it needs to box or not
+                                    let new_elem_ptr = self.box_value(new_elem_val, &new_elem_ty)?;
+
+                                    let new_lst_ptr = self.emit_cons(new_elem_ptr, lst_val.into_pointer_value())?;
+                                    self.call_retain(new_lst_ptr.as_basic_value_enum())?;
+                                    if dest.ty != Type::BoxedLispVal {
+                                        let unboxed_new_list = self.unbox_list(new_lst_ptr)?;
+                                        Ok(unboxed_new_list.as_basic_value_enum())
+                                    } else {
+                                        Ok(new_lst_ptr.as_basic_value_enum())
+                                    }
+                                    
+                                }, 
+                                _ => bail!("Operator::ListCons expects argument of type List!")
+                            }
+                        
+                    },
+                    _ => bail!("ListCons expects exactly one input argument")
+                }                
+            },
+            Operator::ListTail => {
+                match args {
+                    [xs_ssa_id] => {
+                        let (ty, val) = self.lookup_ssa_id_with_type(xs_ssa_id)?;
+                        match ty {
+                            Type::List | Type::BoxedLispVal=> {
+                                let lst_ptr = self.unbox_list(val.into_pointer_value())?;
+                                let lst_tail_ptr = self.emit_list_cdr(lst_ptr)?;
+                                self.call_retain(lst_tail_ptr.as_basic_value_enum())?;
+                                if dest.ty != Type::BoxedLispVal {
+                                    let unboxed_head = self.unbox_list(lst_tail_ptr)?;
+                                    Ok(unboxed_head.as_basic_value_enum())
+                                } else {
+                                    Ok(lst_tail_ptr.as_basic_value_enum())
+                                }
+                                 
+                            }, 
+                            _ => bail!("Operator::ListTail expects argument of type List!")
+                        }
+                        
+                    },
+                    _ => bail!("ListTail expects exactly one input argument")
+                }
+                
+            },
             Operator::ListLen => todo!(),
             Operator::VectorNew => todo!(),
             Operator::VectorGet => todo!(),
@@ -703,17 +788,22 @@ impl<'ctx> CodeGen<'ctx> {
 
     fn emit_retain(&mut self, id: &SsaId) -> Result<()> {
         let val = *self.lookup_ssa_id(id)?;
+        self.call_retain(val)?;
+        Ok(())
+    }
+
+    fn call_retain(&mut self, val: BasicValueEnum<'ctx>) -> Result<()>{
         self.builder.build_call(self.retain_fn, &[val.into()], "retain_call")?;
         Ok(())
     }
 
     fn emit_release(&mut self, id: &SsaId) -> Result<()> {
         let val = *self.lookup_ssa_id(id)?;
-        self.release_value(val)
+        self.call_release(val)
     }
 
     // Helper to release a BasicValueEnum directly (for call cleanup)
-    fn release_value(&mut self, val: BasicValueEnum<'ctx>) -> Result<()> {
+    fn call_release(&mut self, val: BasicValueEnum<'ctx>) -> Result<()> {
         self.builder.build_call(self.release_fn, &[val.into()], "release_call")?;
         Ok(())
     }
@@ -1031,6 +1121,40 @@ impl<'ctx> CodeGen<'ctx> {
     }
 
 
+    fn emit_list_car(&mut self, cons_cell_ptr: PointerValue<'ctx>) -> Result<PointerValue<'ctx>> {
+        let ptr_type = self.ctx.ptr_type(AddressSpace::default());
+        let head_ptr = self.builder.build_struct_gep(self.cons_cell_type, cons_cell_ptr, 0, "cons_cell_head_ptr")?;
+        let head_load = self.builder.build_load(ptr_type, 
+        head_ptr, "cons_cell_load_head")?;
+
+        Ok(head_load.into_pointer_value())
+    }
+
+    fn emit_list_cdr(&mut self, cons_cell_ptr: PointerValue<'ctx>) -> Result<PointerValue<'ctx>> {
+        let ptr_type = self.ctx.ptr_type(AddressSpace::default());
+
+        // Tail is now a LispVal (either another list or nil), just load and return it!
+        let tail_ptr = self.builder
+            .build_struct_gep(self.cons_cell_type, cons_cell_ptr, 1, "cons_cell_tail_ptr")?;
+        let tail_lisp_val = self.builder.build_load(ptr_type,
+            tail_ptr, "cons_cell_load_tail")?;
+
+        Ok(tail_lisp_val.into_pointer_value())
+    }
+    
+    fn emit_cons(&mut self,new_elem_expr: PointerValue<'ctx>, tail_expr:PointerValue<'ctx>) -> Result<PointerValue<'ctx>> {
+        // Since tail is now a LispVal, we can just use tail_expr directly (nil or list)
+        let new_cons = self.alloc_cons_cell()?;
+        self.cons_set_head(new_cons, new_elem_expr)?;
+        self.cons_set_tail(new_cons, tail_expr)?;  // tail_expr is a LispVal (nil or list)
+
+        let result = self.cons_into_lisp_val(new_cons)?;
+
+        // Cons cell now owns references to both new_elem_expr and tail_expr
+        // Don't decref them - they're now owned by the cons cell
+
+        Ok(result)
+    }
 
     fn call_alloc_fn(&self, alloc_fn: FunctionValue<'ctx>, args: &[BasicMetadataValueEnum<'ctx>]) -> Result<PointerValue<'ctx>> {
         let ptr = self.builder

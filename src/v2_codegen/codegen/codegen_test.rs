@@ -1,7 +1,7 @@
 use crate::{ir::lower_to_ir, lexer::tokenize, parser::parse};
 use super::*;
 
-const DEBUG_MODE: bool = false;
+const DEBUG_MODE: bool = true;
 
 fn source_to_ir(source: &str) -> Result<Namespace> {
     let tokens = tokenize(source)?;

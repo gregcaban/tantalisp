@@ -41,13 +41,13 @@ pub extern "C" fn runtime_get_var(
 ) -> *mut LispValLayout {
     unsafe {
         let slots = &*(env_ptr as *mut Vec<*mut LispValLayout>);
-        eprintln!("runtime_get_var looking up SymbolId: {:?}", symbol_id);
+      //  eprintln!("runtime_get_var looking up SymbolId: {:?}", symbol_id);
         if let Some(val) = slots.get(symbol_id as usize) {
             let result =  *val;
-            eprintln!("  found: {:?}", result);
+          //  eprintln!("  found: {:?}", result);
             result
         } else {
-            eprintln!("Not found!");
+         //   eprintln!("Not found!");
             std::ptr::null_mut()
         }
 
@@ -63,7 +63,7 @@ pub extern "C" fn runtime_set_var(
     unsafe {
             let slots = &mut *(env_ptr as *mut Vec<*mut LispValLayout>); 
             let slot_index = symbol_id as usize;
-            eprintln!("runtime_set_var setting up SymbolId: {:?}, TAG: {}", slot_index, (*value_ptr).tag);            
+            //eprintln!("runtime_set_var setting up SymbolId: {:?}, TAG: {}", slot_index, (*value_ptr).tag);            
             if slot_index >= slots.len() {
                 slots.resize(slot_index+1, Default::default());
             }
