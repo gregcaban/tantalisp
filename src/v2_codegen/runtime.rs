@@ -43,7 +43,9 @@ pub extern "C" fn runtime_get_var(
         let slots = &*(env_ptr as *mut Vec<*mut LispValLayout>);
       //  eprintln!("runtime_get_var looking up SymbolId: {:?}", symbol_id);
         if let Some(val) = slots.get(symbol_id as usize) {
-            let result =  *val;
+            let result = *val;
+            // Increment refcount - caller owns this reference and will decref when done
+            lisp_val_incref(result);
           //  eprintln!("  found: {:?}", result);
             result
         } else {

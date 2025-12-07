@@ -395,7 +395,7 @@ impl<'ctx> CodeGen<'ctx> {
         })
     }
 
-    fn emit_basic_block(&mut self, _f: &Function, bb: &instructions::BasicBlock) -> Result<()> {
+    fn emit_basic_block(&mut self, f: &Function, bb: &instructions::BasicBlock) -> Result<()> {
         let llvm_bb = self.lookup_block_id(&bb.id)?;
 
         self.builder.position_at_end(*llvm_bb);
@@ -404,7 +404,7 @@ impl<'ctx> CodeGen<'ctx> {
             self.emit_instruction(bb, i)?;
         }
 
-        self.emit_terminator(bb)?;
+        self.emit_terminator(bb, f.is_entry_point())?;
         Ok(())
     }
       
@@ -1020,11 +1020,23 @@ impl<'ctx> CodeGen<'ctx> {
         })
     }
     
-    fn emit_terminator(&mut self, bb: &crate::ir::instructions::BasicBlock) -> Result<InstructionValue<'ctx>> {
+    fn emit_terminator(&mut self, bb: &instructions::BasicBlock, is_entry_point_fn: bool) -> Result<InstructionValue<'ctx>> {
         match bb.terminator  {
             Terminator::Return { value } =>   { 
-                let ret_val = self.lookup_ssa_id(&value)?;
-                let intr_value = self.builder.build_return(Some(ret_val))?;
+                let (ty, ret_val) = self.lookup_ssa_id_with_type(&value)?;
+                let ty = ty.clone();
+                let ret_val = *ret_val;
+
+                // entry point fn must return BoxedLispVal as per contract with runtime
+                // if necessary, inject a box op
+                let final_ret_val = if is_entry_point_fn {
+                    self.box_value(ret_val, &ty)?.into()
+                } else {
+                    ret_val
+                };
+                // let final_ret_val = ret_val;
+
+                let intr_value = self.builder.build_return(Some(&final_ret_val))?;
                 Ok(intr_value)
             },
             Terminator::Jump { target } => {

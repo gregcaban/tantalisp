@@ -17,7 +17,7 @@ pub struct TypeInference {
     // Reverse mapping: which functions create closures to a given function
     function_to_creators: HashMap<FunctionId, HashSet<FunctionId>>,
     ns_symbol_lookup: HashMap<SsaId, SymbolId>,
-    ns_symbol_type_lookup: HashMap<SymbolId, TypedValue>,
+    ns_symbol_type_lookup: HashMap<SymbolId, Type>,
     ns_symbol_names: HashMap<String, SymbolId>,
     iterations_done: usize
 }
@@ -48,7 +48,10 @@ impl TypeInference {
         // TODO - this could likely be done with references, but I don't have time to fight with lifetimes right now
         // or perhaps it's just easier to make whole Namespace accessible
         self.ns_symbol_lookup = ns.var_lookup.clone();
-        self.ns_symbol_type_lookup = ns.global_env.clone();
+        self.ns_symbol_type_lookup = ns.global_env.clone()
+            .iter()
+            .map(|(sym_id, tv)| (*sym_id, tv.ty.clone()))
+            .collect();
         self.ns_symbol_names = ns.symbols.clone();
         // println!("Names: {:?}", self.ns_symbol_names);
         // println!("Symbols: {:?}", self.ns_symbol_type_lookup);
@@ -81,7 +84,7 @@ impl TypeInference {
 
         let mut refinement_iterations = 0;
         loop {
-            self.dirty_functions.clear();
+            // self.dirty_functions.clear();
             for (_, f) in &ns.functions {
                 // Skip runtime stub functions
                 if f.blocks.is_empty() {
@@ -93,10 +96,10 @@ impl TypeInference {
             if self.dirty_functions.is_empty() {
                 break;
             }
+            let mut current_dirty_batch:HashSet<FunctionId> = HashSet::new();  // self.dirty_functions.iter().cloned().collect();
+            std::mem::swap(&mut self.dirty_functions,&mut  current_dirty_batch);
 
-            let dirty_fns:Vec<_> = self.dirty_functions.iter().cloned().collect();
-
-            for func_id in dirty_fns {
+            for func_id in current_dirty_batch {
                 if let Some(f) = ns.functions.get_mut(&func_id) {
                     // Apply refined parameter types from module_functions before reprocessing
                     if let Some(Type::Function { params, return_type }) = self.module_functions.get(&func_id) {
@@ -109,6 +112,58 @@ impl TypeInference {
                         f.return_type = (**return_type).clone();
                     }
                     self.process_function(f)?;
+                    // update module_functions signatures with new information
+                    // if !f.is_entry_point() {
+
+        
+                    if let Some(Type::Function { return_type: current_return_type, params: current_params }) = self.module_functions.get(&func_id).cloned() {
+                        let new_params: Vec<Type> = f.params.iter().map(|p| p.ty.clone()).collect();
+
+                        // Check if either return type OR params changed
+                        if *current_return_type != f.return_type || new_params != current_params {
+                            let new_type = Type::Function { 
+                                        params: f.params.iter().map(|p| p.ty.clone()).collect(), 
+                                        return_type:Box::new(f.return_type.clone()) 
+                            };
+               
+                            self.module_functions.insert(func_id, 
+                                    new_type.clone());
+                            // update symbol_id-> type lookup so that load_global refenenced lambdas also work
+                            if let Some((sym_id, _fun_id)) =   ns.global_fn_env.iter().find(|(_, f_id)| *f_id == &func_id) {
+                                println!("after process_function ns_symbol_type_lookup: sym_id: {}, new_type: {}", sym_id, new_type);
+                                self.ns_symbol_type_lookup.insert(*sym_id,  new_type.clone() );
+                                if let Some(tv) = ns.global_env.get_mut(sym_id) {
+                                    tv.ty = new_type.clone()
+                                }
+                                self.ns_symbol_lookup
+                                    .iter().filter_map(|(ssa_id, sym)| if sym == sym_id {
+                                        Some(ssa_id.clone())
+                                    } else {
+                                        None
+                                    }).for_each(|ssa_id| {
+                                        self.types.insert(ssa_id, new_type.clone());
+                            });
+                            self.dirty_functions.insert(func_id);
+
+                            // Mark all functions that LOAD this symbol as dirty
+                            // so their IR gets updated via apply_types
+                            // Only do this if the symbol type actually changed (to avoid infinite loops)
+                            let old_sym_type = self.ns_symbol_type_lookup.get(sym_id).cloned();
+                            if old_sym_type.as_ref() != Some(&new_type) {
+                                for (other_func_id, other_f) in &ns.functions {
+                                    if other_f.blocks.iter().any(|bb| {
+                                        bb.instructions.iter().any(|instr| {
+                                            matches!(instr, Instruction::LoadGlobal { sym_id: s, .. } if s == sym_id)
+                                        })
+                                    }) {
+                                        self.dirty_functions.insert(*other_func_id);
+                                    }
+                                }
+                            }
+                        };
+                    // }
+                    }
+                                }
                 }
             }
 
@@ -161,11 +216,29 @@ impl TypeInference {
             for i in &bb.instructions {
                 match i {
                     Instruction::Call {  func, args, .. } => {
+                        // First check if ns_symbol_type_lookup has a more refined type (especially return type)
+                        // This catches when callee's return type changed but params didn't
+                        if let Some(sym_id) = self.ns_symbol_lookup.get(func) {
+                            if let Some(lookup_type) = self.ns_symbol_type_lookup.get(sym_id).cloned() {
+                                if let Some(current_type) = self.types.get(func) {
+                                    if &lookup_type != current_type {
+                                        println!("check_call_sites: lookup type differs! func:{}, current:{}, lookup:{}", func, current_type, lookup_type);
+                                        self.types.insert(*func, lookup_type);
+                                        // Mark this function (the caller) as dirty so it gets reprocessed
+                                        self.dirty_functions.insert(f.id);
+                                    }
+                                }
+                            }
+                        }
+
+                        if let Some(current_type) = self.types.get(func) {
+                                println!("check_call_sites.refine_function_type self.types: func:{}, type: {}", func, current_type);
+                        }
                         if let (true, new_type) = self.refine_function_type( self.types.get(func).cloned(), args)? {
                             println!("check_call_sites func ssa: {}, new_type: {}", func, new_type);
                             self.types.insert(*func, new_type.clone());
                             if let Some(sym_id) = self.ns_symbol_lookup.get(func) {
-                                self.ns_symbol_type_lookup.insert(*sym_id,  TypedValue { id: func.clone(), ty: new_type.clone() });
+                                self.ns_symbol_type_lookup.insert(*sym_id,  new_type.clone() );
                                  println!("check_call_sites func sym_id: {}, ssa: {}, new_type_value: {:?}", sym_id, func, TypedValue { id: func.clone(), ty: new_type.clone() });
                             }
                               // mark function as dirty
@@ -185,8 +258,18 @@ impl TypeInference {
                     },
                     Instruction::LoadGlobal { dest, sym_id,.. } => {
                         if let Some(func_id) = ns.lookup_global_fn_id(*sym_id) {
-                                    self.closure_to_function.insert(dest.id, *func_id);
-                        }                     
+                            self.closure_to_function.insert(dest.id, *func_id);
+                            // Only use meet to avoid regressing to less refined types
+                            if let Some(TypedValue { ty, .. }) = ns.global_env.get(sym_id) {
+                                if let Some(ty2) = self.ns_symbol_type_lookup.get(sym_id) {
+                                    let refined = ty.meet(ty2);
+                                    if &refined != ty2 && !matches!(refined, Type::Bottom) {
+                                        self.ns_symbol_type_lookup.insert(*sym_id, refined);
+                                        self.dirty_functions.insert(*func_id);
+                                    }
+                                }
+                            }
+                        }
                     },
                     Instruction::DirectCall {  func, args, ..} => {
                         if let (true, new_type) = self.refine_function_type(self.module_functions.get(func).cloned(), args)? {
@@ -336,8 +419,11 @@ impl TypeInference {
             },
             Instruction::LoadGlobal { dest, sym_id, expected_type } => {
                 self.ns_symbol_lookup.insert(dest.id, *sym_id);
-                if let Some(tv) = self.ns_symbol_type_lookup.get(sym_id)  {
-                    Ok(tv.ty.clone())
+                if let Some(ty) = self.ns_symbol_type_lookup.get(sym_id)  {
+                    println!("infer_instruction ns_symbol_type_lookup sym_id:{}, type: {}", sym_id, ty);
+                     println!("infer_instruction types.insert( ssa_id:{}, type: {})", dest.id, ty);
+                    self.types.insert(dest.id, ty.clone());
+                    Ok(ty.clone())
                 } else {
                     Ok(expected_type.clone().unwrap_or(Type::Any)) // TODO is this always a good default
                 }
@@ -389,7 +475,7 @@ impl TypeInference {
         }
     }
     
-    fn apply_types(&self, f: &mut Function)  {
+    fn apply_types(&mut self, f: &mut Function)  {
         for bb in &mut f.blocks {
             for i in &mut bb.instructions {
                 if let Some(dest) = i.dest_mut() {
@@ -432,7 +518,7 @@ impl TypeInference {
                 }
             }
 
-        }
+        
 
         let mut return_type = Type::Bottom; 
         for bb in &f.blocks {
@@ -442,7 +528,9 @@ impl TypeInference {
                 }
             }
         }
+        println!("apply_types, old return_type: {}, new return_type:{}", f.return_type, return_type);   
         f.return_type = return_type;
+        }
     }
 
 }

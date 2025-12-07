@@ -1,7 +1,7 @@
 use crate::{ir::lower_to_ir, lexer::tokenize, parser::parse};
 use super::*;
 
-const DEBUG_MODE: bool = true;
+const DEBUG_MODE: bool = false;
 
 fn source_to_ir(source: &str) -> Result<Namespace> {
     let tokens = tokenize(source)?;
@@ -295,7 +295,36 @@ fn test_repl_lambda_with_globals() {
 // Lambda and Recursion
 // ============================================================================
 
-#[ignore = "recursion not implemented yet"]
+
+#[test]
+fn test_single_line_fibonacci_recursive() {
+    // Test: (def fib (fn [x] (if (<= x 1) 1 (+ (fib (- x 1)) (fib (- x 2))))))
+    let mut ctx = Context::create();
+    let mut codegen = CodeGen::new(&mut ctx, DEBUG_MODE);
+
+    // Define fib
+    let ir = source_to_ir("(def fib (fn [x] (if (<= x 1) 1 (+ (fib (- x 1)) (fib (- x 2)))))) (fib 5)")
+        .expect("failed to parse");
+    let result = codegen.repl_compile(ir);
+    assert!(result.is_ok(), "Failed to define fib: {:?}", result.err());
+    assert_eq!(result.unwrap(), "8")
+}
+
+#[test]
+fn test_single_line_fibonacci_non_recursive() {
+    // Test: (def fib (fn [x] (if (<= x 1) 1 (+ (fib (- x 1)) (fib (- x 2))))))
+    let mut ctx = Context::create();
+    let mut codegen = CodeGen::new(&mut ctx, DEBUG_MODE);
+
+    // Define fib
+    let ir = source_to_ir("(def fib (fn [x] (if (<= x 1) 1 (+ (fib (- x 1)) (fib (- x 2)))))) (fib 1)")
+        .expect("failed to parse");
+    let result = codegen.repl_compile(ir);
+    assert!(result.is_ok(), "Failed to define fib: {:?}", result.err());
+    assert_eq!(result.unwrap(), "1")
+}
+
+#[ignore = "currently multiline repl fails due to type inference having to start from scratch "]
 #[test]
 fn test_fibonacci_recursive() {
     // Test: (def fib (fn [x] (if (<= x 1) 1 (+ (fib (- x 1)) (fib (- x 2))))))
