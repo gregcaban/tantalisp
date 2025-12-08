@@ -1,12 +1,18 @@
 use crate::{ir::lower_to_ir, lexer::tokenize, parser::parse};
 use super::*;
 
-const DEBUG_MODE: bool = false;
+const DEBUG_MODE: bool = true;
 
 fn source_to_ir(source: &str) -> Result<Namespace> {
     let tokens = tokenize(source)?;
     let ast = parse(&tokens)?;
-    lower_to_ir(&ast, DEBUG_MODE)
+    lower_to_ir(HashMap::new(), &ast, DEBUG_MODE)
+}
+
+fn source_to_ir_with_env(type_env: HashMap<SymbolId, Type>, source: &str) -> Result<Namespace> {
+    let tokens = tokenize(source)?;
+    let ast = parse(&tokens)?;
+    lower_to_ir(type_env, &ast, DEBUG_MODE)
 }
 
 // ============================================================================
@@ -291,6 +297,21 @@ fn test_repl_lambda_with_globals() {
     assert_eq!(result.unwrap(), "420");
 }
 
+#[ignore = "uncalled functions with Any params generate invalid IR - see CLAUDE.md"]
+#[test]
+fn test_repl_inc_fn_def_should_work() {
+    // Test: (def x 40) (def f (fn [y] (* y 10))) (f (+ 2 x))
+    // Expected: 420
+    let mut ctx = Context::create();
+    let mut codegen = CodeGen::new(&mut ctx, DEBUG_MODE);
+
+    let ir = source_to_ir("(def inc (fn [x] (+ x 1)))")
+        .expect("failed to parse");
+    let result = codegen.repl_compile(ir);
+    assert!(result.is_ok(), "Failed: {:?}", result.err());
+    assert_eq!(result.unwrap(), "#<lambda>");
+}
+
 // ============================================================================
 // Lambda and Recursion
 // ============================================================================
@@ -324,7 +345,29 @@ fn test_single_line_fibonacci_non_recursive() {
     assert_eq!(result.unwrap(), "1")
 }
 
-#[ignore = "currently multiline repl fails due to type inference having to start from scratch "]
+#[test]
+fn test_fibonacci_recursive_single_step() {
+    // Test: (def fib (fn [x] (if (<= x 1) 1 (+ (fib (- x 1)) (fib (- x 2))))))
+    let mut ctx = Context::create();
+    let mut codegen = CodeGen::new(&mut ctx, DEBUG_MODE);
+
+    // Define fib
+    let ir = source_to_ir("(def fib (fn [x] (if (<= x 1) 1 (+ (fib (- x 1)) (fib (- x 2)))))) (fib 1)")
+        .expect("failed to parse");
+    let result = codegen.repl_compile(ir);
+    assert!(result.is_ok(), "Failed to define fib: {:?}", result.err());
+
+    // Test fib(1) = 1
+    let type_env = codegen.type_env.clone();
+
+    let ir = source_to_ir_with_env( type_env, "(fib 1)").expect("failed to parse");
+    let result = codegen.repl_compile(ir);
+    assert!(result.is_ok(), "Failed to evaluate fib(1): {:?}", result.err());
+    assert_eq!(result.unwrap(), "1");
+}
+
+
+//#[ignore = "currently multiline repl fails due to type inference having to start from scratch "]
 #[test]
 fn test_fibonacci_recursive() {
     // Test: (def fib (fn [x] (if (<= x 1) 1 (+ (fib (- x 1)) (fib (- x 2))))))
@@ -338,25 +381,30 @@ fn test_fibonacci_recursive() {
     assert!(result.is_ok(), "Failed to define fib: {:?}", result.err());
 
     // Test fib(1) = 1
-    let ir = source_to_ir("(fib 1)").expect("failed to parse");
+    let type_env = codegen.type_env.clone();
+
+    let ir = source_to_ir_with_env( type_env, "(fib 1)").expect("failed to parse");
     let result = codegen.repl_compile(ir);
     assert!(result.is_ok(), "Failed to evaluate fib(1): {:?}", result.err());
     assert_eq!(result.unwrap(), "1");
 
     // Test fib(2) = 2
-    let ir = source_to_ir("(fib 2)").expect("failed to parse");
+    let type_env = codegen.type_env.clone();
+    let ir = source_to_ir_with_env( type_env, "(fib 2)").expect("failed to parse");
     let result = codegen.repl_compile(ir);
     assert!(result.is_ok(), "Failed to evaluate fib(2): {:?}", result.err());
     assert_eq!(result.unwrap(), "2");
 
     // Test fib(5) = 8
-    let ir = source_to_ir("(fib 5)").expect("failed to parse");
+    let type_env = codegen.type_env.clone();
+    let ir = source_to_ir_with_env(type_env,"(fib 5)").expect("failed to parse");
     let result = codegen.repl_compile(ir);
     assert!(result.is_ok(), "Failed to evaluate fib(5): {:?}", result.err());
     assert_eq!(result.unwrap(), "8");
 
     // Test fib(10) = 89
-    let ir = source_to_ir("(fib 10)").expect("failed to parse");
+    let type_env = codegen.type_env.clone();
+    let ir = source_to_ir_with_env(type_env,"(fib 10)").expect("failed to parse");
     let result = codegen.repl_compile(ir);
     assert!(result.is_ok(), "Failed to evaluate fib(10): {:?}", result.err());
     assert_eq!(result.unwrap(), "89");

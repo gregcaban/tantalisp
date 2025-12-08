@@ -182,7 +182,7 @@ mod ref_count_optimizer_tests {
     fn source_to_ir(source: &str) -> Result<Namespace> {
         let tokens = tokenize(source)?;
         let ast = parse(&tokens)?;
-        lower_to_ir(&ast, DEBUG_IR)
+        lower_to_ir(HashMap::new(), &ast, DEBUG_IR)
     }
 
     fn count_releases(ir: &Namespace) -> usize {

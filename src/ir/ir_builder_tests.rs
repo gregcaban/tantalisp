@@ -223,11 +223,11 @@ mod ir_lowering_tests {
         let x_sym_id = ns.symbols.get("x").unwrap();
 
         // Check that global_env has the entry
-        assert!(ns.global_env.contains_key(x_sym_id), "global_env should have entry for 'x'");
+        assert!(ns.global_type_env.contains_key(x_sym_id), "global_env should have entry for 'x'");
 
         // Check that it has the right type
-        let x_typed_val = ns.global_env.get(x_sym_id).unwrap();
-        assert_eq!(x_typed_val.ty, Type::Int, "Variable 'x' should have type Int");
+        let x_type = ns.lookup_global(x_sym_id).unwrap();
+        assert_eq!(x_type, &Type::Int, "Variable 'x' should have type Int");
 
         let toplevel = get_toplevel_function(&ns).expect("No toplevel function");
 
@@ -744,11 +744,11 @@ mod ir_lowering_tests {
         let x_sym = ns.symbols.get("x").expect("x should be interned");
         let y_sym = ns.symbols.get("y").expect("y should be interned");
 
-        let x_type = &ns.global_env.get(x_sym).expect("x should be in global_env").ty;
-        let y_type = &ns.global_env.get(y_sym).expect("y should be in global_env").ty;
+        let x_type = &ns.lookup_global(x_sym).expect("x should be in global_env");
+        let y_type = &ns.lookup_global(y_sym).expect("y should be in global_env");
 
-        assert_eq!(x_type, &Type::Int, "x should have Type::Int");
-        assert_eq!(y_type, &Type::Bool, "y should have Type::Bool");
+        assert_eq!(*x_type, &Type::Int, "x should have Type::Int");
+        assert_eq!(*y_type, &Type::Bool, "y should have Type::Bool");
     }
 
     // ============================================================================

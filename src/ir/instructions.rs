@@ -299,7 +299,7 @@ pub struct Namespace {
     pub global_fn_env: HashMap<SymbolId, FunctionId>,
     pub next_function_id: u32,
     pub next_ssa_id: u32,  // Global SSA ID counter (unique across all functions)
-    pub global_env: HashMap<SymbolId, TypedValue>,
+    pub global_type_env: HashMap<SymbolId, Type>,
     pub var_lookup: HashMap<SsaId, SymbolId>,
     pub symbols: HashMap<String, SymbolId>,
     next_symbol_id: u32,
@@ -308,18 +308,22 @@ pub struct Namespace {
 }
 
 impl Namespace {
-    pub fn new() -> Self {
-        Self::new_with_starting_id(0, 0)
+    // pub fn new() -> Self {
+    //     Self::new_with_starting_id( HashMap::new(), 0, 0)
+    // }
+
+    pub fn new_with_type_env(type_env: HashMap<SymbolId, Type>) -> Self {
+        Self::new_with_starting_id(type_env, 0, 0)
     }
 
     /// Create a new namespace with specified starting IDs for functions and SSA values.
     /// Used by REPL to maintain globally unique IDs across compilations.
-    pub fn new_with_starting_id(starting_function_id: u32, starting_ssa_id: u32) -> Self {
+    pub fn new_with_starting_id(type_env: HashMap<SymbolId, Type>,  starting_function_id: u32, starting_ssa_id: u32) -> Self {
         Self {
             functions: HashMap::new(),
             function_lookup: HashMap::new(),
             global_fn_env: HashMap::new(),
-            global_env: HashMap::new(),
+            global_type_env: type_env,
             var_lookup: HashMap::new(),
             symbols: HashMap::new(),
             next_function_id: starting_function_id,
@@ -353,12 +357,12 @@ impl Namespace {
     /// Add a global variable definition
     pub fn add_def(&mut self, sym_id: SymbolId, ssa_id: SsaId, val_type: TypedValue) {
         self.var_lookup.insert(ssa_id, sym_id);
-        self.global_env.insert(sym_id, val_type);
+        self.global_type_env.insert(sym_id, val_type.ty);
     }
 
     /// Look up a global variable's type info
-    pub fn lookup_global(&self, sym_id: SymbolId) -> Option<&TypedValue> {
-        self.global_env.get(&sym_id)
+    pub fn lookup_global(&self, sym_id: &SymbolId) -> Option<&Type> {
+        self.global_type_env.get(sym_id)
     }
 
         /// Look up a global variable's type info
@@ -543,7 +547,7 @@ impl fmt::Display for Namespace {
         writeln!(f, "; {} functions, {} symbols, {} globals\n",
             self.functions.len(),
             self.symbols.len(),
-            self.global_env.len())?;
+            self.global_type_env.len())?;
 
         // Print symbol table
         if !self.symbols.is_empty() {
@@ -557,11 +561,11 @@ impl fmt::Display for Namespace {
         }
 
         // Print global environment
-        if !self.global_env.is_empty() {
+        if !self.global_type_env.is_empty() {
             writeln!(f, "; Global Environment:")?;
-            for (sym_id, typed_val) in &self.global_env {
+            for (sym_id, r#type) in &self.global_type_env {
                 let name = self.get_symbol_name(*sym_id).unwrap_or("?");
-                writeln!(f, ";   {} = {}: {}", name, typed_val.id, typed_val.ty)?;
+                writeln!(f, ";   {}: {}", name, r#type)?;
             }
             writeln!(f)?;
         }

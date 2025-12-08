@@ -1,8 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use anyhow::{anyhow, bail, Result};
-
-use crate::{ir::{instructions::Terminator, ir_types::{Constant, SsaId}}, parser::SExpr};
+use crate::{ir::{instructions::Terminator, ir_types::{Constant, SsaId, SymbolId}}, parser::SExpr};
 
 use super::{
     instructions::{BasicBlock, Function, Instruction, Namespace},
@@ -114,13 +113,17 @@ macro_rules! emit_collection {
 
 impl IrLoweringContext {
     pub fn new() -> Self {
-        Self::new_with_starting_ids(0, 0)
+        Self::new_with_starting_ids(HashMap::new(), 0, 0)
+    }
+
+    pub fn new_with_type_env(type_env: HashMap<SymbolId, Type>) -> Self {
+        Self::new_with_starting_ids(type_env, 0, 0)
     }
 
     /// Create a new IR lowering context with specified starting IDs.
     /// Used by REPL to maintain globally unique IDs across compilations.
-    pub fn new_with_starting_ids(starting_function_id: u32, starting_ssa_id: u32) -> Self {
-        let namespace = Namespace::new_with_starting_id(starting_function_id, starting_ssa_id);
+    pub fn new_with_starting_ids(type_env: HashMap<SymbolId, Type>, starting_function_id: u32, starting_ssa_id: u32) -> Self {
+        let namespace = Namespace::new_with_starting_id( type_env, starting_function_id, starting_ssa_id);
 
         // First user function ID comes after runtime functions
         let first_user_function_id = FunctionId(namespace.next_function_id);
@@ -216,8 +219,8 @@ impl IrLoweringContext {
 
         // try to to find type of this global in the global_env
         let dest_type = self.namespace
-            .global_env.get(&sym_id)
-            .map(|tv| tv.ty.clone())
+            .global_type_env.get(&sym_id)
+            .map(|ty| ty.clone())
             .unwrap_or(Type::Any);
 
         let dest = self.builder.fresh_ssa(&mut self.namespace.next_ssa_id, dest_type.clone());

@@ -48,9 +48,9 @@ impl TypeInference {
         // TODO - this could likely be done with references, but I don't have time to fight with lifetimes right now
         // or perhaps it's just easier to make whole Namespace accessible
         self.ns_symbol_lookup = ns.var_lookup.clone();
-        self.ns_symbol_type_lookup = ns.global_env.clone()
+        self.ns_symbol_type_lookup = ns.global_type_env.clone()
             .iter()
-            .map(|(sym_id, tv)| (*sym_id, tv.ty.clone()))
+            .map(|(sym_id, ty)| (*sym_id, ty.clone()))
             .collect();
         self.ns_symbol_names = ns.symbols.clone();
         // println!("Names: {:?}", self.ns_symbol_names);
@@ -132,8 +132,8 @@ impl TypeInference {
                             if let Some((sym_id, _fun_id)) =   ns.global_fn_env.iter().find(|(_, f_id)| *f_id == &func_id) {
                                 println!("after process_function ns_symbol_type_lookup: sym_id: {}, new_type: {}", sym_id, new_type);
                                 self.ns_symbol_type_lookup.insert(*sym_id,  new_type.clone() );
-                                if let Some(tv) = ns.global_env.get_mut(sym_id) {
-                                    tv.ty = new_type.clone()
+                                if let Some(ty) = ns.global_type_env.get_mut(sym_id) {
+                                    *ty = new_type.clone()
                                 }
                                 self.ns_symbol_lookup
                                     .iter().filter_map(|(ssa_id, sym)| if sym == sym_id {
@@ -170,6 +170,17 @@ impl TypeInference {
             refinement_iterations += 1;
             if refinement_iterations > 10 {
                 bail!("Inter-procedural refinement did not converge");
+            }
+        }
+
+        // TODO - figure out a better solution for this
+        // Final pass: apply all refined types to ALL functions
+        // This is needed because within a dirty batch, processing order is non-deterministic.
+        // If @f0 is processed before @f1, it may use stale types from ns_symbol_type_lookup.
+        // This final pass ensures all SSA types are consistent with the final refined types.
+        for func_id in ns.functions.keys().copied().collect::<Vec<_>>() {
+            if let Some(f) = ns.functions.get_mut(&func_id) {
+                self.apply_types(f);
             }
         }
 
@@ -260,7 +271,7 @@ impl TypeInference {
                         if let Some(func_id) = ns.lookup_global_fn_id(*sym_id) {
                             self.closure_to_function.insert(dest.id, *func_id);
                             // Only use meet to avoid regressing to less refined types
-                            if let Some(TypedValue { ty, .. }) = ns.global_env.get(sym_id) {
+                            if let Some(ty) = ns.lookup_global(sym_id) {
                                 if let Some(ty2) = self.ns_symbol_type_lookup.get(sym_id) {
                                     let refined = ty.meet(ty2);
                                     if &refined != ty2 && !matches!(refined, Type::Bottom) {
@@ -478,7 +489,14 @@ impl TypeInference {
     fn apply_types(&mut self, f: &mut Function)  {
         for bb in &mut f.blocks {
             for i in &mut bb.instructions {
-                if let Some(dest) = i.dest_mut() {
+                // For Call instructions, derive dest type from the function's return type
+                // This handles cases where the function's type was refined after the Call was processed
+                if let Instruction::Call { dest, func, .. } = i {
+                    if let Some(Type::Function { return_type, .. }) = self.types.get(func) {
+                        dest.ty = (**return_type).clone();
+                        self.types.insert(dest.id, (**return_type).clone());
+                    }
+                } else if let Some(dest) = i.dest_mut() {
                     if let Some(new_type) = self.types.get(&dest.id) {
                         dest.ty = new_type.clone();
                     }
@@ -552,7 +570,7 @@ mod type_inference_tests {
     // Helper to find a function by parameter count (to identify lambdas)
     fn find_function_with_params(ns: &Namespace, param_count: usize) -> Option<&Function> {
         ns.functions.values()
-            .find(|f| f.params.len() == param_count && !f.blocks.is_empty())
+            .find(|f| f.params.len() == param_count && !f.blocks.is_empty() && !f.is_entry_point())
     }
 
     // ========================================================================

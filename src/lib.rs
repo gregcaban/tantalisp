@@ -5,6 +5,8 @@ mod evaluator;
 pub mod ir;
 pub mod v2_codegen;
 
+use std::collections::HashMap;
+
 use anyhow::{anyhow, Result};
 use inkwell::context::Context;
 use ir::{lower_to_ir, lower_to_ir_with_starting_ids};
@@ -157,7 +159,9 @@ impl<'l> Tantalisp<'l> {
             println!("Result:\n{}", result);
         } else {
             let codegen = self.codegen.as_mut().ok_or(anyhow!("compiled_mode but empty codegen"))?;
-            let ir = lower_to_ir(&ast, self.debug_mode)?;
+            let mut current_type_env = HashMap::new();
+            std::mem::swap(&mut codegen.type_env, &mut current_type_env);
+            let ir = lower_to_ir(current_type_env, &ast, self.debug_mode)?;
 
             let result = codegen.compile_and_run(ir)?;
             println!("Result:\n{}", result);
@@ -179,9 +183,11 @@ impl<'l> Tantalisp<'l> {
 
         } else {
             let codegen = self.codegen.as_mut().ok_or(anyhow!("compiled_mode but empty codegen"))?;
-
+            let mut current_type_env = HashMap::new();
+            std::mem::swap(&mut codegen.type_env, &mut current_type_env);
             // Use global counters to ensure function IDs are unique across REPL session
             let ir = lower_to_ir_with_starting_ids(
+                current_type_env,
                 &ast,
                 codegen.next_global_function_id,
                 codegen.next_global_ssa_id,
@@ -221,9 +227,11 @@ impl<'l> Tantalisp<'l> {
                 } else {
                     let codegen = self.codegen.as_mut()
                         .ok_or(anyhow!("compiled_mode but empty codegen"))?;
-
+                    let mut current_type_env = HashMap::new();
+                    std::mem::swap(&mut codegen.type_env, &mut current_type_env);   
                     // Use global counters to ensure function IDs are unique across REPL session
                     let ir = lower_to_ir_with_starting_ids(
+                        current_type_env,
                         &ast,
                         codegen.next_global_function_id,
                         codegen.next_global_ssa_id,

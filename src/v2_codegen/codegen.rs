@@ -57,6 +57,9 @@ pub struct CodeGen<'ctx> {
     // Runtime symbol table - use raw pointer for stable address
     runtime_env: *mut Vec<*mut LispValLayout>,
 
+    // type information collected so far
+    pub(crate) type_env: HashMap<SymbolId, Type>,
+
     // Mapping IR Ids to LLVM values
     ssa_values: HashMap<SsaId, (Type, BasicValueEnum<'ctx>)>,
     basic_blocks: HashMap<BlockId, BasicBlock<'ctx>>,
@@ -116,7 +119,9 @@ impl<'ctx> CodeGen<'ctx> {
         }
 
         // Compile exprs
-        let entry_fn_name = self.emit_ns(ns)?;
+        let entry_fn_name = self.emit_ns(&ns)?;
+
+        self.type_env = ns.global_type_env;
         if self.debug {
             // print LLVM IR
             println!("-------- LLVM IR ---------");
@@ -154,7 +159,8 @@ impl<'ctx> CodeGen<'ctx> {
             println!("--------------------------\n");
         }
 
-        let entry_fn_name = self.emit_ns(ns)?;
+        let entry_fn_name = self.emit_ns(&ns)?;
+        self.type_env = ns.global_type_env;
 
         if self.debug {
             // print LLVM IR
@@ -258,6 +264,7 @@ impl<'ctx> CodeGen<'ctx> {
             runtime_set_var_fn,
             current_function: None,
             runtime_env: Box::into_raw(Box::new(Vec::new())),
+            type_env: HashMap::new(),
             debug: debug_mode,
             ssa_values: HashMap::new(),
             basic_blocks: HashMap::new(),
@@ -306,7 +313,7 @@ impl<'ctx> CodeGen<'ctx> {
         Ok(engine)
     }
 
-    fn emit_ns(&mut self, ns: Namespace) -> Result<String> {
+    fn emit_ns(&mut self, ns: &Namespace) -> Result<String> {
         // Clear state from previous compilation
         self.functions.clear();
         self.ssa_values.clear();
@@ -787,8 +794,12 @@ impl<'ctx> CodeGen<'ctx> {
 
 
     fn emit_retain(&mut self, id: &SsaId) -> Result<()> {
-        let val = *self.lookup_ssa_id(id)?;
-        self.call_retain(val)?;
+        let (ty, val) = self.lookup_ssa_id_with_type(id)?;
+        // Only retain pointer types - Int/Bool don't need refcounting
+        if matches!(ty, Type::Int | Type::Bool) {
+            return Ok(());
+        }
+        self.call_retain(*val)?;
         Ok(())
     }
 
@@ -798,8 +809,12 @@ impl<'ctx> CodeGen<'ctx> {
     }
 
     fn emit_release(&mut self, id: &SsaId) -> Result<()> {
-        let val = *self.lookup_ssa_id(id)?;
-        self.call_release(val)
+        let (ty, val) = self.lookup_ssa_id_with_type(id)?;
+        // Only release pointer types - Int/Bool don't need refcounting
+        if matches!(ty, Type::Int | Type::Bool) {
+            return Ok(());
+        }
+        self.call_release(*val)
     }
 
     // Helper to release a BasicValueEnum directly (for call cleanup)
