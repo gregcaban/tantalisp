@@ -68,6 +68,7 @@ impl FunctionIrBuilder {
         name: String,
         params: Vec<TypedValue>,
         return_type: Type,
+        is_entry_point: bool,
     ) -> Function {
         Function {
             id,
@@ -76,6 +77,7 @@ impl FunctionIrBuilder {
             return_type,
             blocks: self.blocks,
             entry_block: BlockId(ENTRY_BLOCK_ID),
+            entry_point: is_entry_point,
         }
     }
 }
@@ -179,7 +181,8 @@ impl IrLoweringContext {
             toplevel_id,
             "<toplevel>".to_string(),
             vec![],
-            Type::BoxedLispVal  // Entry point always returns BoxedLispVal for REPL
+            Type::BoxedLispVal,  
+            true,  
         );
         self.namespace.add_function(func);
         self.namespace.set_entry_fn(toplevel_id);
@@ -446,7 +449,8 @@ impl IrLoweringContext {
              fun_id,
              format!("lambda_{}", fun_id.0),  // Auto-generated name
              typed_params.clone(),
-             return_type.clone()
+             return_type.clone(),
+             false,  
          );
          let func_id = func.id;
          self.namespace.add_function(func);

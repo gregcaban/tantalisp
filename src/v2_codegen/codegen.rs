@@ -68,6 +68,10 @@ pub struct CodeGen<'ctx> {
     // Global counters for REPL - maintain unique IDs across compilations
     pub next_global_function_id: u32,
     pub next_global_ssa_id: u32,
+
+    // Keep execution engines alive so JIT-compiled code remains valid
+    // Function pointers stored in runtime_env point to code in these engines
+    execution_engines: Vec<ExecutionEngine<'ctx>>,
 }
 
 macro_rules! emit_int_binop {
@@ -271,6 +275,7 @@ impl<'ctx> CodeGen<'ctx> {
             functions: HashMap::new(),
             next_global_function_id: 0,
             next_global_ssa_id: 0,
+            execution_engines: Vec::new(),
         }
     }
 
@@ -280,7 +285,7 @@ impl<'ctx> CodeGen<'ctx> {
             .map_err(|e| anyhow!("Failed to create JIT execution engine: {}", e))
     }
 
-    fn create_execution_engine_for_repl(&mut self) -> Result<ExecutionEngine<'ctx>> {
+    fn create_execution_engine_for_repl(&mut self) -> Result<&ExecutionEngine<'ctx>> {
         // Clone the module so the original isn't consumed
         let module_clone = self.module.clone();
 
@@ -310,7 +315,11 @@ impl<'ctx> CodeGen<'ctx> {
 
         engine.add_global_mapping(&self.print_refcount_fn, lisp_val_print_refcount as usize);
 
-        Ok(engine)
+        // Store the engine to keep JIT-compiled code alive
+        // Function pointers stored in runtime_env point to code in these engines
+        self.execution_engines.push(engine);
+
+        Ok(self.execution_engines.last().unwrap())
     }
 
     fn emit_ns(&mut self, ns: &Namespace) -> Result<String> {

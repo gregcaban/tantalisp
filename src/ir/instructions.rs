@@ -208,12 +208,12 @@ pub struct Function {
     pub return_type: Type,
     pub blocks: Vec<BasicBlock>,
     pub entry_block: BlockId,
+    pub entry_point: bool,  // True if this is the top-level entry function
 }
 
 impl Function {
     pub fn is_entry_point(&self) -> bool {
-        // TODO - really need to fix this hack soon
-        self.id == FunctionId(0)
+        self.entry_point
     }
 
     pub fn find_bloc(&self, id: BlockId) -> Option<&BasicBlock> {
@@ -654,6 +654,7 @@ mod instructions_tests {
             params: vec![ int_val(arg_0) ],
             return_type: Type::Int,
             entry_block: entry_block_id,
+            entry_point: false
         };
 
         f1.compute_predecessors();
