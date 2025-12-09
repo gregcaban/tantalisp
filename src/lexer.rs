@@ -80,11 +80,11 @@ impl<'a> Tokenizer<'a> {
     
     fn consume_bool(&mut self) -> Result<Token> {
         self.consume();
-        let str_contents = self.consume_while(|ch| ch != ' ');
+        let str_contents = self.consume_while(|ch| !ch.is_whitespace() && ch != ')' && ch != ']');
         match str_contents.as_str() {
             "false" => Ok(Token::Bool(false)),
             "true" => Ok(Token::Bool(true)),
-            _ => bail!("Expected 'true' or 'false' after ':'")
+            _ => bail!("Expected 'true' or 'false' after ':', found: '{}'", str_contents)
         }
         
     }
