@@ -242,36 +242,39 @@ impl TypeInference {
                             }
                         }
 
-                        if let Some(current_type) = self.types.get(func) {
-                                println!("check_call_sites.refine_function_type self.types: func:{}, type: {}", func, current_type);
-                        }
-                        if let (true, new_type) = self.refine_function_type( self.types.get(func).cloned(), args)? {
-                            println!("check_call_sites func ssa: {}, new_type: {}", func, new_type);
-                            self.types.insert(*func, new_type.clone());
-                            if let Some(sym_id) = self.ns_symbol_lookup.get(func) {
-                                self.ns_symbol_type_lookup.insert(*sym_id,  new_type.clone() );
-                                 println!("check_call_sites func sym_id: {}, ssa: {}, new_type_value: {:?}", sym_id, func, TypedValue { id: func.clone(), ty: new_type.clone() });
-                            }
-                              // mark function as dirty
-                            let callee_function_id = self.closure_to_function.get(func)
-                            .or({
+                        // First check if function exists in current namespace
+                        // (can be recompiled with refined types)
+                        let callee_function_id = self.closure_to_function.get(func).copied()
+                            .or_else(|| {
                                 self.ns_symbol_lookup
                                     .get(func)
-                                    .and_then(|sym_id| 
-                                        ns.lookup_global_fn_id(*sym_id))
-                               
-                            })
-                                .ok_or(
-                                anyhow!("Failed to find FunctionId for SsaId: {}", func))?;
-                                
-                            self.module_functions.insert(*callee_function_id, new_type);
+                                    .and_then(|sym_id|
+                                        ns.lookup_global_fn_id(*sym_id).copied())
+                            });
 
-                            self.dirty_functions.insert(*callee_function_id);
+                        // Only refine types for functions in current namespace
+                        // Functions from previous REPL compilations keep their declared types
+                        // (they're already compiled and can't be specialized)
+                        if let Some(callee_function_id) = callee_function_id {
+                            if let Some(current_type) = self.types.get(func) {
+                                    println!("check_call_sites.refine_function_type self.types: func:{}, type: {}", func, current_type);
+                            }
+                            if let (true, new_type) = self.refine_function_type( self.types.get(func).cloned(), args)? {
+                                println!("check_call_sites func ssa: {}, new_type: {}", func, new_type);
+                                self.types.insert(*func, new_type.clone());
+                                if let Some(sym_id) = self.ns_symbol_lookup.get(func) {
+                                    self.ns_symbol_type_lookup.insert(*sym_id,  new_type.clone() );
+                                     println!("check_call_sites func sym_id: {}, ssa: {}, new_type_value: {:?}", sym_id, func, TypedValue { id: func.clone(), ty: new_type.clone() });
+                                }
 
-                            // Mark all creator functions as dirty (they have MakeClosure for this function)
-                            if let Some(creators) = self.function_to_creators.get(callee_function_id) {
-                                for creator_id in creators {
-                                    self.dirty_functions.insert(*creator_id);
+                                self.module_functions.insert(callee_function_id, new_type);
+                                self.dirty_functions.insert(callee_function_id);
+
+                                // Mark all creator functions as dirty (they have MakeClosure for this function)
+                                if let Some(creators) = self.function_to_creators.get(&callee_function_id) {
+                                    for creator_id in creators {
+                                        self.dirty_functions.insert(*creator_id);
+                                    }
                                 }
                             }
                         }
