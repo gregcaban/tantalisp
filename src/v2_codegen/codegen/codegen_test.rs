@@ -1,7 +1,7 @@
 use crate::{ir::lower_to_ir, lexer::tokenize, parser::parse};
 use super::*;
 
-const DEBUG_MODE: bool = true;
+const DEBUG_MODE: bool = false;
 
 fn source_to_ir(source: &str) -> Result<Namespace> {
     let tokens = tokenize(source)?;
@@ -297,7 +297,6 @@ fn test_repl_lambda_with_globals() {
     assert_eq!(result.unwrap(), "420");
 }
 
-#[ignore = "uncalled functions with Any params generate invalid IR - see CLAUDE.md"]
 #[test]
 fn test_repl_inc_fn_def_should_work() {
     // Test: (def x 40) (def f (fn [y] (* y 10))) (f (+ 2 x))
@@ -367,7 +366,6 @@ fn test_fibonacci_recursive_single_step() {
 }
 
 
-//#[ignore = "currently multiline repl fails due to type inference having to start from scratch "]
 #[test]
 fn test_fibonacci_recursive() {
     // Test: (def fib (fn [x] (if (<= x 1) 1 (+ (fib (- x 1)) (fib (- x 2))))))

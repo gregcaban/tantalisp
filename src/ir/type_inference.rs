@@ -253,8 +253,17 @@ impl TypeInference {
                                  println!("check_call_sites func sym_id: {}, ssa: {}, new_type_value: {:?}", sym_id, func, TypedValue { id: func.clone(), ty: new_type.clone() });
                             }
                               // mark function as dirty
-                            let callee_function_id = self.closure_to_function.get(func).ok_or(
+                            let callee_function_id = self.closure_to_function.get(func)
+                            .or({
+                                self.ns_symbol_lookup
+                                    .get(func)
+                                    .and_then(|sym_id| 
+                                        ns.lookup_global_fn_id(*sym_id))
+                               
+                            })
+                                .ok_or(
                                 anyhow!("Failed to find FunctionId for SsaId: {}", func))?;
+                                
                             self.module_functions.insert(*callee_function_id, new_type);
 
                             self.dirty_functions.insert(*callee_function_id);

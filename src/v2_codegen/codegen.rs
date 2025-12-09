@@ -75,24 +75,18 @@ pub struct CodeGen<'ctx> {
 }
 
 macro_rules! emit_int_binop {
-    ($self:expr, $args_vec:expr, $llvm_op: ident, $label: expr) => {{
-        if $args_vec.len() != 2 {
-            bail!("{} required exactly 2 arguments, got: {}", $label, $args_vec.len());
-        }
-        let lhs = $args_vec[0].into_int_value();
-        let rhs = $args_vec[1].into_int_value();
+    ($self:expr, $arg0:expr, $arg1:expr, $llvm_op: ident, $label: expr) => {{
+        let lhs = $self.get_int_operand($arg0)?;
+        let rhs = $self.get_int_operand($arg1)?;
         let add_res = $self.builder.$llvm_op(lhs, rhs, $label)?;
         Ok(add_res.into())
     }};
 }
 
 macro_rules! emit_int_cmp_binop {
-    ($self:expr, $args_vec:expr, $llvm_predicate_type: path, $label: expr) => {{
-        if $args_vec.len() != 2 {
-            bail!("{} required exactly 2 arguments, got: {}", $label, $args_vec.len());
-        }
-        let lhs = $args_vec[0].into_int_value();
-        let rhs = $args_vec[1].into_int_value();
+    ($self:expr, $arg0:expr, $arg1:expr, $llvm_predicate_type: path, $label: expr) => {{
+        let lhs = $self.get_int_operand($arg0)?;
+        let rhs = $self.get_int_operand($arg1)?;
         let add_res = $self.builder.build_int_compare($llvm_predicate_type, lhs, rhs, $label)?;
         Ok(add_res.into())
     }};
@@ -535,17 +529,11 @@ impl<'ctx> CodeGen<'ctx> {
     
     fn emit_direct_call(&mut self, dest: &TypedValue, func: &FunctionId, args: &Vec<SsaId>) -> Result<()> {
         let func_val = self.lookup_function(func)?;
-        // Lookup argument values (copy them to avoid holding references)
         let arg_vals: Result<Vec<_>> = args.iter().map(|a| self.lookup_ssa_id(a).copied()).collect();
         let arg_vals = arg_vals?;
-        // Convert to metadata for call
         let args_metadata: Vec<_> = arg_vals.iter().map(|&a| a.into()).collect();
         let call_val = self.builder.build_call(*func_val, &args_metadata, "direct_function_call")?;
         let call_result = call_val.try_as_basic_value().left().ok_or(anyhow!("Failed to get call result as basic value"))?;
-
-        // NOTE: Don't release arguments here - the IR builder
-        // inserts explicit Release instructions where needed
-
         self.ssa_values.insert(dest.id, (dest.ty.clone(), call_result));
         Ok(())
     }
@@ -624,26 +612,44 @@ impl<'ctx> CodeGen<'ctx> {
         self.ssa_values.insert(dest.id, (dest.ty.clone(), cond_result));
         Ok(())
     }
+
+    fn get_int_operand(&mut self, op_id: SsaId) -> Result<IntValue<'ctx>> {
+        let (ty, op_val) = self.lookup_ssa_id_with_type(&op_id)?;
+        match ty {
+            Type::Int => Ok(op_val.into_int_value()),
+            Type::BoxedLispVal | Type::Any => {
+                self.unbox_int(op_val.into_pointer_value())
+            },
+            _ => bail!("Unexpected type: {} in get_int_operand, only Int, BoxedLispVal and Any are supported!", ty)
+
+        }
+    }
     
+    fn is_binop(&self, op:&Operator) -> bool {
+        !matches!(op, Operator::ListNew | Operator::ListHead | Operator::ListTail | Operator::ListLen)
+    }
+
     fn emit_prim_op(&mut self, op: &Operator, args: &[SsaId], dest: &TypedValue) -> Result<BasicValueEnum<'ctx>> {
-        let arg_vals: Result<Vec<_>> = args.iter().map(|ssa_id| self.lookup_ssa_id(ssa_id)).collect();
-        let arg_vals = arg_vals?;
+        if self.is_binop(op) && args.len() != 2 {
+            bail!("{:?} required exactly 2 arguments, got: {}", op, args.len());
+        }
         match op {
-            Operator::Add => emit_int_binop!(self, arg_vals, build_int_add, "add_int"),
-            Operator::Sub => emit_int_binop!(self, arg_vals, build_int_sub, "sub_int"),
-            Operator::Mul => emit_int_binop!(self, arg_vals, build_int_mul, "mul_int"),
-            Operator::Div => emit_int_binop!(self, arg_vals, build_int_signed_div, "div_int"),
-            Operator::Mod => emit_int_binop!(self, arg_vals, build_int_signed_rem, "mod_int"),
-            Operator::Lt => emit_int_cmp_binop!(self, arg_vals, IntPredicate::SLT, "lt"),
-            Operator::Gt => emit_int_cmp_binop!(self, arg_vals, IntPredicate::SGT, "gt"),
-            Operator::Eq => emit_int_cmp_binop!(self, arg_vals, IntPredicate::EQ, "eq"),
-            Operator::Le => emit_int_cmp_binop!(self, arg_vals, IntPredicate::SLE, "le"),
-            Operator::Ge => emit_int_cmp_binop!(self, arg_vals, IntPredicate::SGE, "ge"),
-            Operator::Ne => emit_int_cmp_binop!(self, arg_vals, IntPredicate::NE, "ne"),
-            Operator::And => emit_int_binop!(self, arg_vals, build_and, "and"),
-            Operator::Or => emit_int_binop!(self, arg_vals, build_or, "or"),
+            Operator::Add => emit_int_binop!(self, args[0], args[1], build_int_add, "add_int"),
+            Operator::Sub => emit_int_binop!(self, args[0], args[1], build_int_sub, "sub_int"),
+            Operator::Mul => emit_int_binop!(self, args[0], args[1], build_int_mul, "mul_int"),
+            Operator::Div => emit_int_binop!(self, args[0], args[1], build_int_signed_div, "div_int"),
+            Operator::Mod => emit_int_binop!(self, args[0], args[1], build_int_signed_rem, "mod_int"),
+            Operator::Lt => emit_int_cmp_binop!(self, args[0], args[1], IntPredicate::SLT, "lt"),
+            Operator::Gt => emit_int_cmp_binop!(self, args[0], args[1], IntPredicate::SGT, "gt"),
+            Operator::Eq => emit_int_cmp_binop!(self, args[0], args[1], IntPredicate::EQ, "eq"),
+            Operator::Le => emit_int_cmp_binop!(self, args[0], args[1], IntPredicate::SLE, "le"),
+            Operator::Ge => emit_int_cmp_binop!(self, args[0], args[1], IntPredicate::SGE, "ge"),
+            Operator::Ne => emit_int_cmp_binop!(self, args[0], args[1], IntPredicate::NE, "ne"),
+            Operator::And => emit_int_binop!(self, args[0], args[1], build_and, "and"),
+            Operator::Or => emit_int_binop!(self, args[0], args[1], build_or, "or"),
             Operator::Not => {
-                let val = arg_vals[0].into_int_value();
+                let arg_val = self.lookup_ssa_id(&args[0])?;
+                let val = arg_val.into_int_value();
                 let res = self.builder.build_not(val, "not")?;
                 Ok(res.into())
             },
@@ -770,7 +776,6 @@ impl<'ctx> CodeGen<'ctx> {
             Constant::Int(i) => Ok(self.ctx.i32_type().const_int(*i as u64, true).into()),
             Constant::Bool(b) => Ok(self.ctx.bool_type().const_int(*b as u64, false).into()),
             Constant::String(str) =>  self.box_string(str).map(|r| r.into()),
-//                                    self.emit_string(str).map(|r| r.into()),
             Constant::Unit => self.box_nil().map(|p| p.into()), // Could use a null pointer, but really hate the idea and unsure we really have unit types
             Constant::Nil => self.box_nil().map(|p| p.into()),
         }
@@ -1150,6 +1155,10 @@ impl<'ctx> CodeGen<'ctx> {
 
     fn lookup_ssa_id_with_type(&self, ssa_id: &SsaId) -> Result<&(Type, BasicValueEnum<'ctx>)> {
         self.ssa_values.get(ssa_id).ok_or(anyhow!("Expected SsaId: {} not found!", ssa_id))
+    }
+
+    fn lookup_ssa_id_with_type_mut(&mut self, ssa_id: &SsaId) -> Result<&mut(Type, BasicValueEnum<'ctx>)> {
+        self.ssa_values.get_mut(ssa_id).ok_or(anyhow!("Expected SsaId: {} not found!", ssa_id))
     }
 
     fn lookup_block_id(&self, block_id: &BlockId) -> Result<&BasicBlock<'ctx>> {
