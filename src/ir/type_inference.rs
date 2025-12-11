@@ -113,20 +113,33 @@ impl TypeInference {
                     }
                     self.process_function(f)?;
                     // update module_functions signatures with new information
-                    // if !f.is_entry_point() {
 
-        
+                    // ALWAYS sync ns.global_type_env with the refined type from module_functions
+                    // This is needed because check_call_sites updates module_functions but can't
+                    // update ns.global_type_env directly (it has immutable reference).
+                    // The type refinement happens BEFORE this loop, so we need to persist it here.
+                    if let Some((sym_id, _)) = ns.global_fn_env.iter().find(|(_, f_id)| *f_id == &func_id) {
+                        if let Some(refined_type) = self.module_functions.get(&func_id) {
+                            if let Some(ty) = ns.global_type_env.get_mut(sym_id) {
+                                if ty != refined_type {
+                                    println!("Syncing global_type_env: sym_id: {}, type: {}", sym_id, refined_type);
+                                    *ty = refined_type.clone();
+                                }
+                            }
+                        }
+                    }
+
                     if let Some(Type::Function { return_type: current_return_type, params: current_params }) = self.module_functions.get(&func_id).cloned() {
                         let new_params: Vec<Type> = f.params.iter().map(|p| p.ty.clone()).collect();
 
-                        // Check if either return type OR params changed
+                        // Check if either return type OR params changed during THIS process_function call
                         if *current_return_type != f.return_type || new_params != current_params {
-                            let new_type = Type::Function { 
-                                        params: f.params.iter().map(|p| p.ty.clone()).collect(), 
-                                        return_type:Box::new(f.return_type.clone()) 
+                            let new_type = Type::Function {
+                                        params: f.params.iter().map(|p| p.ty.clone()).collect(),
+                                        return_type:Box::new(f.return_type.clone())
                             };
-               
-                            self.module_functions.insert(func_id, 
+
+                            self.module_functions.insert(func_id,
                                     new_type.clone());
                             // update symbol_id-> type lookup so that load_global refenenced lambdas also work
                             if let Some((sym_id, _fun_id)) =   ns.global_fn_env.iter().find(|(_, f_id)| *f_id == &func_id) {
@@ -161,7 +174,6 @@ impl TypeInference {
                                 }
                             }
                         };
-                    // }
                     }
                                 }
                 }

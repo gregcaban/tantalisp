@@ -311,6 +311,49 @@ fn test_repl_inc_fn_def_should_work() {
     assert_eq!(result.unwrap(), "#<lambda>");
 }
 
+#[test]
+fn test_repl_inc_fn_def_and_call_should_work_across_repl_lines_if_first_line_made_a_call() {
+    // Test: (def x 40) (def f (fn [y] (* y 10))) (f (+ 2 x))
+    // Expected: 420
+    let mut ctx = Context::create();
+    let mut codegen = CodeGen::new(&mut ctx, DEBUG_MODE);
+
+    let ir = source_to_ir("(def inc (fn [x] (+ x 1))) (inc 1)")
+        .expect("failed to parse");
+    let result = codegen.repl_compile(ir);
+    assert!(result.is_ok(), "Failed: {:?}", result.err());
+    assert_eq!(result.unwrap(), "2");
+
+    let type_env = codegen.type_env.clone();
+
+    let ir = source_to_ir_with_env( type_env, "(inc 1)").expect("failed to parse");
+    let result = codegen.repl_compile(ir);
+    assert!(result.is_ok(), "Failed to evaluate inc(1): {:?}", result.err());
+    assert_eq!(result.unwrap(), "2");
+}
+
+#[ignore = "since we lose most type information after each REPL line, type_inference doesn't work on consecutive REPL line"]
+#[test]
+fn test_repl_inc_fn_def_and_call_should_work_across_repl_lines() {
+    // Test: (def x 40) (def f (fn [y] (* y 10))) (f (+ 2 x))
+    // Expected: 420
+    let mut ctx = Context::create();
+    let mut codegen = CodeGen::new(&mut ctx, DEBUG_MODE);
+
+    let ir = source_to_ir("(def inc (fn [x] (+ x 1)))")
+        .expect("failed to parse");
+    let result = codegen.repl_compile(ir);
+    assert!(result.is_ok(), "Failed: {:?}", result.err());
+    assert_eq!(result.unwrap(), "#<lambda>");
+
+    let type_env = codegen.type_env.clone();
+
+    let ir = source_to_ir_with_env( type_env, "(inc 1)").expect("failed to parse");
+    let result = codegen.repl_compile(ir);
+    assert!(result.is_ok(), "Failed to evaluate inc(1): {:?}", result.err());
+    assert_eq!(result.unwrap(), "2");
+}
+
 // ============================================================================
 // Lambda and Recursion
 // ============================================================================
