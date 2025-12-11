@@ -54,20 +54,14 @@ pub struct CodeGen<'ctx> {
     // print debug info like LLVM IR
     debug: bool,
 
+    pub(crate) namespace: Option<Namespace>,
     // Runtime symbol table - use raw pointer for stable address
     runtime_env: *mut Vec<*mut LispValLayout>,
-
-    // type information collected so far
-    pub(crate) type_env: HashMap<SymbolId, Type>,
 
     // Mapping IR Ids to LLVM values
     ssa_values: HashMap<SsaId, (Type, BasicValueEnum<'ctx>)>,
     basic_blocks: HashMap<BlockId, BasicBlock<'ctx>>,
     functions: HashMap<FunctionId, FunctionValue<'ctx>>,
-
-    // Global counters for REPL - maintain unique IDs across compilations
-    pub next_global_function_id: u32,
-    pub next_global_ssa_id: u32,
 
     // Keep execution engines alive so JIT-compiled code remains valid
     // Function pointers stored in runtime_env point to code in these engines
@@ -93,35 +87,27 @@ macro_rules! emit_int_cmp_binop {
 }
 
 impl<'ctx> CodeGen<'ctx> {
-    // compile_and_run version for REPL, doesn't create fresh execution engine each time,
-    // thus allows defining global vars and re-using them in subsequent executions
-    pub fn repl_compile(&mut self, ns: Namespace) -> Result<String> {
-        // Only delete the entry point function (recreated each REPL line)
-        // Preserve user-defined lambda functions across REPL compilations
-        if let Some(old_entry_point_fn) = ns.get_entry_fn().and_then(|f| self.module.get_function(&f.name)) {
+    pub fn repl_compile(&mut self) -> Result<String> {
+
+        if let Some(Some(old_entry_point_fn)) = self.namespace.as_ref().map(|ns|
+                ns.get_entry_fn().and_then(|f| self.module.get_function(&f.name))) {
             unsafe {
                 old_entry_point_fn.delete();
             }
         }
 
-        // Update global counters after compilation (for next REPL line)
-        // This ensures function IDs remain globally unique across the REPL session
-        self.next_global_function_id = ns.next_function_id;
-        self.next_global_ssa_id = ns.next_ssa_id;
-
         if self.debug {
-            // Print SSA IR before LLVM codegen
             println!("-------- SSA IR ----------");
-            println!("{}", ns);
+            println!("{}", self.namespace.as_ref()
+                .map(|ns| ns.to_string())
+                .unwrap_or("repl_compile got EMPTY Namespace".to_string()));
             println!("--------------------------\n");
         }
 
-        // Compile exprs
-        let entry_fn_name = self.emit_ns(&ns)?;
+        let entry_fn_name = self.emit_ns()?;
 
-        self.type_env = ns.global_type_env;
+
         if self.debug {
-            // print LLVM IR
             println!("-------- LLVM IR ---------");
             self.module.print_to_stderr();
             println!("--------------------------");
@@ -149,16 +135,16 @@ impl<'ctx> CodeGen<'ctx> {
         }
     }
 
-    pub fn compile_and_run(&mut self, ns: Namespace) -> Result<String> {
+    pub fn compile_and_run(&mut self) -> Result<String> {
         if self.debug {
-            // Print SSA IR before LLVM codegen
             println!("-------- SSA IR ----------");
-            println!("{}", ns);
+            println!("{}", self.namespace.as_ref()
+                .map(|ns| ns.to_string())
+                .unwrap_or("repl_compile got EMPTY Namespace".to_string()));
             println!("--------------------------\n");
         }
 
-        let entry_fn_name = self.emit_ns(&ns)?;
-        self.type_env = ns.global_type_env;
+        let entry_fn_name = self.emit_ns()?;
 
         if self.debug {
             // print LLVM IR
@@ -262,13 +248,11 @@ impl<'ctx> CodeGen<'ctx> {
             runtime_set_var_fn,
             current_function: None,
             runtime_env: Box::into_raw(Box::new(Vec::new())),
-            type_env: HashMap::new(),
+            namespace: Some(Namespace::new()),
             debug: debug_mode,
             ssa_values: HashMap::new(),
             basic_blocks: HashMap::new(),
             functions: HashMap::new(),
-            next_global_function_id: 0,
-            next_global_ssa_id: 0,
             execution_engines: Vec::new(),
         }
     }
@@ -316,12 +300,14 @@ impl<'ctx> CodeGen<'ctx> {
         Ok(self.execution_engines.last().unwrap())
     }
 
-    fn emit_ns(&mut self, ns: &Namespace) -> Result<String> {
+    fn emit_ns(&mut self) -> Result<String> {
         // Clear state from previous compilation
         self.functions.clear();
         self.ssa_values.clear();
         self.basic_blocks.clear();
         
+        let ns = std::mem::take(&mut self.namespace)
+            .ok_or(anyhow!("emit_ns called with namespace: None"))?;
         // Two-pass compilation to handle forward references:
         // Pass 1: Declare all function signatures and register them
         for (_, f) in &ns.functions {
@@ -340,7 +326,10 @@ impl<'ctx> CodeGen<'ctx> {
         let entry_fn = ns
             .get_entry_fn()
             .ok_or(anyhow!("Ns without entry_fn set"))?;
-        Ok(entry_fn.name.clone())
+
+        let entry_fn_name = entry_fn.name.clone();
+        self.namespace = Some(ns);
+        Ok(entry_fn_name)
     }
 
     fn emit_fn_body(&mut self, f: &Function) -> Result<()> {

@@ -5,11 +5,10 @@ mod evaluator;
 pub mod ir;
 pub mod v2_codegen;
 
-use std::collections::HashMap;
 
 use anyhow::{anyhow, Result};
 use inkwell::context::Context;
-use ir::{lower_to_ir, lower_to_ir_with_starting_ids};
+use ir::lower_to_ir;
 use rustyline::error::ReadlineError;
 use rustyline::DefaultEditor;
 use lexer::tokenize;
@@ -143,15 +142,21 @@ impl<'l> Tantalisp<'l> {
         // Print IR if --print-ir flag is set (for JIT mode only)
         if self.print_ir && !self.interpreted_mode {
             use ir::ir_builder::IrLoweringContext;
-            let ctx = IrLoweringContext::new();
+            let codegen = self.codegen.as_mut().ok_or(anyhow!("compiled_mode but empty codegen"))?;
+         
+            let mut ns = std::mem::take(&mut codegen.namespace).ok_or(anyhow!("codegen with empty namespace!"))?;
+            
+            let ctx = IrLoweringContext::new(&mut ns);
             match ctx.lower_program(&ast) {
-                Ok(namespace) => {
-                    println!("\nIR:\n{}", namespace);
+                Ok(()) => {
+                    println!("\nIR:\n{}", ns);
                 }
                 Err(e) => {
                     eprintln!("IR lowering error: {}", e);
                 }
             }
+            codegen.namespace = Some(ns);
+
         }
 
         if self.interpreted_mode {
@@ -159,11 +164,18 @@ impl<'l> Tantalisp<'l> {
             println!("Result:\n{}", result);
         } else {
             let codegen = self.codegen.as_mut().ok_or(anyhow!("compiled_mode but empty codegen"))?;
-            let mut current_type_env = HashMap::new();
-            std::mem::swap(&mut codegen.type_env, &mut current_type_env);
-            let ir = lower_to_ir(current_type_env, &ast, self.debug_mode)?;
+         
+            let mut ns = std::mem::take(&mut codegen.namespace).ok_or(anyhow!("codegen with empty namespace!"))?;
+            
+            lower_to_ir(
+                &mut ns,
+                &ast,
+                self.debug_mode
+            )?;
 
-            let result = codegen.compile_and_run(ir)?;
+            codegen.namespace = Some(ns);
+
+            let result = codegen.compile_and_run()?;
             println!("Result:\n{}", result);
 
         }
@@ -183,18 +195,17 @@ impl<'l> Tantalisp<'l> {
 
         } else {
             let codegen = self.codegen.as_mut().ok_or(anyhow!("compiled_mode but empty codegen"))?;
-            let mut current_type_env = HashMap::new();
-            std::mem::swap(&mut codegen.type_env, &mut current_type_env);
-            // Use global counters to ensure function IDs are unique across REPL session
-            let ir = lower_to_ir_with_starting_ids(
-                current_type_env,
+            let mut ns = std::mem::take(&mut codegen.namespace).ok_or(anyhow!("codegen with empty namespace!"))?;
+            
+            lower_to_ir(
+                &mut ns,
                 &ast,
-                codegen.next_global_function_id,
-                codegen.next_global_ssa_id,
                 self.debug_mode
             )?;
+              
+            codegen.namespace = Some(ns);
 
-            let result = codegen.repl_compile(ir)?;
+            let result = codegen.repl_compile()?;
             println!("{}", result);
         }
 
@@ -227,18 +238,16 @@ impl<'l> Tantalisp<'l> {
                 } else {
                     let codegen = self.codegen.as_mut()
                         .ok_or(anyhow!("compiled_mode but empty codegen"))?;
-                    let mut current_type_env = HashMap::new();
-                    std::mem::swap(&mut codegen.type_env, &mut current_type_env);   
-                    // Use global counters to ensure function IDs are unique across REPL session
-                    let ir = lower_to_ir_with_starting_ids(
-                        current_type_env,
+                    let mut ns = std::mem::take(&mut codegen.namespace).ok_or(anyhow!("codegen with empty namespace!"))?;
+            
+                    lower_to_ir(
+                        &mut ns,
                         &ast,
-                        codegen.next_global_function_id,
-                        codegen.next_global_ssa_id,
                         self.debug_mode
                     )?;
 
-                    let _ = codegen.repl_compile(ir)?;
+                    codegen.namespace = Some(ns);
+                    codegen.repl_compile()?;
                 }
 
                 println!("Loaded standard library from {}", prelude_path);

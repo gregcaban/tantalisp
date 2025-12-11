@@ -308,9 +308,11 @@ pub struct Namespace {
 }
 
 impl Namespace {
-    // pub fn new() -> Self {
-    //     Self::new_with_starting_id( HashMap::new(), 0, 0)
-    // }
+
+    pub fn new() -> Self {
+        Self::new_with_starting_id(HashMap::new(), 0, 0)
+    
+    }
 
     pub fn new_with_type_env(type_env: HashMap<SymbolId, Type>) -> Self {
         Self::new_with_starting_id(type_env, 0, 0)

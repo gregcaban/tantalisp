@@ -180,9 +180,11 @@ mod ref_count_optimizer_tests {
     const DEBUG_IR: bool = false;
 
     fn source_to_ir(source: &str) -> Result<Namespace> {
+        let mut ns = Namespace::new();
         let tokens = tokenize(source)?;
         let ast = parse(&tokens)?;
-        lower_to_ir(HashMap::new(), &ast, DEBUG_IR)
+        lower_to_ir(&mut ns, &ast, DEBUG_IR)?;
+        Ok(ns)
     }
 
     fn count_releases(ir: &Namespace) -> usize {

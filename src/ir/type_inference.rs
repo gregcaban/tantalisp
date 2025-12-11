@@ -585,10 +585,12 @@ mod type_inference_tests {
     use super::*;
 
     fn source_to_ir(source: &str) -> Result<Namespace> {
+        let mut ns = Namespace::new();
         let tokens = tokenize(source)?;
         let ast = parse(&tokens[..])?;
-        let ir_ctx = IrLoweringContext::new();
-        ir_ctx.lower_program(&ast)
+        let ir_ctx = IrLoweringContext::new(&mut ns);
+        ir_ctx.lower_program(&ast)?;
+        Ok(ns)
     }
 
     // Helper to find a function by parameter count (to identify lambdas)

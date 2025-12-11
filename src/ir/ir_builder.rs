@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use anyhow::{anyhow, bail, Result};
-use crate::{ir::{instructions::Terminator, ir_types::{Constant, SsaId, SymbolId}}, parser::SExpr};
+use crate::{ir::{instructions::Terminator, ir_types::{Constant, SsaId}}, parser::SExpr};
 
 use super::{
     instructions::{BasicBlock, Function, Instruction, Namespace},
@@ -92,11 +92,11 @@ fn empty_block(id: BlockId) -> BasicBlock {
     }
 }
 
-pub struct IrLoweringContext {
+pub struct IrLoweringContext<'n> {
     builder: FunctionIrBuilder,
     env: HashMap<String, SsaId>,
     current_function_id: FunctionId,
-    pub namespace: Namespace,
+    pub namespace: &'n mut Namespace,
     current_params: Vec<TypedValue>
 }
 
@@ -113,36 +113,25 @@ macro_rules! emit_collection {
 }
 
 
-impl IrLoweringContext {
-    pub fn new() -> Self {
-        Self::new_with_starting_ids(HashMap::new(), 0, 0)
-    }
-
-    pub fn new_with_type_env(type_env: HashMap<SymbolId, Type>) -> Self {
-        Self::new_with_starting_ids(type_env, 0, 0)
-    }
-
-    /// Create a new IR lowering context with specified starting IDs.
-    /// Used by REPL to maintain globally unique IDs across compilations.
-    pub fn new_with_starting_ids(type_env: HashMap<SymbolId, Type>, starting_function_id: u32, starting_ssa_id: u32) -> Self {
-        let namespace = Namespace::new_with_starting_id( type_env, starting_function_id, starting_ssa_id);
-
-        // First user function ID comes after runtime functions
-        let first_user_function_id = FunctionId(namespace.next_function_id);
-
+impl<'n> IrLoweringContext<'n> {
+    pub fn new(namespace: &'n mut Namespace) -> Self {
         Self {
             builder: FunctionIrBuilder::new(),
             env: HashMap::new(),
-            current_function_id: first_user_function_id,
+            current_function_id: FunctionId(namespace.next_function_id),
             namespace,
             current_params: Vec::new()
         }
     }
 
-    pub fn lower_program(mut self, exprs: &[SExpr]) -> Result<Namespace> {
-        // Create a <toplevel> init function
-        let toplevel_id = FunctionId(self.namespace.next_function_id);
-        self.namespace.next_function_id += 1;
+    pub fn lower_program(mut self, exprs: &[SExpr]) -> Result<()> {
+        // Create a <toplevel> entry point function
+        let toplevel_id = FunctionId(0); // entry point fn is always FunctionId(0)
+        if self.namespace.next_function_id == 0 {
+            // if it's the first time this Namespace is used, we need to bump next_function_id
+            self.namespace.next_function_id += 1;
+        }
+
         self.current_function_id = toplevel_id;
 
         // Top-level has no parameters
@@ -187,7 +176,7 @@ impl IrLoweringContext {
         self.namespace.add_function(func);
         self.namespace.set_entry_fn(toplevel_id);
         
-      Ok(self.namespace)
+      Ok(())
 
     }
 

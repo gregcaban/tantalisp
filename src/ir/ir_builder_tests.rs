@@ -6,14 +6,18 @@ use anyhow::Result;
 
 /// Helper to lower a single expression and get the resulting namespace
 fn lower_expr_to_namespace(expr: &SExpr) -> Result<Namespace> {
-    let ctx = IrLoweringContext::new();
-    ctx.lower_program(&[expr.clone()])
+    let mut ns = Namespace::new();
+    let ctx = IrLoweringContext::new(&mut ns);
+    ctx.lower_program(&[expr.clone()])?;
+    Ok(ns)
 }
 
 /// Helper to lower multiple expressions and get the resulting namespace
 fn lower_exprs_to_namespace(exprs: &[SExpr]) -> Result<Namespace> {
-    let ctx = IrLoweringContext::new();
-    ctx.lower_program(exprs)
+    let mut ns = Namespace::new();
+    let ctx = IrLoweringContext::new(&mut ns);
+    ctx.lower_program(exprs)?;
+    Ok(ns)
 }
 
 /// Helper to find the toplevel function in a namespace
