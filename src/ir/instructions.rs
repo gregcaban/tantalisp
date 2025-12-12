@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::{collections::HashMap, path::Iter};
 
 use super::ir_types::{BlockId, Constant, FunctionId, Operator, SsaId, SymbolId, Type, TypedValue};
 
@@ -322,7 +322,7 @@ pub struct Namespace {
     // string interning Name -> SymbolId
     pub symbol_names: HashMap<String, SymbolId>,
 
-    pub function_to_maker_function: HashMap<FunctionId, HashSet<FunctionId>>,
+    pub lambda_creator_lookup: HashMap<FunctionId, FunctionId>,
 
 
     pub next_function_id: u32,  
@@ -334,13 +334,13 @@ pub struct Namespace {
 
 impl Namespace {
 
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             functions: HashMap::new(),
             ssa_types: HashMap::new(),
             globals: HashMap::new(),
             symbol_names: HashMap::new(),
-            function_to_maker_function: HashMap::new(),
+            lambda_creator_lookup: HashMap::new(),
             next_function_id: 0,
             next_ssa_id: 0,
             next_symbol_id: 0,
@@ -348,13 +348,13 @@ impl Namespace {
         }
     }
 
-    pub fn add_function(&mut self, f: Function) -> FunctionId {
+    pub(crate) fn add_function(&mut self, f: Function) -> FunctionId {
         let id = f.id;
         self.functions.insert(id, f);
         id
     }
 
-    pub fn intern_symbol(&mut self, var_id: &str) -> SymbolId {
+    pub(crate) fn intern_symbol(&mut self, var_id: &str) -> SymbolId {
         if let Some(&id) = self.symbol_names.get(var_id) {
             return id;
         }
@@ -365,12 +365,12 @@ impl Namespace {
     }
 
     /// Look up an existing symbol ID (doesn't intern)
-    pub fn lookup_symbol_id(&self, name: &str) -> Option<SymbolId> {
+    pub(crate) fn lookup_symbol_id(&self, name: &str) -> Option<SymbolId> {
         self.symbol_names.get(name).copied()
     }
     
     /// Add a global variable definition
-    pub fn add_def(&mut self, sym_id: SymbolId, name: &str, ssa_id: SsaId, val_type: Type) {
+    pub(crate) fn add_def(&mut self, sym_id: SymbolId, name: &str, ssa_id: SsaId, val_type: Type) {
         self.ssa_types.insert(ssa_id, SsaInfo { ty: val_type.clone(), function_id: None });
         self.globals.insert(sym_id, GlobalBinding { 
                 name: name.to_string(), 
@@ -395,28 +395,29 @@ impl Namespace {
             .or_insert(SsaInfo { ty , function_id: None });
     }
 
-    pub(crate) fn add_function_to_maker_mapping(&mut self, f_id: FunctionId, creator_f_id: FunctionId) {
-        self.function_to_maker_function
-                            .entry(f_id)
-                            .or_insert_with(HashSet::new)
-                            .insert(creator_f_id);
+    pub(crate) fn add_lambda_creator(&mut self, lambda_id: FunctionId, creator_id: FunctionId) {
+        self.lambda_creator_lookup.insert(lambda_id, creator_id);
+    }
+
+    pub(crate) fn lookup_lambda_creator(&self, id: &FunctionId) -> Option<&FunctionId> {
+        self.lambda_creator_lookup.get(id)
     }
 
     /// Look up a global variable's type info
-    pub fn lookup_global(&self, sym_id: &SymbolId) -> Option<&Type> {
+    pub(crate) fn lookup_global(&self, sym_id: &SymbolId) -> Option<&Type> {
         self.globals.get(sym_id).map(|b| &b.ty)
     }
 
-    pub fn lookup_global_binding(&self, sym_id: &SymbolId) -> Option<&GlobalBinding> {
+    pub(crate) fn lookup_global_binding(&self, sym_id: &SymbolId) -> Option<&GlobalBinding> {
         self.globals.get(sym_id)
     }
 
-        /// Look up a global variable's type info
-    pub fn lookup_global_fn(&self, sym_id: SymbolId) -> Option<FunctionId> {
+    /// Look up a global variable's type info
+    pub(crate) fn lookup_global_fn(&self, sym_id: SymbolId) -> Option<FunctionId> {
         self.globals.get(&sym_id).and_then(|b| b.function_id)
     }
 
-    pub fn lookup_global_fn_id(&self, f_id: FunctionId) -> Option<&GlobalBinding> {
+    pub(crate) fn lookup_global_fn_id(&self, f_id: FunctionId) -> Option<&GlobalBinding> {
         self.globals.iter().find_map(|(_, b)| if let Some(fun_id) = b.function_id {
             if fun_id == f_id {
                 Some(b)
@@ -426,7 +427,7 @@ impl Namespace {
         } else { None})
     }
 
-    pub fn lookup_global_binding_by_fn_id(&self, f_id: FunctionId) -> Option<(&SymbolId, &GlobalBinding)> {
+    pub(crate) fn lookup_global_binding_by_fn_id(&self, f_id: FunctionId) -> Option<(&SymbolId, &GlobalBinding)> {
         self.globals.iter().find_map(|(sym_id, b)| if let Some(fun_id) = b.function_id {
             if fun_id == f_id {
                 Some((sym_id, b))
@@ -436,7 +437,7 @@ impl Namespace {
         } else { None})
     }
 
-    pub fn lookup_global_binding_by_fn_id_mut(&mut self, f_id: FunctionId) -> Option<(&SymbolId, &mut GlobalBinding)> {
+    pub(crate) fn lookup_global_binding_by_fn_id_mut(&mut self, f_id: FunctionId) -> Option<(&SymbolId, &mut GlobalBinding)> {
         self.globals.iter_mut().find_map(|(sym_id, b)| if let Some(fun_id) = b.function_id {
             if fun_id == f_id {
                 Some((sym_id, b))
@@ -446,16 +447,30 @@ impl Namespace {
         } else { None})
     }
 
-    pub fn lookup_ssa_info(&self, id: &SsaId) -> Option<&SsaInfo> {
+    pub(crate) fn update_global_fn_type(&mut self, f_id: FunctionId, new_type: Type) {
+        self.globals.iter_mut().find_map(|(sym_id, b)| 
+            if let Some(fun_id) = b.function_id {
+            if fun_id == f_id {
+                b.ty = new_type.clone();
+                Some((sym_id, b))
+            } else {
+                None
+            }
+        } else {
+            None
+        });
+    }
+
+    pub(crate) fn lookup_ssa_info(&self, id: &SsaId) -> Option<&SsaInfo> {
         self.ssa_types.get(id)
     }
 
-    pub fn lookup_ssa_type(&self, id: &SsaId) -> Option<&Type> {
+    pub(crate) fn lookup_ssa_type(&self, id: &SsaId) -> Option<&Type> {
         self.ssa_types.get(id).map(|i| &i.ty)
     }
 
     /// Reverse lookup: SymbolId → String (useful for debugging)
-    pub fn get_symbol_name(&self, id: SymbolId) -> Option<&str> {
+    pub(crate) fn get_symbol_name(&self, id: SymbolId) -> Option<&str> {
         self.symbol_names.iter()
             .find(|(_, sym_id)| *sym_id == &id)
             .map(|(name, _)| name.as_str())
@@ -487,11 +502,24 @@ impl Namespace {
                     }
                 }
             }
-            
-        }        
+        } 
     }
     
+    pub(crate) fn all_fns_using_symbol(&self, sym_id: &SymbolId) -> impl Iterator<Item = FunctionId> {
+        self.functions
+            .iter()
+            .filter(|(_, f)| {
+                f.blocks
+                .iter()
+                .any(|bb| {
+                    bb.instructions
+                    .iter()
+                    .any(|instr| matches!(instr, Instruction::LoadGlobal { sym_id:s,  .. } if *sym_id == *s ))
+                })
+            })
+            .map(|(id, _)| *id)
 
+    }
 
 }
 

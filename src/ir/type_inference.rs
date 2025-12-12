@@ -63,35 +63,24 @@ impl<'n> TypeInference<'n> {
                 let fn_binding = self.namespace
                     .lookup_global_binding_by_fn_id(func_id)
                     .map(|(id, b)| (id.clone(), b.clone()));
-                if let Some((sym_id, GlobalBinding{ty: Type::Function {
-                            return_type:
-                            current_return_type,
-                            params: current_params },  name, ..}) )
+
+                if let Some((sym_id, GlobalBinding{ty: fn_type,  name, ..}) )
                             = fn_binding {
 
-                    // FIRST: Update function params from the global binding (refined by check_call_sites)
-                    // This ensures process_function uses the refined param types
-                    if let Some(f) = self.namespace.functions.get_mut(&func_id) {
-                        for (i, param_ty) in current_params.iter().enumerate() {
-                            if i < f.params.len() {
-                                f.params[i].ty = param_ty.clone();
-                            }
-                        }
-                    }
+                    // This is still needed because recursive fns are removed from self.namespace.functions
+                    // while they're being processed (borrow checker!) and they can get out of sync wiht globals
+                    self.namespace.update_function_type(func_id, &fn_type);
 
                     // Store old return type for comparison
-                    let old_return_type = current_return_type.clone();
+                    let old_fn_type = fn_type.clone();
 
                     self.process_function(&func_id)?;
 
                     // Check if return type changed during process_function
                     if let Some(f) = self.namespace.functions.get(&func_id) {
-                        if *old_return_type != f.return_type {
+                        let new_type = f.get_type();    
+                        if old_fn_type != new_type {
                             // Return type changed, update the global binding
-                            let new_type = Type::Function {
-                                params: current_params.clone(),
-                                return_type: Box::new(f.return_type.clone())
-                            };
                             new_type_to_update = Some((sym_id, name, new_type.clone()));
 
                             self.dirty_functions.insert(func_id);
@@ -99,15 +88,11 @@ impl<'n> TypeInference<'n> {
                             // Mark all functions that LOAD this symbol as dirty
                             let old_sym_type = self.namespace.lookup_global(&sym_id).cloned();
                             if old_sym_type.as_ref() != Some(&new_type) {
-                                for (other_func_id, other_f) in &self.namespace.functions {
-                                    if other_f.blocks.iter().any(|bb| {
-                                        bb.instructions.iter().any(|instr| {
-                                            matches!(instr, Instruction::LoadGlobal { sym_id: s, .. } if s == &sym_id)
-                                        })
-                                    }) {
-                                        self.dirty_functions.insert(*other_func_id);
-                                    }
-                                }
+                                self.namespace
+                                    .all_fns_using_symbol(&sym_id)                            
+                                    .for_each(|other_func_id| {
+                                        self.dirty_functions.insert(other_func_id);
+                                    });
                             }
                         }
                     }
@@ -151,7 +136,7 @@ impl<'n> TypeInference<'n> {
                         self.namespace.add_ssa_info(dest.id, func_type, Some(*func));
 
                         // Reverse mapping: function ID -> set of creator function IDs
-                        self.namespace.add_function_to_maker_mapping(*func, f.id);
+                        self.namespace.add_lambda_creator(*func, f.id);
                     },
                     _ => {}
                 }
@@ -175,20 +160,13 @@ impl<'n> TypeInference<'n> {
                             if changed {
                                 self.namespace.add_ssa_info(*func, new_type.clone() , Some(f_id));
                                 self.namespace.update_function_type(f_id, &new_type);              
-
-                                //check if global binding type needs updating
-                                if let Some((_, global_bnd))
-                                    = self.namespace.lookup_global_binding_by_fn_id_mut(f_id) {
-                                    global_bnd.ty = new_type.clone();
-                                } 
+                                self.namespace.update_global_fn_type(f_id, new_type);
 
                                 // Mark for reprocessing
                                 self.dirty_functions.insert(f_id);
 
-                                if let Some(creators) = self.namespace.function_to_maker_function.get(&f_id) {
-                                    for creator_id in creators {
-                                        self.dirty_functions.insert(*creator_id);
-                                    }
+                                if let Some(creator_id) = self.namespace.lookup_lambda_creator(&f_id) {
+                                    self.dirty_functions.insert(*creator_id);
                                 } 
                             }
                         }
@@ -211,10 +189,8 @@ impl<'n> TypeInference<'n> {
                                 self.dirty_functions.insert(*func);
                             }
             
-                            if let Some(creators) = self.namespace.function_to_maker_function.get(&func) {
-                                for creator_id in creators {
-                                    self.dirty_functions.insert(*creator_id);
-                                }
+                            if let Some(creator_id) = self.namespace.lookup_lambda_creator(&func) {
+                                self.dirty_functions.insert(*creator_id);
                             }
                         }
                     },
