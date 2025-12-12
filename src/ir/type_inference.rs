@@ -206,6 +206,8 @@ impl<'n> TypeInference<'n> {
                         if let (true, new_type) = self.refine_function_type(bnd_type, args)? {
                             if let Some((sym_id, global_bnd)) = bnd {
                                 self.namespace.add_fn_def(sym_id, &global_bnd.name, &new_type, *func);
+                                self.namespace.update_function_type(*func, &new_type);              
+
                                 self.dirty_functions.insert(*func);
                             }
             
