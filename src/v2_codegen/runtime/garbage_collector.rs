@@ -38,18 +38,6 @@ unsafe impl GlobalAlloc for RefCountingAllocator {
 #[global_allocator]
 static GC: RefCountingAllocator = RefCountingAllocator;
 
-pub fn print_memory_stats() {
-    let allocated = ALLOCATED.load(Ordering::SeqCst);
-    let deallocated = DEALLOCATED.load(Ordering::SeqCst);
-    let count = ALLOC_COUNT.load(Ordering::SeqCst);
-    println!("\n=== Memory Statistics ===");
-    println!("Total allocations: {}", count);
-    println!("Bytes allocated:   {}", allocated);
-    println!("Bytes deallocated: {}", deallocated);
-    println!("Bytes leaked:      {}", allocated - deallocated);
-    println!("========================\n");
-}
-
 /// Start a background thread that periodically logs memory stats to a file
 pub fn start_gc_monitor(interval_ms: u64, log_file: &str) {
     let log_path = log_file.to_string();

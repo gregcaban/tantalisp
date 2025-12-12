@@ -216,6 +216,13 @@ impl Function {
         self.entry_point
     }
 
+    pub fn get_type(&self) -> Type {
+        Type::Function {
+            params: self.params.iter().map(|p| p.ty.clone()).collect(),
+            return_type: Box::new(self.return_type.clone())
+        }
+    }
+
     pub fn find_bloc(&self, id: BlockId) -> Option<&BasicBlock> {
         self.blocks.iter().find(|bb| bb.id == id)
     }

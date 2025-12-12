@@ -994,11 +994,6 @@ impl<'ctx> CodeGen<'ctx> {
         Ok(value_ptr)
     }
 
-    fn curren_fn_val(&self) -> Result<FunctionValue<'ctx>> {
-        self.current_function.ok_or(anyhow!("current_function is None where it's required!"))
-    }
-
-
     /// Convert an IR Type to an Inkwell BasicMetadataTypeEnum
     fn type_to_metadata_type(&self, ty: &Type) -> Result<BasicMetadataTypeEnum<'ctx>> {
         Ok(match ty {

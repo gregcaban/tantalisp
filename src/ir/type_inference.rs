@@ -1,7 +1,7 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
 use anyhow::{anyhow, bail, Result};
 use crate::ir::instructions::{BasicBlock, GlobalBinding, SsaInfo};
-use super::{instructions::{Function, Instruction, Namespace, Terminator}, ir_types::{BlockId, FunctionId, SsaId, SymbolId, Type, TypedValue}};
+use super::{instructions::{Function, Instruction, Namespace, Terminator}, ir_types::{BlockId, FunctionId, SsaId, Type}};
 
 
 pub struct TypeInference<'n> {
@@ -143,12 +143,7 @@ impl<'n> TypeInference<'n> {
                             .map(|b| b.ty.clone())
                             .or_else(|| {
                                 // For inline lambdas, construct type from function signature
-                                self.namespace.functions.get(func).map(|fn_def| {
-                                    Type::Function {
-                                        params: fn_def.params.iter().map(|p| p.ty.clone()).collect(),
-                                        return_type: Box::new(fn_def.return_type.clone())
-                                    }
-                                })
+                                self.namespace.functions.get(func).map(|fn_def| fn_def.get_type())                               
                             })
                             .unwrap_or(dest.ty.clone());
 
@@ -157,16 +152,6 @@ impl<'n> TypeInference<'n> {
 
                         // Reverse mapping: function ID -> set of creator function IDs
                         self.namespace.add_function_to_maker_mapping(*func, f.id);
-                    }, 
-                    Instruction::LoadGlobal { dest, sym_id, expected_type } => {
-                        // Check if dest is a Function Type, so if this function returns a function like runtime_get_var
-                        if let Some(Type::Function { .. }) = expected_type {
-                            if let Some(lambda_from_global_env) = self.namespace.lookup_global_fn(*sym_id) {
-                                self.namespace.add_ssa_info(dest.id, dest.ty.clone(), Some(lambda_from_global_env));
-                                // Reverse mapping: function ID -> set of creator function IDs
-                                self.namespace.add_function_to_maker_mapping(lambda_from_global_env, f.id);
-                            }
-                        }
                     },
                     _ => {}
                 }
