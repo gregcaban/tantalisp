@@ -174,29 +174,16 @@ impl<'n> TypeInference<'n> {
                             let (changed, new_type) = self.refine_function_type(Some(ty.clone()), args)?;
                             if changed {
                                 self.namespace.add_ssa_info(*func, new_type.clone() , Some(f_id));
+                                self.namespace.update_function_type(f_id, &new_type);              
 
                                 //check if global binding type needs updating
                                 if let Some((_, global_bnd))
                                     = self.namespace.lookup_global_binding_by_fn_id_mut(f_id) {
-                                    if new_type != global_bnd.ty {
-                                        global_bnd.ty = new_type.clone();
-                                        self.dirty_functions.insert(f_id);
-                                    }
-                                } else {
-                                    // Inline lambda (no global binding) - directly update function params
-                                    if let Type::Function { params, .. } = &new_type {
-                                        if let Some(fn_def) = self.namespace.functions.get_mut(&f_id) {
-                                            for (i, param_ty) in params.iter().enumerate() {
-                                                if i < fn_def.params.len() {
-                                                    fn_def.params[i].ty = param_ty.clone();
-                                                }
-                                            }
-                                            // Mark for reprocessing
-                                            self.dirty_functions.insert(f_id);
-                                        }
-                                    }
-                                }
+                                    global_bnd.ty = new_type.clone();
+                                } 
 
+                                // Mark for reprocessing
+                                self.dirty_functions.insert(f_id);
 
                                 if let Some(creators) = self.namespace.function_to_maker_function.get(&f_id) {
                                     for creator_id in creators {
@@ -222,8 +209,6 @@ impl<'n> TypeInference<'n> {
                                 self.dirty_functions.insert(*func);
                             }
             
-
-   
                             if let Some(creators) = self.namespace.function_to_maker_function.get(&func) {
                                 for creator_id in creators {
                                     self.dirty_functions.insert(*creator_id);

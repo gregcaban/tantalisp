@@ -477,6 +477,19 @@ impl Namespace {
                 info.ty = new_type.clone()
             });
     }
+
+    pub(crate) fn update_function_type(&mut self, f_id: FunctionId, new_type: &Type) {
+        if let Some(fn_def) = self.functions.get_mut(&f_id) {
+            if let Type::Function { params, .. } = new_type {
+                for (i, param_ty) in params.iter().enumerate() {
+                    if i < fn_def.params.len() {
+                        fn_def.params[i].ty = param_ty.clone();
+                    }
+                }
+            }
+            
+        }        
+    }
     
 
 
