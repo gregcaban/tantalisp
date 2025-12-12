@@ -211,7 +211,7 @@ impl<'n> IrLoweringContext<'n> {
 
         // try to to find type of this global in the global_env
         let dest_type = self.namespace
-            .global_type_env.get(&sym_id)
+            .lookup_global(&sym_id)
             .map(|ty| ty.clone())
             .unwrap_or(Type::Any);
 
@@ -239,11 +239,13 @@ impl<'n> IrLoweringContext<'n> {
         // try to find the type of this value
         let val_type = self.get_ssa_type(val_id)?;
 
-        if let Type::Function { .. } = val_type {
-            let fn_id = self.namespace.function_lookup.get(&val_id).ok_or(anyhow!("Undefined function ssa_id: {}", val_id))?;
-            let fn_id_cpy = fn_id.clone();
-            self.namespace.add_fn_def(sym_id, fn_id_cpy);
-        }
+        // Track function_id if this is a function definition
+        let fn_id = if let Type::Function { .. } = val_type {
+            self.namespace.lookup_ssa_info(&val_id)
+                .and_then(|info| info.function_id)
+        } else {
+            None
+        };
 
         let val_id = if val_type.needs_boxing() {
               let unboxed_val_id = self.emit_box(val_id)?;
@@ -251,11 +253,16 @@ impl<'n> IrLoweringContext<'n> {
         } else {
             val_id
         };
-        
+
         let dest = self.builder.fresh_ssa(&mut self.namespace.next_ssa_id, Type::BoxedLispVal);
         let dest_id = dest.id;
 
-        self.namespace.add_def(sym_id, dest.id, TypedValue { id:val_id, ty: val_type.clone()});
+        // Register the global binding with function_id if available
+        if let Some(fn_id) = fn_id {
+            self.namespace.add_fn_def(sym_id, sym, &val_type, fn_id);
+        } else {
+            self.namespace.add_def(sym_id, sym, dest.id, val_type.clone());
+        }
 
         let bb = self.current_block()?;
         bb.emit(Instruction::StoreGlobal { dest, sym_id, val_id, expected_type: Some(val_type)});
@@ -465,12 +472,12 @@ impl<'n> IrLoweringContext<'n> {
              return_type: Box::new(return_type)
          };
 
-         let dest = self.builder.fresh_ssa(&mut self.namespace.next_ssa_id, func_type);
+         let dest = self.builder.fresh_ssa(&mut self.namespace.next_ssa_id, func_type.clone());
          let dest_id = dest.id;
          let bb = self.current_block()?;
          bb.emit(Instruction::MakeClosure { dest, func: fun_id, captures: captured_env });
 
-         self.namespace.function_lookup.insert(dest_id, func_id);
+         self.namespace.add_ssa_info(dest_id, func_type, Some(func_id));
          Ok(dest_id)
 
     }

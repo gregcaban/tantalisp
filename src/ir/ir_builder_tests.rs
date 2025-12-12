@@ -222,12 +222,12 @@ mod ir_lowering_tests {
         let ns = lower_expr_to_namespace(&expr).expect("Failed to lower");
 
         // Check that symbol was interned
-        assert!(ns.symbols.contains_key("x"), "Symbol 'x' should be interned");
+        assert!(ns.symbol_names.contains_key("x"), "Symbol 'x' should be interned");
 
-        let x_sym_id = ns.symbols.get("x").unwrap();
+        let x_sym_id = ns.symbol_names.get("x").unwrap();
 
         // Check that global_env has the entry
-        assert!(ns.global_type_env.contains_key(x_sym_id), "global_env should have entry for 'x'");
+        assert!(ns.lookup_global(x_sym_id).is_some(), "global_env should have entry for 'x'");
 
         // Check that it has the right type
         let x_type = ns.lookup_global(x_sym_id).unwrap();
@@ -745,8 +745,8 @@ mod ir_lowering_tests {
         let ns = lower_exprs_to_namespace(&exprs).expect("Failed to lower");
 
         // Check global_env has correct types
-        let x_sym = ns.symbols.get("x").expect("x should be interned");
-        let y_sym = ns.symbols.get("y").expect("y should be interned");
+        let x_sym = ns.symbol_names.get("x").expect("x should be interned");
+        let y_sym = ns.symbol_names.get("y").expect("y should be interned");
 
         let x_type = &ns.lookup_global(x_sym).expect("x should be in global_env");
         let y_type = &ns.lookup_global(y_sym).expect("y should be in global_env");
@@ -906,10 +906,10 @@ mod ir_lowering_tests {
         let ns = lower_exprs_to_namespace(&exprs).expect("Failed to lower");
 
         // All three variables should be in global_env
-        assert_eq!(ns.symbols.len(), 3, "Should have 3 interned symbols");
-        assert!(ns.symbols.contains_key("a"));
-        assert!(ns.symbols.contains_key("b"));
-        assert!(ns.symbols.contains_key("c"));
+        assert_eq!(ns.symbol_names.len(), 3, "Should have 3 interned symbols");
+        assert!(ns.symbol_names.contains_key("a"));
+        assert!(ns.symbol_names.contains_key("b"));
+        assert!(ns.symbol_names.contains_key("c"));
 
         let toplevel = get_toplevel_function(&ns).expect("No toplevel function");
 

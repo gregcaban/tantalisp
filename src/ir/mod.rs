@@ -27,8 +27,8 @@ pub fn lower_to_ir(ns: &mut Namespace, ast: &[SExpr], debug_mode: bool) -> Resul
     }
 
     // Run type inference first to refine types from Any to concrete types
-    let mut type_inference = TypeInference::new();
-    type_inference.process(ns)?;
+    let mut type_inference = TypeInference::new(ns);
+    type_inference.process()?;
 
     // Then run ref count optimizer with accurate type information
     let mut ref_count_opto = RefCountOptimizer::new();

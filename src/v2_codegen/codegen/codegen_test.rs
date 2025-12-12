@@ -340,7 +340,7 @@ fn test_repl_multiple_functions_work_across_repl_lines() {
 #[test]
 fn test_repl_inc_fn_def_and_call_should_work_across_repl_lines() {
     let mut ctx = Context::create();
-    let mut codegen = CodeGen::new(&mut ctx, DEBUG_MODE);
+    let mut codegen = CodeGen::new(&mut ctx, true);
 
     source_to_ir(&mut codegen,"(def inc (fn [x] (+ x 1)))")
         .expect("failed to parse");
