@@ -506,12 +506,27 @@ impl<'ctx> CodeGen<'ctx> {
             let call_val = self.builder.build_indirect_call(fn_type, func_val_ptr, &args_metadata, "indirect_function_call")?;
             let call_result = call_val.try_as_basic_value().left().ok_or(anyhow!("Failed to get call result as basic value"))?;
 
-            // NOTE: Don't release lambda or arguments here - the IR builder
-            // inserts explicit Release instructions where needed
-    
             self.ssa_values.insert(dest.id, (dest.ty.clone(), call_result));
             Ok(())
-        } else {
+        } else if &Type::Any == lambda_type {
+            let arg_types: Result<Vec<_>> = args.iter().map(|a| {
+                    let (ty, _) = self.lookup_ssa_id_with_type(a)?;
+                    Ok(ty.clone())
+                }).collect();
+            let arg_types = arg_types?;
+
+            let return_type = dest.ty.clone();
+            let fn_type = self.compute_fn_signature(&arg_types, &return_type)?;
+            let lisp_val_ptr = func_val.into_pointer_value();
+            let func_val_ptr = self.unbox_lambda(lisp_val_ptr)?;
+            let call_val = self.builder.build_indirect_call(fn_type, func_val_ptr, &args_metadata, "indirect_function_call")?;
+            let call_result = call_val.try_as_basic_value().left().ok_or(anyhow!("Failed to get call result as basic value"))?;
+
+
+            self.ssa_values.insert(dest.id, (dest.ty.clone(), call_result));
+            Ok(())
+        }
+        else {
             bail!("Invalid type for SsaId: {}, only Type::Function allowed in call position, found: {}", func,  lambda_type)
         }
     }

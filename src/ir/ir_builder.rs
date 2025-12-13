@@ -62,6 +62,11 @@ impl FunctionIrBuilder {
         bb.terminator = t;
     }
 
+    pub fn re_arrange_blocks(&mut self) {
+        let new_blocks = reverse_post_order(&mut self.blocks, BlockId(ENTRY_BLOCK_ID));
+        self.blocks = new_blocks;
+    }
+
     pub fn finish(
         self,
         id: FunctionId,
@@ -80,6 +85,32 @@ impl FunctionIrBuilder {
             entry_point: is_entry_point,
         }
     }
+}
+
+
+fn reverse_post_order(blocks: &mut Vec<BasicBlock>, entry_block: BlockId) -> Vec<BasicBlock> {
+    let mut visited:HashSet<BlockId> = HashSet::new();
+    let mut post_order = Vec::new();
+
+    fn dfs(block: &BlockId, blocks: &mut Vec<BasicBlock>, visited: &mut HashSet<BlockId>, post_order: &mut Vec<BasicBlock>) {
+        if visited.contains(block) {
+            return;
+        }
+
+        visited.insert(*block);
+
+        if let Some((index, _)) = blocks.iter_mut().enumerate().find(|(_, bb)| &bb.id == block) {
+            let bb = blocks.remove(index);
+            for succ in bb.terminator.successors() {
+                dfs(&succ, blocks, visited, post_order);
+            }
+            post_order.push(bb);
+        }
+    }
+    dfs(&entry_block, blocks, &mut visited, &mut post_order);
+
+    post_order.reverse();
+    post_order
 }
 
 // TODO maybe that belongs in BasicBlock ?
@@ -165,6 +196,7 @@ impl<'n> IrLoweringContext<'n> {
         bb.terminate(Terminator::Return { value: return_val });
 
 
+        self.builder.re_arrange_blocks();
         // finish the function and add it to namespace
         let func = self.builder.finish(
             toplevel_id,
@@ -441,6 +473,7 @@ impl<'n> IrLoweringContext<'n> {
 
          // now lambda_builder can be consumed (with it's blocks etc.) to finish function definition
          // Lambda return type is inferred (Int, Bool, BoxedLispVal, etc.)
+        self.builder.re_arrange_blocks();
          let func = lambda_builder.finish(
              fun_id,
              format!("lambda_{}", fun_id.0),  // Auto-generated name
