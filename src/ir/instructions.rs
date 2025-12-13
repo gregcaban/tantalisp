@@ -1,4 +1,4 @@
-use std::{collections::HashMap, path::Iter};
+use std::collections::HashMap;
 
 use super::ir_types::{BlockId, Constant, FunctionId, Operator, SsaId, SymbolId, Type, TypedValue};
 
@@ -719,6 +719,22 @@ impl fmt::Display for Namespace {
             for (sym_id, bnd) in &self.globals {
                 let name = self.get_symbol_name(*sym_id).unwrap_or("?");
                 writeln!(f, ";   {}: {}", name, bnd)?;
+            }
+            writeln!(f)?;
+        }
+
+        // Print SSA type info
+        if !self.ssa_types.is_empty() {
+            writeln!(f, "; SSA Types:")?;
+            let mut ssa_ids: Vec<_> = self.ssa_types.keys().copied().collect();
+            ssa_ids.sort_by_key(|id| id.0);
+            for ssa_id in ssa_ids {
+                let info = &self.ssa_types[&ssa_id];
+                if let Some(fn_id) = info.function_id {
+                    writeln!(f, ";   %{}: {} (fn @f{})", ssa_id.0, info.ty, fn_id.0)?;
+                } else {
+                    writeln!(f, ";   %{}: {}", ssa_id.0, info.ty)?;
+                }
             }
             writeln!(f)?;
         }

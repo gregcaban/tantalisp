@@ -65,7 +65,7 @@ pub extern "C" fn runtime_set_var(
     unsafe {
             let slots = &mut *(env_ptr as *mut Vec<*mut LispValLayout>); 
             let slot_index = symbol_id as usize;
-            //eprintln!("runtime_set_var setting up SymbolId: {:?}, TAG: {}", slot_index, (*value_ptr).tag);            
+            // eprintln!("runtime_set_var setting up SymbolId: {:?}, TAG: {}", slot_index, (*value_ptr).tag);            
             if slot_index >= slots.len() {
                 slots.resize(slot_index+1, Default::default());
             }

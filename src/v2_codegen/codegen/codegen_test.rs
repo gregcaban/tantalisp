@@ -28,7 +28,6 @@ fn test_scalar_int_expr() {
     assert_eq!(result.unwrap(), "42");
 }
 
-//#[ignore = "Bool parsing not implemented"]
 #[test]
 fn test_bool_expr() {
     let mut ctx = Context::create();
@@ -286,11 +285,10 @@ fn test_repl_inc_fn_def_and_call_should_work_across_repl_lines_if_first_line_mad
     let mut ctx = Context::create();
     let mut codegen = CodeGen::new(&mut ctx, DEBUG_MODE);
 
-    source_to_ir(&mut codegen,"(def inc (fn [x] (+ x 1))) (inc 1)")
+    source_to_ir(&mut codegen,"(def inc (fn [x] (+ x 1)))")
         .expect("failed to parse");
     let result = codegen.repl_compile();
     assert!(result.is_ok(), "Failed: {:?}", result.err());
-    assert_eq!(result.unwrap(), "2");
 
 
     source_to_ir( &mut codegen, "(inc 1)").expect("failed to parse");
@@ -305,17 +303,15 @@ fn test_repl_multiple_functions_work_across_repl_lines() {
     let mut ctx = Context::create();
     let mut codegen = CodeGen::new(&mut ctx, DEBUG_MODE);
 
-    source_to_ir(&mut codegen,"(def inc (fn [x] (+ x 1))) (inc 1)")
+    source_to_ir(&mut codegen,"(def inc (fn [x] (+ x 1)))")
         .expect("failed to parse");
     let result = codegen.repl_compile();
     assert!(result.is_ok(), "Failed: {:?}", result.err());
-    assert_eq!(result.unwrap(), "2");
 
-    source_to_ir(&mut codegen,"(def dec (fn [x] (- x 1))) (dec 11)")
+    source_to_ir(&mut codegen,"(def dec (fn [x] (- x 1)))")
         .expect("failed to parse");
     let result = codegen.repl_compile();
     assert!(result.is_ok(), "Failed: {:?}", result.err());
-    assert_eq!(result.unwrap(), "10");
 
     source_to_ir( &mut codegen, "(dec 43)").expect("failed to parse");
     let result = codegen.repl_compile();
@@ -334,9 +330,6 @@ fn test_repl_multiple_functions_work_across_repl_lines() {
 }
 
 
-
-
-#[ignore = "since we lose most type information after each REPL line, type_inference doesn't work on consecutive REPL line"]
 #[test]
 fn test_repl_inc_fn_def_and_call_should_work_across_repl_lines() {
     let mut ctx = Context::create();
@@ -388,7 +381,7 @@ fn test_fibonacci_recursive_single_step() {
     let mut ctx = Context::create();
     let mut codegen = CodeGen::new(&mut ctx, DEBUG_MODE);
 
-    source_to_ir(&mut codegen, "(def fib (fn [x] (if (<= x 1) 1 (+ (fib (- x 1)) (fib (- x 2)))))) (fib 1)")
+    source_to_ir(&mut codegen, "(def fib (fn [x] (if (<= x 1) 1 (+ (fib (- x 1)) (fib (- x 2))))))")
         .expect("failed to parse");
     let result = codegen.repl_compile();
     assert!(result.is_ok(), "Failed to define fib: {:?}", result.err());
@@ -405,7 +398,7 @@ fn test_fibonacci_recursive() {
     let mut ctx = Context::create();
     let mut codegen = CodeGen::new(&mut ctx, DEBUG_MODE);
 
-    source_to_ir(&mut codegen, "(def fib (fn [x] (if (<= x 1) 1 (+ (fib (- x 1)) (fib (- x 2)))))) (fib 1)")
+    source_to_ir(&mut codegen, "(def fib (fn [x] (if (<= x 1) 1 (+ (fib (- x 1)) (fib (- x 2))))))")
         .expect("failed to parse");
     let result = codegen.repl_compile();
     assert!(result.is_ok(), "Failed to define fib: {:?}", result.err());

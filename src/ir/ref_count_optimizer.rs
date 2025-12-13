@@ -40,6 +40,10 @@ impl RefCountOptimizer {
     }
     
     fn process_function(&mut self, f: &mut Function) -> Result<()> {
+        // First, strip any existing Release/Retain instructions from previous runs
+        // This prevents duplicate releases when re-processing functions across REPL lines
+        self.strip_existing_rc_instructions(f);
+
         self.build_type_map(f);  // Build type map first!
 
         self.compute_last_uses(f);
@@ -49,6 +53,14 @@ impl RefCountOptimizer {
         self.optimize_rc_pairs(f);
 
         Ok(())
+    }
+
+    fn strip_existing_rc_instructions(&self, f: &mut Function) {
+        for bb in &mut f.blocks {
+            bb.instructions.retain(|instr| {
+                !matches!(instr, Instruction::Release { .. } | Instruction::Retain { .. })
+            });
+        }
     }
 
     fn compute_last_uses(&mut self, f: &Function) {

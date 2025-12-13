@@ -320,7 +320,7 @@ impl<'ctx> CodeGen<'ctx> {
     
         // Pass 2: Emit function bodies (now all functions are registered)
         for (_, f) in &ns.functions {
-            self.emit_fn_body(f)?;
+            self.emit_fn_body(f, &ns)?;
         }
 
         let entry_fn = ns
@@ -332,7 +332,7 @@ impl<'ctx> CodeGen<'ctx> {
         Ok(entry_fn_name)
     }
 
-    fn emit_fn_body(&mut self, f: &Function) -> Result<()> {
+    fn emit_fn_body(&mut self, f: &Function, ns: &Namespace) -> Result<()> {
         // Function already declared and registered in pass 1, just get it
         let fn_val = *self.functions.get(&f.id)
             .ok_or(anyhow!("Function {:?} not declared in pass 1", f.id))?;
@@ -353,7 +353,7 @@ impl<'ctx> CodeGen<'ctx> {
         }
 
         for bb in &f.blocks {
-            self.emit_basic_block(&f, bb)?;
+            self.emit_basic_block(&f, bb, ns)?;
         }
 
         if !fn_val.verify(true) {
@@ -394,20 +394,20 @@ impl<'ctx> CodeGen<'ctx> {
         })
     }
 
-    fn emit_basic_block(&mut self, f: &Function, bb: &instructions::BasicBlock) -> Result<()> {
+    fn emit_basic_block(&mut self, f: &Function, bb: &instructions::BasicBlock, ns: &Namespace) -> Result<()> {
         let llvm_bb = self.lookup_block_id(&bb.id)?;
 
         self.builder.position_at_end(*llvm_bb);
 
         for i in &bb.instructions {
-            self.emit_instruction(bb, i)?;
+            self.emit_instruction(bb, i, ns)?;
         }
 
         self.emit_terminator(bb, f.is_entry_point())?;
         Ok(())
     }
       
-    fn emit_instruction(&mut self, _bb: &instructions::BasicBlock, i: &instructions::Instruction) -> Result<()> {
+    fn emit_instruction(&mut self, _bb: &instructions::BasicBlock, i: &instructions::Instruction, ns: &Namespace) -> Result<()> {
         match i {
             Instruction::Const { dest, value } => {
                         let val = self.emit_constant(value)?;
@@ -423,7 +423,7 @@ impl<'ctx> CodeGen<'ctx> {
             Instruction::StoreGlobal { dest, sym_id, val_id, expected_type } => self.emit_store_global(dest, sym_id, val_id, expected_type),
     
             Instruction::DirectCall { dest, func, args } => self.emit_direct_call(dest, func, args),
-            Instruction::Call { dest, func, args } => self.emit_call(dest, func, args),
+            Instruction::Call { dest, func, args } => self.emit_call(ns, dest, func, args),
             Instruction::MakeClosure { dest, func, captures } => self.emit_lambda(dest, func, captures),
             Instruction::MakeVector { .. } => todo!(),
             Instruction::MakeList { .. } => todo!(),
@@ -491,37 +491,28 @@ impl<'ctx> CodeGen<'ctx> {
         Ok(())
     }
 
-    fn emit_call(&mut self, dest: &TypedValue, func: &SsaId, args: &Vec<SsaId>) -> Result<()> {
+    fn emit_call(&mut self, ns: &Namespace, dest: &TypedValue, func: &SsaId, args: &Vec<SsaId>) -> Result<()> {
         let (lambda_type, func_val) = self.lookup_ssa_id_with_type(func)?;
-        // Lookup argument values (copy them to avoid holding references)
         let arg_vals: Result<Vec<_>> = args.iter().map(|a| self.lookup_ssa_id(a).copied()).collect();
         let arg_vals = arg_vals?;
-        // Convert to metadata for call
         let args_metadata: Vec<_> = arg_vals.iter().map(|&a| a.into()).collect();
         if let Type::Function { params, return_type } = lambda_type {
-            let fn_type = self.compute_fn_signature(&params, &*return_type)?;
-            let lisp_val_ptr = func_val.into_pointer_value();
-            let func_val_ptr = self.unbox_lambda(lisp_val_ptr)?;
-
-            let call_val = self.builder.build_indirect_call(fn_type, func_val_ptr, &args_metadata, "indirect_function_call")?;
+            let func_id = 
+                    ns.lookup_ssa_info(func).and_then(|i| i.function_id.clone())
+                    .ok_or(anyhow!("unknown FucntionId for Ssa: {}, found: {:?}", func, self.namespace.as_ref().and_then(|ns| ns.lookup_ssa_info(func))))?;
+            let func_val = self.lookup_function(&func_id)?;
+            let call_val = self.builder.build_call(*func_val, &args_metadata, "direct_function_call")?;
             let call_result = call_val.try_as_basic_value().left().ok_or(anyhow!("Failed to get call result as basic value"))?;
 
             self.ssa_values.insert(dest.id, (dest.ty.clone(), call_result));
             Ok(())
         } else if &Type::Any == lambda_type {
-            let arg_types: Result<Vec<_>> = args.iter().map(|a| {
-                    let (ty, _) = self.lookup_ssa_id_with_type(a)?;
-                    Ok(ty.clone())
-                }).collect();
-            let arg_types = arg_types?;
-
-            let return_type = dest.ty.clone();
-            let fn_type = self.compute_fn_signature(&arg_types, &return_type)?;
-            let lisp_val_ptr = func_val.into_pointer_value();
-            let func_val_ptr = self.unbox_lambda(lisp_val_ptr)?;
-            let call_val = self.builder.build_indirect_call(fn_type, func_val_ptr, &args_metadata, "indirect_function_call")?;
+            let func_id = 
+                    ns.lookup_ssa_info(func).and_then(|i| i.function_id.clone())
+                    .ok_or(anyhow!("unknown FucntionId for Ssa: {}, found: {:?}", func, self.namespace.as_ref().and_then(|ns| ns.lookup_ssa_info(func))))?;
+            let func_val = self.lookup_function(&func_id)?;
+            let call_val = self.builder.build_call(*func_val, &args_metadata, "direct_function_call")?;
             let call_result = call_val.try_as_basic_value().left().ok_or(anyhow!("Failed to get call result as basic value"))?;
-
 
             self.ssa_values.insert(dest.id, (dest.ty.clone(), call_result));
             Ok(())
