@@ -5,7 +5,7 @@ use std::{
 
 use crate::{
     ir::{
-        instructions::{self, Function, Instruction, Namespace, Terminator}, ir_types::{BlockId, Constant, FunctionId, Operator, SsaId, SymbolId, Type, TypedValue}
+        instructions::{self, Function, Instruction, Namespace, Terminator}, ir_types::{BlockId, Constant, FunctionId, FunctionSpecializationInterner, Operator, SpecializationKey, SsaId, SymbolId, Type, TypedValue}
     },
     v2_codegen::runtime::{
         TAG_LIST, alloc_cons_cell, alloc_lisp_val, alloc_string, lisp_val_decref, lisp_val_incref, lisp_val_print_refcount, runtime_get_var, runtime_set_var
@@ -61,7 +61,9 @@ pub struct CodeGen<'ctx> {
     // Mapping IR Ids to LLVM values
     ssa_values: HashMap<SsaId, (Type, BasicValueEnum<'ctx>)>,
     basic_blocks: HashMap<BlockId, BasicBlock<'ctx>>,
-    functions: HashMap<FunctionId, FunctionValue<'ctx>>,
+    functions: HashMap<SpecializationKey, FunctionValue<'ctx>>,
+
+    function_interner: FunctionSpecializationInterner,
 
     // Keep execution engines alive so JIT-compiled code remains valid
     // Function pointers stored in runtime_env point to code in these engines
@@ -254,6 +256,7 @@ impl<'ctx> CodeGen<'ctx> {
             basic_blocks: HashMap::new(),
             functions: HashMap::new(),
             execution_engines: Vec::new(),
+            function_interner: FunctionSpecializationInterner::new(),
         }
     }
 
@@ -300,6 +303,8 @@ impl<'ctx> CodeGen<'ctx> {
         Ok(self.execution_engines.last().unwrap())
     }
 
+
+
     fn emit_ns(&mut self) -> Result<String> {
         // Clear state from previous compilation
         self.functions.clear();
@@ -314,7 +319,7 @@ impl<'ctx> CodeGen<'ctx> {
             let param_types: Vec<_> = f.params.iter().map(|p|p.ty.clone()).collect();
             let fn_type = self.compute_fn_signature(&param_types, &f.return_type)?;
             let fn_val = self.module.add_function(&f.name, fn_type, None);
-            self.functions.insert(f.id, fn_val);  // Register early for MakeClosure lookups
+            self.add_function(f.id, &param_types, fn_val);
         }
 
     
@@ -334,8 +339,8 @@ impl<'ctx> CodeGen<'ctx> {
 
     fn emit_fn_body(&mut self, f: &Function, ns: &Namespace) -> Result<()> {
         // Function already declared and registered in pass 1, just get it
-        let fn_val = *self.functions.get(&f.id)
-            .ok_or(anyhow!("Function {:?} not declared in pass 1", f.id))?;
+        let arg_types: Vec<Type> = f.params.iter().map(|p| p.ty.clone()).collect();
+        let fn_val = self.lookup_function(f.id, &arg_types)?;
 
         self.current_function = Some(fn_val);
 
@@ -422,9 +427,9 @@ impl<'ctx> CodeGen<'ctx> {
             Instruction::LoadGlobal { dest, sym_id, expected_type } => self.emit_load_global(dest, sym_id, expected_type),
             Instruction::StoreGlobal { dest, sym_id, val_id, expected_type } => self.emit_store_global(dest, sym_id, val_id, expected_type),
     
-            Instruction::DirectCall { dest, func, args } => self.emit_direct_call(dest, func, args),
+            Instruction::DirectCall { dest, func, args } => self.emit_direct_call(ns, dest, *func, args),
             Instruction::Call { dest, func, args } => self.emit_call(ns, dest, func, args),
-            Instruction::MakeClosure { dest, func, captures } => self.emit_lambda(dest, func, captures),
+            Instruction::MakeClosure { dest, func, captures } => self.emit_lambda(ns, dest, *func, captures),
             Instruction::MakeVector { .. } => todo!(),
             Instruction::MakeList { .. } => todo!(),
             Instruction::Retain { value } => self.emit_retain(value),
@@ -492,26 +497,30 @@ impl<'ctx> CodeGen<'ctx> {
     }
 
     fn emit_call(&mut self, ns: &Namespace, dest: &TypedValue, func: &SsaId, args: &Vec<SsaId>) -> Result<()> {
-        let (lambda_type, func_val) = self.lookup_ssa_id_with_type(func)?;
+        let (lambda_type, _) = self.lookup_ssa_id_with_type(func)?;
+        let lambda_type = lambda_type.clone();
+
         let arg_vals: Result<Vec<_>> = args.iter().map(|a| self.lookup_ssa_id(a).copied()).collect();
         let arg_vals = arg_vals?;
         let args_metadata: Vec<_> = arg_vals.iter().map(|&a| a.into()).collect();
         if let Type::Function { params, return_type } = lambda_type {
             let func_id = 
                     ns.lookup_ssa_info(func).and_then(|i| i.function_id.clone())
-                    .ok_or(anyhow!("unknown FucntionId for Ssa: {}, found: {:?}", func, self.namespace.as_ref().and_then(|ns| ns.lookup_ssa_info(func))))?;
-            let func_val = self.lookup_function(&func_id)?;
-            let call_val = self.builder.build_call(*func_val, &args_metadata, "direct_function_call")?;
+                    .ok_or(anyhow!("unknown FunctionId for Ssa: {}, found: {:?}", func, self.namespace.as_ref().and_then(|ns| ns.lookup_ssa_info(func))))?;
+            let func_val = self.lookup_function(func_id, &params)?;
+            let call_val = self.builder.build_call(func_val, &args_metadata, "direct_function_call")?;
             let call_result = call_val.try_as_basic_value().left().ok_or(anyhow!("Failed to get call result as basic value"))?;
 
             self.ssa_values.insert(dest.id, (dest.ty.clone(), call_result));
             Ok(())
-        } else if &Type::Any == lambda_type {
+        } else if Type::Any == lambda_type {
             let func_id = 
                     ns.lookup_ssa_info(func).and_then(|i| i.function_id.clone())
-                    .ok_or(anyhow!("unknown FucntionId for Ssa: {}, found: {:?}", func, self.namespace.as_ref().and_then(|ns| ns.lookup_ssa_info(func))))?;
-            let func_val = self.lookup_function(&func_id)?;
-            let call_val = self.builder.build_call(*func_val, &args_metadata, "direct_function_call")?;
+                    .ok_or(anyhow!("unknown FunctionId for Ssa: {}, found: {:?}", func, self.namespace.as_ref().and_then(|ns| ns.lookup_ssa_info(func))))?;
+            let arg_types = args.iter().map(|a| ns.lookup_ssa_type(a).cloned()).collect::<Option<Vec<Type>>>();   
+            let arg_types= arg_types.ok_or(anyhow!("Couldn't find types for one of parameters, ssa_ids: {:?}", args))?;
+            let func_val = self.lookup_function(func_id, &arg_types)?;
+            let call_val = self.builder.build_call(func_val, &args_metadata, "direct_function_call")?;
             let call_result = call_val.try_as_basic_value().left().ok_or(anyhow!("Failed to get call result as basic value"))?;
 
             self.ssa_values.insert(dest.id, (dest.ty.clone(), call_result));
@@ -522,22 +531,27 @@ impl<'ctx> CodeGen<'ctx> {
         }
     }
     
-    fn emit_direct_call(&mut self, dest: &TypedValue, func: &FunctionId, args: &Vec<SsaId>) -> Result<()> {
-        let func_val = self.lookup_function(func)?;
+    fn emit_direct_call(&mut self, ns: &Namespace, dest: &TypedValue, func: FunctionId, args: &Vec<SsaId>) -> Result<()> {
+        let arg_types = args.iter().map(|a| ns.lookup_ssa_type(a).cloned()).collect::<Option<Vec<Type>>>();   
+        let arg_types= arg_types.ok_or(anyhow!("Couldn't find types for one of parameters, ssa_ids: {:?}", args))?;
+            
+        let func_val = self.lookup_function(func, &arg_types)?;
         let arg_vals: Result<Vec<_>> = args.iter().map(|a| self.lookup_ssa_id(a).copied()).collect();
         let arg_vals = arg_vals?;
         let args_metadata: Vec<_> = arg_vals.iter().map(|&a| a.into()).collect();
-        let call_val = self.builder.build_call(*func_val, &args_metadata, "direct_function_call")?;
+        let call_val = self.builder.build_call(func_val, &args_metadata, "direct_function_call")?;
         let call_result = call_val.try_as_basic_value().left().ok_or(anyhow!("Failed to get call result as basic value"))?;
         self.ssa_values.insert(dest.id, (dest.ty.clone(), call_result));
         Ok(())
     }
     
-    fn emit_lambda(&mut self, dest: &TypedValue, func: &FunctionId, captures: &Vec<SsaId>) -> Result<()> {
+    fn emit_lambda(&mut self, ns: &Namespace, dest: &TypedValue, f_id: FunctionId, captures: &Vec<SsaId>) -> Result<()> {
+        let f = ns.lookup_function(f_id).ok_or(anyhow!("Failied to find FunctionId: {}", f_id))?;
         // each lambda will be emited at top level Namespace loop, so we just need to look it up here
-        let fn_val = self.lookup_function(func)?;
+        let arg_types:Vec<Type> = f.params.iter().map(|p| p.ty.clone()).collect();
+        let fn_val = self.lookup_function(f_id, &arg_types)?;
         // need to box it so it can be returned as value
-        let boxed_lambda = self.box_lambda(*fn_val)?;
+        let boxed_lambda = self.box_lambda(fn_val)?;
         if !captures.is_empty() { 
             println!("Need to handle closure environment");
         }
@@ -545,8 +559,18 @@ impl<'ctx> CodeGen<'ctx> {
         Ok(())
     }
 
-    fn lookup_function(&self, func: &FunctionId) -> Result<&FunctionValue<'ctx>> {
-        self.functions.get(func).ok_or(anyhow!("Function: {:?} not found", func))
+    fn function_key(&mut self, id: FunctionId, arg_types: &[Type]) -> SpecializationKey {
+        self.function_interner.intern(id, arg_types)
+    }
+
+    fn add_function(&mut self, id: FunctionId, arg_types: &[Type], fn_val: FunctionValue<'ctx>) {
+        let fn_spec_key = self.function_key(id, &arg_types);
+        self.functions.insert(fn_spec_key, fn_val);  // Register early for MakeClosure lookups
+    }
+
+    fn lookup_function(&mut self, id: FunctionId, arg_types: &[Type]) -> Result<FunctionValue<'ctx>> {
+        let fn_spec_key = self.function_key(id, &arg_types);
+        self.functions.get(&fn_spec_key).ok_or(anyhow!("Function: {:?} not found", id)).copied()
     }
     
     fn emit_unbox(&mut self, dest: &TypedValue, value: &SsaId, expected_type: &Type) -> Result<()> {

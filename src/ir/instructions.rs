@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 
+
 use super::ir_types::{BlockId, Constant, FunctionId, Operator, SsaId, SymbolId, Type, TypedValue};
 
 
@@ -369,6 +370,10 @@ impl Namespace {
         self.symbol_names.get(name).copied()
     }
     
+    pub(crate) fn lookup_function(&self, f_id: FunctionId) -> Option<&Function> {
+        self.functions.get(&f_id)
+    }
+
     /// Add a global variable definition
     pub(crate) fn add_def(&mut self, sym_id: SymbolId, name: &str, ssa_id: SsaId, val_type: Type) {
         self.ssa_types.insert(ssa_id, SsaInfo { ty: val_type.clone(), function_id: None });

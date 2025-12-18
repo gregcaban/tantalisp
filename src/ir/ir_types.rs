@@ -1,4 +1,5 @@
-use std::{cmp::Ordering, fmt::{self, Display}};
+use std::{cmp::Ordering, collections::HashMap, fmt::{self, Display}};
+
 
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -25,6 +26,46 @@ impl fmt::Display for BlockId {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FunctionId(pub u32);
+
+
+#[derive(Clone, Copy, Hash, Eq, PartialEq)]
+pub struct SpecializationKey(u32);
+
+#[derive(Clone, Hash, Eq, PartialEq)]
+struct FunctionSpecialization {
+    id: FunctionId,
+    arg_types: Vec<Type>
+}
+
+pub struct FunctionSpecializationInterner { 
+    signatures: Vec<FunctionSpecialization>,
+    lookup: HashMap<FunctionSpecialization, u32>,
+}
+
+impl FunctionSpecializationInterner {
+
+    pub fn new() -> FunctionSpecializationInterner {
+        Self {
+            signatures: vec![],
+            lookup: HashMap::new(),
+        }
+    }
+
+    pub fn intern(&mut self, id: FunctionId, arg_types: &[Type]) -> SpecializationKey {
+        let spec = FunctionSpecialization {
+            id,
+            arg_types: arg_types.to_vec()
+        };
+        if let Some(ts) = self.lookup.get(&spec) {
+            return SpecializationKey(*ts);
+        }
+
+        let idx = self.signatures.len() as u32;
+        self.signatures.push(spec.clone());
+        self.lookup.insert(spec, idx);
+        SpecializationKey(idx)
+    }
+}
 
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
