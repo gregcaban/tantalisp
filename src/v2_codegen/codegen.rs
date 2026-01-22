@@ -13,7 +13,7 @@ use crate::{
 };
 use anyhow::{Result, anyhow, bail};
 use inkwell::{
-    basic_block::BasicBlock, builder::Builder, context::Context, execution_engine::{ExecutionEngine, JitFunction}, module::Module, types::{BasicMetadataTypeEnum, BasicTypeEnum, FunctionType, PointerType, StructType}, values::{BasicMetadataValueEnum, BasicValue, BasicValueEnum, FunctionValue, InstructionValue, IntValue, PointerValue}, AddressSpace, IntPredicate
+    AddressSpace, IntPredicate, basic_block::BasicBlock, builder::Builder, context::Context, execution_engine::{ExecutionEngine, JitFunction}, module::Module, types::{BasicMetadataTypeEnum, BasicTypeEnum, FunctionType, PointerType, StructType}, values::{BasicMetadataValueEnum, BasicValue, BasicValueEnum, FunctionValue, InstructionValue, IntValue, PhiValue, PointerValue}
 };
 
 #[cfg(target_pointer_width = "64")]
@@ -63,6 +63,7 @@ pub struct CodeGen<'ctx> {
     basic_blocks: HashMap<BlockId, BasicBlock<'ctx>>,
     functions: HashMap<SpecializationKey, FunctionValue<'ctx>>,
 
+    pending_phis: Vec<(PhiValue<'ctx>, Vec<(SsaId, BlockId)>)>,
     function_interner: FunctionSpecializationInterner,
 
     // Keep execution engines alive so JIT-compiled code remains valid
@@ -257,6 +258,7 @@ impl<'ctx> CodeGen<'ctx> {
             functions: HashMap::new(),
             execution_engines: Vec::new(),
             function_interner: FunctionSpecializationInterner::new(),
+            pending_phis: Vec::new(),
         }
     }
 
@@ -310,13 +312,19 @@ impl<'ctx> CodeGen<'ctx> {
         self.functions.clear();
         self.ssa_values.clear();
         self.basic_blocks.clear();
-        
+
         let ns = std::mem::take(&mut self.namespace)
             .ok_or(anyhow!("emit_ns called with namespace: None"))?;
         // Two-pass compilation to handle forward references:
         // Pass 1: Declare all function signatures and register them
-        for (_, f) in &ns.functions {
+        if self.debug {
+            eprintln!("Pass 1: Registering {} functions", ns.functions.len());
+        }
+        for (key, f) in &ns.functions {
             let param_types: Vec<_> = f.params.iter().map(|p|p.ty.clone()).collect();
+            if self.debug {
+                eprintln!("  Registering: key={:?}, f.id={:?}, f.name={}, params={:?}", key, f.id, f.name, param_types);
+            }
             let fn_type = self.compute_fn_signature(&param_types, &f.return_type)?;
             let fn_val = self.module.add_function(&f.name, fn_type, None);
             self.add_function(f.id, &param_types, fn_val);
@@ -351,6 +359,7 @@ impl<'ctx> CodeGen<'ctx> {
             self.ssa_values.insert(param.id, (param.ty.clone(), llvm_param));
         }
         
+        self.pending_phis.clear();
         // First pass, pre-register all basic blocks so they're available for block_id lookup, like for brach and Phi nodes
         for bb in &f.blocks {
             let llvm_bb = self.ctx.append_basic_block(fn_val, &bb.id.to_string());
@@ -360,6 +369,7 @@ impl<'ctx> CodeGen<'ctx> {
         for bb in &f.blocks {
             self.emit_basic_block(&f, bb, ns)?;
         }
+        self.complete_pending_phis()?;
 
         if !fn_val.verify(true) {
             bail!("Function verification failed: {}", f.name);
@@ -504,26 +514,69 @@ impl<'ctx> CodeGen<'ctx> {
         let arg_vals = arg_vals?;
         let args_metadata: Vec<_> = arg_vals.iter().map(|&a| a.into()).collect();
         if let Type::Function { params, return_type } = lambda_type {
-            let func_id = 
-                    ns.lookup_ssa_info(func).and_then(|i| i.function_id.clone())
-                    .ok_or(anyhow!("unknown FunctionId for Ssa: {}, found: {:?}", func, self.namespace.as_ref().and_then(|ns| ns.lookup_ssa_info(func))))?;
-            let func_val = self.lookup_function(func_id, &params)?;
-            let call_val = self.builder.build_call(func_val, &args_metadata, "direct_function_call")?;
-            let call_result = call_val.try_as_basic_value().left().ok_or(anyhow!("Failed to get call result as basic value"))?;
+            if let Some(func_id) = 
+                    ns.lookup_ssa_info(func).and_then(|i| i.function_id.clone()) {
+                let func_val = self.lookup_function(func_id, &params)?;
+                let call_val = self.builder.build_call(func_val, &args_metadata, "direct_function_call")?;
+                let call_result = call_val.try_as_basic_value().left().ok_or(anyhow!("Failed to get call result as basic value"))?;
 
-            self.ssa_values.insert(dest.id, (dest.ty.clone(), call_result));
+                self.ssa_values.insert(dest.id, (dest.ty.clone(), call_result));
+
+            } else {
+                // needs to be an indirect call 
+                let (_, func_val) = self.lookup_ssa_id_with_type(func)?;
+                let fn_type = self.compute_fn_signature(&params, &*return_type)?;
+                let lisp_val_ptr = func_val.into_pointer_value();
+                let func_val_ptr = self.unbox_lambda(lisp_val_ptr)?;
+
+                let call_val = self.builder.build_indirect_call(fn_type, func_val_ptr, &args_metadata, "indirect_function_call")?;
+                let call_result = call_val.try_as_basic_value().left().ok_or(anyhow!("Failed to get call result as basic value"))?;
+
+                self.ssa_values.insert(dest.id, (dest.ty.clone(), call_result));
+            }
             Ok(())
-        } else if Type::Any == lambda_type {
-            let func_id = 
-                    ns.lookup_ssa_info(func).and_then(|i| i.function_id.clone())
-                    .ok_or(anyhow!("unknown FunctionId for Ssa: {}, found: {:?}", func, self.namespace.as_ref().and_then(|ns| ns.lookup_ssa_info(func))))?;
-            let arg_types = args.iter().map(|a| ns.lookup_ssa_type(a).cloned()).collect::<Option<Vec<Type>>>();   
-            let arg_types= arg_types.ok_or(anyhow!("Couldn't find types for one of parameters, ssa_ids: {:?}", args))?;
-            let func_val = self.lookup_function(func_id, &arg_types)?;
-            let call_val = self.builder.build_call(func_val, &args_metadata, "direct_function_call")?;
-            let call_result = call_val.try_as_basic_value().left().ok_or(anyhow!("Failed to get call result as basic value"))?;
 
-            self.ssa_values.insert(dest.id, (dest.ty.clone(), call_result));
+        } else if Type::Any == lambda_type {
+            if let Some(func_id) = 
+                    ns.lookup_ssa_info(func).and_then(|i| i.function_id.clone()) {
+                let func_id = 
+                        ns.lookup_ssa_info(func).and_then(|i| i.function_id.clone())
+                        .ok_or(anyhow!("unknown FunctionId for Ssa: {}, found: {:?}", func, self.namespace.as_ref().and_then(|ns| ns.lookup_ssa_info(func))))?;
+                let arg_types = args.iter().map(|a| ns.lookup_ssa_type(a).cloned()).collect::<Option<Vec<Type>>>();   
+                let arg_types= arg_types.ok_or(anyhow!("Couldn't find types for one of parameters, ssa_ids: {:?}", args))?;
+                let func_val = self.lookup_function(func_id, &arg_types)?;
+                let call_val = self.builder.build_call(func_val, &args_metadata, "direct_function_call")?;
+                let call_result = call_val.try_as_basic_value().left().ok_or(anyhow!("Failed to get call result as basic value"))?;
+
+                self.ssa_values.insert(dest.id, (dest.ty.clone(), call_result));
+
+            } else {
+                // needs to be an indirect call 
+                
+                let (lambda_type, func_val) = self.lookup_ssa_id_with_type(func)?;
+                if let Type::Function { params, return_type  } = lambda_type { 
+                    let fn_type = self.compute_fn_signature(&params, &*return_type)?;
+                    let lisp_val_ptr = func_val.into_pointer_value();
+                    let func_val_ptr = self.unbox_lambda(lisp_val_ptr)?;
+
+                    let call_val = self.builder.build_indirect_call(fn_type, func_val_ptr, &args_metadata, "indirect_function_call")?;
+                    let call_result = call_val.try_as_basic_value().left().ok_or(anyhow!("Failed to get call result as basic value"))?;
+
+                    self.ssa_values.insert(dest.id, (dest.ty.clone(), call_result));
+                } else {
+                    let arg_types = args.iter().map(|a| ns.lookup_ssa_type(a).cloned()).collect::<Option<Vec<Type>>>();   
+                    let arg_types= arg_types.ok_or(anyhow!("Couldn't find types for one of parameters, ssa_ids: {:?}", args))?;
+                    let fn_type = self.compute_fn_signature(&arg_types, &Type::Any)?; // Since we don't know function return type, assume Type::Any
+                    let lisp_val_ptr = func_val.into_pointer_value();
+                    let func_val_ptr = self.unbox_lambda(lisp_val_ptr)?;
+
+                    let call_val = self.builder.build_indirect_call(fn_type, func_val_ptr, &args_metadata, "indirect_function_call")?;
+                    let call_result = call_val.try_as_basic_value().left().ok_or(anyhow!("Failed to get call result as basic value"))?;
+
+                    self.ssa_values.insert(dest.id, (dest.ty.clone(), call_result));
+                }
+
+            }
             Ok(())
         }
         else {
@@ -549,6 +602,9 @@ impl<'ctx> CodeGen<'ctx> {
         let f = ns.lookup_function(f_id).ok_or(anyhow!("Failied to find FunctionId: {}", f_id))?;
         // each lambda will be emited at top level Namespace loop, so we just need to look it up here
         let arg_types:Vec<Type> = f.params.iter().map(|p| p.ty.clone()).collect();
+        if self.debug {
+            eprintln!("emit_lambda: looking up f_id={:?}, f.id={:?}, arg_types={:?}", f_id, f.id, arg_types);
+        }
         let fn_val = self.lookup_function(f_id, &arg_types)?;
         // need to box it so it can be returned as value
         let boxed_lambda = self.box_lambda(fn_val)?;
@@ -610,6 +666,19 @@ impl<'ctx> CodeGen<'ctx> {
 
                 Ok(val.into_pointer_value())
             }
+            Type::Function { .. } => {
+                self.call_retain(val)?;
+                Ok(val.into_pointer_value())
+            }
+            Type::Union(types) => {
+                let all_pointer_types = types.iter().all(|ty| !ty.needs_boxing());
+                if all_pointer_types {
+                    self.call_retain(val)?;
+                    Ok(val.into_pointer_value())
+                } else {
+                    bail!("Cannot Box Type::Union with mixed boxed/unboxed types: {}", ty);
+                }
+            }
             _ => bail!("Cannot box type: {:?}", ty)
         }
     }
@@ -617,18 +686,28 @@ impl<'ctx> CodeGen<'ctx> {
     fn emit_phi(&mut self, dest: &TypedValue, incoming: &Vec<(SsaId, BlockId)>) -> Result<()> {
         let phi_node_type = self.type_to_basic_type(&dest.ty)?;
         let phi_node = self.builder.build_phi(phi_node_type, "phi_node")?;
-        // First collect the BasicValueEnum references and blocks
-        let incoming_pairs: Vec<(&BasicValueEnum<'ctx>, BasicBlock<'ctx>)> = incoming.iter().map(|(ssa_id, block_id)| {
-            let incoming_val = self.lookup_ssa_id(ssa_id)?;
-            let bb = self.lookup_block_id(block_id)?;
-            Ok((incoming_val, *bb))
-        }).collect::<Result<Vec<_>>>()?;
-        // Now build the trait object slice for add_incoming
-        let incoming_trait_objects: Vec<(&dyn BasicValue<'ctx>, BasicBlock<'ctx>)> =
-            incoming_pairs.iter().map(|(val, bb)| (*val as &dyn BasicValue<'ctx>, *bb)).collect();
-        phi_node.add_incoming(&incoming_trait_objects);
+     
         let cond_result = phi_node.as_basic_value();
         self.ssa_values.insert(dest.id, (dest.ty.clone(), cond_result));
+        self.pending_phis.push((phi_node, incoming.clone()));
+        Ok(())
+    }
+
+    fn complete_pending_phis(&mut self) -> Result<()> {
+        for (phi_node, incoming ) in std::mem::take(&mut self.pending_phis) {
+            let incoming_pairs: Vec<(&BasicValueEnum<'ctx>, BasicBlock<'ctx>)> = incoming.iter().map(|(ssa_id, block_id)| {
+                let incoming_val = self.lookup_ssa_id(ssa_id)?;
+                let bb = self.lookup_block_id(block_id)?;
+                Ok((incoming_val, *bb))
+            }).collect::<Result<Vec<_>>>()?;
+            // Now build the trait object slice for add_incoming
+            let incoming_trait_objects: Vec<(&dyn BasicValue<'ctx>, BasicBlock<'ctx>)> =
+                incoming_pairs
+                .iter()
+                .map(|(val, bb)| (*val as &dyn BasicValue<'ctx>, *bb))
+                .collect();
+            phi_node.add_incoming(&incoming_trait_objects);
+        }
         Ok(())
     }
 

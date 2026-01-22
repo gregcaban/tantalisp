@@ -64,7 +64,7 @@ impl<'l> Tantalisp<'l> {
         println!("Mode: {} | Debug: {}", mode, debug);
 
         // Load prelude (standard library)
-        // self.load_prelude()?;
+        self.load_prelude()?;
 
         println!("Type expressions to evaluate.");
         println!("Exit: Ctrl+C, Ctrl+D, or type :quit");
@@ -128,7 +128,7 @@ impl<'l> Tantalisp<'l> {
 
     pub fn rep(&mut self, input: &str) -> Result<()> {
         // Load prelude first (if not already loaded)
-        // self.load_prelude()?;
+        self.load_prelude()?;
 
         let tokens = tokenize(input)?;
         if self.debug_mode {

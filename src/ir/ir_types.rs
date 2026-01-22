@@ -110,7 +110,7 @@ impl Type {
     } 
 
     pub fn needs_boxing(&self) -> bool {
-        matches!(self, Type::Int | Type::Bool | Type::String)
+        matches!(self, Type::Int | Type::Bool )
     }
 
     pub fn needs_rc(&self) -> bool {
