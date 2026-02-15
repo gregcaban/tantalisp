@@ -118,26 +118,83 @@ impl Instruction {
         }
     }
 
+    /// Returns the SSA values that this instruction **consumes** (takes ownership of).
+    ///
+    /// # Ownership Semantics
+    ///
+    /// In the Tantalisp IR, instructions have two ways of using values:
+    ///
+    /// - **Borrow**: The instruction uses a value but doesn't take ownership.
+    ///   The value must be released at its last use site by the ref-count optimizer.
+    ///   Examples: arithmetic ops, comparisons, function calls, list/vector access.
+    ///
+    /// - **Consume**: The instruction takes ownership and transfers it elsewhere.
+    ///   The value should NOT be released after this instruction - ownership has moved.
+    ///   Instead, the optimizer inserts a `Retain` before the consuming instruction.
+    ///   Examples: list construction, closure captures, storing to globals.
+    ///
+    /// # Reference Counting Integration
+    ///
+    /// The `RefCountOptimizer` uses this method to implement correct memory management:
+    ///
+    /// 1. For each consumed value: `Retain` is inserted **before** the consuming instruction
+    /// 2. For each borrowed value: `Release` is inserted **after** the last use (if not consumed)
+    ///
+    /// This ensures:
+    /// - Consumed values have their refcount incremented (ownership transfer)
+    /// - Borrowed values are released when no longer needed
+    /// - No use-after-free (values aren't released if consumed)
+    /// - No double-free (consumed values aren't released at use site)
+    ///
+    /// # Examples
+    ///
+    /// ```ignore
+    /// // ListNew consumes its elements
+    /// %1 = const 1
+    /// %2 = const 2
+    /// %3 = ListNew(%1, %2)    // consumes %1 and %2
+    /// // Optimizer inserts: retain %1, retain %2 before this instruction
+    /// // No release of %1 or %2 after - ownership transferred to list
+    ///
+    /// // Add borrows its arguments
+    /// %4 = const 3
+    /// %5 = const 4
+    /// %6 = Add(%4, %5)        // borrows %4 and %5
+    /// // No retains inserted
+    /// // Optimizer inserts: release %4, release %5 after last use
+    ///
+    /// // Function calls borrow arguments (caller retains ownership)
+    /// %7 = const 5
+    /// %8 = call @foo(%7)      // borrows %7
+    /// // No retain of %7
+    /// // %7 released at last use in caller
+    /// ```
     pub fn consumes(&self) -> Vec<SsaId> {
         match self {
             // Containers take ownership of their elements
             Instruction::MakeList {  elements, .. } => elements.clone(),
             Instruction::MakeVector { elements , ..} => elements.clone(),
             Instruction::MakeClosure { captures, .. } => captures.clone(),
+
+            // PrimOps that consume their arguments
             Instruction::PrimOp { op, args, .. } => match op {
+                // List/Vector construction takes ownership of elements
                 Operator::ListNew |
                 Operator::ListCons |
-                // Operator::ListHead |
-                // Operator::ListTail |
                 Operator::VectorNew |
-                // Operator::VectorGet |
-                // Operator::VectorSet |
-                Operator::StringConcat =>  args.clone(),
+                Operator::StringConcat => args.clone(),
+
+                // These operations BORROW (don't consume):
+                // - ListHead/ListTail: Return reference to head/tail, don't own the list
+                // - VectorGet/VectorSet: Access elements without taking ownership
+                // - Arithmetic/Comparisons: Pure operations, don't transfer ownership
                 _ => vec![]
             }
 
-            // StoreGlobal transfers it to global env
+            // StoreGlobal transfers ownership to the global environment
             Instruction::StoreGlobal { val_id, .. } => vec![*val_id],
+
+            // All other instructions borrow their inputs
             _ => vec![],
         }
     }
