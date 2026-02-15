@@ -682,4 +682,105 @@ mod codegen_test {
             result.err()
         );
     }
+
+    fn load_prelude(codegen: &mut CodeGen) {
+        let prelude = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("prelude.tlsp")
+        ).expect("failed to read prelude.tlsp");
+        source_to_ir(codegen, &prelude).expect("failed to parse prelude");
+        let result = codegen.repl_compile();
+        assert!(result.is_ok(), "Prelude loading failed: {:?}", result.err());
+    }
+
+    #[test]
+    fn test_load_prelude() {
+        let mut ctx = Context::create();
+        let mut codegen = CodeGen::new(&mut ctx, DEBUG_MODE);
+        load_prelude(&mut codegen);
+    }
+
+    #[test]
+    fn test_prelude_length() {
+        let mut ctx = Context::create();
+        let mut codegen = CodeGen::new(&mut ctx, DEBUG_MODE);
+        load_prelude(&mut codegen);
+
+        source_to_ir(&mut codegen, "(length (list 1 2 3))").expect("failed to parse");
+        let result = codegen.repl_compile();
+        assert!(result.is_ok(), "length call failed: {:?}", result.err());
+        assert_eq!(result.unwrap(), "3");
+    }
+
+    #[test]
+    fn test_prelude_any() {
+        let mut ctx = Context::create();
+        let mut codegen = CodeGen::new(&mut ctx, DEBUG_MODE);
+        load_prelude(&mut codegen);
+
+        source_to_ir(&mut codegen, "(any (fn [x] (> x 3)) (list 1 2 3 4 5))").expect("failed to parse");
+        let result = codegen.repl_compile();
+        assert!(result.is_ok(), "any call failed: {:?}", result.err());
+        assert_eq!(result.unwrap(), ":true");
+    }
+
+    #[test]
+    fn test_prelude_all() {
+        let mut ctx = Context::create();
+        let mut codegen = CodeGen::new(&mut ctx, DEBUG_MODE);
+        load_prelude(&mut codegen);
+
+        source_to_ir(&mut codegen, "(all (fn [x] (> x 0)) (list 1 2 3))").expect("failed to parse");
+        let result = codegen.repl_compile();
+        assert!(result.is_ok(), "all call failed: {:?}", result.err());
+        assert_eq!(result.unwrap(), ":true");
+    }
+
+    #[test]
+    fn test_prelude_map() {
+        let mut ctx = Context::create();
+        let mut codegen = CodeGen::new(&mut ctx, DEBUG_MODE);
+        load_prelude(&mut codegen);
+
+        source_to_ir(&mut codegen, "(length (map (fn [x] (* x 2)) (list 1 2 3)))").expect("failed to parse");
+        let result = codegen.repl_compile();
+        assert!(result.is_ok(), "map call failed: {:?}", result.err());
+        assert_eq!(result.unwrap(), "3");
+    }
+
+    #[test]
+    fn test_prelude_filter() {
+        let mut ctx = Context::create();
+        let mut codegen = CodeGen::new(&mut ctx, DEBUG_MODE);
+        load_prelude(&mut codegen);
+
+        source_to_ir(&mut codegen, "(length (filter (fn [x] (> x 2)) (list 1 2 3 4 5)))").expect("failed to parse");
+        let result = codegen.repl_compile();
+        assert!(result.is_ok(), "filter call failed: {:?}", result.err());
+        assert_eq!(result.unwrap(), "3");
+    }
+
+    #[test]
+    #[ignore] // sum passes builtin `+` as first-class value to reduce, not yet supported
+    fn test_prelude_reduce_sum() {
+        let mut ctx = Context::create();
+        let mut codegen = CodeGen::new(&mut ctx, DEBUG_MODE);
+        load_prelude(&mut codegen);
+
+        source_to_ir(&mut codegen, "(sum (list 1 2 3 4 5))").expect("failed to parse");
+        let result = codegen.repl_compile();
+        assert!(result.is_ok(), "sum call failed: {:?}", result.err());
+        assert_eq!(result.unwrap(), "15");
+    }
+
+    #[test]
+    fn test_prelude_range() {
+        let mut ctx = Context::create();
+        let mut codegen = CodeGen::new(&mut ctx, DEBUG_MODE);
+        load_prelude(&mut codegen);
+
+        source_to_ir(&mut codegen, "(length (range 5))").expect("failed to parse");
+        let result = codegen.repl_compile();
+        assert!(result.is_ok(), "range call failed: {:?}", result.err());
+        assert_eq!(result.unwrap(), "5");
+    }
 }

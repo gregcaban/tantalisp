@@ -1,7 +1,7 @@
 use std::collections::{HashSet, VecDeque};
 use anyhow::{anyhow, bail, Result};
 use crate::ir::instructions::{BasicBlock, GlobalBinding, SsaInfo};
-use super::{instructions::{Function, Instruction, Namespace, Terminator}, ir_types::{BlockId, FunctionId, SsaId, Type}};
+use super::{instructions::{Function, Instruction, Namespace, Terminator}, ir_types::{BlockId, FunctionId, SsaId, Type, TypedValue}};
 
 
 pub struct TypeInference<'n> {
@@ -390,7 +390,71 @@ impl<'n> TypeInference<'n> {
         }
     }
     
+    /// Insert Box instructions for phi incoming values that need boxing.
+    ///
+    /// After type inference collapses mixed Unions to BoxedLispVal, phi nodes may
+    /// have type BoxedLispVal but incoming values that are Bool or Int. Since LLVM
+    /// phi nodes require uniform types (can't mix i1/i32 with ptr), this pass inserts
+    /// Box instructions in the source blocks to ensure all incoming values are pointers.
+    fn normalize_phi_inputs(&mut self, f: &mut Function) {
+        // Collect fixups: (phi_block_id, phi_instr_index, incoming_index, old_val_id, source_block_id)
+        let mut fixups: Vec<(BlockId, usize, usize, SsaId, BlockId)> = Vec::new();
+
+        for bb in &f.blocks {
+            for (instr_idx, instr) in bb.instructions.iter().enumerate() {
+                if let Instruction::Phi { dest, incoming } = instr {
+                    // Use the INFERRED type, not dest.ty (which is still Type::Any before apply_types)
+                    let phi_type = self.namespace.lookup_ssa_type(&dest.id)
+                        .cloned()
+                        .unwrap_or(dest.ty.clone());
+
+                    // Only fix phi nodes whose inferred type is a pointer type
+                    if phi_type.needs_boxing() {
+                        continue; // dest is Int/Bool, no fixup needed
+                    }
+
+                    for (inc_idx, (val_id, src_block_id)) in incoming.iter().enumerate() {
+                        if let Some(ty) = self.namespace.lookup_ssa_type(val_id) {
+                            if ty.needs_boxing() {
+                                fixups.push((bb.id, instr_idx, inc_idx, *val_id, *src_block_id));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Apply fixups
+        for (phi_block_id, phi_instr_idx, inc_idx, old_val_id, src_block_id) in fixups {
+            // Create fresh SSA ID for the boxed value
+            let boxed_id = SsaId(self.namespace.next_ssa_id);
+            self.namespace.next_ssa_id += 1;
+            let boxed_dest = TypedValue { id: boxed_id, ty: Type::BoxedLispVal };
+
+            // Register the type
+            self.namespace.set_ssa_type(boxed_id, Type::BoxedLispVal);
+
+            // Insert Box instruction at end of source block (before terminator, which is separate)
+            if let Some(src_block) = f.blocks.iter_mut().find(|b| b.id == src_block_id) {
+                src_block.instructions.push(Instruction::Box {
+                    dest: boxed_dest,
+                    value: old_val_id,
+                });
+            }
+
+            // Update phi incoming to reference boxed value
+            if let Some(phi_block) = f.blocks.iter_mut().find(|b| b.id == phi_block_id) {
+                if let Instruction::Phi { incoming, .. } = &mut phi_block.instructions[phi_instr_idx] {
+                    incoming[inc_idx].0 = boxed_id;
+                }
+            }
+        }
+    }
+
     fn apply_types(&mut self, f: &mut Function)  {
+        // First: normalize phi inputs (insert Box for unboxed incoming values)
+        self.normalize_phi_inputs(f);
+
         for bb in &mut f.blocks {
             for i in &mut bb.instructions {
                 // For Call instructions, derive dest type from the function's return type

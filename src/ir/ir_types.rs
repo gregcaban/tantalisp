@@ -183,9 +183,9 @@ impl Type {
 
         match (self, other) {
             // Any absorbs other type and LUB must be the top
-            (Any, _) | (_, Any) => Any, 
+            (Any, _) | (_, Any) => Any,
             // if Bottom is involved, then LUB is the other type (identity)
-            (Bottom, ty) | (ty, Bottom) => ty.clone(), 
+            (Bottom, ty) | (ty, Bottom) => ty.clone(),
             // if both are the same type, just return it
             (ty1, ty2) if ty1 == ty2 => ty1.clone(),
             // Simplify unions
@@ -194,12 +194,7 @@ impl Type {
                 all_types.extend(types2.clone());
                 all_types.sort();
                 all_types.dedup();
-                if all_types.len() == 1 {
-                    // managed to reduce 2 unions to single type
-                    all_types[0].clone()
-                } else {
-                    Union(all_types)
-                }
+                Self::collapse_union(all_types)
             },
             (Union(types), ty) | (ty, Union(types)) => {
                 let mut all_types = types.clone();
@@ -208,21 +203,42 @@ impl Type {
                     all_types.sort();
                     all_types.dedup();
                 }
-                Union(all_types)
+                Self::collapse_union(all_types)
             },
-            // for 2 different concrete types, create a Union
-            (ty1, ty2) if ty1.is_concrete() && ty1.is_concrete() => {
+            // for 2 different concrete types, create a Union (or collapse if mixed representations)
+            (ty1, ty2) if ty1.is_concrete() && ty2.is_concrete() => {
                 let mut types = vec![ty1.clone(), ty2.clone()];
-                // Without sorting, these are "different" types:
-                //      Union(Int, String)
-                //      Union(String, Int)
                 types.sort();
                 types.dedup();
-                Union(types)
+                Self::collapse_union(types)
             },
-            // finally, need to default to Any if we can't join more precisely 
+            // finally, need to default to Any if we can't join more precisely
             _ => Any,
 
+        }
+    }
+
+    /// If a union contains types with incompatible LLVM representations
+    /// (some need boxing like Int/Bool, some are already pointers like List/String/BoxedLispVal),
+    /// collapse to BoxedLispVal since everything can be represented as a boxed pointer.
+    /// Even Int + Bool collapses because they have different LLVM bit widths (i32 vs i1).
+    fn collapse_union(types: Vec<Type>) -> Type {
+        if types.len() == 1 {
+            return types.into_iter().next().unwrap();
+        }
+
+        let has_boxable = types.iter().any(|t| t.needs_boxing());
+        let has_pointer = types.iter().any(|t| !t.needs_boxing());
+
+        if has_boxable && has_pointer {
+            // Mixed representations: Int/Bool mixed with pointer types
+            Type::BoxedLispVal
+        } else if has_boxable {
+            // All types need boxing but have different LLVM types (i32 vs i1)
+            Type::BoxedLispVal
+        } else {
+            // All pointer types (e.g., List + String) - safe as Union
+            Type::Union(types)
         }
     }
 
@@ -475,22 +491,42 @@ mod ir_types_tests {
     #[test]
     fn test_type_join(){
         use Type::*;
-        assert_eq!(Union(vec![Int, String]), Union(vec![Int, String]).join(&Int));
-        assert_eq!(Union(vec![Int, String]), Int.join(&Union(vec![Int, String])));
-        assert_eq!(Union(vec![Int, Bool]), Bool.join(&Int));
-        assert_eq!(Union(vec![Int, Bool]), Int.join(&Bool));
-        
-        assert_eq!(Union(vec![Int, Bool, String, Vector, Union(vec![Bool, Vector]) ]), 
-            Union(vec![Int, String, Union(vec![Bool, Vector])])
-                .join(&Union(vec![Vector, Int, Bool ])));
 
-        // .join with Bottom type acts as identity
+        // Same type joins with itself
+        assert_eq!(Int, Int.join(&Int));
+        assert_eq!(String, String.join(&String));
+
+        // Bottom is identity for join
         assert_eq!(String, String.join(&Bottom));
         assert_eq!(String, Bottom.join(&String));
 
-        // Any always dominates teh .join 
-        assert_eq!(Any, Union(vec![Int, String, Union(vec![Bool, Vector])]).join(&Any));
+        // Any always dominates
         assert_eq!(Any, Any.join(&Vector));
+
+        // All-pointer unions stay as Union
+        assert_eq!(Union(vec![String, List]), List.join(&String));
+        assert_eq!(Union(vec![String, List]), String.join(&List));
+
+        // Union absorbs compatible pointer types
+        assert_eq!(Union(vec![String, List, Vector]),
+            Union(vec![String, List]).join(&Vector));
+
+        // Mixed boxed/unboxed collapses to BoxedLispVal
+        assert_eq!(BoxedLispVal, Bool.join(&String));
+        assert_eq!(BoxedLispVal, Int.join(&List));
+        assert_eq!(BoxedLispVal, Bool.join(&BoxedLispVal));
+        assert_eq!(BoxedLispVal, Int.join(&BoxedLispVal));
+
+        // Even Int + Bool collapses (different LLVM bit widths: i32 vs i1)
+        assert_eq!(BoxedLispVal, Int.join(&Bool));
+        assert_eq!(BoxedLispVal, Bool.join(&Int));
+
+        // Union + incompatible type collapses
+        assert_eq!(BoxedLispVal, Union(vec![String, List]).join(&Int));
+        assert_eq!(BoxedLispVal, Int.join(&Union(vec![String, List])));
+
+        // Any dominates union
+        assert_eq!(Any, Union(vec![String, List]).join(&Any));
     }
 
     #[test]
