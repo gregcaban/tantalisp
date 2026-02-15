@@ -114,8 +114,13 @@ impl Type {
     }
 
     pub fn needs_rc(&self) -> bool {
-        matches!(self, Type::String | Type::List 
-                | Type::Vector | Type::Function{..})
+        match self {
+            Type::String | Type::List | Type::Vector | Type::Function { .. } 
+                | Type::BoxedLispVal
+                | Type::Any => true,
+            Type::Union(types) => types.iter().all(|t| !t.needs_boxing()),
+            _ => false
+        }
     }
 
     pub fn is_subtype_of(&self, other: &Type) -> bool {

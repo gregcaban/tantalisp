@@ -137,7 +137,28 @@ impl RefCountOptimizer {
             let mut new_instr = Vec::new();
             for (idx, i) in bb.instructions.iter().enumerate() {
                 new_instr.push(i.clone());
+                if matches!(i, Instruction::Phi { .. }) {
+                    // Phi node incoming values shouldn't be released in the merge block 
+                    // as they're only defined in it's source block
+                    // Phi should transfer ownership to Phi result, 
+                    // which should be responsible for releasing the underyling value
+                    continue;
+                }
+
+
+                let consumed = i.consumes();
+                for consumed in consumed.iter() {
+                    if let Some(ty) = self.type_map.get(consumed) {
+                        if ty.needs_rc() {
+                            new_instr.push(Instruction::Retain { value: consumed.clone() });
+                        }
+                    }
+                }
+
                 for used in i.uses() {
+                    if consumed.contains(&used) {
+                        continue;
+                    }
                     if let Some(ty) = self.type_map.get(&used) {
                         // if the used value is heap allocated
                         if ty.needs_rc() {

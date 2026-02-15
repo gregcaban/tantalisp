@@ -118,6 +118,30 @@ impl Instruction {
         }
     }
 
+    pub fn consumes(&self) -> Vec<SsaId> {
+        match self {
+            // Containers take ownership of their elements
+            Instruction::MakeList {  elements, .. } => elements.clone(),
+            Instruction::MakeVector { elements , ..} => elements.clone(),
+            Instruction::MakeClosure { captures, .. } => captures.clone(),
+            Instruction::PrimOp { op, args, .. } => match op {
+                Operator::ListNew |
+                Operator::ListCons |
+                // Operator::ListHead |
+                // Operator::ListTail |
+                Operator::VectorNew |
+                // Operator::VectorGet |
+                // Operator::VectorSet |
+                Operator::StringConcat =>  args.clone(),
+                _ => vec![]
+            }
+
+            // StoreGlobal transfers it to global env
+            Instruction::StoreGlobal { val_id, .. } => vec![*val_id],
+            _ => vec![],
+        }
+    }
+
     /// Gett all SSA variables used by this instruction
     /// very useful for variable lifetime tracking, like during reference counting
     pub fn uses(&self) -> Vec<SsaId> {

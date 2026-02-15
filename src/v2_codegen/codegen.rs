@@ -19,10 +19,7 @@ use inkwell::{
 #[cfg(target_pointer_width = "64")]
 use super::runtime::ConsCellLayout;
 use super::runtime::{LispValLayout, TAG_BOOL, TAG_INT, TAG_LAMBDA, TAG_NIL, TAG_STRING};
-
-#[cfg(test)]
 mod codegen_test;
-
 
 pub struct CodeGen<'ctx> {
     ctx: &'ctx Context,
