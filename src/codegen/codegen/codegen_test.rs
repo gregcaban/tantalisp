@@ -1,6 +1,6 @@
 #[cfg(test)]
 mod codegen_test {
-    use crate::{lexer::tokenize, parser::parse, v2_codegen::CodeGen};
+    use crate::{lexer::tokenize, parser::parse, codegen::CodeGen};
     use crate::{ir::lower_to_ir};
     use anyhow::{anyhow, Result};
     use inkwell::context::Context;

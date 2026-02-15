@@ -1,9 +1,8 @@
 pub mod lexer;
 pub mod parser;
 mod evaluator;
-// mod codegen;
 pub mod ir;
-pub mod v2_codegen;
+pub mod codegen;
 
 
 use anyhow::{anyhow, Result};
@@ -14,13 +13,13 @@ use rustyline::DefaultEditor;
 use lexer::tokenize;
 use parser::parse;
 use evaluator::{eval, eval_with_env};
-use v2_codegen::CodeGen;
+use codegen::CodeGen;
 
 // Re-export Environment for REPL
 pub use evaluator::Environment;
 
 // Re-export GC debug functions
-pub use v2_codegen::{set_gc_debug_mode, start_gc_monitor};
+pub use codegen::{set_gc_debug_mode, start_gc_monitor};
 
 pub struct Tantalisp<'l> {
     debug_mode: bool,
