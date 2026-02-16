@@ -174,7 +174,7 @@ impl<'l> Tantalisp<'l> {
 
             codegen.namespace = Some(ns);
 
-            let result = codegen.compile_and_run()?;
+            let result = codegen.repl_compile()?;
             println!("Result:\n{}", result);
 
         }

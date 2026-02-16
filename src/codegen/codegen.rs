@@ -138,41 +138,6 @@ impl<'ctx> CodeGen<'ctx> {
         }
     }
 
-    pub fn compile_and_run(&mut self) -> Result<String> {
-        if self.debug {
-            println!("-------- SSA IR ----------");
-            println!("{}", self.namespace.as_ref()
-                .map(|ns| ns.to_string())
-                .unwrap_or("repl_compile got EMPTY Namespace".to_string()));
-            println!("--------------------------\n");
-        }
-
-        let entry_fn_name = self.emit_ns()?;
-
-        if self.debug {
-            // print LLVM IR
-            println!("-------- LLVM IR ---------");
-            self.module.print_to_stderr();
-            println!("--------------------------");
-        }
-
-        let engine = self.create_execution_engine()?;
-
-        unsafe {
-            type MainFunc = unsafe extern "C" fn() -> *mut LispValLayout;
-            //get handle to the main function
-            let jit_function: JitFunction<MainFunc> = engine.get_function(&entry_fn_name)?;
-
-            //call it
-            let lisp_val_ptr = jit_function.call();
-            if lisp_val_ptr.is_null() {
-                bail!("JIT returned null pointer");
-            }
-            lisp_val_to_string(lisp_val_ptr)
-            // Ok("TODO - Learn how to print results".to_string())
-        }
-    }
-
     pub fn new(ctx: &'ctx Context, debug_mode: bool) -> Self {
         let module = ctx.create_module("tantalisp_main");
         let builder = ctx.create_builder();
@@ -628,7 +593,7 @@ impl<'ctx> CodeGen<'ctx> {
     }
     
     fn emit_lambda(&mut self, ns: &Namespace, dest: &TypedValue, f_id: FunctionId, captures: &Vec<SsaId>) -> Result<()> {
-        let f = ns.lookup_function(f_id).ok_or(anyhow!("Failied to find FunctionId: {}", f_id))?;
+        let f = ns.lookup_function(f_id).ok_or(anyhow!("Failed to find FunctionId: {}", f_id))?;
         // each lambda will be emited at top level Namespace loop, so we just need to look it up here
         let arg_types:Vec<Type> = f.params.iter().map(|p| p.ty.clone()).collect();
         if self.debug {
