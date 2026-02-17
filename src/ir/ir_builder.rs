@@ -360,9 +360,12 @@ impl<'n> IrLoweringContext<'n> {
         f_end_block.terminate(Terminator::Jump { target: merge_bb });
         let f_end_block = self.builder.current_block;
 
-        // merge with Phi node
+        // merge with Phi node — compute type from incoming values
         self.builder.switch_block(merge_bb);
-        let result = self.builder.fresh_ssa(&mut self.namespace.next_ssa_id, Type::Any);
+        let t_type = self.get_ssa_type(t_val)?;
+        let f_type = self.get_ssa_type(f_val)?;
+        let phi_type = t_type.join(&f_type);
+        let result = self.builder.fresh_ssa(&mut self.namespace.next_ssa_id, phi_type);
         let result_id = result.id;
         let merge_block = self.current_block()?;
         merge_block.emit(Instruction::Phi { dest: result, incoming: vec![
@@ -441,26 +444,17 @@ impl<'n> IrLoweringContext<'n> {
          let mut result = self.lower_block(body)?;
          let result_type = self.get_ssa_type(result)?;
 
-         // Decide the function's return type and box if necessary
-         let return_type = match &result_type {
-             Type::Int | Type::Bool => {
-                 // Scalar types: return unboxed for performance!
-                 result_type.clone()
-             }
-             Type::String | Type::List | Type::Vector => {
-                 // Heap types: already pointers, return as-is
-                 result_type.clone()
-             }
-             Type::Any | Type::Union(_) => {
-                 // Unknown/mixed types: must box
-                 result = self.emit_box(result)?;
-                 Type::BoxedLispVal
-             }
-             _ => {
-                 // Conservative: box everything else
-                 result = self.emit_box(result)?;
-                 Type::BoxedLispVal
-             }
+         // Originals always return BoxedLispVal (ptr ABI) so they can be called
+         // indirectly via function pointers. Specialized clones will have their
+         // return types refined by type inference.
+         let return_type = if result_type.needs_boxing() {
+             // Scalar types (Int, Bool): box to pointer for ptr ABI
+             result = self.emit_box(result)?;
+             Type::BoxedLispVal
+         } else {
+             // Already a pointer type (List, String, Any, BoxedLispVal, etc.)
+             // Normalize to BoxedLispVal for consistent ABI
+             Type::BoxedLispVal
          };
 
          let bb = self.current_block()?;

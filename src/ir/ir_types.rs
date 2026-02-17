@@ -227,19 +227,9 @@ impl Type {
             return types.into_iter().next().unwrap();
         }
 
-        let has_boxable = types.iter().any(|t| t.needs_boxing());
-        let has_pointer = types.iter().any(|t| !t.needs_boxing());
-
-        if has_boxable && has_pointer {
-            // Mixed representations: Int/Bool mixed with pointer types
-            Type::BoxedLispVal
-        } else if has_boxable {
-            // All types need boxing but have different LLVM types (i32 vs i1)
-            Type::BoxedLispVal
-        } else {
-            // All pointer types (e.g., List + String) - safe as Union
-            Type::Union(types)
-        }
+        // All unions collapse to BoxedLispVal — they all share ptr representation
+        // and codegen doesn't handle Union types in most places
+        Type::BoxedLispVal
     }
 
 
@@ -503,13 +493,10 @@ mod ir_types_tests {
         // Any always dominates
         assert_eq!(Any, Any.join(&Vector));
 
-        // All-pointer unions stay as Union
-        assert_eq!(Union(vec![String, List]), List.join(&String));
-        assert_eq!(Union(vec![String, List]), String.join(&List));
-
-        // Union absorbs compatible pointer types
-        assert_eq!(Union(vec![String, List, Vector]),
-            Union(vec![String, List]).join(&Vector));
+        // All unions collapse to BoxedLispVal (same ptr representation)
+        assert_eq!(BoxedLispVal, List.join(&String));
+        assert_eq!(BoxedLispVal, String.join(&List));
+        assert_eq!(BoxedLispVal, BoxedLispVal.join(&Vector));
 
         // Mixed boxed/unboxed collapses to BoxedLispVal
         assert_eq!(BoxedLispVal, Bool.join(&String));

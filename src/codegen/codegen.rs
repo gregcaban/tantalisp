@@ -783,7 +783,7 @@ impl<'ctx> CodeGen<'ctx> {
                     [xs_ssa_id] => {
                         let (ty, val) = self.lookup_ssa_id_with_type(xs_ssa_id)?;
                         match ty {
-                            Type::List | Type::BoxedLispVal=> {
+                            Type::List | Type::BoxedLispVal | Type::Any => {
                                 let lst_ptr = self.unbox_list(val.into_pointer_value())?;
                                 let head_elem_ptr = self.emit_list_car(lst_ptr)?;
                                 self.call_retain(head_elem_ptr.as_basic_value_enum())?;
@@ -793,8 +793,8 @@ impl<'ctx> CodeGen<'ctx> {
                                 } else {
                                     Ok(head_elem_ptr.as_basic_value_enum())
                                 }
-                                 
-                            }, 
+
+                            },
                             _ => bail!("Operator::ListHead expects argument of type List!")
                         }
                         
@@ -815,7 +815,7 @@ impl<'ctx> CodeGen<'ctx> {
                         let lst_val = *lst_val;
                         let lst_ty = lst_ty.clone();
                             match lst_ty {
-                                Type::List | Type::BoxedLispVal=> {
+                                Type::List | Type::BoxedLispVal | Type::Any => {
                                     // box_value checks if it needs to box or not
                                     let new_elem_ptr = self.box_value(new_elem_val, &new_elem_ty)?;
 
@@ -827,9 +827,9 @@ impl<'ctx> CodeGen<'ctx> {
                                     } else {
                                         Ok(new_lst_ptr.as_basic_value_enum())
                                     }
-                                    
-                                }, 
-                                _ => bail!("Operator::ListCons expects argument of type List!")
+
+                                },
+                                _ => bail!("Operator::ListCons expects argument of type List! Got: {}", lst_ty)
                             }
                         
                     },
@@ -841,7 +841,7 @@ impl<'ctx> CodeGen<'ctx> {
                     [xs_ssa_id] => {
                         let (ty, val) = self.lookup_ssa_id_with_type(xs_ssa_id)?;
                         match ty {
-                            Type::List | Type::BoxedLispVal=> {
+                            Type::List | Type::BoxedLispVal | Type::Any => {
                                 let lst_ptr = self.unbox_list(val.into_pointer_value())?;
                                 let lst_tail_ptr = self.emit_list_cdr(lst_ptr)?;
                                 self.call_retain(lst_tail_ptr.as_basic_value_enum())?;
@@ -851,8 +851,8 @@ impl<'ctx> CodeGen<'ctx> {
                                 } else {
                                     Ok(lst_tail_ptr.as_basic_value_enum())
                                 }
-                                 
-                            }, 
+
+                            },
                             _ => bail!("Operator::ListTail expects argument of type List!")
                         }
                         
@@ -1144,16 +1144,17 @@ impl<'ctx> CodeGen<'ctx> {
         })
     }
     
-    fn emit_terminator(&mut self, bb: &instructions::BasicBlock, is_entry_point_fn: bool) -> Result<InstructionValue<'ctx>> {
+    fn emit_terminator(&mut self, bb: &instructions::BasicBlock, needs_return_boxing: bool) -> Result<InstructionValue<'ctx>> {
         match bb.terminator  {
-            Terminator::Return { value } =>   { 
+            Terminator::Return { value } =>   {
                 let (ty, ret_val) = self.lookup_ssa_id_with_type(&value)?;
                 let ty = ty.clone();
                 let ret_val = *ret_val;
 
-                // entry point fn must return BoxedLispVal as per contract with runtime
-                // if necessary, inject a box op
-                let final_ret_val = if is_entry_point_fn {
+                // Box return value if needed:
+                // - Entry point functions must return BoxedLispVal per runtime contract
+                // - Functions with Any params must return ptr for indirect call ABI compatibility
+                let final_ret_val = if needs_return_boxing {
                     self.box_value(ret_val, &ty)?.into()
                 } else {
                     ret_val
