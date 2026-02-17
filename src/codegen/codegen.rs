@@ -92,10 +92,13 @@ macro_rules! emit_int_cmp_binop {
 impl<'ctx> CodeGen<'ctx> {
     pub fn repl_compile(&mut self) -> Result<String> {
 
-        if let Some(Some(old_entry_point_fn)) = self.namespace.as_ref().map(|ns|
-                ns.get_entry_fn().and_then(|f| self.module.get_function(&f.name))) {
-            unsafe {
-                old_entry_point_fn.delete();
+        // Delete old entry function from LLVM module and our tracking maps
+        if let Some(ns) = self.namespace.as_ref() {
+            if let Some(entry_fn) = ns.get_entry_fn() {
+                if let Some(llvm_fn) = self.module.get_function(&entry_fn.name) {
+                    unsafe { llvm_fn.delete(); }
+                }
+                self.functions_by_id.remove(&entry_fn.id);
             }
         }
 
@@ -274,31 +277,35 @@ impl<'ctx> CodeGen<'ctx> {
 
 
     fn emit_ns(&mut self) -> Result<String> {
-        // Clear state from previous compilation
-        self.functions.clear();
-        self.ssa_values.clear();
-        self.basic_blocks.clear();
-
         let ns = std::mem::take(&mut self.namespace)
             .ok_or(anyhow!("emit_ns called with namespace: None"))?;
-        // Two-pass compilation to handle forward references:
-        // Pass 1: Declare all function signatures and register them
+
+        // Incremental compilation: only compile functions not already emitted
+        let new_functions: Vec<FunctionId> = ns.functions.keys()
+            .filter(|fid| !self.functions_by_id.contains_key(fid))
+            .cloned()
+            .collect();
+
         if self.debug {
-            eprintln!("Pass 1: Registering {} functions", ns.functions.len());
+            eprintln!("Pass 1: Registering {} new functions ({} total in namespace)",
+                new_functions.len(), ns.functions.len());
         }
-        for (key, f) in &ns.functions {
-            let param_types: Vec<_> = f.params.iter().map(|p|p.ty.clone()).collect();
+
+        // Pass 1: Declare new function signatures
+        for fid in &new_functions {
+            let f = &ns.functions[fid];
+            let param_types: Vec<_> = f.params.iter().map(|p| p.ty.clone()).collect();
             if self.debug {
-                eprintln!("  Registering: key={:?}, f.id={:?}, f.name={}, params={:?}", key, f.id, f.name, param_types);
+                eprintln!("  Registering: f.id={:?}, f.name={}, params={:?}", f.id, f.name, param_types);
             }
             let fn_type = self.compute_fn_signature(&param_types, &f.return_type)?;
             let fn_val = self.module.add_function(&f.name, fn_type, None);
             self.add_function(f.id, &param_types, fn_val);
         }
 
-    
-        // Pass 2: Emit function bodies (now all functions are registered)
-        for (_, f) in &ns.functions {
+        // Pass 2: Emit bodies for new functions only
+        for fid in &new_functions {
+            let f = &ns.functions[fid];
             self.emit_fn_body(f, &ns)?;
         }
 
