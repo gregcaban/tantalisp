@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ffi::{CStr, c_char},
 };
 
@@ -59,9 +59,8 @@ pub struct CodeGen<'ctx> {
     ssa_values: HashMap<SsaId, (Type, BasicValueEnum<'ctx>)>,
     basic_blocks: HashMap<BlockId, BasicBlock<'ctx>>,
     functions: HashMap<SpecializationKey, FunctionValue<'ctx>>,
-    // Fallback: FunctionId -> FunctionValue for when specialization key doesn't match
-    // (e.g., caller sees (Any,Any) but function was registered with (Int,Any))
-    functions_by_id: HashMap<FunctionId, FunctionValue<'ctx>>,
+    // Track which FunctionIds have been emitted to LLVM (for incremental compilation)
+    emitted_functions: HashSet<FunctionId>,
 
     pending_phis: Vec<(PhiValue<'ctx>, Vec<(SsaId, BlockId)>)>,
     function_interner: FunctionSpecializationInterner,
@@ -98,7 +97,7 @@ impl<'ctx> CodeGen<'ctx> {
                 if let Some(llvm_fn) = self.module.get_function(&entry_fn.name) {
                     unsafe { llvm_fn.delete(); }
                 }
-                self.functions_by_id.remove(&entry_fn.id);
+                self.emitted_functions.remove(&entry_fn.id);
             }
         }
 
@@ -224,7 +223,7 @@ impl<'ctx> CodeGen<'ctx> {
             ssa_values: HashMap::new(),
             basic_blocks: HashMap::new(),
             functions: HashMap::new(),
-            functions_by_id: HashMap::new(),
+            emitted_functions: HashSet::new(),
             execution_engines: Vec::new(),
             function_interner: FunctionSpecializationInterner::new(),
             pending_phis: Vec::new(),
@@ -282,7 +281,7 @@ impl<'ctx> CodeGen<'ctx> {
 
         // Incremental compilation: only compile functions not already emitted
         let new_functions: Vec<FunctionId> = ns.functions.keys()
-            .filter(|fid| !self.functions_by_id.contains_key(fid))
+            .filter(|fid| !self.emitted_functions.contains(fid))
             .cloned()
             .collect();
 
@@ -303,10 +302,18 @@ impl<'ctx> CodeGen<'ctx> {
             self.add_function(f.id, &param_types, fn_val);
         }
 
-        // Pass 2: Emit bodies for new functions only
+        // Pass 2: Emit bodies for new functions
+        // Originals (non-entry, non-clone) get stub bodies — their internal types
+        // are inconsistent (Any params but Int operations). They exist only as
+        // function pointers for MakeClosure. Phase 5 will emit proper generic bodies.
         for fid in &new_functions {
             let f = &ns.functions[fid];
-            self.emit_fn_body(f, &ns)?;
+            let is_original = !f.is_entry_point() && !ns.clone_origins.contains_key(fid);
+            if is_original {
+                self.emit_stub_body(f)?;
+            } else {
+                self.emit_fn_body(f, &ns)?;
+            }
         }
 
         let entry_fn = ns
@@ -316,6 +323,27 @@ impl<'ctx> CodeGen<'ctx> {
         let entry_fn_name = entry_fn.name.clone();
         self.namespace = Some(ns);
         Ok(entry_fn_name)
+    }
+
+    /// Emit a minimal valid body for original functions.
+    /// Originals exist as function pointers for MakeClosure but have inconsistent
+    /// internal types (Any params + Int operations). A real body will be emitted
+    /// in Phase 5 with proper unbox instructions.
+    fn emit_stub_body(&mut self, f: &Function) -> Result<()> {
+        let arg_types: Vec<Type> = f.params.iter().map(|p| p.ty.clone()).collect();
+        let fn_val = self.lookup_function(f.id, &arg_types)?;
+
+        let entry_bb = self.ctx.append_basic_block(fn_val, "entry");
+        self.builder.position_at_end(entry_bb);
+
+        // Return a null pointer (all originals have ptr return type since they're generic)
+        let null = self.ptr_type.const_null();
+        self.builder.build_return(Some(&null))?;
+
+        if !fn_val.verify(true) {
+            bail!("Stub function verification failed: {}", f.name);
+        }
+        Ok(())
     }
 
     fn emit_fn_body(&mut self, f: &Function, ns: &Namespace) -> Result<()> {
@@ -483,117 +511,97 @@ impl<'ctx> CodeGen<'ctx> {
         let (lambda_type, _) = self.lookup_ssa_id_with_type(func)?;
         let lambda_type = lambda_type.clone();
 
-        let arg_vals: Result<Vec<_>> = args.iter().map(|a| self.lookup_ssa_id(a).copied()).collect();
-        let arg_vals = arg_vals?;
-        let arg_types: Vec<Type> = args.iter()
-            .map(|a| ns.lookup_ssa_type(a).cloned().unwrap_or(Type::Any))
-            .collect();
-        if let Type::Function { params, return_type } = lambda_type {
-            if let Some(func_id) =
-                    ns.lookup_ssa_info(func).and_then(|i| i.function_id.clone()) {
-                let func_val = self.lookup_function(func_id, &params)?;
-                let args_metadata = self.coerce_call_args(arg_vals, &arg_types, func_val)?;
-                let call_val = self.builder.build_call(func_val, &args_metadata, "direct_function_call")?;
+        // Try to resolve to a direct call if we know the function identity
+        let known_func_id = ns.lookup_ssa_info(func).and_then(|i| i.function_id.clone());
+
+        match (&lambda_type, known_func_id) {
+            // Known function identity → direct call
+            (Type::Function { .. } | Type::Any, Some(func_id)) => {
+                let f = ns.lookup_function(func_id).ok_or(anyhow!("emit_call: FunctionId {:?} not in namespace", func_id))?;
+                let param_types: Vec<Type> = f.params.iter().map(|p| p.ty.clone()).collect();
+                let func_val = self.lookup_function(func_id, &param_types)?;
+                let arg_vals = self.coerce_args_to_params(args, func_val)?;
+                let call_val = self.builder.build_call(func_val, &arg_vals, "direct_function_call")?;
                 let call_result = call_val.try_as_basic_value().left().ok_or(anyhow!("Failed to get call result as basic value"))?;
-
                 self.ssa_values.insert(dest.id, (dest.ty.clone(), call_result));
+                Ok(())
+            }
 
-            } else {
-                // needs to be an indirect call
+            // Unknown function identity → indirect call
+            // MakeClosure always boxes the ORIGINAL function, which has all-ptr ABI.
+            // So indirect calls must always use all-ptr params and return.
+            (Type::Function { .. } | Type::Any, None) => {
                 let (_, func_val) = self.lookup_ssa_id_with_type(func)?;
-                let fn_type = self.compute_fn_signature(&params, &*return_type)?;
+                let any_params: Vec<Type> = args.iter().map(|_| Type::Any).collect();
+                let fn_type = self.compute_fn_signature(&any_params, &Type::Any)?;
                 let lisp_val_ptr = func_val.into_pointer_value();
                 let func_val_ptr = self.unbox_lambda(lisp_val_ptr)?;
-
-                let args_metadata: Vec<BasicMetadataValueEnum> = arg_vals.iter().map(|&a| a.into()).collect();
-                let call_val = self.builder.build_indirect_call(fn_type, func_val_ptr, &args_metadata, "indirect_function_call")?;
+                // Coerce args to ptr: indirect calls always use ptr ABI
+                let arg_vals: Vec<BasicMetadataValueEnum> = args.iter()
+                    .map(|a| {
+                        let val = *self.lookup_ssa_id(a)?;
+                        if val.is_int_value() {
+                            let ty = if val.into_int_value().get_type() == self.ctx.bool_type() {
+                                Type::Bool
+                            } else {
+                                Type::Int
+                            };
+                            Ok(self.box_value(val, &ty)?.into())
+                        } else {
+                            Ok(val.into())
+                        }
+                    })
+                    .collect::<Result<_>>()?;
+                let call_val = self.builder.build_indirect_call(fn_type, func_val_ptr, &arg_vals, "indirect_function_call")?;
                 let call_result = call_val.try_as_basic_value().left().ok_or(anyhow!("Failed to get call result as basic value"))?;
-
                 self.ssa_values.insert(dest.id, (dest.ty.clone(), call_result));
+                Ok(())
             }
-            Ok(())
 
-        } else if Type::Any == lambda_type {
-            if let Some(func_id) =
-                    ns.lookup_ssa_info(func).and_then(|i| i.function_id.clone()) {
-                let func_val = self.lookup_function(func_id, &arg_types)?;
-                let args_metadata = self.coerce_call_args(arg_vals, &arg_types, func_val)?;
-                let call_val = self.builder.build_call(func_val, &args_metadata, "direct_function_call")?;
-                let call_result = call_val.try_as_basic_value().left().ok_or(anyhow!("Failed to get call result as basic value"))?;
-
-                self.ssa_values.insert(dest.id, (dest.ty.clone(), call_result));
-
-            } else {
-                // needs to be an indirect call
-                let (lambda_type, func_val) = self.lookup_ssa_id_with_type(func)?;
-                let args_metadata: Vec<BasicMetadataValueEnum> = arg_vals.iter().map(|&a| a.into()).collect();
-                if let Type::Function { params, return_type  } = lambda_type {
-                    let fn_type = self.compute_fn_signature(&params, &*return_type)?;
-                    let lisp_val_ptr = func_val.into_pointer_value();
-                    let func_val_ptr = self.unbox_lambda(lisp_val_ptr)?;
-
-                    let call_val = self.builder.build_indirect_call(fn_type, func_val_ptr, &args_metadata, "indirect_function_call")?;
-                    let call_result = call_val.try_as_basic_value().left().ok_or(anyhow!("Failed to get call result as basic value"))?;
-
-                    self.ssa_values.insert(dest.id, (dest.ty.clone(), call_result));
-                } else {
-                    let fn_type = self.compute_fn_signature(&arg_types, &Type::Any)?;
-                    let lisp_val_ptr = func_val.into_pointer_value();
-                    let func_val_ptr = self.unbox_lambda(lisp_val_ptr)?;
-
-                    let call_val = self.builder.build_indirect_call(fn_type, func_val_ptr, &args_metadata, "indirect_function_call")?;
-                    let call_result = call_val.try_as_basic_value().left().ok_or(anyhow!("Failed to get call result as basic value"))?;
-
-                    self.ssa_values.insert(dest.id, (dest.ty.clone(), call_result));
-                }
-
-            }
-            Ok(())
-        }
-        else {
-            bail!("Invalid type for SsaId: {}, only Type::Function allowed in call position, found: {}", func,  lambda_type)
+            _ => bail!("Invalid type for SsaId: {}, only Type::Function allowed in call position, found: {}", func, lambda_type)
         }
     }
     
-    /// Coerce call arguments to match the LLVM function's expected parameter types.
-    /// Handles mismatches where caller passes ptr but function expects i32 (unbox), or vice versa (box).
-    fn coerce_call_args(&mut self, arg_vals: Vec<BasicValueEnum<'ctx>>, arg_types: &[Type], func_val: FunctionValue<'ctx>) -> Result<Vec<BasicMetadataValueEnum<'ctx>>> {
-        let mut coerced = Vec::with_capacity(arg_vals.len());
-        for (i, (val, actual_ty)) in arg_vals.iter().zip(arg_types.iter()).enumerate() {
-            let expected_llvm_type = func_val.get_nth_param(i as u32)
-                .map(|p| p.get_type());
-            let coerced_val = match expected_llvm_type {
-                Some(inkwell::types::BasicTypeEnum::IntType(int_ty)) if val.is_pointer_value() => {
-                    // Function expects int but we have pointer -> unbox
+    /// Coerce SSA args to match callee's LLVM param types (box/unbox as needed).
+    /// This is needed because type inference doesn't always insert Unbox/Box
+    /// instructions at call boundaries. Will be removed when it does (Phase 5).
+    fn coerce_args_to_params(&mut self, args: &[SsaId], func_val: FunctionValue<'ctx>) -> Result<Vec<BasicMetadataValueEnum<'ctx>>> {
+        let mut coerced = Vec::with_capacity(args.len());
+        for (i, a) in args.iter().enumerate() {
+            let val = *self.lookup_ssa_id(a)?;
+            let expected = func_val.get_nth_param(i as u32).map(|p| p.get_type());
+            let result: BasicMetadataValueEnum = match expected {
+                Some(BasicTypeEnum::IntType(int_ty)) if val.is_pointer_value() => {
                     if int_ty == self.ctx.bool_type() {
-                        let unboxed = self.unbox_bool(val.into_pointer_value())?;
-                        unboxed.into()
+                        self.unbox_bool(val.into_pointer_value())?.into()
                     } else {
-                        let unboxed = self.unbox_int(val.into_pointer_value())?;
-                        unboxed.into()
+                        self.unbox_int(val.into_pointer_value())?.into()
                     }
                 }
-                Some(inkwell::types::BasicTypeEnum::PointerType(_)) if val.is_int_value() => {
-                    // Function expects pointer but we have int -> box
-                    let boxed = self.box_value(*val, actual_ty)?;
-                    boxed.into()
+                Some(BasicTypeEnum::PointerType(_)) if val.is_int_value() => {
+                    let ty = if val.into_int_value().get_type() == self.ctx.bool_type() {
+                        Type::Bool
+                    } else {
+                        Type::Int
+                    };
+                    self.box_value(val, &ty)?.into()
                 }
-                _ => (*val).into(),
+                _ => val.into(),
             };
-            coerced.push(coerced_val);
+            coerced.push(result);
         }
         Ok(coerced)
     }
 
     fn emit_direct_call(&mut self, ns: &Namespace, dest: &TypedValue, func: FunctionId, args: &Vec<SsaId>) -> Result<()> {
-        let arg_types = args.iter().map(|a| ns.lookup_ssa_type(a).cloned()).collect::<Option<Vec<Type>>>();
-        let arg_types= arg_types.ok_or(anyhow!("Couldn't find types for one of parameters, ssa_ids: {:?}", args))?;
+        let f = ns.lookup_function(func).ok_or(anyhow!("emit_direct_call: FunctionId {:?} not in namespace", func))?;
+        let param_types: Vec<Type> = f.params.iter().map(|p| p.ty.clone()).collect();
 
-        let func_val = self.lookup_function(func, &arg_types)?;
-        let arg_vals: Result<Vec<_>> = args.iter().map(|a| self.lookup_ssa_id(a).copied()).collect();
-        let arg_vals = arg_vals?;
-        let args_metadata = self.coerce_call_args(arg_vals, &arg_types, func_val)?;
-        let call_val = self.builder.build_call(func_val, &args_metadata, "direct_function_call")?;
+        let func_val = self.lookup_function(func, &param_types)?;
+        // Coerce args to match callee's LLVM param types (box/unbox as needed)
+        // TODO: Remove once type inference inserts Unbox/Box at all call boundaries
+        let arg_vals = self.coerce_args_to_params(args, func_val)?;
+        let call_val = self.builder.build_call(func_val, &arg_vals, "direct_function_call")?;
         let call_result = call_val.try_as_basic_value().left().ok_or(anyhow!("Failed to get call result as basic value"))?;
         self.ssa_values.insert(dest.id, (dest.ty.clone(), call_result));
         Ok(())
@@ -623,19 +631,14 @@ impl<'ctx> CodeGen<'ctx> {
     fn add_function(&mut self, id: FunctionId, arg_types: &[Type], fn_val: FunctionValue<'ctx>) {
         let fn_spec_key = self.function_key(id, &arg_types);
         self.functions.insert(fn_spec_key, fn_val);
-        self.functions_by_id.insert(id, fn_val);
+        self.emitted_functions.insert(id);
     }
 
     fn lookup_function(&mut self, id: FunctionId, arg_types: &[Type]) -> Result<FunctionValue<'ctx>> {
         let fn_spec_key = self.function_key(id, &arg_types);
-        if let Some(fv) = self.functions.get(&fn_spec_key) {
-            return Ok(*fv);
-        }
-        // Fallback: caller's view of arg types may differ from registered types
-        // (e.g., caller sees (Any,Any) but function was registered with (Int,Any))
-        self.functions_by_id.get(&id)
+        self.functions.get(&fn_spec_key)
             .copied()
-            .ok_or(anyhow!("Function: {:?} not found", id))
+            .ok_or(anyhow!("Function: {:?} not found with types {:?}", id, arg_types))
     }
     
     fn emit_unbox(&mut self, dest: &TypedValue, value: &SsaId, expected_type: &Type) -> Result<()> {
