@@ -520,7 +520,9 @@ impl<'ctx> CodeGen<'ctx> {
                 let f = ns.lookup_function(func_id).ok_or(anyhow!("emit_call: FunctionId {:?} not in namespace", func_id))?;
                 let param_types: Vec<Type> = f.params.iter().map(|p| p.ty.clone()).collect();
                 let func_val = self.lookup_function(func_id, &param_types)?;
-                let arg_vals = self.coerce_args_to_params(args, func_val)?;
+                let arg_vals: Vec<BasicMetadataValueEnum> = args.iter()
+                    .map(|a| Ok((*self.lookup_ssa_id(a)?).into()))
+                    .collect::<Result<_>>()?;
                 let call_val = self.builder.build_call(func_val, &arg_vals, "direct_function_call")?;
                 let call_result = call_val.try_as_basic_value().left().ok_or(anyhow!("Failed to get call result as basic value"))?;
                 self.ssa_values.insert(dest.id, (dest.ty.clone(), call_result));
@@ -562,45 +564,14 @@ impl<'ctx> CodeGen<'ctx> {
         }
     }
     
-    /// Coerce SSA args to match callee's LLVM param types (box/unbox as needed).
-    /// This is needed because type inference doesn't always insert Unbox/Box
-    /// instructions at call boundaries. Will be removed when it does (Phase 5).
-    fn coerce_args_to_params(&mut self, args: &[SsaId], func_val: FunctionValue<'ctx>) -> Result<Vec<BasicMetadataValueEnum<'ctx>>> {
-        let mut coerced = Vec::with_capacity(args.len());
-        for (i, a) in args.iter().enumerate() {
-            let val = *self.lookup_ssa_id(a)?;
-            let expected = func_val.get_nth_param(i as u32).map(|p| p.get_type());
-            let result: BasicMetadataValueEnum = match expected {
-                Some(BasicTypeEnum::IntType(int_ty)) if val.is_pointer_value() => {
-                    if int_ty == self.ctx.bool_type() {
-                        self.unbox_bool(val.into_pointer_value())?.into()
-                    } else {
-                        self.unbox_int(val.into_pointer_value())?.into()
-                    }
-                }
-                Some(BasicTypeEnum::PointerType(_)) if val.is_int_value() => {
-                    let ty = if val.into_int_value().get_type() == self.ctx.bool_type() {
-                        Type::Bool
-                    } else {
-                        Type::Int
-                    };
-                    self.box_value(val, &ty)?.into()
-                }
-                _ => val.into(),
-            };
-            coerced.push(result);
-        }
-        Ok(coerced)
-    }
-
     fn emit_direct_call(&mut self, ns: &Namespace, dest: &TypedValue, func: FunctionId, args: &Vec<SsaId>) -> Result<()> {
         let f = ns.lookup_function(func).ok_or(anyhow!("emit_direct_call: FunctionId {:?} not in namespace", func))?;
         let param_types: Vec<Type> = f.params.iter().map(|p| p.ty.clone()).collect();
 
         let func_val = self.lookup_function(func, &param_types)?;
-        // Coerce args to match callee's LLVM param types (box/unbox as needed)
-        // TODO: Remove once type inference inserts Unbox/Box at all call boundaries
-        let arg_vals = self.coerce_args_to_params(args, func_val)?;
+        let arg_vals: Vec<BasicMetadataValueEnum> = args.iter()
+            .map(|a| Ok((*self.lookup_ssa_id(a)?).into()))
+            .collect::<Result<_>>()?;
         let call_val = self.builder.build_call(func_val, &arg_vals, "direct_function_call")?;
         let call_result = call_val.try_as_basic_value().left().ok_or(anyhow!("Failed to get call result as basic value"))?;
         self.ssa_values.insert(dest.id, (dest.ty.clone(), call_result));

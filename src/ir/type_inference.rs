@@ -515,8 +515,102 @@ impl<'n> TypeInference<'n> {
             }
         }
 
+        self.normalize_call_args(&mut f);
         self.namespace.functions.insert(func_id, f);
         Ok(())
+    }
+
+    /// Insert Box/Unbox instructions before DirectCall/Call sites where arg SSA types
+    /// don't match the callee's param types. This ensures codegen never needs to coerce.
+    fn normalize_call_args(&mut self, f: &mut Function) {
+        // Collect fixups: (block_index, instr_index, coercion_instructions, updated_arg_list)
+        struct CallFixup {
+            block_idx: usize,
+            instr_idx: usize,
+            coercions: Vec<Instruction>,
+            new_args: Vec<SsaId>,
+        }
+        let mut fixups: Vec<CallFixup> = Vec::new();
+
+        for (block_idx, bb) in f.blocks.iter().enumerate() {
+            for (instr_idx, instr) in bb.instructions.iter().enumerate() {
+                let (target_func_id, args) = match instr {
+                    Instruction::DirectCall { func, args, .. } => (*func, args),
+                    Instruction::Call { func, args, .. } => {
+                        // Only handle Call with known function identity
+                        if let Some(SsaInfo { function_id: Some(f_id), .. }) =
+                            self.namespace.lookup_ssa_info(func).cloned()
+                        {
+                            (f_id, args)
+                        } else {
+                            continue;
+                        }
+                    }
+                    _ => continue,
+                };
+
+                let param_types: Vec<Type> = match self.namespace.functions.get(&target_func_id) {
+                    Some(target_fn) => target_fn.params.iter().map(|p| p.ty.clone()).collect(),
+                    None => continue,
+                };
+
+                let mut coercions = Vec::new();
+                let mut new_args = args.clone();
+                let mut changed = false;
+
+                for (i, arg_ssa) in args.iter().enumerate() {
+                    let Some(arg_type) = self.namespace.lookup_ssa_type(arg_ssa).cloned() else {
+                        continue;
+                    };
+                    let Some(param_type) = param_types.get(i) else { continue };
+
+                    if arg_type.needs_boxing() && !param_type.needs_boxing() {
+                        // Arg is Int/Bool (unboxed), param expects ptr → insert Box
+                        let boxed_id = SsaId(self.namespace.next_ssa_id);
+                        self.namespace.next_ssa_id += 1;
+                        self.namespace.set_ssa_type(boxed_id, Type::BoxedLispVal);
+                        coercions.push(Instruction::Box {
+                            dest: TypedValue { id: boxed_id, ty: Type::BoxedLispVal },
+                            value: *arg_ssa,
+                        });
+                        new_args[i] = boxed_id;
+                        changed = true;
+                    } else if !arg_type.needs_boxing() && param_type.needs_boxing() {
+                        // Arg is ptr (boxed), param expects Int/Bool → insert Unbox
+                        let unboxed_id = SsaId(self.namespace.next_ssa_id);
+                        self.namespace.next_ssa_id += 1;
+                        self.namespace.set_ssa_type(unboxed_id, param_type.clone());
+                        coercions.push(Instruction::Unbox {
+                            dest: TypedValue { id: unboxed_id, ty: param_type.clone() },
+                            value: *arg_ssa,
+                            expected_type: param_type.clone(),
+                        });
+                        new_args[i] = unboxed_id;
+                        changed = true;
+                    }
+                }
+
+                if changed {
+                    fixups.push(CallFixup { block_idx, instr_idx, coercions, new_args });
+                }
+            }
+        }
+
+        // Apply fixups in reverse order to preserve indices
+        for fixup in fixups.into_iter().rev() {
+            // Update the call's args
+            match &mut f.blocks[fixup.block_idx].instructions[fixup.instr_idx] {
+                Instruction::DirectCall { args, .. } | Instruction::Call { args, .. } => {
+                    *args = fixup.new_args;
+                }
+                _ => unreachable!(),
+            }
+            // Insert coercion instructions before the call
+            let insert_pos = fixup.instr_idx;
+            for (offset, coercion) in fixup.coercions.into_iter().enumerate() {
+                f.blocks[fixup.block_idx].instructions.insert(insert_pos + offset, coercion);
+            }
+        }
     }
 
     fn refine_function_type(&mut self, current_fn_type: Option<Type>, args: &[SsaId]) -> Result<(bool, Type)> {
