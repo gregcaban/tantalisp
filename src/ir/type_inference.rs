@@ -1,4 +1,4 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use anyhow::{anyhow, bail, Result};
 use crate::ir::instructions::{BasicBlock, GlobalBinding, SsaInfo};
 use super::{instructions::{Function, Instruction, Namespace, Terminator}, ir_types::{BlockId, FunctionId, SsaId, Type, TypedValue}};
@@ -11,7 +11,11 @@ pub struct TypeInference<'n> {
     visited: HashSet<BlockId>,
     dirty_functions: HashSet<FunctionId>,
     namespace: &'n mut Namespace,
-    iterations_done: usize
+    iterations_done: usize,
+    /// Memoization: (original_fn_id, concrete callee FunctionIds per param)
+    ///           → cloned FunctionId
+    /// Prevents re-cloning on repeated type inference iterations.
+    monomorphization_cache: HashMap<(FunctionId, Vec<Option<FunctionId>>), FunctionId>,
 }
 
 const MAX_ITERATIONS: usize = 1000;
@@ -23,7 +27,8 @@ impl<'n> TypeInference<'n> {
             visited: HashSet::new(),
             namespace,
             dirty_functions: HashSet::new(),
-            iterations_done: 0
+            iterations_done: 0,
+            monomorphization_cache: HashMap::new(),
         }
     }
 
@@ -146,52 +151,179 @@ impl<'n> TypeInference<'n> {
         Ok(())
     }
 
-    fn check_call_sites(&mut self, func_id: FunctionId) -> Result<()> {
-        let f= self.namespace.functions.remove(&func_id).ok_or(anyhow!("process_function: FunctionId: {} not found!", func_id))?;
+    /// If any args to a DirectCall are functions with known FunctionIds,
+    /// clone the callee specialized for those concrete callees.
+    /// Returns Some(clone_id) if monomorphization happened, None otherwise.
+    fn maybe_monomorphize(
+        &mut self,
+        caller_id: FunctionId,
+        callee_id: FunctionId,
+        args: &[SsaId],
+    ) -> Result<Option<FunctionId>> {
+        // Normalize to original FunctionId so clones reuse the same cache entry
+        let original_callee = self.namespace.clone_origins.get(&callee_id).copied().unwrap_or(callee_id);
+        let original_caller = self.namespace.clone_origins.get(&caller_id).copied().unwrap_or(caller_id);
 
-        for bb in &f.blocks {
-            for i in &bb.instructions {
+        // Don't monomorphize recursive self-calls (even across clones of the same function)
+        if original_callee == original_caller {
+            return Ok(None);
+        }
+
+        // Collect function_id for each argument (None if not a function)
+        let callee_ids: Vec<Option<FunctionId>> = args.iter().map(|arg_ssa| {
+            self.namespace
+                .lookup_ssa_info(arg_ssa)
+                .and_then(|info| info.function_id)
+        }).collect();
+
+        // If no argument carries a concrete function_id, nothing to monomorphize
+        if callee_ids.iter().all(|id| id.is_none()) {
+            return Ok(None);
+        }
+
+        // Check memoization cache — always keyed on original FunctionId
+        let cache_key = (original_callee, callee_ids.clone());
+        if let Some(&clone_id) = self.monomorphization_cache.get(&cache_key) {
+            return Ok(Some(clone_id));
+        }
+
+        // Always clone from the original function, not from a previous clone
+        let (mut cloned_fn, ssa_remap) = self.namespace
+            .clone_function(original_callee)
+            .ok_or(anyhow!(
+                "monomorphize: FunctionId {:?} not found", original_callee
+            ))?;
+
+        let clone_id = cloned_fn.id;
+
+        // Collect original param SSA IDs before mutating namespace
+        let original_param_ssas: Vec<SsaId> = self.namespace.functions
+            .get(&original_callee)
+            .map(|f| f.params.iter().map(|p| p.id).collect())
+            .unwrap_or_default();
+
+        // Propagate concrete function_ids to cloned params
+        for (i, concrete_fn_id) in callee_ids.iter().enumerate() {
+            if let Some(fn_id) = concrete_fn_id {
+                if i < original_param_ssas.len() {
+                    let cloned_param_ssa = ssa_remap[&original_param_ssas[i]];
+
+                    // Copy the arg's type info to the cloned param
+                    let arg_type = self.namespace
+                        .lookup_ssa_type(&args[i])
+                        .cloned()
+                        .unwrap_or(cloned_fn.params[i].ty.clone());
+
+                    cloned_fn.params[i].ty = arg_type.clone();
+                    self.namespace.add_ssa_info(
+                        cloned_param_ssa, arg_type, Some(*fn_id)
+                    );
+                }
+            }
+        }
+
+        // Copy SSA type info for all remapped SSAs from the original
+        for (orig_ssa, new_ssa) in &ssa_remap {
+            if let Some(info) = self.namespace.lookup_ssa_info(orig_ssa).cloned() {
+                // Don't overwrite params we just set above
+                if !self.namespace.ssa_types.contains_key(new_ssa) {
+                    self.namespace.add_ssa_info(*new_ssa, info.ty, info.function_id);
+                }
+            }
+        }
+
+        // Insert clone into namespace
+        self.namespace.functions.insert(clone_id, cloned_fn);
+
+        // Don't dirty the clone here — the DirectCall refinement in check_call_sites
+        // will add it to dirty_functions when it processes the rewritten call target.
+
+        // Track clone origin for future normalization
+        self.namespace.clone_origins.insert(clone_id, original_callee);
+
+        // Dirty the clone so it gets type-inferred
+        self.dirty_functions.insert(clone_id);
+
+        // Cache the result
+        self.monomorphization_cache.insert(cache_key, clone_id);
+
+        Ok(Some(clone_id))
+    }
+
+    fn check_call_sites(&mut self, func_id: FunctionId) -> Result<()> {
+        let mut f = self.namespace.functions.remove(&func_id).ok_or(anyhow!("process_function: FunctionId: {} not found!", func_id))?;
+
+        // SSA IDs of func values that become dead after Call → DirectCall rewrite
+        let mut dead_func_ssas: Vec<SsaId> = Vec::new();
+
+        // Don't refine callee global types from inside a monomorphized clone
+        let is_clone = self.namespace.clone_origins.contains_key(&func_id);
+
+        for bb in &mut f.blocks {
+            for i in &mut bb.instructions {
                 match i {
-                    Instruction::Call {  func, args, .. } => {
+                    Instruction::Call { func, args, dest } => {
                         let ssa_info = self.namespace.lookup_ssa_info(func).cloned();
 
                         if let Some(SsaInfo { ty, function_id: Some(f_id) }) = ssa_info {
-                            let (changed, new_type) = self.refine_function_type(Some(ty.clone()), args)?;
-                            if changed {
-                                self.namespace.add_ssa_info(*func, new_type.clone() , Some(f_id));
-                                self.namespace.update_function_type(f_id, &new_type);              
-                                self.namespace.update_global_fn_type(f_id, new_type);
+                            // Don't refine callee's global type from inside a clone
+                            if !is_clone {
+                                let (changed, new_type) = self.refine_function_type(Some(ty.clone()), args)?;
+                                if changed {
+                                    self.namespace.add_ssa_info(*func, new_type.clone() , Some(f_id));
+                                    self.namespace.update_function_type(f_id, &new_type);
+                                    self.namespace.update_global_fn_type(f_id, new_type);
 
-                                // Mark for reprocessing
-                                self.dirty_functions.insert(f_id);
+                                    // Mark for reprocessing
+                                    self.dirty_functions.insert(f_id);
 
-                                if let Some(creator_id) = self.namespace.lookup_lambda_creator(&f_id) {
-                                    self.dirty_functions.insert(*creator_id);
-                                } 
+                                    if let Some(creator_id) = self.namespace.lookup_lambda_creator(&f_id) {
+                                        self.dirty_functions.insert(*creator_id);
+                                    }
+                                }
+                            }
+
+                            // Monomorphize if any arg is a concrete function
+                            if let Some(clone_id) = self.maybe_monomorphize(func_id, f_id, args)? {
+                                let dead_ssa = *func;
+                                // Rewrite Call → DirectCall targeting the monomorphized clone
+                                *i = Instruction::DirectCall {
+                                    dest: dest.clone(),
+                                    func: clone_id,
+                                    args: args.clone(),
+                                };
+                                dead_func_ssas.push(dead_ssa);
                             }
                         }
-                       
+
                     },
                     Instruction::LoadGlobal { dest, sym_id,.. } => {
                         if let Some(bnd) = self.namespace.lookup_global_binding(sym_id) {
                             self.namespace.add_ssa_info(dest.id, bnd.ty.clone(), bnd.function_id);
                         }
                     },
-                    Instruction::DirectCall {  func, args, ..} => {
-                        let bnd = self.namespace.lookup_global_binding_by_fn_id(*func);
-                        let bnd = bnd.map(|b| (b.0.clone(), b.1.clone()));
-                        let bnd_type = bnd.clone().map(|b|b.1.ty.clone());
-                        if let (true, new_type) = self.refine_function_type(bnd_type, args)? {
-                            if let Some((sym_id, global_bnd)) = bnd {
-                                self.namespace.add_fn_def(sym_id, &global_bnd.name, &new_type, *func);
-                                self.namespace.update_function_type(*func, &new_type);              
+                    Instruction::DirectCall { func, args, ..} => {
+                        if !is_clone {
+                            let bnd = self.namespace.lookup_global_binding_by_fn_id(*func);
+                            let bnd = bnd.map(|b| (b.0.clone(), b.1.clone()));
+                            let bnd_type = bnd.clone().map(|b|b.1.ty.clone());
+                            if let (true, new_type) = self.refine_function_type(bnd_type, args)? {
+                                if let Some((sym_id, global_bnd)) = bnd {
+                                    self.namespace.add_fn_def(sym_id, &global_bnd.name, &new_type, *func);
+                                    self.namespace.update_function_type(*func, &new_type);
 
-                                self.dirty_functions.insert(*func);
+                                    self.dirty_functions.insert(*func);
+                                }
+
+                                if let Some(creator_id) = self.namespace.lookup_lambda_creator(func) {
+                                    self.dirty_functions.insert(*creator_id);
+                                }
                             }
-            
-                            if let Some(creator_id) = self.namespace.lookup_lambda_creator(&func) {
-                                self.dirty_functions.insert(*creator_id);
-                            }
+                        }
+
+                        // Monomorphize if any arg is a concrete function
+                        if let Some(clone_id) = self.maybe_monomorphize(func_id, *func, args)? {
+                            *func = clone_id;
                         }
                     },
                     _ => {}
@@ -199,10 +331,26 @@ impl<'n> TypeInference<'n> {
             }
         }
 
+        // Remove LoadGlobal instructions that produced now-dead func SSAs
+        // (only if nothing else in the function still uses them)
+        for dead_ssa in &dead_func_ssas {
+            let still_used = f.blocks.iter().any(|bb| {
+                bb.instructions.iter().any(|instr| instr.uses().contains(dead_ssa))
+                    || matches!(&bb.terminator, Terminator::Return { value } if value == dead_ssa)
+            });
+            if !still_used {
+                for bb in &mut f.blocks {
+                    bb.instructions.retain(|instr| {
+                        instr.dest().map(|d| d.id) != Some(*dead_ssa)
+                    });
+                }
+            }
+        }
+
         self.namespace.functions.insert(func_id, f);
         Ok(())
     }
-    
+
     fn refine_function_type(&mut self, current_fn_type: Option<Type>, args: &[SsaId]) -> Result<(bool, Type)> {
         if let Some(Type::Function { params, return_type }) = current_fn_type {
             let mut type_changed = false;

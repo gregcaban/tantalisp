@@ -783,4 +783,30 @@ mod codegen_test {
         assert!(result.is_ok(), "range call failed: {:?}", result.err());
         assert_eq!(result.unwrap(), "5");
     }
+
+    #[test]
+    fn test_fn_not_corrupted_after_map_monomorphization() {
+        // Regression: (map inc ...) was narrowing inc's global type from (Any)->Int
+        // to (BoxedLispVal)->Int, causing subsequent (inc 2) to fail with
+        // "parameter 0 incompatible types"
+        let mut ctx = Context::create();
+        let mut codegen = CodeGen::new(&mut ctx, DEBUG_MODE);
+        load_prelude(&mut codegen);
+
+        // Line 1: define inc
+        source_to_ir(&mut codegen, "(def inc (fn [x] (+ x 1)))").expect("failed to parse");
+        let result = codegen.repl_compile();
+        assert!(result.is_ok(), "def inc failed: {:?}", result.err());
+
+        // Line 2: use inc in map (triggers monomorphization)
+        source_to_ir(&mut codegen, "(map inc (range 5))").expect("failed to parse");
+        let result = codegen.repl_compile();
+        assert!(result.is_ok(), "map inc failed: {:?}", result.err());
+
+        // Line 3: call inc directly — must still work
+        source_to_ir(&mut codegen, "(inc 2)").expect("failed to parse");
+        let result = codegen.repl_compile();
+        assert!(result.is_ok(), "inc 2 failed after map: {:?}", result.err());
+        assert_eq!(result.unwrap(), "3");
+    }
 }
