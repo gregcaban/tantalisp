@@ -62,7 +62,7 @@ pub extern "C" fn runtime_get_var(
             result
         } else {
             *RUNTIME_ERROR.lock().unwrap() = Some(
-                format!("Error: SymbolId: {} out of boound!", symbol_id));
+                format!("Error: undefined variable, SymbolId: {}!", symbol_id));
             // return nil (default tag)
             alloc_lisp_val()
         }
@@ -518,7 +518,17 @@ mod tests {
         let symbol_id = 1771 as u64;
         let result = runtime_get_var(env_ptr, symbol_id);
 
-        assert!(result.is_null(), "nonexistent variable should return null");
+        // Returns nil LispVal (not null) for undefined variables, and sets RUNTIME_ERROR
+        assert!(!result.is_null(), "should return a valid nil LispVal, not null");
+        unsafe {
+            assert_eq!((*result).tag, TAG_NIL, "undefined variable should return nil");
+        }
+        let err = super::take_runtime_error();
+        assert!(err.is_some(), "should set RUNTIME_ERROR for undefined variable");
+        assert!(err.unwrap().contains("undefined variable"), "error message should mention undefined variable");
+
+        // Clean up
+        unsafe { lisp_val_decref(result); }
     }
 
     #[test]
