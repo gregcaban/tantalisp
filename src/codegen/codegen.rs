@@ -4,12 +4,11 @@ use std::{
 };
 
 use crate::{
-    ir::{
-        instructions::{self, Function, Instruction, Namespace, Terminator}, ir_types::{BlockId, Constant, FunctionId, FunctionSpecializationInterner, Operator, SpecializationKey, SsaId, SymbolId, Type, TypedValue}
-    },
     codegen::runtime::{
-        TAG_LIST, alloc_cons_cell, alloc_lisp_val, alloc_string, lisp_val_decref, lisp_val_incref, lisp_val_print_refcount, runtime_get_var, runtime_set_var
-    },
+        self, TAG_LIST, alloc_cons_cell, alloc_lisp_val, alloc_string, lisp_val_decref, lisp_val_incref, lisp_val_print_refcount, runtime_get_var, runtime_set_var
+    }, ir::{
+        instructions::{self, Function, Instruction, Namespace, Terminator}, ir_types::{BlockId, Constant, FunctionId, FunctionSpecializationInterner, Operator, SpecializationKey, SsaId, SymbolId, Type, TypedValue}
+    }
 };
 use anyhow::{Result, anyhow, bail};
 use inkwell::{
@@ -129,6 +128,9 @@ impl<'ctx> CodeGen<'ctx> {
 
             //call it
             let lisp_val_ptr = jit_function.call();
+            if let Some(err) = runtime::take_runtime_error() {
+                bail!(err);
+            }
             if lisp_val_ptr.is_null() {
                 bail!("JIT returned null pointer");
             }

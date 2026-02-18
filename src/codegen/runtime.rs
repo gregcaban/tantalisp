@@ -1,4 +1,4 @@
-use std::ptr;
+use std::{ptr, sync::Mutex};
 pub mod garbage_collector;
 
 pub const TAG_INT: u8 = 0;
@@ -34,6 +34,12 @@ pub struct ConsCellLayout {
     pub(crate) tail: *mut LispValLayout,  // Changed: tail is now a LispVal (list or nil), not raw ConsCell
 }
 
+static RUNTIME_ERROR: Mutex<Option<String>> = Mutex::new(None);
+
+pub fn take_runtime_error() -> Option<String> {
+    RUNTIME_ERROR.lock().unwrap().take()
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn runtime_get_var(
     env_ptr: *mut std::ffi::c_void,
@@ -44,15 +50,22 @@ pub extern "C" fn runtime_get_var(
       //  eprintln!("runtime_get_var looking up SymbolId: {:?}", symbol_id);
         if let Some(val) = slots.get(symbol_id as usize) {
             let result = *val;
+            if result.is_null() {
+                *RUNTIME_ERROR.lock().unwrap() = Some(
+                    format!("Error: undefined variable, SymbolId: {}!", symbol_id));
+                // return nil (default tag)
+                return alloc_lisp_val();
+            }
             // Increment refcount - caller owns this reference and will decref when done
             lisp_val_incref(result);
           //  eprintln!("  found: {:?}", result);
             result
         } else {
-         //   eprintln!("Not found!");
-            std::ptr::null_mut()
+            *RUNTIME_ERROR.lock().unwrap() = Some(
+                format!("Error: SymbolId: {} out of boound!", symbol_id));
+            // return nil (default tag)
+            alloc_lisp_val()
         }
-
     }
 }
 
