@@ -34,6 +34,14 @@ impl<'n> AbstractInterpreter<'n> {
         param_types: &[Type],
         param_fn_ids: &[Option<FunctionId>],
     ) -> Result<Type> {
+        // Bottom as a param type is meaningless (no value inhabits Bottom).
+        // It can appear when a recursion guard's return value flows into a callee's arg.
+        // Replace with Any so the clone stays generic for that param.
+        let param_types: Vec<Type> = param_types.iter()
+            .map(|t| if *t == Type::Bottom { Type::Any } else { t.clone() })
+            .collect();
+        let param_types = &param_types;
+
         let original_id = self.namespace.clone_origins.get(&func_id).copied().unwrap_or(func_id);
         let spec_key = (original_id, param_types.to_vec(), param_fn_ids.to_vec());
 

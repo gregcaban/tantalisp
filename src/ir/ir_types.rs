@@ -409,6 +409,28 @@ pub enum Operator {
 }
 
 impl Operator {
+    /// Returns the types required for each argument by this operator.
+    /// Used by backward type inference to refine parameters from Any
+    /// when their usage context reveals the required type.
+    pub fn required_arg_types(&self) -> Vec<Type> {
+        use Operator::*;
+        match self {
+            Add | Sub | Mul | Div | Mod => vec![Type::Int, Type::Int],
+            Lt | Gt | Le | Ge | Eq | Ne => vec![Type::Int, Type::Int],
+            And | Or => vec![Type::Bool, Type::Bool],
+            Not => vec![Type::Bool],
+            ListHead | ListTail | ListLen => vec![Type::List],
+            ListCons => vec![Type::Any, Type::List],
+            ListNew => vec![],
+            VectorGet => vec![Type::Vector, Type::Int],
+            VectorSet => vec![Type::Vector, Type::Int, Type::Any],
+            VectorLen => vec![Type::Vector],
+            VectorNew => vec![],
+            StringConcat => vec![Type::String, Type::String],
+            StringLen => vec![Type::String],
+        }
+    }
+
     //compute result type of primitive operation
     pub fn result_type(&self, arg_types: &[Type]) -> Type {
         use Operator::*;
@@ -619,6 +641,74 @@ mod ir_types_tests {
             return_type: Box::new(String) 
         }));
 
-    }   
+    }
 
+    #[test]
+    fn test_required_arg_types_arithmetic() {
+        use Operator::*;
+        for op in [Add, Sub, Mul, Div, Mod] {
+            assert_eq!(op.required_arg_types(), vec![Type::Int, Type::Int],
+                "{:?} should require two Ints", op);
+        }
+    }
+
+    #[test]
+    fn test_required_arg_types_comparison() {
+        use Operator::*;
+        for op in [Lt, Gt, Le, Ge, Eq, Ne] {
+            assert_eq!(op.required_arg_types(), vec![Type::Int, Type::Int],
+                "{:?} should require two Ints", op);
+        }
+    }
+
+    #[test]
+    fn test_required_arg_types_logical() {
+        use Operator::*;
+        assert_eq!(And.required_arg_types(), vec![Type::Bool, Type::Bool]);
+        assert_eq!(Or.required_arg_types(), vec![Type::Bool, Type::Bool]);
+        assert_eq!(Not.required_arg_types(), vec![Type::Bool]);
+    }
+
+    #[test]
+    fn test_required_arg_types_list() {
+        use Operator::*;
+        assert_eq!(ListNew.required_arg_types(), vec![]);
+        assert_eq!(ListCons.required_arg_types(), vec![Type::Any, Type::List]);
+        assert_eq!(ListHead.required_arg_types(), vec![Type::List]);
+        assert_eq!(ListTail.required_arg_types(), vec![Type::List]);
+        assert_eq!(ListLen.required_arg_types(), vec![Type::List]);
+    }
+
+    #[test]
+    fn test_required_arg_types_vector() {
+        use Operator::*;
+        assert_eq!(VectorNew.required_arg_types(), vec![]);
+        assert_eq!(VectorGet.required_arg_types(), vec![Type::Vector, Type::Int]);
+        assert_eq!(VectorSet.required_arg_types(), vec![Type::Vector, Type::Int, Type::Any]);
+        assert_eq!(VectorLen.required_arg_types(), vec![Type::Vector]);
+    }
+
+    #[test]
+    fn test_required_arg_types_string() {
+        use Operator::*;
+        assert_eq!(StringConcat.required_arg_types(), vec![Type::String, Type::String]);
+        assert_eq!(StringLen.required_arg_types(), vec![Type::String]);
+    }
+
+    #[test]
+    fn test_required_vs_result_consistency() {
+        // Verify that required_arg_types and result_type are consistent:
+        // passing the required types should produce a concrete result
+        use Operator::*;
+        for op in [Add, Sub, Mul, Div, Mod] {
+            let required = op.required_arg_types();
+            let result = op.result_type(&required);
+            assert_eq!(result, Type::Int, "{:?} with required args should return Int", op);
+        }
+        for op in [Lt, Gt, Le, Ge, Eq, Ne, And, Or] {
+            let required = op.required_arg_types();
+            let result = op.result_type(&required);
+            assert_eq!(result, Type::Bool, "{:?} with required args should return Bool", op);
+        }
+    }
 }

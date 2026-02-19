@@ -1,5 +1,6 @@
 use anyhow::{anyhow, Result};
 use super::abstract_interpreter::AbstractInterpreter;
+use super::constraint_solver::ConstraintSolver;
 use super::instructions::{Instruction, Namespace};
 use super::ir_types::{FunctionId, Type};
 
@@ -45,6 +46,36 @@ impl<'n> TypeInference<'n> {
             let param_types: Vec<Type> = entry.params.iter().map(|p| p.ty.clone()).collect();
             let param_fn_ids: Vec<Option<FunctionId>> = vec![None; param_types.len()];
             self.ai.analyze_function(entry_fn_id, &param_types, &param_fn_ids)?;
+        }
+
+        // Backward inference: use operator constraints to refine uncalled functions
+        self.backward_refine()?;
+
+        Ok(())
+    }
+
+    /// Use operator constraints to backward-infer parameter types for uncalled
+    /// original functions. If `(+ a b)` appears in a function body, we know
+    /// `a` and `b` must be `Int` — even without a call site.
+    fn backward_refine(&mut self) -> Result<()> {
+        let refinements: Vec<(FunctionId, Vec<Type>)> = self.ai.namespace.functions
+            .iter()
+            .filter(|(id, _)| !self.should_infer(id))
+            .filter(|(id, _)| {
+                // Skip functions that were already forward-analyzed via a call site
+                !self.ai.namespace.specialization_cache.keys().any(|(orig, _)| orig == *id)
+            })
+            .filter_map(|(id, f)| {
+                ConstraintSolver::solve_function(f).map(|params| (*id, params))
+            })
+            // Only specialize when ALL params are concrete — partial specializations
+            // (with Any remaining) can create bad clones for HOFs with recursion
+            .filter(|(_, params)| params.iter().all(|t| t.is_concrete()))
+            .collect();
+
+        for (orig_id, refined_params) in refinements {
+            let param_fn_ids = vec![None; refined_params.len()];
+            self.ai.analyze_function(orig_id, &refined_params, &param_fn_ids)?;
         }
 
         Ok(())
@@ -311,7 +342,7 @@ mod type_inference_tests {
     // ========================================================================
 
     #[test]
-    fn test_no_backward_inference_from_operators() {
+    fn test_backward_inference_from_operators() {
         let source = r#"
 (def add (fn [a b] (+ a b)))"#;
 
@@ -320,15 +351,27 @@ mod type_inference_tests {
         let mut type_inference = TypeInference::new(&mut ir);
         type_inference.process().expect("Inference failed");
 
-        let add_fn = find_function_with_params(&ir, 2).expect("Couldn't find function");
+        println!("\nAFTER backward inference:\n{}", ir);
 
-        assert_eq!(add_fn.params[0].ty, Type::Any,
-            "Parameters stay Any without call site");
-        assert_eq!(add_fn.params[1].ty, Type::Any,
-            "Parameters stay Any without call site");
+        // Original still has Any params (architecture invariant: originals are immutable)
+        let original = ir.functions.values()
+            .find(|f| f.params.len() == 2 && !f.is_entry_point()
+                && !ir.clone_origins.contains_key(&f.id))
+            .expect("Couldn't find original add");
 
-        assert_eq!(add_fn.return_type, Type::BoxedLispVal,
+        assert_eq!(original.params[0].ty, Type::Any,
+            "Original params stay Any");
+        assert_eq!(original.params[1].ty, Type::Any,
+            "Original params stay Any");
+        assert_eq!(original.return_type, Type::BoxedLispVal,
             "Originals return BoxedLispVal for ptr ABI");
+
+        // A specialized clone now exists with [Int, Int] params from backward inference
+        let clone = find_specialized_function(&ir, 2, &[Type::Int, Type::Int])
+            .expect("Backward inference should have created a clone with [Int, Int] params");
+
+        assert_eq!(clone.return_type, Type::Int,
+            "Clone return type should be Int from arithmetic");
     }
 
     #[test]
@@ -432,6 +475,347 @@ mod type_inference_tests {
             "Specialized clone parameter should be Int from call site");
         assert_eq!(fact_clone.return_type, Type::Int,
             "Specialized clone return type should be Int");
+    }
+
+    // ========================================================================
+    // STEP 0: clone_function — SSA remapping, clone_origins tracking
+    // ========================================================================
+
+    #[test]
+    fn test_clone_has_fresh_ssa_ids() {
+        // Cloned function must have entirely fresh SSA IDs — no overlap with original
+        let source = r#"
+(def add (fn [a b] (+ a b)))
+(add 1 2)"#;
+
+        let mut ir = source_to_ir(source).expect("Failed");
+
+        let mut type_inference = TypeInference::new(&mut ir);
+        type_inference.process().expect("Inference failed");
+
+        let original = ir.functions.values()
+            .find(|f| f.params.len() == 2 && !f.is_entry_point()
+                && !ir.clone_origins.contains_key(&f.id))
+            .expect("Couldn't find original");
+
+        let clone = find_specialized_function(&ir, 2, &[Type::Int, Type::Int])
+            .expect("Couldn't find clone");
+
+        // Collect all SSA IDs from both
+        let orig_ssas: std::collections::HashSet<_> = original.params.iter().map(|p| p.id)
+            .chain(original.blocks.iter()
+                .flat_map(|bb| bb.instructions.iter())
+                .filter_map(|i| i.dest().map(|d| d.id)))
+            .collect();
+
+        let clone_ssas: std::collections::HashSet<_> = clone.params.iter().map(|p| p.id)
+            .chain(clone.blocks.iter()
+                .flat_map(|bb| bb.instructions.iter())
+                .filter_map(|i| i.dest().map(|d| d.id)))
+            .collect();
+
+        let overlap: Vec<_> = orig_ssas.intersection(&clone_ssas).collect();
+        assert!(overlap.is_empty(),
+            "Clone SSA IDs must not overlap with original. Shared: {:?}", overlap);
+    }
+
+    #[test]
+    fn test_clone_origins_tracks_original() {
+        let source = r#"
+(def inc (fn [x] (+ x 1)))
+(inc 5)"#;
+
+        let mut ir = source_to_ir(source).expect("Failed");
+
+        let mut type_inference = TypeInference::new(&mut ir);
+        type_inference.process().expect("Inference failed");
+
+        let original = ir.functions.values()
+            .find(|f| f.params.len() == 1 && !f.is_entry_point()
+                && !ir.clone_origins.contains_key(&f.id))
+            .expect("Couldn't find original");
+
+        let clone = find_specialized_function(&ir, 1, &[Type::Int])
+            .expect("Couldn't find clone");
+
+        assert_eq!(ir.clone_origins.get(&clone.id), Some(&original.id),
+            "clone_origins must map clone → original");
+        assert!(!ir.clone_origins.contains_key(&original.id),
+            "Original should NOT be in clone_origins");
+    }
+
+    #[test]
+    fn test_self_recursive_call_rewritten_to_direct_call_in_clone() {
+        // In a self-recursive clone, Call(self) must become DirectCall(clone_id)
+        let source = r#"
+(def factorial (fn [n]
+  (if (<= n 1)
+      1
+      (* n (factorial (- n 1))))))
+(factorial 5)"#;
+
+        let mut ir = source_to_ir(source).expect("Failed");
+
+        let mut type_inference = TypeInference::new(&mut ir);
+        type_inference.process().expect("Inference failed");
+
+        let clone = find_specialized_function(&ir, 1, &[Type::Int])
+            .expect("Couldn't find factorial clone");
+
+        // The clone should have a DirectCall to itself (not to the original)
+        let has_self_direct_call = clone.blocks.iter().any(|bb|
+            bb.instructions.iter().any(|i|
+                matches!(i, Instruction::DirectCall { func, .. } if *func == clone.id)
+            )
+        );
+        assert!(has_self_direct_call,
+            "Self-recursive clone must have DirectCall to its own id ({})", clone.id);
+
+        // No indirect Call instructions should remain for the self-call
+        let has_indirect_self_call = clone.blocks.iter().any(|bb|
+            bb.instructions.iter().any(|i| matches!(i, Instruction::Call { .. }))
+        );
+        assert!(!has_indirect_self_call,
+            "Self-recursive Call should have been rewritten to DirectCall");
+    }
+
+    // ========================================================================
+    // STEP 1: AbstractInterpreter — spec cache, recursion guard
+    // ========================================================================
+
+    #[test]
+    fn test_spec_cache_deduplicates_same_call_types() {
+        // Two call sites with identical arg types should produce exactly one clone
+        let source = r#"
+(def add (fn [a b] (+ a b)))
+(add 1 2)
+(add 3 4)"#;
+
+        let mut ir = source_to_ir(source).expect("Failed");
+
+        let mut type_inference = TypeInference::new(&mut ir);
+        type_inference.process().expect("Inference failed");
+
+        let int_int_clones: Vec<_> = ir.functions.values()
+            .filter(|f| f.params.len() == 2 && !f.is_entry_point()
+                && ir.clone_origins.contains_key(&f.id)
+                && f.params[0].ty == Type::Int && f.params[1].ty == Type::Int)
+            .collect();
+
+        assert_eq!(int_int_clones.len(), 1,
+            "Two calls with same types should reuse one clone, got {}", int_int_clones.len());
+    }
+
+    #[test]
+    fn test_recursion_guard_does_not_produce_bottom_return() {
+        // After type inference, the recursive function's clone should have
+        // a concrete return type (Int), not Bottom from the recursion guard
+        let source = r#"
+(def sum-to (fn [n]
+  (if (<= n 0)
+      0
+      (+ n (sum-to (- n 1))))))
+(sum-to 10)"#;
+
+        let mut ir = source_to_ir(source).expect("Failed");
+
+        let mut type_inference = TypeInference::new(&mut ir);
+        type_inference.process().expect("Inference failed");
+
+        let clone = find_specialized_function(&ir, 1, &[Type::Int])
+            .expect("Couldn't find sum-to clone");
+
+        assert_eq!(clone.return_type, Type::Int,
+            "Recursion guard Bottom must be fixed up to actual return type");
+        assert_ne!(clone.return_type, Type::Bottom,
+            "Return type should never be Bottom after fixup");
+    }
+
+    // ========================================================================
+    // STEP 2: analyze_function — nested calls, return type propagation
+    // ========================================================================
+
+    #[test]
+    fn test_multi_level_call_chain_propagates_types() {
+        // A → B → C: types should propagate through the entire chain
+        let source = r#"
+(def square (fn [x] (* x x)))
+(def double-square (fn [x] (square (+ x x))))
+(def apply-ds (fn [x] (double-square x)))
+(apply-ds 3)"#;
+
+        let mut ir = source_to_ir(source).expect("Failed");
+
+        let mut type_inference = TypeInference::new(&mut ir);
+        type_inference.process().expect("Inference failed");
+
+        // All three should have Int specializations
+        let square_clone = find_specialized_function(&ir, 1, &[Type::Int]);
+        let ds_clone = find_specialized_function(&ir, 1, &[Type::Int]);
+
+        assert!(square_clone.is_some(), "square should have an [Int] clone");
+        assert!(ds_clone.is_some(), "double-square should have an [Int] clone");
+
+        // All clones should return Int
+        assert_eq!(square_clone.unwrap().return_type, Type::Int);
+        // double-square could match square's clone, so just check at least one exists with Int return
+        let all_int_1param_clones: Vec<_> = ir.functions.values()
+            .filter(|f| f.params.len() == 1 && ir.clone_origins.contains_key(&f.id)
+                && f.params[0].ty == Type::Int && f.return_type == Type::Int)
+            .collect();
+        assert!(all_int_1param_clones.len() >= 2,
+            "At least square and double-square should have Int→Int clones, got {}", all_int_1param_clones.len());
+    }
+
+    #[test]
+    fn test_self_recursive_return_type_fixup_after_box_removal() {
+        // The recursive call's result type should match the function's actual
+        // return type, NOT Bottom from the recursion guard
+        let source = r#"
+(def countdown (fn [n]
+  (if (<= n 0)
+      0
+      (countdown (- n 1)))))
+(countdown 5)"#;
+
+        let mut ir = source_to_ir(source).expect("Failed");
+
+        let mut type_inference = TypeInference::new(&mut ir);
+        type_inference.process().expect("Inference failed");
+
+        let clone = find_specialized_function(&ir, 1, &[Type::Int])
+            .expect("Couldn't find countdown clone");
+
+        // Check that the DirectCall dest type matches the function's return type
+        for bb in &clone.blocks {
+            for instr in &bb.instructions {
+                if let Instruction::DirectCall { func, dest, .. } = instr {
+                    if *func == clone.id {
+                        assert_eq!(dest.ty, clone.return_type,
+                            "Self-recursive DirectCall dest type ({}) must match function return type ({})",
+                            dest.ty, clone.return_type);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_no_bottom_types_anywhere_after_inference() {
+        // General invariant: after type inference, no SSA type in the
+        // namespace should be Bottom (codegen can't handle it)
+        let source = r#"
+(def fib (fn [n]
+  (if (<= n 1)
+      1
+      (+ (fib (- n 1)) (fib (- n 2))))))
+(fib 10)"#;
+
+        let mut ir = source_to_ir(source).expect("Failed");
+
+        let mut type_inference = TypeInference::new(&mut ir);
+        type_inference.process().expect("Inference failed");
+
+        // Check all function params
+        for (id, f) in &ir.functions {
+            for (i, p) in f.params.iter().enumerate() {
+                assert_ne!(p.ty, Type::Bottom,
+                    "Function {} param {} is Bottom", id, i);
+            }
+        }
+
+        // Check all instruction dest types in clones and entry
+        for (id, f) in &ir.functions {
+            if f.is_entry_point() || ir.clone_origins.contains_key(id) {
+                for bb in &f.blocks {
+                    for instr in &bb.instructions {
+                        if let Some(dest) = instr.dest() {
+                            assert_ne!(dest.ty, Type::Bottom,
+                                "Function {} instruction %{} has Bottom dest type", id, dest.id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ========================================================================
+    // BACKWARD INFERENCE EDGE CASES
+    // ========================================================================
+
+    #[test]
+    fn test_backward_inference_skips_hof_with_unconstrained_params() {
+        // map's first param (f) is used in a Call, not a PrimOp —
+        // backward inference can't constrain it, so no clone should be created
+        let source = r#"
+(def my-map (fn [f lst]
+  (if lst
+      (cons (f (car lst)) (my-map f (cdr lst)))
+      '())))"#;
+
+        let mut ir = source_to_ir(source).expect("Failed");
+
+        let mut type_inference = TypeInference::new(&mut ir);
+        type_inference.process().expect("Inference failed");
+
+        // No specialized clone should exist — f is still Any
+        let clone = ir.functions.values()
+            .find(|f| !f.is_entry_point() && ir.clone_origins.contains_key(&f.id));
+        assert!(clone.is_none(),
+            "HOF with unconstrained param should NOT get backward-specialized");
+
+        // Original stays generic
+        let original = find_function_with_params(&ir, 2).expect("Couldn't find function");
+        assert_eq!(original.params[0].ty, Type::Any);
+    }
+
+    #[test]
+    fn test_backward_inference_skips_already_forward_analyzed() {
+        // add is both defined AND called — forward analysis handles it,
+        // backward inference should not create a second clone
+        let source = r#"
+(def add (fn [a b] (+ a b)))
+(add 1 2)"#;
+
+        let mut ir = source_to_ir(source).expect("Failed");
+
+        let mut type_inference = TypeInference::new(&mut ir);
+        type_inference.process().expect("Inference failed");
+
+        // Exactly one [Int, Int] clone from forward analysis
+        let clones: Vec<_> = ir.functions.values()
+            .filter(|f| f.params.len() == 2 && !f.is_entry_point()
+                && ir.clone_origins.contains_key(&f.id)
+                && f.params[0].ty == Type::Int && f.params[1].ty == Type::Int)
+            .collect();
+
+        assert_eq!(clones.len(), 1,
+            "Should have exactly 1 clone (from forward analysis), not duplicates");
+    }
+
+    #[test]
+    fn test_backward_inference_no_bottom_params_in_clones() {
+        // A recursive function defined without a call site.
+        // Backward inference should create a clone, and no function in the
+        // namespace should ever have Bottom as a parameter type.
+        let source = r#"
+(def sum-helper (fn [lst acc]
+  (if lst
+      (sum-helper (cdr lst) (+ acc (car lst)))
+      acc)))"#;
+
+        let mut ir = source_to_ir(source).expect("Failed");
+
+        let mut type_inference = TypeInference::new(&mut ir);
+        type_inference.process().expect("Inference failed");
+
+        // No function should have Bottom params
+        for (id, f) in &ir.functions {
+            for (i, p) in f.params.iter().enumerate() {
+                assert_ne!(p.ty, Type::Bottom,
+                    "Function {} param {} has Bottom type — should never happen", id, i);
+            }
+        }
     }
 
 }

@@ -10,6 +10,7 @@ pub mod ir_types;
 pub mod instructions;
 pub mod ir_builder;
 mod abstract_interpreter;
+mod constraint_solver;
 mod type_inference;
 mod ref_count_optimizer;
 
