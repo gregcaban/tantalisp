@@ -9,6 +9,7 @@ use anyhow::Result;
 pub mod ir_types;
 pub mod instructions;
 pub mod ir_builder;
+mod abstract_interpreter;
 mod type_inference;
 mod ref_count_optimizer;
 
