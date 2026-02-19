@@ -5,7 +5,7 @@ mod codegen_test {
     use anyhow::{anyhow, Result};
     use inkwell::context::Context;
 
-    const DEBUG_MODE: bool = true;
+    const DEBUG_MODE: bool = false;
 
     fn source_to_ir(codegen: &mut CodeGen, source: &str) -> Result<()> {
         let tokens = tokenize(source)?;

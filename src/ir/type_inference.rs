@@ -3,86 +3,46 @@ use super::abstract_interpreter::AbstractInterpreter;
 use super::constraint_solver::ConstraintSolver;
 use super::instructions::{Instruction, Namespace};
 use super::ir_types::{FunctionId, Type};
+use super::type_applicator::TypeApplicator;
 
+/// Three-pass type inference orchestrator.
+///
+/// Pass 1: Forward analysis — recursive from entry function (via AbstractInterpreter)
+/// Pass 2: Backward constraint solving — refine uncalled functions from operator usage
+/// Pass 3: Apply types to IR — rewrite calls, insert Box/Unbox, remove redundant boxes
+pub fn infer_namespace(namespace: &mut Namespace) -> Result<()> {
+    // Pre-pass: track MakeClosure instructions for function identity propagation
+    track_closures(namespace)?;
 
-pub struct TypeInference<'n> {
-    ai: AbstractInterpreter<'n>,
-}
+    // Passes 1+2: Forward + backward analysis
+    let spec_cache = {
+        let mut ai = AbstractInterpreter::new(namespace);
 
-impl<'n> TypeInference<'n> {
-    pub fn new(namespace: &'n mut Namespace) -> Self {
-        Self {
-            ai: AbstractInterpreter::new(namespace),
-        }
-    }
-
-    /// Returns true if this function should have type inference run on it.
-    /// Only entry functions and clones get type inference.
-    /// Originals stay generic (all Any params, BoxedLispVal intermediates, ptr ABI).
-    fn should_infer(&self, func_id: &FunctionId) -> bool {
-        let is_entry = self.ai.namespace.functions.get(func_id)
-            .map(|f| f.is_entry_point()).unwrap_or(false);
-        let is_clone = self.ai.namespace.clone_origins.contains_key(func_id);
-        is_entry || is_clone
-    }
-
-    pub fn process(&mut self) -> Result<()> {
-        let func_ids: Vec<_> = self.ai.namespace.functions.keys().copied().collect();
-
-        for func_id in &func_ids {
-            self.track_closures(func_id)?;
-        }
-
-        // Register originals (no inference, just SSA types + phi normalization)
-        for func_id in &func_ids {
-            if !self.should_infer(func_id) {
-                self.register_and_normalize(func_id);
-            }
-        }
-
-        // Analyze entry function (recursively analyzes all reachable callees)
-        if let Some(entry_fn_id) = self.ai.namespace.entry_fn_id {
-            let entry = self.ai.namespace.functions.get(&entry_fn_id).unwrap();
+        // Pass 1: Forward analysis (recursive from entry function)
+        if let Some(entry_fn_id) = ai.namespace.entry_fn_id {
+            let entry = ai.namespace.functions.get(&entry_fn_id).unwrap();
             let param_types: Vec<Type> = entry.params.iter().map(|p| p.ty.clone()).collect();
             let param_fn_ids: Vec<Option<FunctionId>> = vec![None; param_types.len()];
-            self.ai.analyze_function(entry_fn_id, &param_types, &param_fn_ids)?;
+            ai.analyze_function(entry_fn_id, &param_types, &param_fn_ids)?;
         }
 
-        // Backward inference: use operator constraints to refine uncalled functions
-        self.backward_refine()?;
+        // Pass 2: Backward constraint solving
+        backward_refine(&mut ai)?;
 
-        Ok(())
-    }
+        ai.take_spec_cache()
+    }; // ai drops here, releasing &mut namespace
 
-    /// Use operator constraints to backward-infer parameter types for uncalled
-    /// original functions. If `(+ a b)` appears in a function body, we know
-    /// `a` and `b` must be `Int` — even without a call site.
-    fn backward_refine(&mut self) -> Result<()> {
-        let refinements: Vec<(FunctionId, Vec<Type>)> = self.ai.namespace.functions
-            .iter()
-            .filter(|(id, _)| !self.should_infer(id))
-            .filter(|(id, _)| {
-                // Skip functions that were already forward-analyzed via a call site
-                !self.ai.namespace.specialization_cache.keys().any(|(orig, _)| orig == *id)
-            })
-            .filter_map(|(id, f)| {
-                ConstraintSolver::solve_function(f).map(|params| (*id, params))
-            })
-            // Only specialize when ALL params are concrete — partial specializations
-            // (with Any remaining) can create bad clones for HOFs with recursion
-            .filter(|(_, params)| params.iter().all(|t| t.is_concrete()))
-            .collect();
+    // Pass 3: Apply types to IR
+    TypeApplicator::apply_all(namespace, &spec_cache);
 
-        for (orig_id, refined_params) in refinements {
-            let param_fn_ids = vec![None; refined_params.len()];
-            self.ai.analyze_function(orig_id, &refined_params, &param_fn_ids)?;
-        }
+    Ok(())
+}
 
-        Ok(())
-    }
+fn track_closures(namespace: &mut Namespace) -> Result<()> {
+    let func_ids: Vec<_> = namespace.functions.keys().copied().collect();
 
-    fn track_closures(&mut self, func_id: &FunctionId) -> Result<()> {
-        let f = self.ai.namespace.functions.get(func_id)
+    for func_id in &func_ids {
+        let f = namespace.functions.get(func_id)
             .ok_or(anyhow!("track_closures: FunctionId: {} not found!", func_id))?;
 
         let closures: Vec<_> = f.blocks.iter()
@@ -98,42 +58,52 @@ impl<'n> TypeInference<'n> {
         let creator_id = f.id;
 
         for (dest_id, dest_ty, func) in closures {
-            let func_type = self.ai.namespace.lookup_global_fn_id(func)
+            let func_type = namespace.lookup_global_fn_id(func)
                 .map(|b| b.ty.clone())
                 .or_else(|| {
-                    self.ai.namespace.functions.get(&func).map(|fn_def| fn_def.get_type())
+                    namespace.functions.get(&func).map(|fn_def| fn_def.get_type())
                 })
                 .unwrap_or(dest_ty);
 
-            self.ai.namespace.add_ssa_info(dest_id, func_type, Some(func));
-            self.ai.namespace.add_lambda_creator(func, creator_id);
+            namespace.add_ssa_info(dest_id, func_type, Some(func));
+            namespace.add_lambda_creator(func, creator_id);
         }
-        Ok(())
     }
-
-    /// Register all SSA types from a function's instruction dest types and
-    /// normalize phi inputs. Used for originals that skip full type inference
-    /// but still need consistent SSA types for codegen.
-    fn register_and_normalize(&mut self, func_id: &FunctionId) {
-        let f = match self.ai.namespace.functions.get(func_id) {
-            Some(f) => f,
-            None => return,
-        };
-        let types: Vec<_> = f.params.iter()
-            .map(|p| (p.id, p.ty.clone()))
-            .chain(f.blocks.iter()
-                .flat_map(|bb| bb.instructions.iter())
-                .filter_map(|i| i.dest().map(|d| (d.id, d.ty.clone()))))
-            .collect();
-        for (id, ty) in types {
-            self.ai.namespace.set_ssa_type(id, ty);
-        }
-
-        let mut f = self.ai.namespace.functions.get(func_id).unwrap().clone();
-        self.ai.normalize_phi_inputs(&mut f);
-        self.ai.namespace.functions.insert(*func_id, f);
-    }
+    Ok(())
 }
+
+/// Use operator constraints to backward-infer parameter types for uncalled
+/// original functions. If `(+ a b)` appears in a function body, we know
+/// `a` and `b` must be `Int` — even without a call site.
+fn backward_refine(ai: &mut AbstractInterpreter) -> Result<()> {
+    let refinements: Vec<(FunctionId, Vec<Type>)> = ai.namespace.functions
+        .iter()
+        .filter(|(id, _)| {
+            let is_entry = ai.namespace.functions.get(id)
+                .map(|f| f.is_entry_point()).unwrap_or(false);
+            let is_clone = ai.namespace.clone_origins.contains_key(id);
+            !(is_entry || is_clone)
+        })
+        .filter(|(id, _)| {
+            // Skip functions that were already forward-analyzed via a call site
+            !ai.namespace.specialization_cache.keys().any(|(orig, _)| orig == *id)
+        })
+        .filter_map(|(id, f)| {
+            ConstraintSolver::solve_function(f).map(|params| (*id, params))
+        })
+        // Only specialize when ALL params are concrete — partial specializations
+        // (with Any remaining) can create bad clones for HOFs with recursion
+        .filter(|(_, params)| params.iter().all(|t| t.is_concrete()))
+        .collect();
+
+    for (orig_id, refined_params) in refinements {
+        let param_fn_ids = vec![None; refined_params.len()];
+        ai.analyze_function(orig_id, &refined_params, &param_fn_ids)?;
+    }
+
+    Ok(())
+}
+
 
 
 #[cfg(test)]
@@ -182,8 +152,7 @@ mod type_inference_tests {
         let mut ir = source_to_ir(source).expect("Failed to get IR");
         println!("\nBEFORE type inference:\n{}", ir);
 
-        let mut type_inference = TypeInference::new(&mut ir);
-        type_inference.process().expect("Type inference failed");
+        infer_namespace(&mut ir).expect("Type inference failed");
 
         println!("\nAFTER type inference:\n{}", ir);
 
@@ -213,8 +182,7 @@ mod type_inference_tests {
         let mut ir = source_to_ir(source).expect("Failed to get IR");
         println!("\nBEFORE:\n{}", ir);
 
-        let mut type_inference = TypeInference::new(&mut ir);
-        type_inference.process().expect("Type inference failed");
+        infer_namespace(&mut ir).expect("Type inference failed");
 
         println!("\nAFTER:\n{}", ir);
 
@@ -235,8 +203,7 @@ mod type_inference_tests {
 
         let mut ir = source_to_ir(source).expect("Failed");
 
-        let mut type_inference = TypeInference::new(&mut ir);
-        type_inference.process().expect("Inference failed");
+        infer_namespace(&mut ir).expect("Inference failed");
 
         let clone = find_specialized_function(&ir, 2, &[Type::Int, Type::Int])
             .expect("Couldn't find specialized clone");
@@ -264,8 +231,7 @@ mod type_inference_tests {
 
         let mut ir = source_to_ir(source).expect("Failed");
 
-        let mut type_inference = TypeInference::new(&mut ir);
-        type_inference.process().expect("Inference failed");
+        infer_namespace(&mut ir).expect("Inference failed");
 
         // With recursive analysis, a clone is created even for 0-param functions
         let clone = ir.functions.values()
@@ -293,8 +259,7 @@ mod type_inference_tests {
 
         let mut ir = source_to_ir(source).expect("Failed");
 
-        let mut type_inference = TypeInference::new(&mut ir);
-        type_inference.process().expect("Inference failed");
+        infer_namespace(&mut ir).expect("Inference failed");
 
         let clone = find_specialized_function(&ir, 1, &[Type::Bool])
             .expect("Couldn't find specialized clone");
@@ -313,8 +278,7 @@ mod type_inference_tests {
         let mut ir = source_to_ir(source).expect("Failed");
         println!("\nBEFORE:\n{}", ir);
 
-        let mut type_inference = TypeInference::new(&mut ir);
-        type_inference.process().expect("Inference failed");
+        infer_namespace(&mut ir).expect("Inference failed");
 
         println!("\nAFTER:\n{}", ir);
 
@@ -348,8 +312,7 @@ mod type_inference_tests {
 
         let mut ir = source_to_ir(source).expect("Failed");
 
-        let mut type_inference = TypeInference::new(&mut ir);
-        type_inference.process().expect("Inference failed");
+        infer_namespace(&mut ir).expect("Inference failed");
 
         println!("\nAFTER backward inference:\n{}", ir);
 
@@ -381,8 +344,7 @@ mod type_inference_tests {
 
         let mut ir = source_to_ir(source).expect("Failed");
 
-        let mut type_inference = TypeInference::new(&mut ir);
-        type_inference.process().expect("Inference failed");
+        infer_namespace(&mut ir).expect("Inference failed");
 
         let apply_fn = find_function_with_params(&ir, 2).expect("Couldn't find function");
 
@@ -405,8 +367,7 @@ mod type_inference_tests {
 
         let mut ir = source_to_ir(source).expect("Failed");
 
-        let mut type_inference = TypeInference::new(&mut ir);
-        type_inference.process().expect("Inference failed");
+        infer_namespace(&mut ir).expect("Inference failed");
 
         let identity_fn = find_function_with_params(&ir, 1).expect("Couldn't find function");
 
@@ -430,8 +391,7 @@ mod type_inference_tests {
         let mut ir = source_to_ir(source).expect("Failed");
         println!("\nBEFORE:\n{}", ir);
 
-        let mut type_inference = TypeInference::new(&mut ir);
-        type_inference.process().expect("Inference failed");
+        infer_namespace(&mut ir).expect("Inference failed");
 
         println!("\nAFTER:\n{}", ir);
 
@@ -465,8 +425,7 @@ mod type_inference_tests {
 
         let mut ir = source_to_ir(source).expect("Failed");
 
-        let mut type_inference = TypeInference::new(&mut ir);
-        type_inference.process().expect("Inference failed");
+        infer_namespace(&mut ir).expect("Inference failed");
 
         let fact_clone = find_specialized_function(&ir, 1, &[Type::Int])
             .expect("Couldn't find specialized factorial clone");
@@ -490,8 +449,7 @@ mod type_inference_tests {
 
         let mut ir = source_to_ir(source).expect("Failed");
 
-        let mut type_inference = TypeInference::new(&mut ir);
-        type_inference.process().expect("Inference failed");
+        infer_namespace(&mut ir).expect("Inference failed");
 
         let original = ir.functions.values()
             .find(|f| f.params.len() == 2 && !f.is_entry_point()
@@ -527,8 +485,7 @@ mod type_inference_tests {
 
         let mut ir = source_to_ir(source).expect("Failed");
 
-        let mut type_inference = TypeInference::new(&mut ir);
-        type_inference.process().expect("Inference failed");
+        infer_namespace(&mut ir).expect("Inference failed");
 
         let original = ir.functions.values()
             .find(|f| f.params.len() == 1 && !f.is_entry_point()
@@ -556,8 +513,7 @@ mod type_inference_tests {
 
         let mut ir = source_to_ir(source).expect("Failed");
 
-        let mut type_inference = TypeInference::new(&mut ir);
-        type_inference.process().expect("Inference failed");
+        infer_namespace(&mut ir).expect("Inference failed");
 
         let clone = find_specialized_function(&ir, 1, &[Type::Int])
             .expect("Couldn't find factorial clone");
@@ -593,8 +549,7 @@ mod type_inference_tests {
 
         let mut ir = source_to_ir(source).expect("Failed");
 
-        let mut type_inference = TypeInference::new(&mut ir);
-        type_inference.process().expect("Inference failed");
+        infer_namespace(&mut ir).expect("Inference failed");
 
         let int_int_clones: Vec<_> = ir.functions.values()
             .filter(|f| f.params.len() == 2 && !f.is_entry_point()
@@ -619,8 +574,7 @@ mod type_inference_tests {
 
         let mut ir = source_to_ir(source).expect("Failed");
 
-        let mut type_inference = TypeInference::new(&mut ir);
-        type_inference.process().expect("Inference failed");
+        infer_namespace(&mut ir).expect("Inference failed");
 
         let clone = find_specialized_function(&ir, 1, &[Type::Int])
             .expect("Couldn't find sum-to clone");
@@ -646,8 +600,7 @@ mod type_inference_tests {
 
         let mut ir = source_to_ir(source).expect("Failed");
 
-        let mut type_inference = TypeInference::new(&mut ir);
-        type_inference.process().expect("Inference failed");
+        infer_namespace(&mut ir).expect("Inference failed");
 
         // All three should have Int specializations
         let square_clone = find_specialized_function(&ir, 1, &[Type::Int]);
@@ -680,8 +633,7 @@ mod type_inference_tests {
 
         let mut ir = source_to_ir(source).expect("Failed");
 
-        let mut type_inference = TypeInference::new(&mut ir);
-        type_inference.process().expect("Inference failed");
+        infer_namespace(&mut ir).expect("Inference failed");
 
         let clone = find_specialized_function(&ir, 1, &[Type::Int])
             .expect("Couldn't find countdown clone");
@@ -713,8 +665,7 @@ mod type_inference_tests {
 
         let mut ir = source_to_ir(source).expect("Failed");
 
-        let mut type_inference = TypeInference::new(&mut ir);
-        type_inference.process().expect("Inference failed");
+        infer_namespace(&mut ir).expect("Inference failed");
 
         // Check all function params
         for (id, f) in &ir.functions {
@@ -755,8 +706,7 @@ mod type_inference_tests {
 
         let mut ir = source_to_ir(source).expect("Failed");
 
-        let mut type_inference = TypeInference::new(&mut ir);
-        type_inference.process().expect("Inference failed");
+        infer_namespace(&mut ir).expect("Inference failed");
 
         // No specialized clone should exist — f is still Any
         let clone = ir.functions.values()
@@ -779,8 +729,7 @@ mod type_inference_tests {
 
         let mut ir = source_to_ir(source).expect("Failed");
 
-        let mut type_inference = TypeInference::new(&mut ir);
-        type_inference.process().expect("Inference failed");
+        infer_namespace(&mut ir).expect("Inference failed");
 
         // Exactly one [Int, Int] clone from forward analysis
         let clones: Vec<_> = ir.functions.values()
@@ -806,8 +755,7 @@ mod type_inference_tests {
 
         let mut ir = source_to_ir(source).expect("Failed");
 
-        let mut type_inference = TypeInference::new(&mut ir);
-        type_inference.process().expect("Inference failed");
+        infer_namespace(&mut ir).expect("Inference failed");
 
         // No function should have Bottom params
         for (id, f) in &ir.functions {

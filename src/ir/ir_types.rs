@@ -1,6 +1,7 @@
 use std::{cmp::Ordering, collections::HashMap, fmt::{self, Display}};
 
-
+/// Key for specialization cache: (original FunctionId, param types, param fn_ids)
+pub type SpecKey = (FunctionId, Vec<Type>, Vec<Option<FunctionId>>);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SsaId(pub u32);
