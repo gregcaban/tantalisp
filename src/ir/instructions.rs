@@ -544,8 +544,8 @@ pub struct Namespace {
     /// Maps cloned FunctionIds to their original FunctionId (persists across REPL lines)
     pub clone_origins: HashMap<FunctionId, FunctionId>,
 
-    /// Type specialization cache: (original_fn_id, refined_param_types) → clone_id
-    pub specialization_cache: HashMap<(FunctionId, Vec<Type>), FunctionId>,
+    /// Type specialization cache: (original_fn_id, refined_param_types, param_fn_ids) → clone_id
+    pub specialization_cache: HashMap<(FunctionId, Vec<Type>, Vec<Option<FunctionId>>), FunctionId>,
 
     pub next_function_id: u32,  
     pub next_ssa_id: u32,  // Global SSA ID counter (unique across all functions)

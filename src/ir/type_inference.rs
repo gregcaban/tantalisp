@@ -86,7 +86,7 @@ fn backward_refine(ai: &mut AbstractInterpreter) -> Result<()> {
         })
         .filter(|(id, _)| {
             // Skip functions that were already forward-analyzed via a call site
-            !ai.namespace.specialization_cache.keys().any(|(orig, _)| orig == *id)
+            !ai.namespace.specialization_cache.keys().any(|(orig, _, _)| orig == *id)
         })
         .filter_map(|(id, f)| {
             ConstraintSolver::solve_function(f).map(|params| (*id, params))

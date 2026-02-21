@@ -482,25 +482,10 @@ impl<'ctx> CodeGen<'ctx> {
         let captured_env = captured_env
                             .ok_or(anyhow!("emit_load_capture on current_function with 0 parameters! at least single parameter (captured env) is required!"))?;
 
-        // grab a GEP into the flat closure (captures array on ClosureLayout struct)
-        let captures_base = self
-            .builder
-            .build_struct_gep(self.closure_val_type, 
-                captured_env.into_pointer_value(), 
-                    runtime::CLOSURE_CAPTURES_FIELD, "closure_captures_base")?; // ClosureLayout keeps captures array at index 2
-
-        // get a GEP to correct offset in captures index
-        let capture_val_ptr = 
-            unsafe {
-                self.builder.build_gep(
-                    self.ptr_type, 
-                    captures_base, 
-                    &[self.ctx.i32_type().const_int(index as u64, false)],
-                    "capture_val_ptr")?
-            };
+        let capture_slot_gep = self.closure_slot_ptr(captured_env.into_pointer_value(), index)?;
 
         let capture_val = 
-            self.builder.build_load(self.ptr_type, capture_val_ptr, "capture_val")?;
+            self.builder.build_load(self.ptr_type, capture_slot_gep, "capture_val")?;
         
         self.ssa_values.insert(dest.id, (dest.ty.clone(), capture_val));
 
@@ -634,20 +619,52 @@ impl<'ctx> CodeGen<'ctx> {
         self.ssa_values.insert(dest.id, (dest.ty.clone(), call_result));
         Ok(())
     }
+
+    fn closure_slot_ptr(&mut self, closure_obj: PointerValue<'ctx>, index: u32) -> Result<PointerValue<'ctx>> {
+        // grab a GEP into the flat closure (captures array on ClosureLayout struct)
+        let captures_base = self
+            .builder
+            .build_struct_gep(self.closure_val_type, 
+                closure_obj, 
+                    runtime::CLOSURE_CAPTURES_FIELD, "closure_captures_base")?; // ClosureLayout keeps captures array at index 2
+
+        // get a GEP to correct offset in captures index
+        let capture_val_ptr = 
+            unsafe {
+                self.builder.build_gep(
+                    self.ptr_type, 
+                    captures_base, 
+                    &[self.ctx.i32_type().const_int(index as u64, false)],
+                    "capture_val_ptr")?
+            };
+        Ok(capture_val_ptr)
+    }
     
-    fn emit_lambda(&mut self, ns: &Namespace, dest: &TypedValue, f_id: FunctionId, captures: &Vec<SsaId>) -> Result<()> {
-        let f = ns.lookup_function(f_id).ok_or(anyhow!("Failed to find FunctionId: {}", f_id))?;
-        // each lambda will be emited at top level Namespace loop, so we just need to look it up here
-        let arg_types:Vec<Type> = f.params.iter().map(|p| p.ty.clone()).collect();
-        if self.debug {
-            eprintln!("emit_lambda: looking up f_id={:?}, f.id={:?}, arg_types={:?}", f_id, f.id, arg_types);
-        }
-        let fn_val = self.lookup_function(f_id, &arg_types)?;
+    fn emit_lambda(&mut self, _ns: &Namespace, dest: &TypedValue, f_id: FunctionId, captures: &Vec<SsaId>) -> Result<()> {
         // need to box it so it can be returned as value
         let boxed_lambda = self.box_lambda(f_id.0, captures.len())?;
-        if !captures.is_empty() { 
-            println!("Need to handle closure environment");
+        let closure_obj = self.lisp_val_data_as_ptr(boxed_lambda)?;
+
+        //closure owns captured variables, so we neet incref each 
+        for (i, captured) in captures.iter().enumerate() {
+            self.emit_retain(captured)?;
+
+            let captured_val = self.lookup_ssa_id(captured)?;
+            let captured_val = captured_val.clone();
+
+            let capture_val_ptr = self.closure_slot_ptr(closure_obj, i as u32)?;
+            // TODO: properly fix in type_applicator (normalize_closure_captures)
+            // Defensively box unboxed values — closure captures are always ptrs
+            let (cap_ty, _) = self.lookup_ssa_id_with_type(captured)?;
+            let storable = if cap_ty.needs_boxing() {
+                let cap_ty = cap_ty.clone();
+                self.box_value(captured_val, &cap_ty)?.into()
+            } else {
+                captured_val
+            };
+            self.builder.build_store(capture_val_ptr, storable.into_pointer_value())?;
         }
+
         self.ssa_values.insert(dest.id, (dest.ty.clone(), boxed_lambda.into()));
         Ok(())
     }

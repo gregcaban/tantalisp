@@ -2,6 +2,10 @@ use std::collections::HashMap;
 use super::instructions::{Function, Instruction, Namespace, SsaInfo, Terminator};
 use super::ir_types::{BlockId, FunctionId, SsaId, SpecKey, Type, TypedValue};
 
+// TODO: MakeClosure captures may be unboxed (e.g. refined Int params).
+// ClosureLayout.captures expects boxed pointers (*mut LispValLayout).
+// Add a pass (e.g. normalize_closure_captures) that inserts Box before MakeClosure
+// for any captured SSA whose type is unboxed — similar to normalize_call_args.
 pub(crate) struct TypeApplicator;
 
 impl TypeApplicator {

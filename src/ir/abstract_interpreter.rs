@@ -85,7 +85,7 @@ impl<'n> AbstractInterpreter<'n> {
         param_fn_ids: &[Option<FunctionId>],
     ) -> Result<FunctionId> {
         // Check cross-REPL specialization cache first
-        let cache_key = (original_id, param_types.to_vec());
+        let cache_key = (original_id, param_types.to_vec(), param_fn_ids.to_vec());
         if let Some(&clone_id) = self.namespace.specialization_cache.get(&cache_key) {
             return Ok(clone_id);
         }

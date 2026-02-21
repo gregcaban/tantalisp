@@ -809,4 +809,32 @@ mod codegen_test {
         assert!(result.is_ok(), "inc 2 failed after map: {:?}", result.err());
         assert_eq!(result.unwrap(), "3");
     }
+
+    #[test]
+    fn test_hof_different_fn_args_get_separate_clones() {
+        // Regression: specialization_cache key didn't include param_fn_ids,
+        // so (map dec ...) and (map inc ...) reused the same clone — the second
+        // call would silently use the first function's body.
+        let mut ctx = Context::create();
+        let mut codegen = CodeGen::new(&mut ctx, DEBUG_MODE);
+        load_prelude(&mut codegen);
+
+        source_to_ir(&mut codegen, "(def dec (fn [x] (- x 1)))").expect("failed to parse");
+        codegen.repl_compile().expect("def dec failed");
+
+        source_to_ir(&mut codegen, "(def inc (fn [x] (+ x 1)))").expect("failed to parse");
+        codegen.repl_compile().expect("def inc failed");
+
+        // map with dec
+        source_to_ir(&mut codegen, "(map dec (list 10 20 30))").expect("failed to parse");
+        let result = codegen.repl_compile();
+        assert!(result.is_ok(), "map dec failed: {:?}", result.err());
+        assert_eq!(result.unwrap(), "(9 19 29)");
+
+        // map with inc — must NOT reuse the dec clone
+        source_to_ir(&mut codegen, "(map inc (list 10 20 30))").expect("failed to parse");
+        let result = codegen.repl_compile();
+        assert!(result.is_ok(), "map inc failed: {:?}", result.err());
+        assert_eq!(result.unwrap(), "(11 21 31)");
+    }
 }
