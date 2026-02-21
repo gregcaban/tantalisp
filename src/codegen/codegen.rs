@@ -5,7 +5,7 @@ use std::{
 
 use crate::{
     codegen::runtime::{
-        self, TAG_LIST, alloc_cons_cell, alloc_lisp_val, alloc_string, lisp_val_decref, lisp_val_incref, lisp_val_print_refcount, runtime_get_var, runtime_set_var
+        self, TAG_LIST, alloc_closure, alloc_cons_cell, alloc_lisp_val, alloc_string, lisp_val_decref, lisp_val_incref, lisp_val_print_refcount, runtime_get_var, runtime_set_var
     }, ir::{
         instructions::{self, Function, Instruction, Namespace, Terminator}, ir_types::{BlockId, Constant, FunctionId, FunctionSpecializationInterner, Operator, SpecializationKey, SsaId, SymbolId, Type, TypedValue}
     }
@@ -31,12 +31,16 @@ pub struct CodeGen<'ctx> {
     //Cons cell type for constructing lisp lists
     cons_cell_type: StructType<'ctx>,
 
+    //Closure type 
+    closure_val_type: StructType<'ctx>,
+
     //handle to ptr_type, because it's used all over the place
     ptr_type: PointerType<'ctx>,
 
-    //necessary Runtime functions (malloc, free, etc.)
+    //necessary Runtime functions (alloc builtins, retain, release, lookups in global Env)
     alloc_lisp_val_fn: FunctionValue<'ctx>,
     alloc_cons_cell_fn: FunctionValue<'ctx>,
+    alloc_closure_val_fn: FunctionValue<'ctx>,
     alloc_string_fn: FunctionValue<'ctx>,
     retain_fn: FunctionValue<'ctx>,
     release_fn: FunctionValue<'ctx>,
@@ -149,7 +153,7 @@ impl<'ctx> CodeGen<'ctx> {
         // Ptr type
         let ptr_type = ctx.ptr_type(AddressSpace::default());
 
-        let lisp_val_type = ctx.opaque_struct_type("LispVal");
+        let lisp_val_type = ctx.opaque_struct_type("LispValLayout");
         lisp_val_type.set_body(
             &[
                 ctx.i8_type().into(),  // tag
@@ -159,7 +163,7 @@ impl<'ctx> CodeGen<'ctx> {
             false,
         );
 
-        let cons_cell_type = ctx.opaque_struct_type("ConsCell");
+        let cons_cell_type = ctx.opaque_struct_type("ConsCellLayout");
         cons_cell_type.set_body(&[ptr_type.into(), ptr_type.into()], false);
 
         //Declare alloc_* fns for LispVal, ConsCell, string etc.
@@ -169,6 +173,19 @@ impl<'ctx> CodeGen<'ctx> {
         let calloc_cons_cell_type = ptr_type.fn_type(&[], false);
         let alloc_cons_cell_fn =
             module.add_function("alloc_cons_cell", calloc_cons_cell_type, None);
+
+        let closure_val_type = ctx.opaque_struct_type("ClosureLayout");
+        closure_val_type.set_body(&[
+            ctx.i32_type().into(), // FunctionId
+            ctx.i32_type().into(), // captured_count 
+            ptr_type.array_type(0).into() // captures - flat list of captured *LispVals, will allocated here
+        ], false);
+
+        let alloc_closure_val_type = ptr_type.fn_type(
+            &[
+                ctx.i32_type().into(), 
+                ctx.i32_type().into()], false);
+        let alloc_closure_val_fn = module.add_function("alloc_closure", alloc_closure_val_type, None);
 
         let alloc_string_type = ptr_type.fn_type(&[ctx.i64_type().into()], false);
         let alloc_string_fn = module.add_function("alloc_string", alloc_string_type, None);
@@ -209,8 +226,10 @@ impl<'ctx> CodeGen<'ctx> {
             ptr_type,
             lisp_val_type,
             cons_cell_type,
+            closure_val_type,
             alloc_lisp_val_fn,
             alloc_cons_cell_fn,
+            alloc_closure_val_fn,
             alloc_string_fn,
             retain_fn: incref_fn,
             release_fn: decref_fn,
@@ -260,6 +279,8 @@ impl<'ctx> CodeGen<'ctx> {
         engine.add_global_mapping(&self.alloc_cons_cell_fn, alloc_cons_cell as usize);
 
         engine.add_global_mapping(&self.alloc_string_fn, alloc_string as usize);
+
+        engine.add_global_mapping(&self.alloc_closure_val_fn, alloc_closure as usize);
 
         engine.add_global_mapping(&self.print_refcount_fn, lisp_val_print_refcount as usize);
 
@@ -433,6 +454,7 @@ impl<'ctx> CodeGen<'ctx> {
                         Ok(())
                     },
             Instruction::LoadGlobal { dest, sym_id, expected_type } => self.emit_load_global(dest, sym_id, expected_type),
+            Instruction::LoadCapture { dest, index } => self.emit_load_capture(dest, *index),
             Instruction::StoreGlobal { dest, sym_id, val_id, expected_type } => self.emit_store_global(dest, sym_id, val_id, expected_type),
     
             Instruction::DirectCall { dest, func, args } => self.emit_direct_call(ns, dest, *func, args),
@@ -446,6 +468,44 @@ impl<'ctx> CodeGen<'ctx> {
             Instruction::Box { dest, value } => self.emit_box(dest, value),
             Instruction::Unbox { dest, value, expected_type } => self.emit_unbox(dest, value, expected_type),
         }
+    }
+
+    fn emit_load_capture(&mut self, dest: &TypedValue, index: u32) -> Result<()> {
+        // TODO: Captures are always boxed (*mut LispValLayout), but dest.ty may be refined
+        // (e.g. Type::Int) by type inference. We load a ptr here regardless — if dest.ty
+        // is not BoxedLispVal/Any, type_applicator or type_inference should inject an
+        // explicit Unbox after this instruction.
+        // calling convention is that captured_env ptr is always the first parameter
+        let captured_env = self.current_function
+                            .map(|f| f.get_first_param())
+                            .ok_or(anyhow!("emit_load_capture without current_function!"))?;
+        let captured_env = captured_env
+                            .ok_or(anyhow!("emit_load_capture on current_function with 0 parameters! at least single parameter (captured env) is required!"))?;
+
+        // grab a GEP into the flat closure (captures array on ClosureLayout struct)
+        let captures_base = self
+            .builder
+            .build_struct_gep(self.closure_val_type, 
+                captured_env.into_pointer_value(), 
+                    runtime::CLOSURE_CAPTURES_FIELD, "closure_captures_base")?; // ClosureLayout keeps captures array at index 2
+
+        // get a GEP to correct offset in captures index
+        let capture_val_ptr = 
+            unsafe {
+                self.builder.build_gep(
+                    self.ptr_type, 
+                    captures_base, 
+                    &[self.ctx.i32_type().const_int(index as u64, false)],
+                    "capture_val_ptr")?
+            };
+
+        let capture_val = 
+            self.builder.build_load(self.ptr_type, capture_val_ptr, "capture_val")?;
+        
+        self.ssa_values.insert(dest.id, (dest.ty.clone(), capture_val));
+
+
+        Ok(())
     }
 
     fn emit_load_global(&mut self, dest: &TypedValue, sym_id: &SymbolId, _expected_type: &Option<Type>) -> Result<()> {
@@ -584,7 +644,7 @@ impl<'ctx> CodeGen<'ctx> {
         }
         let fn_val = self.lookup_function(f_id, &arg_types)?;
         // need to box it so it can be returned as value
-        let boxed_lambda = self.box_lambda(fn_val)?;
+        let boxed_lambda = self.box_lambda(f_id.0, captures.len())?;
         if !captures.is_empty() { 
             println!("Need to handle closure environment");
         }
@@ -913,17 +973,11 @@ impl<'ctx> CodeGen<'ctx> {
         Ok(())
     }
 
-    fn box_lambda(&mut self, func: FunctionValue<'ctx>) -> Result<PointerValue<'ctx>> {
-        let lisp_val_ptr = self.alloc_lisp_val()?;
-
-        // Set tag to TAG_LAMBDA
-        self.lisp_val_set_tag(lisp_val_ptr, TAG_LAMBDA)?;
-
-        // Convert function pointer and store in data field
-        let func_ptr = func.as_global_value().as_pointer_value();
-        self.lisp_val_set_ptr_data(lisp_val_ptr, func_ptr)?;
-
-        Ok(lisp_val_ptr)
+    fn box_lambda(&mut self, function_id: u32, captured_vals_count: usize) -> Result<PointerValue<'ctx>> {
+        let closure_val_ptr = self.alloc_closure(function_id, 
+            captured_vals_count as u32)?;
+        
+        Ok(closure_val_ptr)
     }
 
 
@@ -1292,13 +1346,22 @@ impl<'ctx> CodeGen<'ctx> {
         let val_ptr = self.call_alloc_fn(self.alloc_lisp_val_fn, &[])?;
     
          Ok(val_ptr)   
-
     }
 
     fn alloc_cons_cell(&self) -> Result<PointerValue<'ctx>>  { 
         let val_ptr = self.call_alloc_fn(self.alloc_cons_cell_fn, &[])?;
     
         Ok(val_ptr)   
+    }
+
+    fn alloc_closure(&self, function_id: u32, captured_count: u32) -> Result<PointerValue<'ctx>> {
+        let function_id = self.ctx.i32_type().const_int(function_id as u64, false);
+        let captured_count = self.ctx.i32_type().const_int(captured_count as u64, false);
+        let val_ptr = self.call_alloc_fn(self.alloc_closure_val_fn, &[
+            function_id.into(),
+            captured_count.into()
+        ])?;
+        Ok(val_ptr)
     }
 
     fn alloc_string(&self, size: IntValue<'ctx>) -> Result<PointerValue<'ctx>>  { 

@@ -49,6 +49,11 @@ pub struct ClosureLayout {
     captures: [*mut LispValLayout; 0] // closure env, captured variables 
 }
 
+// index of `captures: [*mut LispValLayout; 0]`` in ClosureLayout, 
+// if you add more fields, make sure to update it or LLVM will generate bad loads
+pub(crate) const CLOSURE_CAPTURES_FIELD: u32 = 2;
+
+
 static RUNTIME_ERROR: Mutex<Option<String>> = Mutex::new(None);
 
 pub fn take_runtime_error() -> Option<String> {

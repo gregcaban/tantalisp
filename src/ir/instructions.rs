@@ -78,6 +78,10 @@ pub enum Instruction {
         sym_id: SymbolId,
         val_id: SsaId,
         expected_type: Option<Type>
+    },
+    LoadCapture {
+        dest: TypedValue,
+        index: u32
     }
 }
 
@@ -95,25 +99,27 @@ impl Instruction {
                     | Instruction::Box { dest,.. } 
                     | Instruction::Unbox { dest,.. } 
                     | Instruction::LoadGlobal { dest, .. }
-                    | Instruction::StoreGlobal { dest, ..} => Some(dest),
+                    | Instruction::StoreGlobal { dest, ..}
+                    | Instruction::LoadCapture { dest, .. } => Some(dest),
             Instruction::Retain { .. } | Instruction::Release { .. } => None
         }
     }
 
     pub fn dest_mut(&mut self) -> Option<&mut TypedValue> {
         match self {
-            Instruction::Const { dest, .. } 
-            | Instruction::PrimOp { dest , ..} 
-            | Instruction::DirectCall { dest, ..} 
-            | Instruction::Call { dest, ..} 
+            Instruction::Const { dest, .. }
+            | Instruction::PrimOp { dest , ..}
+            | Instruction::DirectCall { dest, ..}
+            | Instruction::Call { dest, ..}
             | Instruction::MakeClosure { dest, ..}
-            | Instruction::MakeVector { dest, .. } 
-            | Instruction::MakeList { dest, ..} 
-            | Instruction::Phi { dest, ..} 
-            | Instruction::Box { dest,.. } 
+            | Instruction::MakeVector { dest, .. }
+            | Instruction::MakeList { dest, ..}
+            | Instruction::Phi { dest, ..}
+            | Instruction::Box { dest,.. }
             | Instruction::Unbox { dest,.. }
             | Instruction::LoadGlobal { dest, ..}
-            | Instruction::StoreGlobal { dest, .. }=> Some(dest),
+            | Instruction::StoreGlobal { dest, .. }
+            | Instruction::LoadCapture { dest, .. } => Some(dest),
             Instruction::Retain { .. } | Instruction::Release { .. } => None,
         }
     }
@@ -294,6 +300,12 @@ impl Instruction {
                     val_id: remap_ssa(val_id),
                     expected_type: expected_type.clone(),
                 },
+
+            Instruction::LoadCapture { dest, index } =>
+                Instruction::LoadCapture {
+                    dest: remap_tv(dest),
+                    index: *index,
+                },
         }
     }
 
@@ -322,6 +334,7 @@ impl Instruction {
             Instruction::Unbox { value, ..} => vec![*value],
             Instruction::LoadGlobal { .. } => vec![],
             Instruction::StoreGlobal { val_id, .. } => vec![val_id.clone()],
+            Instruction::LoadCapture { .. } => vec![],
         }
     }
 }
@@ -913,9 +926,11 @@ impl fmt::Display for Instruction {
             Instruction::LoadGlobal { dest, sym_id: id, expected_type } =>
                  write!(f, "  {}: {} = load_global {}{}", dest.id, dest.ty, *id, 
                     if let Some(ty) = expected_type { format!(" as {}", ty)} else {"".to_string()}),
-            Instruction::StoreGlobal { dest, sym_id: id, val_id: val, expected_type } => 
+            Instruction::StoreGlobal { dest, sym_id: id, val_id: val, expected_type } =>
                 write!(f, "  {}: {} = store_global {}, {} {}", dest.id, dest.ty, *id, val,
                     if let Some(ty) = expected_type { format!(" as {}", ty)} else {"".to_string()}),
+            Instruction::LoadCapture { dest, index } =>
+                write!(f, "  {}: {} = load_capture {}", dest.id, dest.ty, index),
         }
     }
 }
