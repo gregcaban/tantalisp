@@ -163,13 +163,14 @@ pub extern "C" fn alloc_string(len: u64) -> *mut u8 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn alloc_closure(function_id: u32, captured_count: u32) -> *mut LispValLayout {
-    let size = captured_count as usize;
-    let obj_layout  = closure_layout(size);
+    let count = captured_count as usize;
+    let obj_layout  = closure_layout(count);
     let obj_ptr = unsafe { alloc(obj_layout) as *mut ClosureLayout };
 
     unsafe {
         (*obj_ptr).function_id = function_id;
         (*obj_ptr).captured_count = captured_count;
+        ptr::write_bytes((*obj_ptr).captures.as_mut_ptr(), 0, count); // zero out the flat the captures array memory
     }
 
     let lisp_val = alloc_lisp_val();
