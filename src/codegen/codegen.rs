@@ -232,11 +232,6 @@ impl<'ctx> CodeGen<'ctx> {
         }
     }
 
-    fn create_execution_engine(&mut self) -> Result<ExecutionEngine<'ctx>> {
-        self.module
-            .create_jit_execution_engine(inkwell::OptimizationLevel::Aggressive)
-            .map_err(|e| anyhow!("Failed to create JIT execution engine: {}", e))
-    }
 
     fn create_execution_engine_for_repl(&mut self) -> Result<&ExecutionEngine<'ctx>> {
         // Clone the module so the original isn't consumed
@@ -883,8 +878,6 @@ impl<'ctx> CodeGen<'ctx> {
             src_str.as_pointer_value().into(),
             str_size.into() 
         ], "memcpy_call")?;
-
-        
 
         Ok(str_ptr)
     }

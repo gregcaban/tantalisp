@@ -1,4 +1,4 @@
-use std::{ptr, sync::Mutex};
+use std::{alloc::{Layout, alloc, dealloc}, mem, ptr, sync::Mutex};
 pub mod garbage_collector;
 
 pub const TAG_INT: u8 = 0;
@@ -31,7 +31,22 @@ pub struct LispValLayout {
 #[repr(C)]
 pub struct ConsCellLayout {
     pub(crate) head: *mut LispValLayout,
-    pub(crate) tail: *mut LispValLayout,  // Changed: tail is now a LispVal (list or nil), not raw ConsCell
+    pub(crate) tail: *mut LispValLayout, 
+}
+
+// LispVal { tag: 6, data: ptr → ClosureLayout, refcount: 1 }
+//                               │
+//                               ▼
+//                     ┌──────────────┬───────────────┬─────────┬─────────┐
+//                     │ function_id  │ capture_count │ cap[0]  │ cap[1]  │
+//                     │ (u32)        │ (u32)         │ (*LV)   │ (*LV)   │
+//                     └──────────────┴───────────────┴─────────┴─────────┘
+
+#[repr(C)]
+pub struct ClosureLayout {
+    pub(crate) function_id: u32,
+    captured_count: u32, // number of captured variables 
+    captures: [*mut LispValLayout; 0] // closure env, captured variables 
 }
 
 static RUNTIME_ERROR: Mutex<Option<String>> = Mutex::new(None);
@@ -146,6 +161,32 @@ pub extern "C" fn alloc_string(len: u64) -> *mut u8 {
     ptr
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn alloc_closure(function_id: u32, captured_count: u32) -> *mut LispValLayout {
+    let size = captured_count as usize;
+    let obj_layout  = closure_layout(size);
+    let obj_ptr = unsafe { alloc(obj_layout) as *mut ClosureLayout };
+
+    unsafe {
+        (*obj_ptr).function_id = function_id;
+        (*obj_ptr).captured_count = captured_count;
+    }
+
+    let lisp_val = alloc_lisp_val();
+    unsafe {
+        (*lisp_val).tag = TAG_LAMBDA;
+        (*lisp_val).data = obj_ptr as i64;
+    }
+
+    lisp_val
+}
+
+fn closure_layout(count: usize) -> Layout {
+    let size = mem::size_of::<ClosureLayout>() + count * mem::size_of::<*mut LispValLayout>();
+    Layout::from_size_align(size, mem::align_of::<ClosureLayout>())
+        .expect("runtime::closure_layout: Invalid layout for ClosureLayout")
+}
+
 fn free_lisp_val(val: *mut LispValLayout) {
     if val.is_null() {
         return;
@@ -154,30 +195,43 @@ fn free_lisp_val(val: *mut LispValLayout) {
     let tag = unsafe { (*val).tag };
     match tag {
         TAG_STRING => {
-            let str_ptr = unsafe { (*val).data as *mut u8 };
-            if !str_ptr.is_null() {
-                let _ = unsafe { std::ffi::CString::from_raw(str_ptr as *mut i8) };
+            unsafe {
+                let str_ptr =  (*val).data as *mut u8 ;
+                if !str_ptr.is_null() {
+                    let _ = std::ffi::CString::from_raw(str_ptr as *mut i8);
+                }
+                // Note: LispVal wrapper is freed by caller (lisp_val_decref)
             }
-            // Note: LispVal wrapper is freed by caller (lisp_val_decref)
         }
         TAG_LIST => {
-            let cons_cell = unsafe { (*val).data as *mut ConsCellLayout };
-            if !cons_cell.is_null() {
-                // Decref head and tail (both are LispVals now)
-                let head = unsafe { (*cons_cell).head };
-                let tail = unsafe { (*cons_cell).tail };
+            unsafe {
+                let cons_cell =  (*val).data as *mut ConsCellLayout ;
+                if !cons_cell.is_null() {
+                    // Decref head and tail (both are LispVals now)
+                    let head = (*cons_cell).head;
+                    let tail = (*cons_cell).tail;
 
-                lisp_val_decref(head);
-                lisp_val_decref(tail);  // Tail is now a LispVal, will recursively free if rc=0
+                    lisp_val_decref(head);
+                    lisp_val_decref(tail);  // Tail is now a LispVal, will recursively free if rc=0
 
-                // Free only this cons cell
-                drop(unsafe { Box::from_raw(cons_cell) });
+                    // Free only this cons cell
+                    drop(Box::from_raw(cons_cell));
+                }
             }
             // Note: LispVal wrapper is freed by caller (lisp_val_decref)
         }
         TAG_LAMBDA => {
-            // TODO - double check we don't allocate anything in lambdas for now (until we implement lexical closures at least!)
-            // Note: LispVal wrapper is freed by caller (lisp_val_decref)
+            unsafe {
+                let closure =  (*val).data as *mut ClosureLayout ;
+                let count =  (*closure).captured_count as usize ;
+                for i in 0..count {
+                    // walking the captures array, captured_ptr = captured_ptr + 1;
+                    let captured_val = (*closure).captures.as_ptr().add(i); 
+                    let captured_val = *captured_val ;
+                    lisp_val_decref(captured_val);
+                }
+                dealloc(closure as *mut u8, closure_layout(count));
+            }
         }
         TAG_INT | TAG_BOOL | TAG_NIL => {
             // No internal data to free
