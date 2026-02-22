@@ -51,7 +51,7 @@ pub struct ClosureLayout {
 
 // index of `captures: [*mut LispValLayout; 0]`` in ClosureLayout, 
 // if you add more fields, make sure to update it or LLVM will generate bad loads
-pub(crate) const CLOSURE_CAPTURES_FIELD: u32 = 2;
+pub(crate) const CLOSURE_CAPTURES_FIELD_INDEX: u32 = 2;
 
 
 static RUNTIME_ERROR: Mutex<Option<String>> = Mutex::new(None);
@@ -110,6 +110,31 @@ pub extern "C" fn runtime_set_var(
             slots.insert(slot_index, value_ptr);
             
             value_ptr
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn runtime_register_fn(table_ptr: *mut std::ffi::c_void, function_id: u32, fn_ptr: *const u8) {
+    unsafe {
+        let function_table = &mut *(table_ptr as *mut Vec<*const u8>);
+        let id = function_id as usize;
+        if id >= function_table.len() {
+            function_table.resize((id+1)*2, ptr::null());
+        }
+        function_table[id] = fn_ptr;
+    }
+}
+
+#[unsafe(no_mangle)] 
+pub extern "C" fn runtime_lookup_fn(table_ptr: *mut std::ffi::c_void, function_id: u32) -> *const u8 {
+    unsafe {
+        let function_table = &mut *(table_ptr as *mut Vec<*const u8>);
+        let id = function_id as usize;
+        if id < function_table.len() {
+            function_table[id]
+        } else {
+            ptr::null()
+        }
     }
 }
 

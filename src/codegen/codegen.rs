@@ -5,7 +5,7 @@ use std::{
 
 use crate::{
     codegen::runtime::{
-        self, TAG_LIST, alloc_closure, alloc_cons_cell, alloc_lisp_val, alloc_string, lisp_val_decref, lisp_val_incref, lisp_val_print_refcount, runtime_get_var, runtime_set_var
+        self, CLOSURE_CAPTURES_FIELD_INDEX, TAG_LIST, alloc_closure, alloc_cons_cell, alloc_lisp_val, alloc_string, lisp_val_decref, lisp_val_incref, lisp_val_print_refcount, runtime_get_var, runtime_lookup_fn, runtime_register_fn, runtime_set_var
     }, ir::{
         instructions::{self, Function, Instruction, Namespace, Terminator}, ir_types::{BlockId, Constant, FunctionId, FunctionSpecializationInterner, Operator, SpecializationKey, SsaId, SymbolId, Type, TypedValue}
     }
@@ -47,6 +47,8 @@ pub struct CodeGen<'ctx> {
     print_refcount_fn: FunctionValue<'ctx>,
     runtime_get_var_fn: FunctionValue<'ctx>,
     runtime_set_var_fn: FunctionValue<'ctx>,
+    runtime_register_function_fn: FunctionValue<'ctx>,
+    runtime_lookup_function_fn: FunctionValue<'ctx>,
 
     memcpy_fn: FunctionValue<'ctx>,
     //track function parameters during lambda compilation
@@ -57,7 +59,9 @@ pub struct CodeGen<'ctx> {
     pub(crate) namespace: Option<Namespace>,
     // Runtime symbol table - use raw pointer for stable address
     runtime_env: *mut Vec<*mut LispValLayout>,
-
+    // Runtime Function table (FunctionId -> FunctionPointer) lookup
+    function_table: *mut Vec<*const u8>,
+    
     // Mapping IR Ids to LLVM values
     ssa_values: HashMap<SsaId, (Type, BasicValueEnum<'ctx>)>,
     basic_blocks: HashMap<BlockId, BasicBlock<'ctx>>,
@@ -71,6 +75,7 @@ pub struct CodeGen<'ctx> {
     // Keep execution engines alive so JIT-compiled code remains valid
     // Function pointers stored in runtime_env point to code in these engines
     execution_engines: Vec<ExecutionEngine<'ctx>>,
+
 }
 
 macro_rules! emit_int_binop {
@@ -219,6 +224,24 @@ impl<'ctx> CodeGen<'ctx> {
 
         let runtime_set_var_fn = module.add_function("runtime_set_var", set_var_type, None);
 
+        //pub extern "C" fn runtime_register_fn(table_ptr: *mut std::ffi::c_void, function_id: u32, fn_ptr: *const u8) 
+        let runtime_register_function_type = ctx.void_type().fn_type(&[
+            ptr_type.into(), //function_table_ptr
+            ctx.i32_type().into(), // function_id
+            ptr_type.into() // function_ptr
+        ], false);
+        let runtime_register_function_fn = module.add_function(
+            "runtime_register_fn", runtime_register_function_type, None);
+
+        //pub extern "C" fn runtime_lookup_fn(table_ptr: *mut std::ffi::c_void, function_id: u32) -> *const u8 
+        let runtime_lookup_function_type = ptr_type.fn_type(&[
+            ptr_type.into(), //function_table_ptr
+            ctx.i32_type().into() // function_id
+        ], false);
+        let runtime_lookup_function_fn = module.add_function(
+            "runtime_lookup_fn", runtime_lookup_function_type, None);
+
+
         Self {
             ctx,
             module,
@@ -237,8 +260,11 @@ impl<'ctx> CodeGen<'ctx> {
             memcpy_fn: memcpy,
             runtime_get_var_fn,
             runtime_set_var_fn,
+            runtime_register_function_fn,
+            runtime_lookup_function_fn,
             current_function: None,
             runtime_env: Box::into_raw(Box::new(Vec::new())),
+            function_table: Box::into_raw(Box::new(Vec::new())),
             namespace: Some(Namespace::new()),
             debug: debug_mode,
             ssa_values: HashMap::new(),
@@ -284,6 +310,10 @@ impl<'ctx> CodeGen<'ctx> {
 
         engine.add_global_mapping(&self.print_refcount_fn, lisp_val_print_refcount as usize);
 
+        engine.add_global_mapping(&self.runtime_lookup_function_fn, runtime_lookup_fn as usize);
+
+        engine.add_global_mapping(&self.runtime_register_function_fn, runtime_register_fn as usize);
+
         // Store the engine to keep JIT-compiled code alive
         // Function pointers stored in runtime_env point to code in these engines
         self.execution_engines.push(engine);
@@ -311,11 +341,22 @@ impl<'ctx> CodeGen<'ctx> {
         // Pass 1: Declare new function signatures
         for fid in &new_functions {
             let f = &ns.functions[fid];
+            let is_original = !f.is_entry_point() && !ns.clone_origins.contains_key(fid);
             let param_types: Vec<_> = f.params.iter().map(|p| p.ty.clone()).collect();
+            // Originals get an env ptr prepended to their LLVM signature so their ABI
+            // matches what indirect callers emit: (env, arg0, arg1, ...) -> ptr.
+            // The lookup key stays based on IR params (without env) for consistency.
+            let llvm_param_types = if is_original {
+                let mut with_env = vec![Type::Any]; // env ptr
+                with_env.extend(param_types.iter().cloned());
+                with_env
+            } else {
+                param_types.clone()
+            };
             if self.debug {
-                eprintln!("  Registering: f.id={:?}, f.name={}, params={:?}", f.id, f.name, param_types);
+                eprintln!("  Registering: f.id={:?}, f.name={}, params={:?}, llvm_params={:?}", f.id, f.name, param_types, llvm_param_types);
             }
-            let fn_type = self.compute_fn_signature(&param_types, &f.return_type)?;
+            let fn_type = self.compute_fn_signature(&llvm_param_types, &f.return_type)?;
             let fn_val = self.module.add_function(&f.name, fn_type, None);
             self.add_function(f.id, &param_types, fn_val);
         }
@@ -348,6 +389,7 @@ impl<'ctx> CodeGen<'ctx> {
     /// internal types (Any params + Int operations). A real body will be emitted
     /// in Phase 5 with proper unbox instructions.
     fn emit_stub_body(&mut self, f: &Function) -> Result<()> {
+        // Lookup key uses IR params (no env), even though the LLVM signature has env prepended (see Pass 1).
         let arg_types: Vec<Type> = f.params.iter().map(|p| p.ty.clone()).collect();
         let fn_val = self.lookup_function(f.id, &arg_types)?;
 
@@ -549,6 +591,16 @@ impl<'ctx> CodeGen<'ctx> {
         Ok(())
     }
 
+    fn function_table_as_ptr(&mut self) -> Result<PointerValue<'ctx>>{
+        let fn_table_addr = self.function_table as u64;
+        let fn_table_ptr = self.builder.build_int_to_ptr(
+            self.ctx.i64_type().const_int(fn_table_addr, false),
+            self.ptr_type,
+            "fn_table_ptr"
+        )?;
+        Ok(fn_table_ptr)
+    }
+
     fn emit_call(&mut self, ns: &Namespace, dest: &TypedValue, func: &SsaId, args: &Vec<SsaId>) -> Result<()> {
         let (lambda_type, _) = self.lookup_ssa_id_with_type(func)?;
         let lambda_type = lambda_type.clone();
@@ -562,9 +614,17 @@ impl<'ctx> CodeGen<'ctx> {
                 let f = ns.lookup_function(func_id).ok_or(anyhow!("emit_call: FunctionId {:?} not in namespace", func_id))?;
                 let param_types: Vec<Type> = f.params.iter().map(|p| p.ty.clone()).collect();
                 let func_val = self.lookup_function(func_id, &param_types)?;
-                let arg_vals: Vec<BasicMetadataValueEnum> = args.iter()
+                let is_original = !ns.clone_origins.contains_key(&func_id) && !f.is_entry_point();
+                let mut arg_vals: Vec<BasicMetadataValueEnum> = Vec::new();
+                // Originals have env as first LLVM param (see Pass 1).
+                // Pass null — the stub body ignores it anyway.
+                if is_original {
+                    arg_vals.push(self.ptr_type.const_null().into());
+                }
+                let user_args: Vec<BasicMetadataValueEnum> = args.iter()
                     .map(|a| Ok((*self.lookup_ssa_id(a)?).into()))
                     .collect::<Result<_>>()?;
+                arg_vals.extend(user_args);
                 let call_val = self.builder.build_call(func_val, &arg_vals, "direct_function_call")?;
                 let call_result = call_val.try_as_basic_value().left().ok_or(anyhow!("Failed to get call result as basic value"))?;
                 self.ssa_values.insert(dest.id, (dest.ty.clone(), call_result));
@@ -576,12 +636,47 @@ impl<'ctx> CodeGen<'ctx> {
             // So indirect calls must always use all-ptr params and return.
             (Type::Function { .. } | Type::Any, None) => {
                 let (_, func_val) = self.lookup_ssa_id_with_type(func)?;
-                let any_params: Vec<Type> = args.iter().map(|_| Type::Any).collect();
-                let fn_type = self.compute_fn_signature(&any_params, &Type::Any)?;
+                let mut all_params: Vec<Type> = vec![Type::Any]; // env ptr
+                all_params.extend(args.iter().map(|_| Type::Any));
+                let fn_type = self.compute_fn_signature(&all_params, &Type::Any)?;
                 let lisp_val_ptr = func_val.into_pointer_value();
-                let func_val_ptr = self.unbox_lambda(lisp_val_ptr)?;
+                let closure_val_ptr = self.unbox_closure(lisp_val_ptr)?;
+                let function_id_ptr = self.builder.build_struct_gep(
+                    self.closure_val_type, 
+                    closure_val_ptr, 
+                    0, "closure_function_id")?;
+
+                let function_id = self.builder.build_load(self.ctx.i32_type(), 
+                function_id_ptr, "load_function_id")?;
+
+                let fn_table_ptr = self.function_table_as_ptr()?;
+
+                let call_value =    self.builder
+                        .build_call(
+                            self.runtime_lookup_function_fn, 
+                            &[fn_table_ptr.into(),  function_id.into()],
+                             "runtime_lookup_function_call")?;
+
+                let fun_lookup_result = call_value.try_as_basic_value().left().ok_or(anyhow!("Failed to get call result as basic value"))?;                   
+                let fun_ptr = fun_lookup_result.into_pointer_value();
+
+                let captured_count = self.builder.build_struct_gep(
+                    self.closure_val_type, 
+                    closure_val_ptr, 
+                    1, 
+                "closure_captured_count")?;
+                //captured_vars GEP gives you a pointer to the start of the captures array within the ClosureLayout struct. That's correct as the env pointer for
+                //   functions that expect captures. But for non-capturing functions, you're still passing this pointer (which points to a zero-length array) — that's fine, the
+                //   callee just won't read it.
+                let captured_vars =     self.builder.build_struct_gep(
+                    self.closure_val_type, 
+                    closure_val_ptr, 
+                    CLOSURE_CAPTURES_FIELD_INDEX, 
+                "closure_captured_var")?;
+
+                let mut final_args: Vec<BasicMetadataValueEnum> = vec![captured_vars.into()];
                 // Coerce args to ptr: indirect calls always use ptr ABI
-                let arg_vals: Vec<BasicMetadataValueEnum> = args.iter()
+                let callsite_args: Vec<BasicMetadataValueEnum> = args.iter()
                     .map(|a| {
                         let val = *self.lookup_ssa_id(a)?;
                         if val.is_int_value() {
@@ -596,7 +691,9 @@ impl<'ctx> CodeGen<'ctx> {
                         }
                     })
                     .collect::<Result<_>>()?;
-                let call_val = self.builder.build_indirect_call(fn_type, func_val_ptr, &arg_vals, "indirect_function_call")?;
+
+                final_args.extend(callsite_args);
+                let call_val = self.builder.build_indirect_call(fn_type, fun_ptr, &final_args, "indirect_function_call")?;
                 let call_result = call_val.try_as_basic_value().left().ok_or(anyhow!("Failed to get call result as basic value"))?;
                 self.ssa_values.insert(dest.id, (dest.ty.clone(), call_result));
                 Ok(())
@@ -626,7 +723,7 @@ impl<'ctx> CodeGen<'ctx> {
             .builder
             .build_struct_gep(self.closure_val_type, 
                 closure_obj, 
-                    runtime::CLOSURE_CAPTURES_FIELD, "closure_captures_base")?; // ClosureLayout keeps captures array at index 2
+                    runtime::CLOSURE_CAPTURES_FIELD_INDEX, "closure_captures_base")?; // ClosureLayout keeps captures array at index 2
 
         // get a GEP to correct offset in captures index
         let capture_val_ptr = 
@@ -640,7 +737,7 @@ impl<'ctx> CodeGen<'ctx> {
         Ok(capture_val_ptr)
     }
     
-    fn emit_lambda(&mut self, _ns: &Namespace, dest: &TypedValue, f_id: FunctionId, captures: &Vec<SsaId>) -> Result<()> {
+    fn emit_lambda(&mut self, ns: &Namespace, dest: &TypedValue, f_id: FunctionId, captures: &Vec<SsaId>) -> Result<()> {
         // need to box it so it can be returned as value
         let boxed_lambda = self.box_lambda(f_id.0, captures.len())?;
         let closure_obj = self.lisp_val_data_as_ptr(boxed_lambda)?;
@@ -664,6 +761,19 @@ impl<'ctx> CodeGen<'ctx> {
             };
             self.builder.build_store(capture_val_ptr, storable.into_pointer_value())?;
         }
+
+        // Register the original in the runtime function table so indirect callers
+        // can look it up by function_id. Lookup key uses IR params (no env),
+        // but the LLVM function has env prepended in its signature (see Pass 1).
+        let f = ns.lookup_function(f_id).ok_or(anyhow!("emit_lambda: function_id: {} not found", f_id))?;
+        let any_params: Vec<Type> = f.params.iter().map(|_| Type::Any).collect();
+        let fun_value = self.lookup_function(f_id, &any_params)?;
+        let fn_table_ptr = self.function_table_as_ptr()?;
+        let f_id_const = self.ctx.i32_type().const_int(f_id.0 as u64, false);
+        self.builder.build_call(self.runtime_register_function_fn, &[
+            fn_table_ptr.into(), f_id_const.into(), fun_value.as_global_value().as_pointer_value().into() 
+        ], "runtime_register_fn")?;
+
 
         self.ssa_values.insert(dest.id, (dest.ty.clone(), boxed_lambda.into()));
         Ok(())
@@ -1144,7 +1254,7 @@ impl<'ctx> CodeGen<'ctx> {
 
     }
 
-    fn unbox_lambda(&mut self, lisp_val_ptr: PointerValue<'ctx>) -> Result<PointerValue<'ctx>> {
+    fn unbox_closure(&mut self, lisp_val_ptr: PointerValue<'ctx>) -> Result<PointerValue<'ctx>> {
         self.lisp_val_check_tag(lisp_val_ptr, TAG_LAMBDA)?;
 
         let value_ptr = self.lisp_val_data_as_ptr(lisp_val_ptr)?;

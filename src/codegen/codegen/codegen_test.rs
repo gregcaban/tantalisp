@@ -837,4 +837,78 @@ mod codegen_test {
         assert!(result.is_ok(), "map inc failed: {:?}", result.err());
         assert_eq!(result.unwrap(), "(11 21 31)");
     }
+
+    // ============================================================================
+    // Indirect calls — function identity lost at compile time
+    // These test the emit_call indirect path (not DirectCall via monomorphization)
+    // ============================================================================
+
+    #[test]
+    fn test_indirect_call_phi_selects_function() {
+        // Function identity lost through phi node:
+        // (if cond inc dec) merges two function identities
+        let mut ctx = Context::create();
+        let mut codegen = CodeGen::new(&mut ctx, DEBUG_MODE);
+
+        source_to_ir(&mut codegen,
+            "(def inc (fn [x] (+ x 1))) \
+             (def dec (fn [x] (- x 1))) \
+             (def f (if :true inc dec)) \
+             (f 10)"
+        ).expect("failed to parse");
+        let result = codegen.repl_compile();
+        assert!(result.is_ok(), "indirect call via phi failed: {:?}", result.err());
+        assert_eq!(result.unwrap(), "11");
+    }
+
+    #[test]
+    fn test_indirect_call_phi_selects_other_branch() {
+        let mut ctx = Context::create();
+        let mut codegen = CodeGen::new(&mut ctx, DEBUG_MODE);
+
+        source_to_ir(&mut codegen,
+            "(def inc (fn [x] (+ x 1))) \
+             (def dec (fn [x] (- x 1))) \
+             (def f (if :false inc dec)) \
+             (f 10)"
+        ).expect("failed to parse");
+        let result = codegen.repl_compile();
+        assert!(result.is_ok(), "indirect call via phi failed: {:?}", result.err());
+        assert_eq!(result.unwrap(), "9");
+    }
+
+    #[test]
+    fn test_indirect_call_function_returned_from_function() {
+        // Function returned from another function — identity lost
+        let mut ctx = Context::create();
+        let mut codegen = CodeGen::new(&mut ctx, DEBUG_MODE);
+
+        source_to_ir(&mut codegen,
+            "(def make-adder (fn [n] (fn [x] (+ x n)))) \
+             (def add5 (make-adder 5)) \
+             (add5 10)"
+        ).expect("failed to parse");
+        let result = codegen.repl_compile();
+        assert!(result.is_ok(), "indirect call via returned fn failed: {:?}", result.err());
+        assert_eq!(result.unwrap(), "15");
+    }
+
+    #[test]
+    fn test_indirect_call_cross_line() {
+        // Function defined on one line, called indirectly on next
+        let mut ctx = Context::create();
+        let mut codegen = CodeGen::new(&mut ctx, DEBUG_MODE);
+
+        source_to_ir(&mut codegen, "(def inc (fn [x] (+ x 1)))").expect("failed to parse");
+        codegen.repl_compile().expect("def inc failed");
+
+        // Wrap in identity function to force indirect call
+        source_to_ir(&mut codegen, "(def apply-fn (fn [f x] (f x)))").expect("failed to parse");
+        codegen.repl_compile().expect("def apply-fn failed");
+
+        source_to_ir(&mut codegen, "(apply-fn inc 41)").expect("failed to parse");
+        let result = codegen.repl_compile();
+        assert!(result.is_ok(), "indirect call cross-line failed: {:?}", result.err());
+        assert_eq!(result.unwrap(), "42");
+    }
 }
