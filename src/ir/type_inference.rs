@@ -29,12 +29,49 @@ pub fn infer_namespace(namespace: &mut Namespace) -> Result<()> {
         // Pass 2: Backward constraint solving
         backward_refine(&mut ai)?;
 
+        // Pass 2.5: Create all-Any specializations for functions that appear in
+        // MakeClosure. These serve as trampoline targets for indirect calls.
+        // Must run after backward_refine to avoid blocking backward inference.
+        create_dispatch_clones(&mut ai)?;
+
         ai.take_spec_cache()
     }; // ai drops here, releasing &mut namespace
 
     // Pass 3: Apply types to IR
     TypeApplicator::apply_all(namespace, &spec_cache);
 
+    Ok(())
+}
+
+/// Create all-Any specializations for every function that appears in a MakeClosure.
+/// These clones have proper Unbox/Box from apply_types, so the original's trampoline
+/// can forward to them for indirect calls. Runs after backward_refine to avoid
+/// polluting spec_cache before backward inference gets a chance to run.
+fn create_dispatch_clones(ai: &mut AbstractInterpreter) -> Result<()> {
+    // Collect all MakeClosure targets (originals only, skip clones)
+    let closure_targets: Vec<FunctionId> = ai.namespace.functions.values()
+        .flat_map(|f| f.blocks.iter().flat_map(|bb| bb.instructions.iter()))
+        .filter_map(|instr| {
+            if let Instruction::MakeClosure { func, .. } = instr {
+                // Only originals (not clones)
+                if !ai.namespace.clone_origins.contains_key(func) {
+                    Some(*func)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    for func_id in closure_targets {
+        if let Some(f) = ai.namespace.functions.get(&func_id) {
+            let any_params: Vec<Type> = f.params.iter().map(|_| Type::Any).collect();
+            let no_fn_ids: Vec<Option<FunctionId>> = f.params.iter().map(|_| None).collect();
+            let _ = ai.analyze_function(func_id, &any_params, &no_fn_ids);
+        }
+    }
     Ok(())
 }
 
@@ -346,7 +383,10 @@ mod type_inference_tests {
 
         infer_namespace(&mut ir).expect("Inference failed");
 
-        let apply_fn = find_function_with_params(&ir, 2).expect("Couldn't find function");
+        // Find the original (not a clone)
+        let apply_fn = ir.functions.values()
+            .find(|f| f.params.len() == 2 && !f.is_entry_point() && !ir.clone_origins.contains_key(&f.id))
+            .expect("Couldn't find original apply function");
 
         assert_eq!(apply_fn.params[0].ty, Type::Any,
             "Function parameter type unknown without usage");
@@ -708,14 +748,20 @@ mod type_inference_tests {
 
         infer_namespace(&mut ir).expect("Inference failed");
 
-        // No specialized clone should exist — f is still Any
-        let clone = ir.functions.values()
-            .find(|f| !f.is_entry_point() && ir.clone_origins.contains_key(&f.id));
-        assert!(clone.is_none(),
-            "HOF with unconstrained param should NOT get backward-specialized");
+        // Backward inference should NOT create a clone (partial specialization guard).
+        // However, create_dispatch_clones triggers analyze_function with all-Any params,
+        // which may create additional clones from recursive self-calls (e.g. [Any, BoxedLispVal]).
+        // We only check that no clone has Int/Bool/etc. refined params from backward inference.
+        let backward_refined_clone = ir.functions.values()
+            .find(|f| !f.is_entry_point() && ir.clone_origins.contains_key(&f.id)
+                && f.params.iter().any(|p| matches!(p.ty, Type::Int | Type::Bool)));
+        assert!(backward_refined_clone.is_none(),
+            "HOF with unconstrained param should NOT get backward-specialized with concrete types");
 
         // Original stays generic
-        let original = find_function_with_params(&ir, 2).expect("Couldn't find function");
+        let original = ir.functions.values()
+            .find(|f| f.params.len() == 2 && !f.is_entry_point() && !ir.clone_origins.contains_key(&f.id))
+            .expect("Couldn't find original function");
         assert_eq!(original.params[0].ty, Type::Any);
     }
 

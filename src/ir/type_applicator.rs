@@ -38,21 +38,31 @@ impl TypeApplicator {
                                 };
                                 dead_func_ssas.push(dead_ssa);
                             } else {
-                                let arg_types: Vec<Type> = args.iter()
-                                    .map(|a| ns.lookup_ssa_type(a).cloned().unwrap_or(Type::Any))
-                                    .collect();
-                                let arg_fn_ids: Vec<Option<FunctionId>> = args.iter()
-                                    .map(|a| ns.lookup_ssa_info(a).and_then(|i| i.function_id))
-                                    .collect();
-                                let spec_key = (original, arg_types, arg_fn_ids);
-                                if let Some((clone_id, _)) = spec_cache.get(&spec_key) {
-                                    let dead_ssa = *func;
-                                    *i = Instruction::DirectCall {
-                                        dest: dest.clone(),
-                                        func: *clone_id,
-                                        args: args.clone(),
-                                    };
-                                    dead_func_ssas.push(dead_ssa);
+                                // Don't rewrite Call→DirectCall for functions with captures.
+                                // Closures need env (the closure object) as first LLVM param,
+                                // which the indirect call path provides but DirectCall doesn't.
+                                let has_captures = ns.functions.get(&original)
+                                    .map(|of| of.blocks.iter()
+                                        .flat_map(|bb| bb.instructions.iter())
+                                        .any(|instr| matches!(instr, Instruction::LoadCapture { .. })))
+                                    .unwrap_or(false);
+                                if !has_captures {
+                                    let arg_types: Vec<Type> = args.iter()
+                                        .map(|a| ns.lookup_ssa_type(a).cloned().unwrap_or(Type::Any))
+                                        .collect();
+                                    let arg_fn_ids: Vec<Option<FunctionId>> = args.iter()
+                                        .map(|a| ns.lookup_ssa_info(a).and_then(|i| i.function_id))
+                                        .collect();
+                                    let spec_key = (original, arg_types, arg_fn_ids);
+                                    if let Some((clone_id, _)) = spec_cache.get(&spec_key) {
+                                        let dead_ssa = *func;
+                                        *i = Instruction::DirectCall {
+                                            dest: dest.clone(),
+                                            func: *clone_id,
+                                            args: args.clone(),
+                                        };
+                                        dead_func_ssas.push(dead_ssa);
+                                    }
                                 }
                             }
                         }
