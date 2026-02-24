@@ -911,4 +911,23 @@ mod codegen_test {
         assert!(result.is_ok(), "indirect call cross-line failed: {:?}", result.err());
         assert_eq!(result.unwrap(), "42");
     }
+
+    #[test]
+    fn test_closure_captures_not_freed_on_repeated_calls() {
+        // Regression: LoadCapture results were being released by the refcount
+        // optimizer, decrementing captured values on every call. After enough
+        // calls, the captured value's refcount hit zero and was freed.
+        let mut ctx = Context::create();
+        let mut codegen = CodeGen::new(&mut ctx, DEBUG_MODE);
+
+        source_to_ir(&mut codegen,
+            "(def comp (fn [f g] (fn [x] (f (g x))))) \
+             (def inc (fn [x] (+ x 1))) \
+             (def double-inc (comp inc inc)) \
+             (double-inc (double-inc (double-inc 0)))"
+        ).expect("failed to parse");
+        let result = codegen.repl_compile();
+        assert!(result.is_ok(), "repeated closure calls failed: {:?}", result.err());
+        assert_eq!(result.unwrap(), "6");
+    }
 }
