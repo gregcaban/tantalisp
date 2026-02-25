@@ -338,18 +338,20 @@ impl<'ctx> CodeGen<'ctx> {
                 new_functions.len(), ns.functions.len());
         }
 
-        // Pass 1: Declare new function signatures
+        // Pass 1: Declare new function signatures (skip originals — they're IR templates only)
         for fid in &new_functions {
             let f = &ns.functions[fid];
             let is_original = !f.is_entry_point() && !ns.clone_origins.contains_key(fid);
+            if is_original {
+                continue;
+            }
             let has_captures = f.blocks.iter()
                 .flat_map(|bb| bb.instructions.iter())
                 .any(|i| matches!(i, Instruction::LoadCapture { .. }));
             let param_types: Vec<_> = f.params.iter().map(|p| p.ty.clone()).collect();
             // Functions with captures need env as first LLVM param for LoadCapture.
-            // Originals also need it for uniform indirect call ABI.
-            // The lookup key stays based on IR params (without env) for consistency.
-            let needs_env = is_original || has_captures;
+            // Dispatch clones also need it for uniform indirect call ABI.
+            let needs_env = has_captures || f.is_dispatch_clone;
             let llvm_param_types = if needs_env {
                 let mut with_env = vec![Type::Any]; // env ptr
                 with_env.extend(param_types.iter().cloned());
@@ -365,18 +367,14 @@ impl<'ctx> CodeGen<'ctx> {
             self.add_function(f.id, &param_types, fn_val);
         }
 
-        // Pass 2: Emit bodies for new functions
-        // Originals (non-entry, non-clone) get stub bodies — their internal types
-        // are inconsistent (Any params but Int operations). They exist only as
-        // function pointers for MakeClosure. Phase 5 will emit proper generic bodies.
+        // Pass 2: Emit bodies for new functions (originals are skipped)
         for fid in &new_functions {
             let f = &ns.functions[fid];
             let is_original = !f.is_entry_point() && !ns.clone_origins.contains_key(fid);
             if is_original {
-                self.emit_stub_body(f, &ns)?;
-            } else {
-                self.emit_fn_body(f, &ns)?;
+                continue;
             }
+            self.emit_fn_body(f, &ns)?;
         }
 
         let entry_fn = ns
@@ -388,75 +386,6 @@ impl<'ctx> CodeGen<'ctx> {
         Ok(entry_fn_name)
     }
 
-    /// Emit a trampoline body for original functions.
-    /// Originals have LLVM signature (env, ptr, ptr, ...) -> ptr.
-    /// The trampoline forwards args to the all-Any clone (which has proper
-    /// Unbox/Box instructions from type inference) and returns its result.
-    /// Falls back to `return null` if no all-Any clone exists.
-    fn emit_stub_body(&mut self, f: &Function, ns: &Namespace) -> Result<()> {
-        let arg_types: Vec<Type> = f.params.iter().map(|p| p.ty.clone()).collect();
-        let fn_val = self.lookup_function(f.id, &arg_types)?;
-
-        let entry_bb = self.ctx.append_basic_block(fn_val, "entry");
-        self.builder.position_at_end(entry_bb);
-
-        // Find the all-Any clone to forward to
-        let dispatch_clone_id = ns.clone_origins.iter()
-            .find(|(clone_id, origin)| {
-                **origin == f.id
-                && ns.functions.get(clone_id)
-                    .map(|cf| cf.params.iter().all(|p| p.ty == Type::Any))
-                    .unwrap_or(false)
-            })
-            .map(|(clone_id, _)| *clone_id);
-
-        if let Some(clone_id) = dispatch_clone_id {
-            let clone_f = ns.lookup_function(clone_id).unwrap();
-            let clone_param_types: Vec<Type> = clone_f.params.iter().map(|p| p.ty.clone()).collect();
-            let clone_fn_val = self.lookup_function(clone_id, &clone_param_types)?;
-
-            // Forward args to the clone. Both original and clone have env as
-            // first LLVM param (if the function has captures), so forward it too.
-            let mut call_args: Vec<BasicMetadataValueEnum> = Vec::new();
-            let clone_has_captures = clone_f.blocks.iter()
-                .flat_map(|bb| bb.instructions.iter())
-                .any(|i| matches!(i, Instruction::LoadCapture { .. }));
-            if clone_has_captures {
-                // Forward env (LLVM param 0) to the clone
-                let env_param = fn_val.get_nth_param(0)
-                    .ok_or(anyhow!("Trampoline: env param not found"))?;
-                call_args.push(env_param.into());
-            }
-            for i in 0..f.params.len() {
-                // LLVM param i+1 (skip env at index 0)
-                let param = fn_val.get_nth_param((i + 1) as u32)
-                    .ok_or(anyhow!("Trampoline: param {} not found", i))?;
-                call_args.push(param.into());
-            }
-            let call_val = self.builder.build_call(clone_fn_val, &call_args, "trampoline_call")?;
-            let result = call_val.try_as_basic_value().left()
-                .ok_or(anyhow!("Trampoline: call returned void"))?;
-            // The trampoline returns ptr (all-Any ABI), but the clone may return
-            // an unboxed type (i32, i1). Box if needed so the return type matches.
-            let ret_val = if result.is_pointer_value() {
-                result
-            } else {
-                let clone_ret_type = &clone_f.return_type;
-                self.box_value(result, clone_ret_type)?.into()
-            };
-            self.builder.build_return(Some(&ret_val))?;
-        } else {
-            // No all-Any clone available — fall back to null stub
-            let null = self.ptr_type.const_null();
-            self.builder.build_return(Some(&null))?;
-        }
-
-        if !fn_val.verify(true) {
-            bail!("Trampoline function verification failed: {}", f.name);
-        }
-        Ok(())
-    }
-
     fn emit_fn_body(&mut self, f: &Function, ns: &Namespace) -> Result<()> {
         // Function already declared and registered in pass 1, just get it
         let arg_types: Vec<Type> = f.params.iter().map(|p| p.ty.clone()).collect();
@@ -464,12 +393,12 @@ impl<'ctx> CodeGen<'ctx> {
 
         self.current_function = Some(fn_val);
 
-        // Functions with captures have env as first LLVM param (see Pass 1).
+        // Functions with captures or dispatch clones have env as first LLVM param (see Pass 1).
         // IR params start at LLVM param offset 1.
         let has_captures = f.blocks.iter()
             .flat_map(|bb| bb.instructions.iter())
             .any(|i| matches!(i, Instruction::LoadCapture { .. }));
-        let param_offset: u32 = if has_captures { 1 } else { 0 };
+        let param_offset: u32 = if has_captures || f.is_dispatch_clone { 1 } else { 0 };
 
         // Register function parameters in SSA map
         for (i, param) in f.params.iter().enumerate() {
@@ -669,19 +598,19 @@ impl<'ctx> CodeGen<'ctx> {
             .any(|i| matches!(i, Instruction::LoadCapture { .. })))
             .unwrap_or(false);
 
+        // Originals are not compiled — filter them out of the known-identity path
+        let is_original = known_func_id.map(|fid| {
+            !ns.clone_origins.contains_key(&fid)
+            && ns.functions.get(&fid).map(|f| !f.is_entry_point()).unwrap_or(false)
+        }).unwrap_or(false);
+
         match (&lambda_type, known_func_id) {
-            // Known function identity without captures → direct call
-            (Type::Function { .. } | Type::Any, Some(func_id)) if !target_has_captures => {
+            // Known function identity without captures → direct call (skip originals)
+            (Type::Function { .. } | Type::Any, Some(func_id)) if !target_has_captures && !is_original => {
                 let f = ns.lookup_function(func_id).ok_or(anyhow!("emit_call: FunctionId {:?} not in namespace", func_id))?;
                 let param_types: Vec<Type> = f.params.iter().map(|p| p.ty.clone()).collect();
                 let func_val = self.lookup_function(func_id, &param_types)?;
-                let is_original = !ns.clone_origins.contains_key(&func_id) && !f.is_entry_point();
                 let mut arg_vals: Vec<BasicMetadataValueEnum> = Vec::new();
-                // Originals have env as first LLVM param (see Pass 1).
-                // Pass null — the stub body ignores it anyway.
-                if is_original {
-                    arg_vals.push(self.ptr_type.const_null().into());
-                }
                 let user_args: Vec<BasicMetadataValueEnum> = args.iter()
                     .map(|a| Ok((*self.lookup_ssa_id(a)?).into()))
                     .collect::<Result<_>>()?;
@@ -757,9 +686,21 @@ impl<'ctx> CodeGen<'ctx> {
         let param_types: Vec<Type> = f.params.iter().map(|p| p.ty.clone()).collect();
 
         let func_val = self.lookup_function(func, &param_types)?;
-        let arg_vals: Vec<BasicMetadataValueEnum> = args.iter()
+        let has_captures = f.blocks.iter()
+            .flat_map(|bb| bb.instructions.iter())
+            .any(|i| matches!(i, Instruction::LoadCapture { .. }));
+        let needs_env = has_captures || f.is_dispatch_clone;
+        let mut arg_vals: Vec<BasicMetadataValueEnum> = Vec::new();
+        if needs_env {
+            // Forward env from the current function's first param
+            let env = self.current_function.unwrap().get_first_param()
+                .ok_or(anyhow!("emit_direct_call: current function has no env param to forward"))?;
+            arg_vals.push(env.into());
+        }
+        let user_args: Vec<BasicMetadataValueEnum> = args.iter()
             .map(|a| Ok((*self.lookup_ssa_id(a)?).into()))
             .collect::<Result<_>>()?;
+        arg_vals.extend(user_args);
         let call_val = self.builder.build_call(func_val, &arg_vals, "direct_function_call")?;
         let call_result = call_val.try_as_basic_value().left().ok_or(anyhow!("Failed to get call result as basic value"))?;
         self.ssa_values.insert(dest.id, (dest.ty.clone(), call_result));
@@ -811,16 +752,25 @@ impl<'ctx> CodeGen<'ctx> {
             self.builder.build_store(capture_val_ptr, storable.into_pointer_value())?;
         }
 
-        // Register the original in the runtime function table so indirect callers
-        // can look it up by function_id. Lookup key uses IR params (no env),
-        // but the LLVM function has env prepended in its signature (see Pass 1).
-        let f = ns.lookup_function(f_id).ok_or(anyhow!("emit_lambda: function_id: {} not found", f_id))?;
-        let any_params: Vec<Type> = f.params.iter().map(|_| Type::Any).collect();
-        let fun_value = self.lookup_function(f_id, &any_params)?;
+        // Register the dispatch clone (all-Any clone) in the function table under
+        // the original's function_id. Indirect callers look up by original id and
+        // call the clone directly — no trampoline stub needed.
+        let dispatch_clone_id = ns.clone_origins.iter()
+            .find(|(clone_id, origin)| {
+                **origin == f_id
+                && ns.functions.get(clone_id)
+                    .map(|cf| cf.is_dispatch_clone)
+                    .unwrap_or(false)
+            })
+            .map(|(clone_id, _)| *clone_id)
+            .ok_or(anyhow!("emit_lambda: no dispatch clone for original {:?}", f_id))?;
+        let clone_f = ns.lookup_function(dispatch_clone_id).unwrap();
+        let clone_params: Vec<Type> = clone_f.params.iter().map(|p| p.ty.clone()).collect();
+        let clone_fn_val = self.lookup_function(dispatch_clone_id, &clone_params)?;
         let fn_table_ptr = self.function_table_as_ptr()?;
         let f_id_const = self.ctx.i32_type().const_int(f_id.0 as u64, false);
         self.builder.build_call(self.runtime_register_function_fn, &[
-            fn_table_ptr.into(), f_id_const.into(), fun_value.as_global_value().as_pointer_value().into() 
+            fn_table_ptr.into(), f_id_const.into(), clone_fn_val.as_global_value().as_pointer_value().into()
         ], "runtime_register_fn")?;
 
 

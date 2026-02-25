@@ -785,6 +785,54 @@ mod codegen_test {
     }
 
     #[test]
+    fn test_prelude_reverse() {
+        let mut ctx = Context::create();
+        let mut codegen = CodeGen::new(&mut ctx, DEBUG_MODE);
+        load_prelude(&mut codegen);
+
+        source_to_ir(&mut codegen, "(reverse (list 1 2 3))").expect("failed to parse");
+        let result = codegen.repl_compile();
+        assert!(result.is_ok(), "reverse failed: {:?}", result.err());
+        assert_eq!(result.unwrap(), "(3 2 1)");
+    }
+
+    #[test]
+    fn test_prelude_reverse_single() {
+        let mut ctx = Context::create();
+        let mut codegen = CodeGen::new(&mut ctx, DEBUG_MODE);
+        load_prelude(&mut codegen);
+
+        source_to_ir(&mut codegen, "(reverse (list 1))").expect("failed to parse");
+        let result = codegen.repl_compile();
+        assert!(result.is_ok(), "reverse single failed: {:?}", result.err());
+        assert_eq!(result.unwrap(), "(1)");
+    }
+
+    #[test]
+    fn test_prelude_concat() {
+        let mut ctx = Context::create();
+        let mut codegen = CodeGen::new(&mut ctx, DEBUG_MODE);
+        load_prelude(&mut codegen);
+
+        source_to_ir(&mut codegen, "(concat (list (list 1 2) (list 3 4) (list 5)))").expect("failed to parse");
+        let result = codegen.repl_compile();
+        assert!(result.is_ok(), "concat failed: {:?}", result.err());
+        assert_eq!(result.unwrap(), "(1 2 3 4 5)");
+    }
+
+    #[test]
+    fn test_prelude_concat_empty() {
+        let mut ctx = Context::create();
+        let mut codegen = CodeGen::new(&mut ctx, DEBUG_MODE);
+        load_prelude(&mut codegen);
+
+        source_to_ir(&mut codegen, "(concat '())").expect("failed to parse");
+        let result = codegen.repl_compile();
+        assert!(result.is_ok(), "concat empty failed: {:?}", result.err());
+        assert_eq!(result.unwrap(), "nil");
+    }
+
+    #[test]
     fn test_fn_not_corrupted_after_map_monomorphization() {
         // Regression: (map inc ...) was narrowing inc's global type from (Any)->Int
         // to (BoxedLispVal)->Int, causing subsequent (inc 2) to fail with

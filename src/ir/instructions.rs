@@ -426,6 +426,7 @@ pub struct Function {
     pub blocks: Vec<BasicBlock>,
     pub entry_block: BlockId,
     pub entry_point: bool,  // True if this is the top-level entry function
+    pub is_dispatch_clone: bool,  // True if this is an all-Any clone for indirect call dispatch
 }
 
 impl Function {
@@ -791,6 +792,7 @@ impl Namespace {
             blocks: new_blocks,
             entry_block: original.entry_block,
             entry_point: false,
+            is_dispatch_clone: false,
         };
 
         Some((cloned, ssa_remap))
@@ -1116,7 +1118,8 @@ mod instructions_tests {
             params: vec![ int_val(arg_0) ],
             return_type: Type::Int,
             entry_block: entry_block_id,
-            entry_point: false
+            entry_point: false,
+            is_dispatch_clone: false,
         };
 
         f1.compute_predecessors();

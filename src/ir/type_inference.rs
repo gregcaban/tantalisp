@@ -29,8 +29,8 @@ pub fn infer_namespace(namespace: &mut Namespace) -> Result<()> {
         // Pass 2: Backward constraint solving
         backward_refine(&mut ai)?;
 
-        // Pass 2.5: Create all-Any specializations for functions that appear in
-        // MakeClosure. These serve as trampoline targets for indirect calls.
+        // Pass 2.5: Create all-Any dispatch clones for functions in MakeClosure.
+        // Registered directly in function table for indirect calls.
         // Must run after backward_refine to avoid blocking backward inference.
         create_dispatch_clones(&mut ai)?;
 
@@ -43,10 +43,10 @@ pub fn infer_namespace(namespace: &mut Namespace) -> Result<()> {
     Ok(())
 }
 
-/// Create all-Any specializations for every function that appears in a MakeClosure.
-/// These clones have proper Unbox/Box from apply_types, so the original's trampoline
-/// can forward to them for indirect calls. Runs after backward_refine to avoid
-/// polluting spec_cache before backward inference gets a chance to run.
+/// Create all-Any dispatch clones for every function that appears in a MakeClosure.
+/// These clones have proper Unbox/Box from apply_types and are registered directly
+/// in the runtime function table for indirect calls (no trampoline stub needed).
+/// Runs after backward_refine to avoid polluting spec_cache before backward inference.
 fn create_dispatch_clones(ai: &mut AbstractInterpreter) -> Result<()> {
     // Collect all MakeClosure targets (originals only, skip clones)
     let closure_targets: Vec<FunctionId> = ai.namespace.functions.values()
@@ -70,6 +70,14 @@ fn create_dispatch_clones(ai: &mut AbstractInterpreter) -> Result<()> {
             let any_params: Vec<Type> = f.params.iter().map(|_| Type::Any).collect();
             let no_fn_ids: Vec<Option<FunctionId>> = f.params.iter().map(|_| None).collect();
             let _ = ai.analyze_function(func_id, &any_params, &no_fn_ids);
+
+            // Mark the clone as a dispatch clone so codegen gives it env param
+            let cache_key = (func_id, any_params, no_fn_ids);
+            if let Some(&clone_id) = ai.namespace.specialization_cache.get(&cache_key) {
+                if let Some(clone_f) = ai.namespace.functions.get_mut(&clone_id) {
+                    clone_f.is_dispatch_clone = true;
+                }
+            }
         }
     }
     Ok(())

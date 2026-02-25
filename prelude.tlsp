@@ -23,15 +23,23 @@
 (def sum (fn [lst]
   (reduce + 0 lst)))
 
-(def reverse (fn [lst]
+(def reverse-helper (fn [lst acc]
   (if lst
-    (append (reverse (cdr lst)) (cons (car lst) '()))
-    '())))
+    (reverse-helper (cdr lst) (cons (car lst) acc))
+    acc)))
+
+(def reverse (fn [lst]
+  (reverse-helper lst '())))
 
 (def append (fn [xs ys]
   (if xs
     (cons (car xs) (append (cdr xs) ys))
     ys)))
+
+(def concat (fn [lists]
+  (if lists
+    (append (car lists) (concat (cdr lists)))
+    '())))
 
 (def take (fn [n lst]
   (if (= n 0)
