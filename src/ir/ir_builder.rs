@@ -83,7 +83,7 @@ impl FunctionIrBuilder {
             blocks: self.blocks,
             entry_block: BlockId(ENTRY_BLOCK_ID),
             entry_point: is_entry_point,
-            is_dispatch_clone: false,
+            lowered_ir: None,
         }
     }
 }

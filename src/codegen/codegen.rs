@@ -5,9 +5,12 @@ use std::{
 
 use crate::{
     codegen::runtime::{
-        self, TAG_LIST, alloc_closure, alloc_cons_cell, alloc_lisp_val, alloc_string, lisp_val_decref, lisp_val_incref, lisp_val_print_refcount, runtime_get_var, runtime_lookup_fn, runtime_register_fn, runtime_set_var
+        self, TAG_LIST, alloc_closure, alloc_cons_cell, alloc_lisp_val, alloc_string, lisp_val_decref, lisp_val_incref, lisp_val_print_refcount, runtime_get_var, runtime_lookup_fn, runtime_register_fn, runtime_set_var, runtime_specialize_and_call, DispatchCache, JitCompilerHandle,
     }, ir::{
-        instructions::{self, Function, Instruction, Namespace, Terminator}, ir_types::{BlockId, Constant, FunctionId, FunctionSpecializationInterner, Operator, SpecializationKey, SsaId, SymbolId, Type, TypedValue}
+        abstract_interpreter::AbstractInterpreter,
+        instructions::{self, Function, Instruction, Namespace, Terminator},
+        ir_types::{BlockId, Constant, FunctionId, FunctionSpecializationInterner, Operator, SpecializationKey, SsaId, SymbolId, Type, TypedValue},
+        type_applicator::TypeApplicator,
     }
 };
 use anyhow::{Result, anyhow, bail};
@@ -19,6 +22,20 @@ use inkwell::{
 use super::runtime::ConsCellLayout;
 use super::runtime::{LispValLayout, TAG_BOOL, TAG_INT, TAG_LAMBDA, TAG_NIL, TAG_STRING};
 mod codegen_test;
+
+/// FFI callback for runtime specialization. Cast compiler_ptr back to CodeGen and delegate.
+fn specialize_callback(
+    compiler_ptr: *mut std::ffi::c_void,
+    function_id: u32,
+    arg_tags_ptr: *const u8,
+    arg_count: u32,
+) -> *const u8 {
+    unsafe {
+        let codegen = &mut *(compiler_ptr as *mut CodeGen);
+        let arg_tags = std::slice::from_raw_parts(arg_tags_ptr, arg_count as usize);
+        codegen.runtime_specialize(function_id, arg_tags)
+    }
+}
 
 pub struct CodeGen<'ctx> {
     ctx: &'ctx Context,
@@ -49,6 +66,7 @@ pub struct CodeGen<'ctx> {
     runtime_set_var_fn: FunctionValue<'ctx>,
     runtime_register_function_fn: FunctionValue<'ctx>,
     runtime_lookup_function_fn: FunctionValue<'ctx>,
+    runtime_specialize_and_call_fn: FunctionValue<'ctx>,
 
     memcpy_fn: FunctionValue<'ctx>,
     //track function parameters during lambda compilation
@@ -61,6 +79,10 @@ pub struct CodeGen<'ctx> {
     runtime_env: *mut Vec<*mut LispValLayout>,
     // Runtime Function table (FunctionId -> FunctionPointer) lookup
     function_table: *mut Vec<*const u8>,
+    // Dispatch cache for runtime specialization
+    dispatch_cache: *mut DispatchCache,
+    // Compiler handle for runtime specialization callbacks
+    compiler_handle: *mut JitCompilerHandle,
     
     // Mapping IR Ids to LLVM values
     ssa_values: HashMap<SsaId, (Type, BasicValueEnum<'ctx>)>,
@@ -126,17 +148,19 @@ impl<'ctx> CodeGen<'ctx> {
             println!("--------------------------");
         }
 
+        // Set up compiler handle BEFORE creating engine (avoids borrow conflict)
+        self.setup_compiler_handle();
+
         let engine = self.create_execution_engine_for_repl()?;
 
-    
         unsafe {
             type MainFunc = unsafe extern "C" fn() -> *mut LispValLayout;
-            // type MainFunc = unsafe extern "C" fn() ->  i32;
-            //get handle to the main function
             let jit_function: JitFunction<MainFunc> = engine.get_function(&entry_fn_name)?;
 
-            //call it
             let lisp_val_ptr = jit_function.call();
+
+            // Clear compiler handle after execution
+            self.clear_compiler_handle();
             if let Some(err) = runtime::take_runtime_error() {
                 bail!(err);
             }
@@ -148,6 +172,120 @@ impl<'ctx> CodeGen<'ctx> {
             // Ok("TODO - Learn how to print results".to_string())
             // let res = lisp_val_ptr ;
             // Ok(format!("{}", res))
+        }
+    }
+
+    /// Runtime specialization: compile a new version of a function for specific arg types.
+    /// Called from the JitCompilerHandle callback during JIT execution.
+    /// Returns the function pointer for the new specialization, or null on failure.
+    fn runtime_specialize(&mut self, function_id: u32, arg_tags: &[u8]) -> *const u8 {
+        let func_id = FunctionId(function_id);
+
+        // For indirect calls, always use all-Any params. The function body
+        // gets Unbox/Box from apply_types for the all-ptr ABI used by indirect callers.
+        // arg_tags are the cache key — the compiled version is the same all-Any function
+        // regardless of arg types, but future work could compile type-specific versions.
+        let param_count = arg_tags.len();
+        let param_types: Vec<Type> = vec![Type::Any; param_count];
+        let no_fn_ids: Vec<Option<FunctionId>> = vec![None; param_count];
+
+        // Take namespace for mutable access (same pattern as emit_ns)
+        let mut ns = match std::mem::take(&mut self.namespace) {
+            Some(ns) => ns,
+            None => return std::ptr::null(),
+        };
+
+        // Create specialized clone and analyze
+        let mut ai = AbstractInterpreter::new(&mut ns);
+        let _ret_type = match ai.analyze_function(func_id, &param_types, &no_fn_ids) {
+            Ok(t) => t,
+            Err(_) => { self.namespace = Some(ns); return std::ptr::null(); }
+        };
+        let spec_cache = ai.take_spec_cache();
+
+        // Find the clone that was created
+        let cache_key = (func_id, param_types.clone(), no_fn_ids);
+        let clone_id = match spec_cache.get(&cache_key) {
+            Some(&(cid, _)) => cid,
+            None => { self.namespace = Some(ns); return std::ptr::null(); }
+        };
+
+        // Apply types to the clone
+        {
+            let mut clone_fn = match ns.functions.get(&clone_id) {
+                Some(f) => f.clone(),
+                None => { self.namespace = Some(ns); return std::ptr::null(); }
+            };
+            TypeApplicator::rewrite_calls(&mut ns, &mut clone_fn, &spec_cache);
+            TypeApplicator::apply_types(&mut ns, &mut clone_fn);
+            ns.functions.insert(clone_id, clone_fn);
+        }
+
+        // Declare the LLVM function
+        let (fn_name, _clone_param_types) = {
+            let f = &ns.functions[&clone_id];
+            let has_captures = f.blocks.iter()
+                .flat_map(|bb| bb.instructions.iter())
+                .any(|i| matches!(i, Instruction::LoadCapture { .. }));
+            let is_closure_target_clone = ns.clone_origins.get(&clone_id)
+                .map(|orig| ns.closure_targets.contains(orig))
+                .unwrap_or(false);
+            let clone_param_types: Vec<Type> = f.params.iter().map(|p| p.ty.clone()).collect();
+            let needs_env = has_captures || is_closure_target_clone;
+            let llvm_param_types = if needs_env {
+                let mut with_env = vec![Type::Any];
+                with_env.extend(clone_param_types.iter().cloned());
+                with_env
+            } else {
+                clone_param_types.clone()
+            };
+
+            let fn_type = match self.compute_fn_signature(&llvm_param_types, &f.return_type) {
+                Ok(t) => t,
+                Err(_) => { self.namespace = Some(ns); return std::ptr::null(); }
+            };
+            let fn_val = self.module.add_function(&f.name, fn_type, None);
+            self.add_function(clone_id, &clone_param_types, fn_val);
+            (f.name.clone(), clone_param_types)
+        };
+
+        // Emit function body
+        {
+            let f = &ns.functions[&clone_id];
+            if let Err(_) = self.emit_fn_body(f, &ns) {
+                self.namespace = Some(ns);
+                return std::ptr::null();
+            }
+        }
+
+        // Put namespace back
+        self.namespace = Some(ns);
+
+        // Create a new execution engine from the updated module
+        match self.create_execution_engine_for_repl() {
+            Ok(engine) => {
+                match engine.get_function_address(&fn_name) {
+                    Ok(addr) => addr as *const u8,
+                    Err(_) => std::ptr::null(),
+                }
+            }
+            Err(_) => std::ptr::null(),
+        }
+    }
+
+    /// Set up the compiler handle for runtime specialization.
+    /// Must be called before JIT execution and cleared after.
+    fn setup_compiler_handle(&mut self) {
+        unsafe {
+            (*self.compiler_handle).specialize_fn = Some(specialize_callback);
+            (*self.compiler_handle).compiler_ptr = self as *mut CodeGen<'ctx> as *mut std::ffi::c_void;
+        }
+    }
+
+    fn clear_compiler_handle(&mut self) {
+        unsafe {
+            (*self.compiler_handle).specialize_fn = None;
+            (*self.compiler_handle).compiler_ptr = std::ptr::null_mut();
         }
     }
 
@@ -233,13 +371,27 @@ impl<'ctx> CodeGen<'ctx> {
         let runtime_register_function_fn = module.add_function(
             "runtime_register_fn", runtime_register_function_type, None);
 
-        //pub extern "C" fn runtime_lookup_fn(table_ptr: *mut std::ffi::c_void, function_id: u32) -> *const u8 
+        //pub extern "C" fn runtime_lookup_fn(table_ptr: *mut std::ffi::c_void, function_id: u32) -> *const u8
         let runtime_lookup_function_type = ptr_type.fn_type(&[
             ptr_type.into(), //function_table_ptr
             ctx.i32_type().into() // function_id
         ], false);
         let runtime_lookup_function_fn = module.add_function(
             "runtime_lookup_fn", runtime_lookup_function_type, None);
+
+        // runtime_specialize_and_call(dispatch_cache, fn_table, compiler_handle, closure_ptr,
+        //                             function_id, args_ptr, arg_count) -> ptr
+        let runtime_specialize_and_call_type = ptr_type.fn_type(&[
+            ptr_type.into(),           // dispatch_cache_ptr
+            ptr_type.into(),           // fn_table_ptr
+            ptr_type.into(),           // compiler_handle_ptr
+            ptr_type.into(),           // closure_ptr (env)
+            ctx.i32_type().into(),     // function_id
+            ptr_type.into(),           // args array (ptr to array of ptrs)
+            ctx.i32_type().into(),     // arg_count
+        ], false);
+        let runtime_specialize_and_call_fn = module.add_function(
+            "runtime_specialize_and_call", runtime_specialize_and_call_type, None);
 
 
         Self {
@@ -262,9 +414,15 @@ impl<'ctx> CodeGen<'ctx> {
             runtime_set_var_fn,
             runtime_register_function_fn,
             runtime_lookup_function_fn,
+            runtime_specialize_and_call_fn,
             current_function: None,
             runtime_env: Box::into_raw(Box::new(Vec::new())),
             function_table: Box::into_raw(Box::new(Vec::new())),
+            dispatch_cache: Box::into_raw(Box::new(DispatchCache::new())),
+            compiler_handle: Box::into_raw(Box::new(JitCompilerHandle {
+                specialize_fn: None,
+                compiler_ptr: std::ptr::null_mut(),
+            })),
             namespace: Some(Namespace::new()),
             debug: debug_mode,
             ssa_values: HashMap::new(),
@@ -314,6 +472,8 @@ impl<'ctx> CodeGen<'ctx> {
 
         engine.add_global_mapping(&self.runtime_register_function_fn, runtime_register_fn as usize);
 
+        engine.add_global_mapping(&self.runtime_specialize_and_call_fn, runtime_specialize_and_call as usize);
+
         // Store the engine to keep JIT-compiled code alive
         // Function pointers stored in runtime_env point to code in these engines
         self.execution_engines.push(engine);
@@ -350,8 +510,11 @@ impl<'ctx> CodeGen<'ctx> {
                 .any(|i| matches!(i, Instruction::LoadCapture { .. }));
             let param_types: Vec<_> = f.params.iter().map(|p| p.ty.clone()).collect();
             // Functions with captures need env as first LLVM param for LoadCapture.
-            // Dispatch clones also need it for uniform indirect call ABI.
-            let needs_env = has_captures || f.is_dispatch_clone;
+            // All-Any clones of closure targets also need it for uniform indirect call ABI.
+            let is_closure_target_clone = ns.clone_origins.get(fid)
+                .map(|orig| ns.closure_targets.contains(orig))
+                .unwrap_or(false);
+            let needs_env = has_captures || is_closure_target_clone;
             let llvm_param_types = if needs_env {
                 let mut with_env = vec![Type::Any]; // env ptr
                 with_env.extend(param_types.iter().cloned());
@@ -393,12 +556,15 @@ impl<'ctx> CodeGen<'ctx> {
 
         self.current_function = Some(fn_val);
 
-        // Functions with captures or dispatch clones have env as first LLVM param (see Pass 1).
+        // Functions with captures or closure targets have env as first LLVM param (see Pass 1).
         // IR params start at LLVM param offset 1.
         let has_captures = f.blocks.iter()
             .flat_map(|bb| bb.instructions.iter())
             .any(|i| matches!(i, Instruction::LoadCapture { .. }));
-        let param_offset: u32 = if has_captures || f.is_dispatch_clone { 1 } else { 0 };
+        let is_closure_target_clone = ns.clone_origins.get(&f.id)
+            .map(|orig| ns.closure_targets.contains(orig))
+            .unwrap_or(false);
+        let param_offset: u32 = if has_captures || is_closure_target_clone { 1 } else { 0 };
 
         // Register function parameters in SSA map
         for (i, param) in f.params.iter().enumerate() {
@@ -581,6 +747,24 @@ impl<'ctx> CodeGen<'ctx> {
         Ok(fn_table_ptr)
     }
 
+    fn dispatch_cache_as_ptr(&mut self) -> Result<PointerValue<'ctx>> {
+        let addr = self.dispatch_cache as u64;
+        Ok(self.builder.build_int_to_ptr(
+            self.ctx.i64_type().const_int(addr, false),
+            self.ptr_type,
+            "dispatch_cache_ptr"
+        )?)
+    }
+
+    fn compiler_handle_as_ptr(&mut self) -> Result<PointerValue<'ctx>> {
+        let addr = self.compiler_handle as u64;
+        Ok(self.builder.build_int_to_ptr(
+            self.ctx.i64_type().const_int(addr, false),
+            self.ptr_type,
+            "compiler_handle_ptr"
+        )?)
+    }
+
     fn emit_call(&mut self, ns: &Namespace, dest: &TypedValue, func: &SsaId, args: &Vec<SsaId>) -> Result<()> {
         let (lambda_type, _) = self.lookup_ssa_id_with_type(func)?;
         let lambda_type = lambda_type.clone();
@@ -622,57 +806,66 @@ impl<'ctx> CodeGen<'ctx> {
             }
 
             // Indirect call: either unknown identity, or known closure with captures.
-            // MakeClosure always boxes the ORIGINAL function, which has all-ptr ABI.
-            // So indirect calls must always use all-ptr params and return.
+            // Uses runtime_specialize_and_call for dispatch with caching.
             (Type::Function { .. } | Type::Any | Type::BoxedLispVal, _) => {
                 let (_, func_val) = self.lookup_ssa_id_with_type(func)?;
-                let mut all_params: Vec<Type> = vec![Type::Any]; // env ptr
-                all_params.extend(args.iter().map(|_| Type::Any));
-                let fn_type = self.compute_fn_signature(&all_params, &Type::Any)?;
                 let lisp_val_ptr = func_val.into_pointer_value();
                 let closure_val_ptr = self.unbox_closure(lisp_val_ptr)?;
                 let function_id_ptr = self.builder.build_struct_gep(
-                    self.closure_val_type, 
-                    closure_val_ptr, 
+                    self.closure_val_type,
+                    closure_val_ptr,
                     0, "closure_function_id")?;
+                let function_id = self.builder.build_load(self.ctx.i32_type(),
+                    function_id_ptr, "load_function_id")?;
 
-                let function_id = self.builder.build_load(self.ctx.i32_type(), 
-                function_id_ptr, "load_function_id")?;
+                // Box all args and store in a stack-allocated array
+                let arg_count = args.len();
+                let args_array = self.builder.build_array_alloca(
+                    self.ptr_type,
+                    self.ctx.i32_type().const_int(arg_count as u64, false),
+                    "args_array"
+                )?;
 
-                let fn_table_ptr = self.function_table_as_ptr()?;
-
-                let call_value =    self.builder
-                        .build_call(
-                            self.runtime_lookup_function_fn, 
-                            &[fn_table_ptr.into(),  function_id.into()],
-                             "runtime_lookup_function_call")?;
-
-                let fun_lookup_result = call_value.try_as_basic_value().left().ok_or(anyhow!("Failed to get call result as basic value"))?;                   
-                let fun_ptr = fun_lookup_result.into_pointer_value();
-
-                // Pass the full closure object as env — emit_load_capture does
-                // closure_slot_ptr (struct GEP) to reach the captures array.
-                let mut final_args: Vec<BasicMetadataValueEnum> = vec![closure_val_ptr.into()];
-                // Coerce args to ptr: indirect calls always use ptr ABI
-                let callsite_args: Vec<BasicMetadataValueEnum> = args.iter()
-                    .map(|a| {
-                        let val = *self.lookup_ssa_id(a)?;
-                        if val.is_int_value() {
-                            let ty = if val.into_int_value().get_type() == self.ctx.bool_type() {
-                                Type::Bool
-                            } else {
-                                Type::Int
-                            };
-                            Ok(self.box_value(val, &ty)?.into())
+                for (i, a) in args.iter().enumerate() {
+                    let val = *self.lookup_ssa_id(a)?;
+                    let boxed = if val.is_int_value() {
+                        let ty = if val.into_int_value().get_type() == self.ctx.bool_type() {
+                            Type::Bool
                         } else {
-                            Ok(val.into())
-                        }
-                    })
-                    .collect::<Result<_>>()?;
+                            Type::Int
+                        };
+                        self.box_value(val, &ty)?
+                    } else {
+                        val.into_pointer_value()
+                    };
+                    let slot = unsafe {
+                        self.builder.build_gep(self.ptr_type, args_array, &[
+                            self.ctx.i32_type().const_int(i as u64, false)
+                        ], &format!("arg_slot_{}", i))?
+                    };
+                    self.builder.build_store(slot, boxed)?;
+                }
 
-                final_args.extend(callsite_args);
-                let call_val = self.builder.build_indirect_call(fn_type, fun_ptr, &final_args, "indirect_function_call")?;
-                let call_result = call_val.try_as_basic_value().left().ok_or(anyhow!("Failed to get call result as basic value"))?;
+                let dispatch_cache_ptr = self.dispatch_cache_as_ptr()?;
+                let fn_table_ptr = self.function_table_as_ptr()?;
+                let compiler_handle_ptr = self.compiler_handle_as_ptr()?;
+
+                let call_val = self.builder.build_call(
+                    self.runtime_specialize_and_call_fn,
+                    &[
+                        dispatch_cache_ptr.into(),
+                        fn_table_ptr.into(),
+                        compiler_handle_ptr.into(),
+                        closure_val_ptr.into(),
+                        function_id.into(),
+                        args_array.into(),
+                        self.ctx.i32_type().const_int(arg_count as u64, false).into(),
+                    ],
+                    "specialize_and_call"
+                )?;
+
+                let call_result = call_val.try_as_basic_value().left()
+                    .ok_or(anyhow!("Failed to get call result as basic value"))?;
                 self.ssa_values.insert(dest.id, (dest.ty.clone(), call_result));
                 Ok(())
             }
@@ -689,13 +882,20 @@ impl<'ctx> CodeGen<'ctx> {
         let has_captures = f.blocks.iter()
             .flat_map(|bb| bb.instructions.iter())
             .any(|i| matches!(i, Instruction::LoadCapture { .. }));
-        let needs_env = has_captures || f.is_dispatch_clone;
+        let is_closure_target_clone = ns.clone_origins.get(&func)
+            .map(|orig| ns.closure_targets.contains(orig))
+            .unwrap_or(false);
+        let needs_env = has_captures || is_closure_target_clone;
         let mut arg_vals: Vec<BasicMetadataValueEnum> = Vec::new();
         if needs_env {
-            // Forward env from the current function's first param
+            // Forward env from the current function's first param if available,
+            // otherwise pass null (e.g., entry function calling a closure target directly).
             let env = self.current_function.unwrap().get_first_param()
-                .ok_or(anyhow!("emit_direct_call: current function has no env param to forward"))?;
-            arg_vals.push(env.into());
+                .filter(|p| p.is_pointer_value());
+            match env {
+                Some(env) => arg_vals.push(env.into()),
+                None => arg_vals.push(self.ptr_type.const_null().into()),
+            }
         }
         let user_args: Vec<BasicMetadataValueEnum> = args.iter()
             .map(|a| Ok((*self.lookup_ssa_id(a)?).into()))
@@ -727,7 +927,7 @@ impl<'ctx> CodeGen<'ctx> {
         Ok(capture_val_ptr)
     }
     
-    fn emit_lambda(&mut self, ns: &Namespace, dest: &TypedValue, f_id: FunctionId, captures: &Vec<SsaId>) -> Result<()> {
+    fn emit_lambda(&mut self, _ns: &Namespace, dest: &TypedValue, f_id: FunctionId, captures: &Vec<SsaId>) -> Result<()> {
         // need to box it so it can be returned as value
         let boxed_lambda = self.box_lambda(f_id.0, captures.len())?;
         let closure_obj = self.lisp_val_data_as_ptr(boxed_lambda)?;
@@ -752,27 +952,8 @@ impl<'ctx> CodeGen<'ctx> {
             self.builder.build_store(capture_val_ptr, storable.into_pointer_value())?;
         }
 
-        // Register the dispatch clone (all-Any clone) in the function table under
-        // the original's function_id. Indirect callers look up by original id and
-        // call the clone directly — no trampoline stub needed.
-        let dispatch_clone_id = ns.clone_origins.iter()
-            .find(|(clone_id, origin)| {
-                **origin == f_id
-                && ns.functions.get(clone_id)
-                    .map(|cf| cf.is_dispatch_clone)
-                    .unwrap_or(false)
-            })
-            .map(|(clone_id, _)| *clone_id)
-            .ok_or(anyhow!("emit_lambda: no dispatch clone for original {:?}", f_id))?;
-        let clone_f = ns.lookup_function(dispatch_clone_id).unwrap();
-        let clone_params: Vec<Type> = clone_f.params.iter().map(|p| p.ty.clone()).collect();
-        let clone_fn_val = self.lookup_function(dispatch_clone_id, &clone_params)?;
-        let fn_table_ptr = self.function_table_as_ptr()?;
-        let f_id_const = self.ctx.i32_type().const_int(f_id.0 as u64, false);
-        self.builder.build_call(self.runtime_register_function_fn, &[
-            fn_table_ptr.into(), f_id_const.into(), clone_fn_val.as_global_value().as_pointer_value().into()
-        ], "runtime_register_fn")?;
-
+        // No function table registration needed — runtime_specialize_and_call
+        // compiles the all-Any version lazily on first indirect call.
 
         self.ssa_values.insert(dest.id, (dest.ty.clone(), boxed_lambda.into()));
         Ok(())

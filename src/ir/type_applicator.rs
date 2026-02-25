@@ -365,6 +365,12 @@ impl TypeApplicator {
                 Self::apply_types(ns, &mut function);
                 ns.functions.insert(func_id, function);
             } else {
+                // Snapshot pristine blocks on originals before any mutation.
+                if let Some(f) = ns.functions.get_mut(&func_id) {
+                    if f.lowered_ir.is_none() {
+                        f.lowered_ir = Some(f.blocks.clone());
+                    }
+                }
                 Self::register_and_normalize(ns, &func_id);
             }
         }

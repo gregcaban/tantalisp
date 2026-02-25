@@ -961,6 +961,47 @@ mod codegen_test {
     }
 
     #[test]
+    fn test_dispatch_cache_populated_on_indirect_call() {
+        // Test that dispatch cache is populated when function identity is lost.
+        // Use phi node to lose identity: (if cond inc dec) returns a function
+        // whose identity can't be resolved at compile time.
+        let mut ctx = Context::create();
+        let mut codegen = CodeGen::new(&mut ctx, DEBUG_MODE);
+
+        source_to_ir(&mut codegen,
+            "(def inc (fn [x] (+ x 1))) \
+             (def dec (fn [x] (- x 1))) \
+             (def pick (fn [flag] (if flag inc dec))) \
+             ((pick :true) 41)"
+        ).expect("failed to parse");
+        let result = codegen.repl_compile();
+        assert!(result.is_ok(), "dispatch cache test failed: {:?}", result.err());
+        assert_eq!(result.unwrap(), "42");
+
+        // The dispatch cache should have an entry after the indirect call
+        let cache = unsafe { &*codegen.dispatch_cache };
+        assert!(!cache.cache.is_empty(), "dispatch cache should be populated after indirect call");
+    }
+
+    #[test]
+    fn test_runtime_specialization_compiles_on_demand() {
+        // Functions are NOT pre-compiled as all-Any. The runtime_specialize_and_call
+        // callback compiles them lazily on first indirect call.
+        let mut ctx = Context::create();
+        let mut codegen = CodeGen::new(&mut ctx, DEBUG_MODE);
+
+        // map calls f indirectly — no pre-compiled all-Any clone exists
+        source_to_ir(&mut codegen,
+            "(def double (fn [x] (* x 2))) \
+             (def apply-fn (fn [f x] (f x))) \
+             (apply-fn double 21)"
+        ).expect("failed to parse");
+        let result = codegen.repl_compile();
+        assert!(result.is_ok(), "runtime specialization failed: {:?}", result.err());
+        assert_eq!(result.unwrap(), "42");
+    }
+
+    #[test]
     fn test_closure_captures_not_freed_on_repeated_calls() {
         // Regression: LoadCapture results were being released by the refcount
         // optimizer, decrementing captured values on every call. After enough

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 
 use super::ir_types::{BlockId, Constant, FunctionId, Operator, SsaId, SymbolId, Type, TypedValue};
@@ -426,7 +426,9 @@ pub struct Function {
     pub blocks: Vec<BasicBlock>,
     pub entry_block: BlockId,
     pub entry_point: bool,  // True if this is the top-level entry function
-    pub is_dispatch_clone: bool,  // True if this is an all-Any clone for indirect call dispatch
+    /// Pristine copy of blocks before apply_types mutates them.
+    /// Used by clone_function to produce clean clones for runtime specialization.
+    pub lowered_ir: Option<Vec<BasicBlock>>,
 }
 
 impl Function {
@@ -542,6 +544,10 @@ pub struct Namespace {
 
     pub lambda_creator_lookup: HashMap<FunctionId, FunctionId>,
 
+    /// Original function IDs that appear in MakeClosure — callable indirectly.
+    /// These need env as first LLVM param even without LoadCapture.
+    pub closure_targets: HashSet<FunctionId>,
+
     /// Maps cloned FunctionIds to their original FunctionId (persists across REPL lines)
     pub clone_origins: HashMap<FunctionId, FunctionId>,
 
@@ -564,6 +570,7 @@ impl Namespace {
             globals: HashMap::new(),
             symbol_names: HashMap::new(),
             lambda_creator_lookup: HashMap::new(),
+            closure_targets: HashSet::new(),
             clone_origins: HashMap::new(),
             specialization_cache: HashMap::new(),
             next_function_id: 0,
@@ -746,6 +753,10 @@ impl Namespace {
         let new_fn_id = FunctionId(self.next_function_id);
         self.next_function_id += 1;
 
+        // Clone from lowered_ir (pristine pre-apply_types blocks) when available,
+        // falling back to current blocks for functions that haven't been through apply_types yet.
+        let source_blocks = original.lowered_ir.as_ref().unwrap_or(&original.blocks);
+
         // Build SSA remap table
         let mut ssa_remap: HashMap<SsaId, SsaId> = HashMap::new();
         let empty_block_remap: HashMap<BlockId, BlockId> = HashMap::new();
@@ -758,7 +769,7 @@ impl Namespace {
         }
 
         // Allocate fresh SSA IDs for instruction dests
-        for bb in &original.blocks {
+        for bb in source_blocks {
             for instr in &bb.instructions {
                 if let Some(dest) = instr.dest() {
                     let new_ssa = SsaId(self.next_ssa_id);
@@ -773,7 +784,7 @@ impl Namespace {
             TypedValue { id: ssa_remap[&p.id], ty: p.ty.clone() }
         }).collect();
 
-        let new_blocks: Vec<BasicBlock> = original.blocks.iter().map(|bb| {
+        let new_blocks: Vec<BasicBlock> = source_blocks.iter().map(|bb| {
             BasicBlock {
                 id: bb.id,
                 instructions: bb.instructions.iter()
@@ -792,7 +803,7 @@ impl Namespace {
             blocks: new_blocks,
             entry_block: original.entry_block,
             entry_point: false,
-            is_dispatch_clone: false,
+            lowered_ir: None,
         };
 
         Some((cloned, ssa_remap))
@@ -1119,7 +1130,7 @@ mod instructions_tests {
             return_type: Type::Int,
             entry_block: entry_block_id,
             entry_point: false,
-            is_dispatch_clone: false,
+            lowered_ir: None,
         };
 
         f1.compute_predecessors();

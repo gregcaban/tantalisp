@@ -1,4 +1,4 @@
-use std::{alloc::{Layout, alloc, dealloc}, mem, ptr, sync::Mutex};
+use std::{alloc::{Layout, alloc, dealloc}, collections::HashMap, mem, ptr, sync::Mutex};
 pub mod garbage_collector;
 
 pub const TAG_INT: u8 = 0;
@@ -134,6 +134,145 @@ pub extern "C" fn runtime_lookup_fn(table_ptr: *mut std::ffi::c_void, function_i
             function_table[id]
         } else {
             ptr::null()
+        }
+    }
+}
+
+/// Dispatch cache: maps (function_id, arg_type_tags...) → specialized fn_ptr.
+/// Used by runtime_specialize_and_call to cache JIT-compiled specializations.
+pub struct DispatchCache {
+    pub cache: HashMap<(u32, Vec<u8>), *const u8>,
+}
+
+impl DispatchCache {
+    pub fn new() -> Self {
+        Self { cache: HashMap::new() }
+    }
+
+    pub fn lookup(&self, function_id: u32, arg_tags: &[u8]) -> Option<*const u8> {
+        self.cache.get(&(function_id, arg_tags.to_vec())).copied()
+    }
+
+    pub fn insert(&mut self, function_id: u32, arg_tags: Vec<u8>, fn_ptr: *const u8) {
+        self.cache.insert((function_id, arg_tags), fn_ptr);
+    }
+}
+
+/// Opaque handle to the JIT compiler, passed to runtime_specialize_and_call.
+/// Contains raw pointers to compilation infrastructure.
+/// Safety: only valid during JIT execution (set before call, cleared after).
+pub struct JitCompilerHandle {
+    /// Function that performs specialization. Called on dispatch cache miss.
+    /// Args: (handle_ptr, function_id, arg_tags_ptr, arg_count) -> fn_ptr
+    pub specialize_fn: Option<fn(*mut std::ffi::c_void, u32, *const u8, u32) -> *const u8>,
+    /// Opaque pointer to compiler state (CodeGen)
+    pub compiler_ptr: *mut std::ffi::c_void,
+}
+
+/// Runtime function called by JIT'd code for indirect calls.
+/// Reads type tags from boxed args, checks dispatch cache, and either:
+/// - Returns cached specialization (fast path)
+/// - Compiles a new specialization via JitCompilerHandle (slow path)
+/// - Falls back to all-Any function from function table (if no compiler handle)
+///
+/// Returns: result of calling the specialized function
+#[unsafe(no_mangle)]
+pub extern "C" fn runtime_specialize_and_call(
+    dispatch_cache_ptr: *mut std::ffi::c_void,
+    fn_table_ptr: *mut std::ffi::c_void,
+    compiler_handle_ptr: *mut std::ffi::c_void,
+    closure_ptr: *mut std::ffi::c_void, // ClosureLayout ptr (env for callee)
+    function_id: u32,
+    args: *const *mut LispValLayout,
+    arg_count: u32,
+) -> *mut LispValLayout {
+    unsafe {
+        let dispatch_cache = &mut *(dispatch_cache_ptr as *mut DispatchCache);
+        let count = arg_count as usize;
+
+        // Read type tags from boxed args
+        let mut arg_tags = Vec::with_capacity(count);
+        for i in 0..count {
+            let arg = *args.add(i);
+            arg_tags.push((*arg).tag);
+        }
+
+        // Check dispatch cache
+        let fn_ptr = if let Some(cached) = dispatch_cache.lookup(function_id, &arg_tags) {
+            cached
+        } else {
+            // Try to compile via JitCompilerHandle
+            let handle = &*(compiler_handle_ptr as *const JitCompilerHandle);
+            let new_fn_ptr = if let Some(specialize) = handle.specialize_fn {
+                let ptr = specialize(
+                    handle.compiler_ptr,
+                    function_id,
+                    arg_tags.as_ptr(),
+                    arg_count,
+                );
+                if !ptr.is_null() { ptr } else {
+                    runtime_lookup_fn(fn_table_ptr, function_id)
+                }
+            } else {
+                // No compiler handle, fall back to all-Any from function table
+                runtime_lookup_fn(fn_table_ptr, function_id)
+            };
+            // Cache the result for future calls with the same type signature
+            if !new_fn_ptr.is_null() {
+                dispatch_cache.insert(function_id, arg_tags, new_fn_ptr);
+            }
+            new_fn_ptr
+        };
+
+        if fn_ptr.is_null() {
+            *RUNTIME_ERROR.lock().unwrap() = Some(
+                format!("runtime_specialize_and_call: no function found for function_id={}", function_id));
+            return alloc_lisp_val();
+        }
+
+        // Build arg array: [closure_ptr, arg0, arg1, ...]
+        // The function expects (env, args...) with all-ptr ABI
+        let total_args = 1 + count;
+        let mut call_args: Vec<*mut LispValLayout> = Vec::with_capacity(total_args);
+        call_args.push(closure_ptr as *mut LispValLayout); // env
+        for i in 0..count {
+            call_args.push(*args.add(i));
+        }
+
+        // Call the function pointer
+        // The function has signature: fn(ptr, ptr, ...) -> ptr (all-Any ABI with env)
+        // We use a trampoline approach based on arg count
+        match count {
+            0 => {
+                let f: extern "C" fn(*mut LispValLayout) -> *mut LispValLayout =
+                    mem::transmute(fn_ptr);
+                f(call_args[0])
+            }
+            1 => {
+                let f: extern "C" fn(*mut LispValLayout, *mut LispValLayout) -> *mut LispValLayout =
+                    mem::transmute(fn_ptr);
+                f(call_args[0], call_args[1])
+            }
+            2 => {
+                let f: extern "C" fn(*mut LispValLayout, *mut LispValLayout, *mut LispValLayout) -> *mut LispValLayout =
+                    mem::transmute(fn_ptr);
+                f(call_args[0], call_args[1], call_args[2])
+            }
+            3 => {
+                let f: extern "C" fn(*mut LispValLayout, *mut LispValLayout, *mut LispValLayout, *mut LispValLayout) -> *mut LispValLayout =
+                    mem::transmute(fn_ptr);
+                f(call_args[0], call_args[1], call_args[2], call_args[3])
+            }
+            4 => {
+                let f: extern "C" fn(*mut LispValLayout, *mut LispValLayout, *mut LispValLayout, *mut LispValLayout, *mut LispValLayout) -> *mut LispValLayout =
+                    mem::transmute(fn_ptr);
+                f(call_args[0], call_args[1], call_args[2], call_args[3], call_args[4])
+            }
+            _ => {
+                *RUNTIME_ERROR.lock().unwrap() = Some(
+                    format!("runtime_specialize_and_call: unsupported arg_count={}", arg_count));
+                alloc_lisp_val()
+            }
         }
     }
 }

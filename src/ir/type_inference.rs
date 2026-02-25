@@ -29,10 +29,8 @@ pub fn infer_namespace(namespace: &mut Namespace) -> Result<()> {
         // Pass 2: Backward constraint solving
         backward_refine(&mut ai)?;
 
-        // Pass 2.5: Create all-Any dispatch clones for functions in MakeClosure.
-        // Registered directly in function table for indirect calls.
-        // Must run after backward_refine to avoid blocking backward inference.
-        create_dispatch_clones(&mut ai)?;
+        // Note: all-Any clones for closure targets are no longer pre-compiled here.
+        // They are compiled on demand by runtime_specialize_and_call during JIT execution.
 
         ai.take_spec_cache()
     }; // ai drops here, releasing &mut namespace
@@ -40,46 +38,6 @@ pub fn infer_namespace(namespace: &mut Namespace) -> Result<()> {
     // Pass 3: Apply types to IR
     TypeApplicator::apply_all(namespace, &spec_cache);
 
-    Ok(())
-}
-
-/// Create all-Any dispatch clones for every function that appears in a MakeClosure.
-/// These clones have proper Unbox/Box from apply_types and are registered directly
-/// in the runtime function table for indirect calls (no trampoline stub needed).
-/// Runs after backward_refine to avoid polluting spec_cache before backward inference.
-fn create_dispatch_clones(ai: &mut AbstractInterpreter) -> Result<()> {
-    // Collect all MakeClosure targets (originals only, skip clones)
-    let closure_targets: Vec<FunctionId> = ai.namespace.functions.values()
-        .flat_map(|f| f.blocks.iter().flat_map(|bb| bb.instructions.iter()))
-        .filter_map(|instr| {
-            if let Instruction::MakeClosure { func, .. } = instr {
-                // Only originals (not clones)
-                if !ai.namespace.clone_origins.contains_key(func) {
-                    Some(*func)
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        })
-        .collect();
-
-    for func_id in closure_targets {
-        if let Some(f) = ai.namespace.functions.get(&func_id) {
-            let any_params: Vec<Type> = f.params.iter().map(|_| Type::Any).collect();
-            let no_fn_ids: Vec<Option<FunctionId>> = f.params.iter().map(|_| None).collect();
-            let _ = ai.analyze_function(func_id, &any_params, &no_fn_ids);
-
-            // Mark the clone as a dispatch clone so codegen gives it env param
-            let cache_key = (func_id, any_params, no_fn_ids);
-            if let Some(&clone_id) = ai.namespace.specialization_cache.get(&cache_key) {
-                if let Some(clone_f) = ai.namespace.functions.get_mut(&clone_id) {
-                    clone_f.is_dispatch_clone = true;
-                }
-            }
-        }
-    }
     Ok(())
 }
 
@@ -112,6 +70,7 @@ fn track_closures(namespace: &mut Namespace) -> Result<()> {
 
             namespace.add_ssa_info(dest_id, func_type, Some(func));
             namespace.add_lambda_creator(func, creator_id);
+            namespace.closure_targets.insert(func);
         }
     }
     Ok(())
