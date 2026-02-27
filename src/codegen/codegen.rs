@@ -2059,7 +2059,7 @@ impl<'ctx> CodeGen<'ctx> {
             Type::Bool => Ok(pred_val.into_int_value()),
             Type::String => Ok(self.ctx.bool_type().const_int(1, false)),
             Type::List => self.lisp_val_to_truthy(pred_val.into_pointer_value()),
-            Type::Vector | Type::Map | Type::Set => Ok(self.ctx.bool_type().const_int(1, false)),
+            Type::Vector | Type::Map | Type::Set => self.lisp_val_to_truthy(pred_val.into_pointer_value()),
             Type::BoxedLispVal => self.lisp_val_to_truthy(pred_val.into_pointer_value()),
             Type::Function { .. } => Ok(self.ctx.bool_type().const_int(1, false)),
             Type::Any => self.lisp_val_to_truthy(pred_val.into_pointer_value()),

@@ -541,12 +541,28 @@ impl Operator {
             SetLen => Type::Int,
             StringConcat => Type::String,
             StringLen => Type::Int,
-            // Polymorphic ops: all return boxed values (runtime handles boxing)
-            Count => Type::BoxedLispVal, // runtime returns boxed int
-            EmptyQ | ContainsQ => Type::BoxedLispVal, // runtime returns boxed bool
-            First | Get | Nth => Type::BoxedLispVal,
-            Rest | Seq => Type::BoxedLispVal, // returns list or nil
-            Conj | Assoc => Type::BoxedLispVal, // returns same collection type
+            // Polymorphic ops: refine result type when collection type is known
+            Count => Type::BoxedLispVal, // runtime returns boxed int (ptr)
+            EmptyQ | ContainsQ => Type::BoxedLispVal, // runtime returns boxed bool (ptr)
+            First | Get | Nth => Type::BoxedLispVal, // element type unknown without generics
+            Rest => match arg_types.first() {
+                Some(Type::Vector) => Type::Vector,
+                Some(Type::List) => Type::List,
+                _ => Type::BoxedLispVal,
+            },
+            Seq => Type::BoxedLispVal, // always returns list or nil
+            Conj => match arg_types.first() {
+                Some(Type::Vector) => Type::Vector,
+                Some(Type::List) => Type::List,
+                Some(Type::Set) => Type::Set,
+                Some(Type::Map) => Type::Map,
+                _ => Type::BoxedLispVal,
+            },
+            Assoc => match arg_types.first() {
+                Some(Type::Vector) => Type::Vector,
+                Some(Type::Map) => Type::Map,
+                _ => Type::BoxedLispVal,
+            },
         }
     }
 }

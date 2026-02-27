@@ -1426,4 +1426,448 @@ mod codegen_test {
         assert!(result.is_ok(), "seq empty: {:?}", result.err());
         assert_eq!(result.unwrap(), "nil");
     }
+
+    // =====================================================================
+    // Collection truthiness / iteration edge cases
+    // =====================================================================
+
+    #[test]
+    fn test_map_truthy_terminates() {
+        // Regression: Type::Map in to_truthy was constant true, causing infinite recursion
+        let mut ctx = Context::create();
+        let mut codegen = CodeGen::new(&mut ctx, DEBUG_MODE);
+        source_to_ir(&mut codegen, "(def walk (fn [c] (if c (walk (rest c)) 0))) (walk {1 10 2 20})").expect("parse");
+        let result = codegen.repl_compile();
+        assert!(result.is_ok(), "map truthy walk: {:?}", result.err());
+        assert_eq!(result.unwrap(), "0");
+    }
+
+    #[test]
+    fn test_vector_truthy_terminates() {
+        let mut ctx = Context::create();
+        let mut codegen = CodeGen::new(&mut ctx, DEBUG_MODE);
+        source_to_ir(&mut codegen, "(def walk (fn [c] (if c (walk (rest c)) 0))) (walk [1 2 3])").expect("parse");
+        let result = codegen.repl_compile();
+        assert!(result.is_ok(), "vec truthy walk: {:?}", result.err());
+        assert_eq!(result.unwrap(), "0");
+    }
+
+    #[test]
+    fn test_set_truthy_terminates() {
+        let mut ctx = Context::create();
+        let mut codegen = CodeGen::new(&mut ctx, DEBUG_MODE);
+        source_to_ir(&mut codegen, "(def walk (fn [c] (if c (walk (rest c)) 0))) (walk #{1 2})").expect("parse");
+        let result = codegen.repl_compile();
+        assert!(result.is_ok(), "set truthy walk: {:?}", result.err());
+        assert_eq!(result.unwrap(), "0");
+    }
+
+    // =====================================================================
+    // Map iteration with prelude functions
+    // =====================================================================
+
+    #[test]
+    fn test_map_iteration_nth_values() {
+        // Extract values from map entries via nth
+        let mut ctx = Context::create();
+        let mut codegen = CodeGen::new(&mut ctx, DEBUG_MODE);
+        load_prelude(&mut codegen);
+        source_to_ir(&mut codegen, "(map (fn [kv] (nth kv 1)) {1 10 2 20 3 30})").expect("parse");
+        let result = codegen.repl_compile();
+        assert!(result.is_ok(), "map iter vals: {:?}", result.err());
+        let s = result.unwrap();
+        // Order is non-deterministic, check we got 3 values
+        assert!(s.starts_with("(") && s.ends_with(")"), "expected list, got: {}", s);
+        assert!(s.contains("10") && s.contains("20") && s.contains("30"), "missing vals: {}", s);
+    }
+
+    #[test]
+    fn test_map_iteration_nth_keys() {
+        let mut ctx = Context::create();
+        let mut codegen = CodeGen::new(&mut ctx, DEBUG_MODE);
+        load_prelude(&mut codegen);
+        source_to_ir(&mut codegen, "(map (fn [kv] (nth kv 0)) {1 10 2 20})").expect("parse");
+        let result = codegen.repl_compile();
+        assert!(result.is_ok(), "map iter keys: {:?}", result.err());
+        let s = result.unwrap();
+        assert!(s.contains("1") && s.contains("2"), "missing keys: {}", s);
+    }
+
+    #[test]
+    fn test_filter_on_vector() {
+        let mut ctx = Context::create();
+        let mut codegen = CodeGen::new(&mut ctx, DEBUG_MODE);
+        load_prelude(&mut codegen);
+        source_to_ir(&mut codegen, "(filter (fn [x] (> x 2)) [1 2 3 4 5])").expect("parse");
+        let result = codegen.repl_compile();
+        assert!(result.is_ok(), "filter vec: {:?}", result.err());
+        assert_eq!(result.unwrap(), "(3 4 5)");
+    }
+
+    #[test]
+    fn test_reduce_on_vector() {
+        let mut ctx = Context::create();
+        let mut codegen = CodeGen::new(&mut ctx, DEBUG_MODE);
+        load_prelude(&mut codegen);
+        source_to_ir(&mut codegen, "(reduce (fn [a b] (+ a b)) 0 [1 2 3 4 5])").expect("parse");
+        let result = codegen.repl_compile();
+        assert!(result.is_ok(), "reduce vec: {:?}", result.err());
+        assert_eq!(result.unwrap(), "15");
+    }
+
+    #[test]
+    fn test_map_on_vector() {
+        let mut ctx = Context::create();
+        let mut codegen = CodeGen::new(&mut ctx, DEBUG_MODE);
+        load_prelude(&mut codegen);
+        source_to_ir(&mut codegen, "(map (fn [x] (* x 2)) [1 2 3])").expect("parse");
+        let result = codegen.repl_compile();
+        assert!(result.is_ok(), "map vec: {:?}", result.err());
+        assert_eq!(result.unwrap(), "(2 4 6)");
+    }
+
+    // =====================================================================
+    // Map/Set specific operations
+    // =====================================================================
+
+    #[test]
+    fn test_keys_vals() {
+        let mut ctx = Context::create();
+        let mut codegen = CodeGen::new(&mut ctx, DEBUG_MODE);
+        source_to_ir(&mut codegen, "(keys {1 10 2 20})").expect("parse");
+        let result = codegen.repl_compile();
+        assert!(result.is_ok(), "keys: {:?}", result.err());
+        let s = result.unwrap();
+        assert!(s.contains("1") && s.contains("2"), "keys missing: {}", s);
+    }
+
+    #[test]
+    fn test_vals() {
+        let mut ctx = Context::create();
+        let mut codegen = CodeGen::new(&mut ctx, DEBUG_MODE);
+        source_to_ir(&mut codegen, "(vals {1 10 2 20})").expect("parse");
+        let result = codegen.repl_compile();
+        assert!(result.is_ok(), "vals: {:?}", result.err());
+        let s = result.unwrap();
+        assert!(s.contains("10") && s.contains("20"), "vals missing: {}", s);
+    }
+
+    #[test]
+    fn test_dissoc() {
+        let mut ctx = Context::create();
+        let mut codegen = CodeGen::new(&mut ctx, DEBUG_MODE);
+        source_to_ir(&mut codegen, "(dissoc {1 10 2 20} 1)").expect("parse");
+        let result = codegen.repl_compile();
+        assert!(result.is_ok(), "dissoc: {:?}", result.err());
+        let s = result.unwrap();
+        assert!(s.contains("2 20") && !s.contains("1 10"), "dissoc wrong: {}", s);
+    }
+
+    #[test]
+    fn test_disj() {
+        let mut ctx = Context::create();
+        let mut codegen = CodeGen::new(&mut ctx, DEBUG_MODE);
+        source_to_ir(&mut codegen, "(disj #{1 2 3} 2)").expect("parse");
+        let result = codegen.repl_compile();
+        assert!(result.is_ok(), "disj: {:?}", result.err());
+        let s = result.unwrap();
+        assert!(s.contains("1") && s.contains("3") && !s.contains("2"), "disj wrong: {}", s);
+    }
+
+    #[test]
+    fn test_merge() {
+        let mut ctx = Context::create();
+        let mut codegen = CodeGen::new(&mut ctx, DEBUG_MODE);
+        source_to_ir(&mut codegen, "(merge {1 10} {2 20})").expect("parse");
+        let result = codegen.repl_compile();
+        assert!(result.is_ok(), "merge: {:?}", result.err());
+        let s = result.unwrap();
+        assert!(s.contains("1 10") && s.contains("2 20"), "merge wrong: {}", s);
+    }
+
+    #[test]
+    fn test_union() {
+        let mut ctx = Context::create();
+        let mut codegen = CodeGen::new(&mut ctx, DEBUG_MODE);
+        source_to_ir(&mut codegen, "(union #{1 2} #{2 3})").expect("parse");
+        let result = codegen.repl_compile();
+        assert!(result.is_ok(), "union: {:?}", result.err());
+        let s = result.unwrap();
+        assert!(s.contains("1") && s.contains("2") && s.contains("3"), "union wrong: {}", s);
+    }
+
+    #[test]
+    fn test_intersection() {
+        let mut ctx = Context::create();
+        let mut codegen = CodeGen::new(&mut ctx, DEBUG_MODE);
+        source_to_ir(&mut codegen, "(intersection #{1 2 3} #{2 3 4})").expect("parse");
+        let result = codegen.repl_compile();
+        assert!(result.is_ok(), "intersection: {:?}", result.err());
+        let s = result.unwrap();
+        assert!(s.contains("2") && s.contains("3"), "intersection wrong: {}", s);
+    }
+
+    #[test]
+    fn test_difference() {
+        let mut ctx = Context::create();
+        let mut codegen = CodeGen::new(&mut ctx, DEBUG_MODE);
+        source_to_ir(&mut codegen, "(difference #{1 2 3} #{2 3})").expect("parse");
+        let result = codegen.repl_compile();
+        assert!(result.is_ok(), "difference: {:?}", result.err());
+        assert_eq!(result.unwrap(), "#{1}");
+    }
+
+    // =====================================================================
+    // Empty collection edge cases
+    // =====================================================================
+
+    #[test]
+    fn test_count_empty_map() {
+        let mut ctx = Context::create();
+        let mut codegen = CodeGen::new(&mut ctx, DEBUG_MODE);
+        source_to_ir(&mut codegen, "(count {})").expect("parse");
+        let result = codegen.repl_compile();
+        assert!(result.is_ok(), "count empty map: {:?}", result.err());
+        assert_eq!(result.unwrap(), "0");
+    }
+
+    #[test]
+    fn test_count_empty_set() {
+        let mut ctx = Context::create();
+        let mut codegen = CodeGen::new(&mut ctx, DEBUG_MODE);
+        source_to_ir(&mut codegen, "(count #{})").expect("parse");
+        let result = codegen.repl_compile();
+        assert!(result.is_ok(), "count empty set: {:?}", result.err());
+        assert_eq!(result.unwrap(), "0");
+    }
+
+    #[test]
+    fn test_first_empty_vector() {
+        let mut ctx = Context::create();
+        let mut codegen = CodeGen::new(&mut ctx, DEBUG_MODE);
+        source_to_ir(&mut codegen, "(first [])").expect("parse");
+        let result = codegen.repl_compile();
+        assert!(result.is_ok(), "first empty vec: {:?}", result.err());
+        assert_eq!(result.unwrap(), "nil");
+    }
+
+    #[test]
+    fn test_rest_empty_vector() {
+        let mut ctx = Context::create();
+        let mut codegen = CodeGen::new(&mut ctx, DEBUG_MODE);
+        source_to_ir(&mut codegen, "(rest [])").expect("parse");
+        let result = codegen.repl_compile();
+        assert!(result.is_ok(), "rest empty vec: {:?}", result.err());
+        assert_eq!(result.unwrap(), "nil");
+    }
+
+    #[test]
+    fn test_seq_map() {
+        let mut ctx = Context::create();
+        let mut codegen = CodeGen::new(&mut ctx, DEBUG_MODE);
+        source_to_ir(&mut codegen, "(count (seq {1 10 2 20}))").expect("parse");
+        let result = codegen.repl_compile();
+        assert!(result.is_ok(), "seq map count: {:?}", result.err());
+        assert_eq!(result.unwrap(), "2");
+    }
+
+    #[test]
+    fn test_seq_set() {
+        let mut ctx = Context::create();
+        let mut codegen = CodeGen::new(&mut ctx, DEBUG_MODE);
+        source_to_ir(&mut codegen, "(count (seq #{1 2 3}))").expect("parse");
+        let result = codegen.repl_compile();
+        assert!(result.is_ok(), "seq set count: {:?}", result.err());
+        assert_eq!(result.unwrap(), "3");
+    }
+
+    #[test]
+    fn test_empty_map_is_truthy() {
+        // Empty map {} should be truthy (it's a map, not nil)
+        // But empty? should return true
+        let mut ctx = Context::create();
+        let mut codegen = CodeGen::new(&mut ctx, DEBUG_MODE);
+        source_to_ir(&mut codegen, "(empty? {})").expect("parse");
+        let result = codegen.repl_compile();
+        assert!(result.is_ok(), "empty? empty map: {:?}", result.err());
+        assert_eq!(result.unwrap(), ":true");
+    }
+
+    #[test]
+    fn test_conj_nil() {
+        // (conj nil x) → (x)
+        let mut ctx = Context::create();
+        let mut codegen = CodeGen::new(&mut ctx, DEBUG_MODE);
+        source_to_ir(&mut codegen, "(conj '() 1)").expect("parse");
+        let result = codegen.repl_compile();
+        assert!(result.is_ok(), "conj nil: {:?}", result.err());
+        assert_eq!(result.unwrap(), "(1)");
+    }
+
+    #[test]
+    fn test_get_missing_returns_nil() {
+        let mut ctx = Context::create();
+        let mut codegen = CodeGen::new(&mut ctx, DEBUG_MODE);
+        source_to_ir(&mut codegen, "(get {1 10} 99)").expect("parse");
+        let result = codegen.repl_compile();
+        assert!(result.is_ok(), "get missing: {:?}", result.err());
+        assert_eq!(result.unwrap(), "nil");
+    }
+
+    #[test]
+    fn test_nth_out_of_bounds() {
+        let mut ctx = Context::create();
+        let mut codegen = CodeGen::new(&mut ctx, DEBUG_MODE);
+        source_to_ir(&mut codegen, "(nth [1 2 3] 99)").expect("parse");
+        let result = codegen.repl_compile();
+        assert!(result.is_ok(), "nth oob: {:?}", result.err());
+        assert_eq!(result.unwrap(), "nil");
+    }
+
+    // ── Polymorphic ops: comprehensive coverage across collection types ──
+
+    #[test]
+    fn test_poly_first_map() {
+        let mut ctx = Context::create();
+        let mut codegen = CodeGen::new(&mut ctx, DEBUG_MODE);
+        // first on map returns a [key value] vector
+        source_to_ir(&mut codegen, "(count (first {1 2}))").expect("parse");
+        let result = codegen.repl_compile();
+        assert!(result.is_ok(), "first map: {:?}", result.err());
+        assert_eq!(result.unwrap(), "2"); // [k v] has count 2
+    }
+
+    #[test]
+    fn test_poly_first_set() {
+        let mut ctx = Context::create();
+        let mut codegen = CodeGen::new(&mut ctx, DEBUG_MODE);
+        // first on a single-element set
+        source_to_ir(&mut codegen, "(first #{42})").expect("parse");
+        let result = codegen.repl_compile();
+        assert!(result.is_ok(), "first set: {:?}", result.err());
+        assert_eq!(result.unwrap(), "42");
+    }
+
+    #[test]
+    fn test_poly_rest_list() {
+        let mut ctx = Context::create();
+        let mut codegen = CodeGen::new(&mut ctx, DEBUG_MODE);
+        source_to_ir(&mut codegen, "(rest (list 1 2 3))").expect("parse");
+        let result = codegen.repl_compile();
+        assert!(result.is_ok(), "rest list: {:?}", result.err());
+        assert_eq!(result.unwrap(), "(2 3)");
+    }
+
+    #[test]
+    fn test_poly_rest_map() {
+        let mut ctx = Context::create();
+        let mut codegen = CodeGen::new(&mut ctx, DEBUG_MODE);
+        // rest on single-element map returns nil (empty)
+        source_to_ir(&mut codegen, "(rest {1 2})").expect("parse");
+        let result = codegen.repl_compile();
+        assert!(result.is_ok(), "rest map: {:?}", result.err());
+        assert_eq!(result.unwrap(), "nil");
+    }
+
+    #[test]
+    fn test_poly_rest_set() {
+        let mut ctx = Context::create();
+        let mut codegen = CodeGen::new(&mut ctx, DEBUG_MODE);
+        // rest on single-element set returns nil (empty)
+        source_to_ir(&mut codegen, "(rest #{42})").expect("parse");
+        let result = codegen.repl_compile();
+        assert!(result.is_ok(), "rest set: {:?}", result.err());
+        assert_eq!(result.unwrap(), "nil");
+    }
+
+    #[test]
+    fn test_poly_conj_map() {
+        let mut ctx = Context::create();
+        let mut codegen = CodeGen::new(&mut ctx, DEBUG_MODE);
+        // conj on map takes a [key value] vector pair
+        source_to_ir(&mut codegen, "(count (conj {1 2} [3 4]))").expect("parse");
+        let result = codegen.repl_compile();
+        assert!(result.is_ok(), "conj map: {:?}", result.err());
+        assert_eq!(result.unwrap(), "2"); // 2 entries
+    }
+
+    #[test]
+    fn test_poly_empty_string() {
+        let mut ctx = Context::create();
+        let mut codegen = CodeGen::new(&mut ctx, DEBUG_MODE);
+        source_to_ir(&mut codegen, r#"(empty? "")"#).expect("parse");
+        let result = codegen.repl_compile();
+        assert!(result.is_ok(), "empty string: {:?}", result.err());
+        assert_eq!(result.unwrap(), ":true");
+    }
+
+    #[test]
+    fn test_poly_empty_nonempty_string() {
+        let mut ctx = Context::create();
+        let mut codegen = CodeGen::new(&mut ctx, DEBUG_MODE);
+        source_to_ir(&mut codegen, r#"(empty? "abc")"#).expect("parse");
+        let result = codegen.repl_compile();
+        assert!(result.is_ok(), "empty nonempty string: {:?}", result.err());
+        assert_eq!(result.unwrap(), ":false");
+    }
+
+    #[test]
+    fn test_poly_empty_list() {
+        let mut ctx = Context::create();
+        let mut codegen = CodeGen::new(&mut ctx, DEBUG_MODE);
+        source_to_ir(&mut codegen, "(empty? (list 1))").expect("parse");
+        let result = codegen.repl_compile();
+        assert!(result.is_ok(), "empty list: {:?}", result.err());
+        assert_eq!(result.unwrap(), ":false");
+    }
+
+    #[test]
+    fn test_poly_empty_empty_list() {
+        let mut ctx = Context::create();
+        let mut codegen = CodeGen::new(&mut ctx, DEBUG_MODE);
+        source_to_ir(&mut codegen, "(empty? '())").expect("parse");
+        let result = codegen.repl_compile();
+        assert!(result.is_ok(), "empty empty list: {:?}", result.err());
+        assert_eq!(result.unwrap(), ":true");
+    }
+
+    #[test]
+    fn test_poly_empty_set() {
+        let mut ctx = Context::create();
+        let mut codegen = CodeGen::new(&mut ctx, DEBUG_MODE);
+        source_to_ir(&mut codegen, "(empty? #{})").expect("parse");
+        let result = codegen.repl_compile();
+        assert!(result.is_ok(), "empty set: {:?}", result.err());
+        assert_eq!(result.unwrap(), ":true");
+    }
+
+    #[test]
+    fn test_poly_seq_list() {
+        let mut ctx = Context::create();
+        let mut codegen = CodeGen::new(&mut ctx, DEBUG_MODE);
+        source_to_ir(&mut codegen, "(seq (list 1 2 3))").expect("parse");
+        let result = codegen.repl_compile();
+        assert!(result.is_ok(), "seq list: {:?}", result.err());
+        assert_eq!(result.unwrap(), "(1 2 3)");
+    }
+
+    #[test]
+    fn test_count_string_hello() {
+        let mut ctx = Context::create();
+        let mut codegen = CodeGen::new(&mut ctx, DEBUG_MODE);
+        source_to_ir(&mut codegen, r#"(count "hello")"#).expect("parse");
+        let result = codegen.repl_compile();
+        assert!(result.is_ok(), "count string: {:?}", result.err());
+        assert_eq!(result.unwrap(), "5");
+    }
+
+    #[test]
+    fn test_count_empty_string() {
+        let mut ctx = Context::create();
+        let mut codegen = CodeGen::new(&mut ctx, DEBUG_MODE);
+        source_to_ir(&mut codegen, r#"(count "")"#).expect("parse");
+        let result = codegen.repl_compile();
+        assert!(result.is_ok(), "count empty string: {:?}", result.err());
+        assert_eq!(result.unwrap(), "0");
+    }
 }
