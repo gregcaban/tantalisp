@@ -6,6 +6,10 @@ use std::{
 use crate::{
     codegen::runtime::{
         self, TAG_LIST, alloc_closure, alloc_cons_cell, alloc_lisp_val, alloc_string, lisp_val_decref, lisp_val_incref, lisp_val_print_refcount, runtime_get_var, runtime_lookup_fn, runtime_register_fn, runtime_set_var, runtime_specialize_and_call, DispatchCache, JitCompilerHandle,
+        runtime_vector_new, runtime_vector_get, runtime_vector_set, runtime_vector_len, runtime_vector_push,
+        runtime_map_new, runtime_map_get, runtime_map_assoc, runtime_map_dissoc, runtime_map_contains, runtime_map_len, runtime_map_keys, runtime_map_vals, runtime_map_merge,
+        runtime_set_new, runtime_set_contains, runtime_set_add, runtime_set_remove, runtime_set_union, runtime_set_intersection, runtime_set_difference, runtime_set_len,
+        runtime_poly_count, runtime_poly_first, runtime_poly_rest, runtime_poly_seq, runtime_poly_get, runtime_poly_nth, runtime_poly_conj, runtime_poly_assoc, runtime_poly_contains, runtime_poly_empty_q,
     }, ir::{
         abstract_interpreter::AbstractInterpreter,
         instructions::{self, Function, Instruction, Namespace, Terminator},
@@ -20,7 +24,7 @@ use inkwell::{
 
 #[cfg(target_pointer_width = "64")]
 use super::runtime::ConsCellLayout;
-use super::runtime::{LispValLayout, TAG_BOOL, TAG_INT, TAG_LAMBDA, TAG_NIL, TAG_STRING};
+use super::runtime::{LispValLayout, TAG_BOOL, TAG_INT, TAG_LAMBDA, TAG_MAP, TAG_NIL, TAG_SET, TAG_STRING, TAG_VECTOR};
 mod codegen_test;
 
 /// FFI callback for runtime specialization. Cast compiler_ptr back to CodeGen and delegate.
@@ -67,6 +71,41 @@ pub struct CodeGen<'ctx> {
     runtime_register_function_fn: FunctionValue<'ctx>,
     runtime_lookup_function_fn: FunctionValue<'ctx>,
     runtime_specialize_and_call_fn: FunctionValue<'ctx>,
+
+    // Collection runtime FFI
+    runtime_vector_new_fn: FunctionValue<'ctx>,
+    runtime_vector_get_fn: FunctionValue<'ctx>,
+    runtime_vector_set_fn: FunctionValue<'ctx>,
+    runtime_vector_len_fn: FunctionValue<'ctx>,
+    runtime_vector_push_fn: FunctionValue<'ctx>,
+    runtime_map_new_fn: FunctionValue<'ctx>,
+    runtime_map_get_fn: FunctionValue<'ctx>,
+    runtime_map_assoc_fn: FunctionValue<'ctx>,
+    runtime_map_dissoc_fn: FunctionValue<'ctx>,
+    runtime_map_contains_fn: FunctionValue<'ctx>,
+    runtime_map_len_fn: FunctionValue<'ctx>,
+    runtime_map_keys_fn: FunctionValue<'ctx>,
+    runtime_map_vals_fn: FunctionValue<'ctx>,
+    runtime_map_merge_fn: FunctionValue<'ctx>,
+    runtime_set_new_fn: FunctionValue<'ctx>,
+    runtime_set_contains_fn: FunctionValue<'ctx>,
+    runtime_set_add_fn: FunctionValue<'ctx>,
+    runtime_set_remove_fn: FunctionValue<'ctx>,
+    runtime_set_union_fn: FunctionValue<'ctx>,
+    runtime_set_intersection_fn: FunctionValue<'ctx>,
+    runtime_set_difference_fn: FunctionValue<'ctx>,
+    runtime_set_len_fn: FunctionValue<'ctx>,
+    // Polymorphic collection operations
+    runtime_poly_count_fn: FunctionValue<'ctx>,
+    runtime_poly_first_fn: FunctionValue<'ctx>,
+    runtime_poly_rest_fn: FunctionValue<'ctx>,
+    runtime_poly_seq_fn: FunctionValue<'ctx>,
+    runtime_poly_get_fn: FunctionValue<'ctx>,
+    runtime_poly_nth_fn: FunctionValue<'ctx>,
+    runtime_poly_conj_fn: FunctionValue<'ctx>,
+    runtime_poly_assoc_fn: FunctionValue<'ctx>,
+    runtime_poly_contains_fn: FunctionValue<'ctx>,
+    runtime_poly_empty_q_fn: FunctionValue<'ctx>,
 
     memcpy_fn: FunctionValue<'ctx>,
     //track function parameters during lambda compilation
@@ -393,6 +432,73 @@ impl<'ctx> CodeGen<'ctx> {
         let runtime_specialize_and_call_fn = module.add_function(
             "runtime_specialize_and_call", runtime_specialize_and_call_type, None);
 
+        // Collection FFI declarations
+        // Vector: runtime_vector_new(elements_ptr, count) -> ptr
+        let runtime_vector_new_fn = module.add_function("runtime_vector_new",
+            ptr_type.fn_type(&[ptr_type.into(), ctx.i64_type().into()], false), None);
+        // Vector: runtime_vector_get(vec_ptr, index) -> ptr
+        let runtime_vector_get_fn = module.add_function("runtime_vector_get",
+            ptr_type.fn_type(&[ptr_type.into(), ctx.i64_type().into()], false), None);
+        // Vector: runtime_vector_set(vec_ptr, index, val) -> ptr
+        let runtime_vector_set_fn = module.add_function("runtime_vector_set",
+            ptr_type.fn_type(&[ptr_type.into(), ctx.i64_type().into(), ptr_type.into()], false), None);
+        // Vector: runtime_vector_len(vec_ptr) -> i64
+        let runtime_vector_len_fn = module.add_function("runtime_vector_len",
+            ctx.i64_type().fn_type(&[ptr_type.into()], false), None);
+        // Vector: runtime_vector_push(vec_ptr, val) -> ptr
+        let runtime_vector_push_fn = module.add_function("runtime_vector_push",
+            ptr_type.fn_type(&[ptr_type.into(), ptr_type.into()], false), None);
+        // Map: runtime_map_new(keys_ptr, vals_ptr, count) -> ptr
+        let runtime_map_new_fn = module.add_function("runtime_map_new",
+            ptr_type.fn_type(&[ptr_type.into(), ptr_type.into(), ctx.i64_type().into()], false), None);
+        let runtime_map_get_fn = module.add_function("runtime_map_get",
+            ptr_type.fn_type(&[ptr_type.into(), ptr_type.into()], false), None);
+        let runtime_map_assoc_fn = module.add_function("runtime_map_assoc",
+            ptr_type.fn_type(&[ptr_type.into(), ptr_type.into(), ptr_type.into()], false), None);
+        let runtime_map_dissoc_fn = module.add_function("runtime_map_dissoc",
+            ptr_type.fn_type(&[ptr_type.into(), ptr_type.into()], false), None);
+        let runtime_map_contains_fn = module.add_function("runtime_map_contains",
+            ptr_type.fn_type(&[ptr_type.into(), ptr_type.into()], false), None);
+        let runtime_map_len_fn = module.add_function("runtime_map_len",
+            ctx.i64_type().fn_type(&[ptr_type.into()], false), None);
+        let runtime_map_keys_fn = module.add_function("runtime_map_keys",
+            ptr_type.fn_type(&[ptr_type.into()], false), None);
+        let runtime_map_vals_fn = module.add_function("runtime_map_vals",
+            ptr_type.fn_type(&[ptr_type.into()], false), None);
+        let runtime_map_merge_fn = module.add_function("runtime_map_merge",
+            ptr_type.fn_type(&[ptr_type.into(), ptr_type.into()], false), None);
+        // Set FFI
+        let runtime_set_new_fn = module.add_function("runtime_set_new",
+            ptr_type.fn_type(&[ptr_type.into(), ctx.i64_type().into()], false), None);
+        let runtime_set_contains_fn = module.add_function("runtime_set_contains",
+            ptr_type.fn_type(&[ptr_type.into(), ptr_type.into()], false), None);
+        let runtime_set_add_fn = module.add_function("runtime_set_add",
+            ptr_type.fn_type(&[ptr_type.into(), ptr_type.into()], false), None);
+        let runtime_set_remove_fn = module.add_function("runtime_set_remove",
+            ptr_type.fn_type(&[ptr_type.into(), ptr_type.into()], false), None);
+        let runtime_set_union_fn = module.add_function("runtime_set_union",
+            ptr_type.fn_type(&[ptr_type.into(), ptr_type.into()], false), None);
+        let runtime_set_intersection_fn = module.add_function("runtime_set_intersection",
+            ptr_type.fn_type(&[ptr_type.into(), ptr_type.into()], false), None);
+        let runtime_set_difference_fn = module.add_function("runtime_set_difference",
+            ptr_type.fn_type(&[ptr_type.into(), ptr_type.into()], false), None);
+        let runtime_set_len_fn = module.add_function("runtime_set_len",
+            ctx.i64_type().fn_type(&[ptr_type.into()], false), None);
+
+        // Polymorphic collection operations — all take/return ptr
+        let poly_1_fn_type = ptr_type.fn_type(&[ptr_type.into()], false);
+        let poly_2_fn_type = ptr_type.fn_type(&[ptr_type.into(), ptr_type.into()], false);
+        let poly_3_fn_type = ptr_type.fn_type(&[ptr_type.into(), ptr_type.into(), ptr_type.into()], false);
+        let runtime_poly_count_fn = module.add_function("runtime_poly_count", poly_1_fn_type, None);
+        let runtime_poly_first_fn = module.add_function("runtime_poly_first", poly_1_fn_type, None);
+        let runtime_poly_rest_fn = module.add_function("runtime_poly_rest", poly_1_fn_type, None);
+        let runtime_poly_seq_fn = module.add_function("runtime_poly_seq", poly_1_fn_type, None);
+        let runtime_poly_get_fn = module.add_function("runtime_poly_get", poly_2_fn_type, None);
+        let runtime_poly_nth_fn = module.add_function("runtime_poly_nth", poly_2_fn_type, None);
+        let runtime_poly_conj_fn = module.add_function("runtime_poly_conj", poly_2_fn_type, None);
+        let runtime_poly_assoc_fn = module.add_function("runtime_poly_assoc", poly_3_fn_type, None);
+        let runtime_poly_contains_fn = module.add_function("runtime_poly_contains", poly_2_fn_type, None);
+        let runtime_poly_empty_q_fn = module.add_function("runtime_poly_empty_q", poly_1_fn_type, None);
 
         Self {
             ctx,
@@ -415,6 +521,38 @@ impl<'ctx> CodeGen<'ctx> {
             runtime_register_function_fn,
             runtime_lookup_function_fn,
             runtime_specialize_and_call_fn,
+            runtime_vector_new_fn,
+            runtime_vector_get_fn,
+            runtime_vector_set_fn,
+            runtime_vector_len_fn,
+            runtime_vector_push_fn,
+            runtime_map_new_fn,
+            runtime_map_get_fn,
+            runtime_map_assoc_fn,
+            runtime_map_dissoc_fn,
+            runtime_map_contains_fn,
+            runtime_map_len_fn,
+            runtime_map_keys_fn,
+            runtime_map_vals_fn,
+            runtime_map_merge_fn,
+            runtime_set_new_fn,
+            runtime_set_contains_fn,
+            runtime_set_add_fn,
+            runtime_set_remove_fn,
+            runtime_set_union_fn,
+            runtime_set_intersection_fn,
+            runtime_set_difference_fn,
+            runtime_set_len_fn,
+            runtime_poly_count_fn,
+            runtime_poly_first_fn,
+            runtime_poly_rest_fn,
+            runtime_poly_seq_fn,
+            runtime_poly_get_fn,
+            runtime_poly_nth_fn,
+            runtime_poly_conj_fn,
+            runtime_poly_assoc_fn,
+            runtime_poly_contains_fn,
+            runtime_poly_empty_q_fn,
             current_function: None,
             runtime_env: Box::into_raw(Box::new(Vec::new())),
             function_table: Box::into_raw(Box::new(Vec::new())),
@@ -473,6 +611,40 @@ impl<'ctx> CodeGen<'ctx> {
         engine.add_global_mapping(&self.runtime_register_function_fn, runtime_register_fn as usize);
 
         engine.add_global_mapping(&self.runtime_specialize_and_call_fn, runtime_specialize_and_call as usize);
+
+        // Collection FFI
+        engine.add_global_mapping(&self.runtime_vector_new_fn, runtime_vector_new as usize);
+        engine.add_global_mapping(&self.runtime_vector_get_fn, runtime_vector_get as usize);
+        engine.add_global_mapping(&self.runtime_vector_set_fn, runtime_vector_set as usize);
+        engine.add_global_mapping(&self.runtime_vector_len_fn, runtime_vector_len as usize);
+        engine.add_global_mapping(&self.runtime_vector_push_fn, runtime_vector_push as usize);
+        engine.add_global_mapping(&self.runtime_map_new_fn, runtime_map_new as usize);
+        engine.add_global_mapping(&self.runtime_map_get_fn, runtime_map_get as usize);
+        engine.add_global_mapping(&self.runtime_map_assoc_fn, runtime_map_assoc as usize);
+        engine.add_global_mapping(&self.runtime_map_dissoc_fn, runtime_map_dissoc as usize);
+        engine.add_global_mapping(&self.runtime_map_contains_fn, runtime_map_contains as usize);
+        engine.add_global_mapping(&self.runtime_map_len_fn, runtime_map_len as usize);
+        engine.add_global_mapping(&self.runtime_map_keys_fn, runtime_map_keys as usize);
+        engine.add_global_mapping(&self.runtime_map_vals_fn, runtime_map_vals as usize);
+        engine.add_global_mapping(&self.runtime_map_merge_fn, runtime_map_merge as usize);
+        engine.add_global_mapping(&self.runtime_set_new_fn, runtime_set_new as usize);
+        engine.add_global_mapping(&self.runtime_set_contains_fn, runtime_set_contains as usize);
+        engine.add_global_mapping(&self.runtime_set_add_fn, runtime_set_add as usize);
+        engine.add_global_mapping(&self.runtime_set_remove_fn, runtime_set_remove as usize);
+        engine.add_global_mapping(&self.runtime_set_union_fn, runtime_set_union as usize);
+        engine.add_global_mapping(&self.runtime_set_intersection_fn, runtime_set_intersection as usize);
+        engine.add_global_mapping(&self.runtime_set_difference_fn, runtime_set_difference as usize);
+        engine.add_global_mapping(&self.runtime_set_len_fn, runtime_set_len as usize);
+        engine.add_global_mapping(&self.runtime_poly_count_fn, runtime_poly_count as usize);
+        engine.add_global_mapping(&self.runtime_poly_first_fn, runtime_poly_first as usize);
+        engine.add_global_mapping(&self.runtime_poly_rest_fn, runtime_poly_rest as usize);
+        engine.add_global_mapping(&self.runtime_poly_seq_fn, runtime_poly_seq as usize);
+        engine.add_global_mapping(&self.runtime_poly_get_fn, runtime_poly_get as usize);
+        engine.add_global_mapping(&self.runtime_poly_nth_fn, runtime_poly_nth as usize);
+        engine.add_global_mapping(&self.runtime_poly_conj_fn, runtime_poly_conj as usize);
+        engine.add_global_mapping(&self.runtime_poly_assoc_fn, runtime_poly_assoc as usize);
+        engine.add_global_mapping(&self.runtime_poly_contains_fn, runtime_poly_contains as usize);
+        engine.add_global_mapping(&self.runtime_poly_empty_q_fn, runtime_poly_empty_q as usize);
 
         // Store the engine to keep JIT-compiled code alive
         // Function pointers stored in runtime_env point to code in these engines
@@ -603,10 +775,12 @@ impl<'ctx> CodeGen<'ctx> {
             match return_type {
                 Type::Int => self.ctx.i64_type().fn_type(&param_types, false),
                 Type::Bool => self.ctx.bool_type().fn_type(&param_types, false),
-                Type::String 
-                | Type::List 
+                Type::String
+                | Type::List
                 | Type::Vector
-                | Type::BoxedLispVal         
+                | Type::Map
+                | Type::Set
+                | Type::BoxedLispVal
                 | Type::Any => self.ptr_type.fn_type(&param_types, false),
                 // Functions are always returned as boxed closures (ptr)
                 Type::Function { .. } => self.ptr_type.fn_type(&param_types, false),
@@ -648,7 +822,81 @@ impl<'ctx> CodeGen<'ctx> {
             Instruction::DirectCall { dest, func, args } => self.emit_direct_call(ns, dest, *func, args),
             Instruction::Call { dest, func, args } => self.emit_call(ns, dest, func, args),
             Instruction::MakeClosure { dest, func, captures } => self.emit_lambda(ns, dest, *func, captures),
-            Instruction::MakeVector { .. } => todo!(),
+            Instruction::MakeVector { dest, elements } => {
+                // Allocate a stack array of element pointers, call runtime_vector_new
+                let count = elements.len();
+                let count_val = self.ctx.i64_type().const_int(count as u64, false);
+                let arr_alloca = if count == 0 {
+                    // Empty vector: pass null pointer, count=0
+                    self.ptr_type.const_null()
+                } else {
+                    let arr_type = self.ptr_type.array_type(count as u32);
+                    let alloca = self.builder.build_alloca(arr_type, "vec_elems")?;
+                    for (i, elem_ssa) in elements.iter().enumerate() {
+                        let (_, elem_val) = self.lookup_ssa_id_with_type(elem_ssa)?;
+                        let elem_ptr = if elem_val.is_pointer_value() {
+                            elem_val.into_pointer_value()
+                        } else {
+                            self.box_int(elem_val.into_int_value())?
+                        };
+                        let gep = unsafe {
+                            self.builder.build_gep(arr_type, alloca, &[
+                                self.ctx.i64_type().const_zero(),
+                                self.ctx.i64_type().const_int(i as u64, false),
+                            ], &format!("vec_elem_{}", i))?
+                        };
+                        self.builder.build_store(gep, elem_ptr)?;
+                    }
+                    alloca
+                };
+                let result = self.builder.build_call(
+                    self.runtime_vector_new_fn, &[arr_alloca.into(), count_val.into()], "vec_new"
+                )?.try_as_basic_value().left().ok_or(anyhow!("runtime_vector_new returned void"))?;
+                self.ssa_values.insert(dest.id, (dest.ty.clone(), result));
+                Ok(())
+            },
+            Instruction::MakeMap { dest, elements } => {
+                // elements is [k1, v1, k2, v2, ...]
+                let count = elements.len() / 2;
+                let count_val = self.ctx.i64_type().const_int(count as u64, false);
+                let keys_arr_type = self.ptr_type.array_type(count as u32);
+                let vals_arr_type = self.ptr_type.array_type(count as u32);
+                let keys_alloca = self.builder.build_alloca(keys_arr_type, "map_keys")?;
+                let vals_alloca = self.builder.build_alloca(vals_arr_type, "map_vals")?;
+                for i in 0..count {
+                    let (_, k_val) = self.lookup_ssa_id_with_type(&elements[i * 2])?;
+                    let k_val = *k_val;
+                    let k_ptr = if k_val.is_pointer_value() { k_val.into_pointer_value() } else { self.box_int(k_val.into_int_value())? };
+                    let (_, v_val) = self.lookup_ssa_id_with_type(&elements[i * 2 + 1])?;
+                    let v_val = *v_val;
+                    let v_ptr = if v_val.is_pointer_value() { v_val.into_pointer_value() } else { self.box_int(v_val.into_int_value())? };
+                    let k_gep = unsafe { self.builder.build_gep(keys_arr_type, keys_alloca, &[self.ctx.i64_type().const_zero(), self.ctx.i64_type().const_int(i as u64, false)], &format!("mk_{}", i))? };
+                    let v_gep = unsafe { self.builder.build_gep(vals_arr_type, vals_alloca, &[self.ctx.i64_type().const_zero(), self.ctx.i64_type().const_int(i as u64, false)], &format!("mv_{}", i))? };
+                    self.builder.build_store(k_gep, k_ptr)?;
+                    self.builder.build_store(v_gep, v_ptr)?;
+                }
+                let result = self.builder.build_call(self.runtime_map_new_fn, &[keys_alloca.into(), vals_alloca.into(), count_val.into()], "map_new")?
+                    .try_as_basic_value().left().ok_or(anyhow!("runtime_map_new returned void"))?;
+                self.ssa_values.insert(dest.id, (dest.ty.clone(), result));
+                Ok(())
+            },
+            Instruction::MakeSet { dest, elements } => {
+                let count = elements.len();
+                let count_val = self.ctx.i64_type().const_int(count as u64, false);
+                let arr_type = self.ptr_type.array_type(count as u32);
+                let arr_alloca = self.builder.build_alloca(arr_type, "set_elems")?;
+                for (i, elem_ssa) in elements.iter().enumerate() {
+                    let (_, elem_val) = self.lookup_ssa_id_with_type(elem_ssa)?;
+                    let elem_val = *elem_val;
+                    let elem_ptr = if elem_val.is_pointer_value() { elem_val.into_pointer_value() } else { self.box_int(elem_val.into_int_value())? };
+                    let gep = unsafe { self.builder.build_gep(arr_type, arr_alloca, &[self.ctx.i64_type().const_zero(), self.ctx.i64_type().const_int(i as u64, false)], &format!("se_{}", i))? };
+                    self.builder.build_store(gep, elem_ptr)?;
+                }
+                let result = self.builder.build_call(self.runtime_set_new_fn, &[arr_alloca.into(), count_val.into()], "set_new")?
+                    .try_as_basic_value().left().ok_or(anyhow!("runtime_set_new returned void"))?;
+                self.ssa_values.insert(dest.id, (dest.ty.clone(), result));
+                Ok(())
+            },
             Instruction::MakeList { .. } => todo!(),
             Instruction::Retain { value } => self.emit_retain(value),
             Instruction::Release { value } => self.emit_release(value),
@@ -988,6 +1236,19 @@ impl<'ctx> CodeGen<'ctx> {
         Ok(())
     }
     
+    /// Ensure an SSA value is a boxed pointer (for passing to runtime functions)
+    fn ensure_boxed(&mut self, ssa: &SsaId) -> Result<PointerValue<'ctx>> {
+        let (ty, val) = self.lookup_ssa_id_with_type(ssa)?;
+        let ty = ty.clone();
+        let val = *val;
+        if val.is_pointer_value() {
+            self.call_retain(val)?;
+            Ok(val.into_pointer_value())
+        } else {
+            self.box_value(val, &ty)
+        }
+    }
+
     fn emit_box(&mut self, dest: &TypedValue, value: &SsaId) -> Result<()> {
         let (ty, val) = self.lookup_ssa_id_with_type(value)?;
         let ty = ty.clone();
@@ -1007,7 +1268,7 @@ impl<'ctx> CodeGen<'ctx> {
                 let bool_val = val.into_int_value();
                 self.box_bool(bool_val)
             }
-            Type::String | Type::List | Type::Vector | Type::BoxedLispVal | Type::Any => {
+            Type::String | Type::List | Type::Vector | Type::Map | Type::Set | Type::BoxedLispVal | Type::Any => {
                 self.call_retain(val)?;
                 // Already a boxed pointer, just pass through
 
@@ -1071,7 +1332,9 @@ impl<'ctx> CodeGen<'ctx> {
     }
     
     fn is_binop(&self, op:&Operator) -> bool {
-        !matches!(op, Operator::ListNew | Operator::ListHead | Operator::ListTail | Operator::ListLen)
+        matches!(op, Operator::Add | Operator::Sub | Operator::Mul | Operator::Div | Operator::Mod
+            | Operator::Lt | Operator::Gt | Operator::Eq | Operator::Le | Operator::Ge | Operator::Ne
+            | Operator::And | Operator::Or)
     }
 
     fn emit_prim_op(&mut self, op: &Operator, args: &[SsaId], dest: &TypedValue) -> Result<BasicValueEnum<'ctx>> {
@@ -1110,7 +1373,7 @@ impl<'ctx> CodeGen<'ctx> {
                         Type::List => { 
                             self.emit_retain(ssa_id)?;
                             Ok(v.into_pointer_value())},
-                        Type::Vector => Ok(v.into_pointer_value()),
+                        Type::Vector | Type::Map | Type::Set => Ok(v.into_pointer_value()),
                         Type::BoxedLispVal => Ok(v.into_pointer_value()),
                         Type::Function { .. } => Ok(v.into_pointer_value()),
                         Type::Any => Ok(v.into_pointer_value()),
@@ -1207,12 +1470,286 @@ impl<'ctx> CodeGen<'ctx> {
                 
             },
             Operator::ListLen => todo!(),
-            Operator::VectorNew => todo!(),
-            Operator::VectorGet => todo!(),
-            Operator::VectorSet => todo!(),
-            Operator::VectorLen => todo!(),
+            Operator::VectorNew => {
+                // (vec e1 e2 ...) — same as MakeVector but as operator
+                let count = args.len();
+                let count_val = self.ctx.i64_type().const_int(count as u64, false);
+                let arr_type = self.ptr_type.array_type(count as u32);
+                let arr_alloca = self.builder.build_alloca(arr_type, "vec_elems")?;
+                for (i, arg_ssa) in args.iter().enumerate() {
+                    let (_, arg_val) = self.lookup_ssa_id_with_type(arg_ssa)?;
+                    let arg_ptr = if arg_val.is_pointer_value() {
+                        arg_val.into_pointer_value()
+                    } else {
+                        self.box_int(arg_val.into_int_value())?
+                    };
+                    let gep = unsafe {
+                        self.builder.build_gep(arr_type, arr_alloca, &[
+                            self.ctx.i64_type().const_zero(),
+                            self.ctx.i64_type().const_int(i as u64, false),
+                        ], &format!("vecnew_elem_{}", i))?
+                    };
+                    self.builder.build_store(gep, arg_ptr)?;
+                }
+                Ok(self.builder.build_call(
+                    self.runtime_vector_new_fn, &[arr_alloca.into(), count_val.into()], "vec_new"
+                )?.try_as_basic_value().left().ok_or(anyhow!("runtime_vector_new returned void"))?)
+            },
+            Operator::VectorGet => {
+                // (nth vec idx) -> element
+                if args.len() != 2 { bail!("VectorGet expects 2 args (vec, index)"); }
+                let (_, vec_val) = self.lookup_ssa_id_with_type(&args[0])?;
+                let vec_val = *vec_val;
+                let (_, idx_val) = self.lookup_ssa_id_with_type(&args[1])?;
+                let idx_val = *idx_val;
+                let idx_i64 = if idx_val.is_int_value() {
+                    idx_val.into_int_value()
+                } else {
+                    self.unbox_int(idx_val.into_pointer_value())?
+                };
+                Ok(self.builder.build_call(
+                    self.runtime_vector_get_fn, &[vec_val.into(), idx_i64.into()], "vec_get"
+                )?.try_as_basic_value().left().ok_or(anyhow!("runtime_vector_get returned void"))?)
+            },
+            Operator::VectorSet => {
+                // (assoc vec idx val) -> new vec
+                if args.len() != 3 { bail!("VectorSet expects 3 args (vec, index, value)"); }
+                let (_, vec_val) = self.lookup_ssa_id_with_type(&args[0])?;
+                let vec_val = *vec_val;
+                let (_, idx_val) = self.lookup_ssa_id_with_type(&args[1])?;
+                let idx_val = *idx_val;
+                let (_, new_val) = self.lookup_ssa_id_with_type(&args[2])?;
+                let new_val = *new_val;
+                let idx_i64 = if idx_val.is_int_value() {
+                    idx_val.into_int_value()
+                } else {
+                    self.unbox_int(idx_val.into_pointer_value())?
+                };
+                let new_ptr = if new_val.is_pointer_value() {
+                    new_val.into_pointer_value()
+                } else {
+                    self.box_int(new_val.into_int_value())?
+                };
+                Ok(self.builder.build_call(
+                    self.runtime_vector_set_fn, &[vec_val.into(), idx_i64.into(), new_ptr.into()], "vec_set"
+                )?.try_as_basic_value().left().ok_or(anyhow!("runtime_vector_set returned void"))?)
+            },
+            Operator::VectorLen => {
+                // (count vec) -> int
+                if args.len() != 1 { bail!("VectorLen expects 1 arg (vec)"); }
+                let (_, vec_val) = self.lookup_ssa_id_with_type(&args[0])?;
+                let vec_val = *vec_val;
+                Ok(self.builder.build_call(
+                    self.runtime_vector_len_fn, &[vec_val.into()], "vec_len"
+                )?.try_as_basic_value().left().ok_or(anyhow!("runtime_vector_len returned void"))?)
+            },
+            Operator::VectorPush => {
+                if args.len() != 2 { bail!("VectorPush expects 2 args (vec, val)"); }
+                let vec_val = self.lookup_ssa_id_with_type(&args[0])?.1;
+                let elem_val = self.lookup_ssa_id_with_type(&args[1])?.1;
+                let elem_ptr = if elem_val.is_pointer_value() { elem_val.into_pointer_value() } else { self.box_int(elem_val.into_int_value())? };
+                Ok(self.builder.build_call(self.runtime_vector_push_fn, &[vec_val.into(), elem_ptr.into()], "vec_push")?
+                    .try_as_basic_value().left().ok_or(anyhow!("vec_push void"))?)
+            },
+            Operator::MapNew => {
+                let count = args.len() / 2;
+                let count_val = self.ctx.i64_type().const_int(count as u64, false);
+                let keys_arr_type = self.ptr_type.array_type(count as u32);
+                let vals_arr_type = self.ptr_type.array_type(count as u32);
+                let keys_alloca = self.builder.build_alloca(keys_arr_type, "map_keys")?;
+                let vals_alloca = self.builder.build_alloca(vals_arr_type, "map_vals")?;
+                for i in 0..count {
+                    let (_, k_val) = self.lookup_ssa_id_with_type(&args[i * 2])?;
+                    let k_val = *k_val;
+                    let k_ptr = if k_val.is_pointer_value() { k_val.into_pointer_value() } else { self.box_int(k_val.into_int_value())? };
+                    let (_, v_val) = self.lookup_ssa_id_with_type(&args[i * 2 + 1])?;
+                    let v_val = *v_val;
+                    let v_ptr = if v_val.is_pointer_value() { v_val.into_pointer_value() } else { self.box_int(v_val.into_int_value())? };
+                    let k_gep = unsafe { self.builder.build_gep(keys_arr_type, keys_alloca, &[self.ctx.i64_type().const_zero(), self.ctx.i64_type().const_int(i as u64, false)], &format!("map_k_{}", i))? };
+                    let v_gep = unsafe { self.builder.build_gep(vals_arr_type, vals_alloca, &[self.ctx.i64_type().const_zero(), self.ctx.i64_type().const_int(i as u64, false)], &format!("map_v_{}", i))? };
+                    self.builder.build_store(k_gep, k_ptr)?;
+                    self.builder.build_store(v_gep, v_ptr)?;
+                }
+                Ok(self.builder.build_call(self.runtime_map_new_fn, &[keys_alloca.into(), vals_alloca.into(), count_val.into()], "map_new")?
+                    .try_as_basic_value().left().ok_or(anyhow!("map_new void"))?)
+            },
+            Operator::MapGet => {
+                if args.len() != 2 { bail!("MapGet expects 2 args (map, key)"); }
+                let map_val = self.lookup_ssa_id_with_type(&args[0])?.1;
+                let key_val = self.lookup_ssa_id_with_type(&args[1])?.1;
+                let key_ptr = if key_val.is_pointer_value() { key_val.into_pointer_value() } else { self.box_int(key_val.into_int_value())? };
+                Ok(self.builder.build_call(self.runtime_map_get_fn, &[map_val.into(), key_ptr.into()], "map_get")?
+                    .try_as_basic_value().left().ok_or(anyhow!("map_get void"))?)
+            },
+            Operator::MapAssoc => {
+                if args.len() != 3 { bail!("MapAssoc expects 3 args (map, key, val)"); }
+                let map_val = self.lookup_ssa_id_with_type(&args[0])?.1;
+                let key_val = self.lookup_ssa_id_with_type(&args[1])?.1;
+                let val_val = self.lookup_ssa_id_with_type(&args[2])?.1;
+                let key_ptr = if key_val.is_pointer_value() { key_val.into_pointer_value() } else { self.box_int(key_val.into_int_value())? };
+                let val_ptr = if val_val.is_pointer_value() { val_val.into_pointer_value() } else { self.box_int(val_val.into_int_value())? };
+                Ok(self.builder.build_call(self.runtime_map_assoc_fn, &[map_val.into(), key_ptr.into(), val_ptr.into()], "map_assoc")?
+                    .try_as_basic_value().left().ok_or(anyhow!("map_assoc void"))?)
+            },
+            Operator::MapDissoc => {
+                if args.len() != 2 { bail!("MapDissoc expects 2 args (map, key)"); }
+                let map_val = self.lookup_ssa_id_with_type(&args[0])?.1;
+                let key_val = self.lookup_ssa_id_with_type(&args[1])?.1;
+                let key_ptr = if key_val.is_pointer_value() { key_val.into_pointer_value() } else { self.box_int(key_val.into_int_value())? };
+                Ok(self.builder.build_call(self.runtime_map_dissoc_fn, &[map_val.into(), key_ptr.into()], "map_dissoc")?
+                    .try_as_basic_value().left().ok_or(anyhow!("map_dissoc void"))?)
+            },
+            Operator::MapContains => {
+                if args.len() != 2 { bail!("MapContains expects 2 args (map, key)"); }
+                let map_val = self.lookup_ssa_id_with_type(&args[0])?.1;
+                let key_val = self.lookup_ssa_id_with_type(&args[1])?.1;
+                let key_ptr = if key_val.is_pointer_value() { key_val.into_pointer_value() } else { self.box_int(key_val.into_int_value())? };
+                Ok(self.builder.build_call(self.runtime_map_contains_fn, &[map_val.into(), key_ptr.into()], "map_contains")?
+                    .try_as_basic_value().left().ok_or(anyhow!("map_contains void"))?)
+            },
+            Operator::MapKeys => {
+                if args.len() != 1 { bail!("MapKeys expects 1 arg (map)"); }
+                let map_val = self.lookup_ssa_id_with_type(&args[0])?.1;
+                Ok(self.builder.build_call(self.runtime_map_keys_fn, &[map_val.into()], "map_keys")?
+                    .try_as_basic_value().left().ok_or(anyhow!("map_keys void"))?)
+            },
+            Operator::MapVals => {
+                if args.len() != 1 { bail!("MapVals expects 1 arg (map)"); }
+                let map_val = self.lookup_ssa_id_with_type(&args[0])?.1;
+                Ok(self.builder.build_call(self.runtime_map_vals_fn, &[map_val.into()], "map_vals")?
+                    .try_as_basic_value().left().ok_or(anyhow!("map_vals void"))?)
+            },
+            Operator::MapLen => {
+                if args.len() != 1 { bail!("MapLen expects 1 arg (map)"); }
+                let map_val = self.lookup_ssa_id_with_type(&args[0])?.1;
+                Ok(self.builder.build_call(self.runtime_map_len_fn, &[map_val.into()], "map_len")?
+                    .try_as_basic_value().left().ok_or(anyhow!("map_len void"))?)
+            },
+            Operator::MapMerge => {
+                if args.len() != 2 { bail!("MapMerge expects 2 args (map1, map2)"); }
+                let m1 = self.lookup_ssa_id_with_type(&args[0])?.1;
+                let m2 = self.lookup_ssa_id_with_type(&args[1])?.1;
+                Ok(self.builder.build_call(self.runtime_map_merge_fn, &[m1.into(), m2.into()], "map_merge")?
+                    .try_as_basic_value().left().ok_or(anyhow!("map_merge void"))?)
+            },
+            Operator::SetNew => {
+                let count = args.len();
+                let count_val = self.ctx.i64_type().const_int(count as u64, false);
+                let arr_type = self.ptr_type.array_type(count as u32);
+                let arr_alloca = self.builder.build_alloca(arr_type, "set_elems")?;
+                for (i, arg_ssa) in args.iter().enumerate() {
+                    let (_, arg_val) = self.lookup_ssa_id_with_type(arg_ssa)?;
+                    let arg_val = *arg_val;
+                    let arg_ptr = if arg_val.is_pointer_value() { arg_val.into_pointer_value() } else { self.box_int(arg_val.into_int_value())? };
+                    let gep = unsafe { self.builder.build_gep(arr_type, arr_alloca, &[self.ctx.i64_type().const_zero(), self.ctx.i64_type().const_int(i as u64, false)], &format!("set_elem_{}", i))? };
+                    self.builder.build_store(gep, arg_ptr)?;
+                }
+                Ok(self.builder.build_call(self.runtime_set_new_fn, &[arr_alloca.into(), count_val.into()], "set_new")?
+                    .try_as_basic_value().left().ok_or(anyhow!("set_new void"))?)
+            },
+            Operator::SetContains => {
+                if args.len() != 2 { bail!("SetContains expects 2 args (set, elem)"); }
+                let set_val = self.lookup_ssa_id_with_type(&args[0])?.1;
+                let elem_val = self.lookup_ssa_id_with_type(&args[1])?.1;
+                let elem_ptr = if elem_val.is_pointer_value() { elem_val.into_pointer_value() } else { self.box_int(elem_val.into_int_value())? };
+                Ok(self.builder.build_call(self.runtime_set_contains_fn, &[set_val.into(), elem_ptr.into()], "set_contains")?
+                    .try_as_basic_value().left().ok_or(anyhow!("set_contains void"))?)
+            },
+            Operator::SetAdd => {
+                if args.len() != 2 { bail!("SetAdd expects 2 args (set, elem)"); }
+                let set_val = self.lookup_ssa_id_with_type(&args[0])?.1;
+                let elem_val = self.lookup_ssa_id_with_type(&args[1])?.1;
+                let elem_ptr = if elem_val.is_pointer_value() { elem_val.into_pointer_value() } else { self.box_int(elem_val.into_int_value())? };
+                Ok(self.builder.build_call(self.runtime_set_add_fn, &[set_val.into(), elem_ptr.into()], "set_add")?
+                    .try_as_basic_value().left().ok_or(anyhow!("set_add void"))?)
+            },
+            Operator::SetRemove => {
+                if args.len() != 2 { bail!("SetRemove expects 2 args (set, elem)"); }
+                let set_val = self.lookup_ssa_id_with_type(&args[0])?.1;
+                let elem_val = self.lookup_ssa_id_with_type(&args[1])?.1;
+                let elem_ptr = if elem_val.is_pointer_value() { elem_val.into_pointer_value() } else { self.box_int(elem_val.into_int_value())? };
+                Ok(self.builder.build_call(self.runtime_set_remove_fn, &[set_val.into(), elem_ptr.into()], "set_remove")?
+                    .try_as_basic_value().left().ok_or(anyhow!("set_remove void"))?)
+            },
+            Operator::SetUnion => {
+                if args.len() != 2 { bail!("SetUnion expects 2 args"); }
+                let s1 = self.lookup_ssa_id_with_type(&args[0])?.1;
+                let s2 = self.lookup_ssa_id_with_type(&args[1])?.1;
+                Ok(self.builder.build_call(self.runtime_set_union_fn, &[s1.into(), s2.into()], "set_union")?
+                    .try_as_basic_value().left().ok_or(anyhow!("set_union void"))?)
+            },
+            Operator::SetIntersection => {
+                if args.len() != 2 { bail!("SetIntersection expects 2 args"); }
+                let s1 = self.lookup_ssa_id_with_type(&args[0])?.1;
+                let s2 = self.lookup_ssa_id_with_type(&args[1])?.1;
+                Ok(self.builder.build_call(self.runtime_set_intersection_fn, &[s1.into(), s2.into()], "set_intersection")?
+                    .try_as_basic_value().left().ok_or(anyhow!("set_intersection void"))?)
+            },
+            Operator::SetDifference => {
+                if args.len() != 2 { bail!("SetDifference expects 2 args"); }
+                let s1 = self.lookup_ssa_id_with_type(&args[0])?.1;
+                let s2 = self.lookup_ssa_id_with_type(&args[1])?.1;
+                Ok(self.builder.build_call(self.runtime_set_difference_fn, &[s1.into(), s2.into()], "set_difference")?
+                    .try_as_basic_value().left().ok_or(anyhow!("set_difference void"))?)
+            },
+            Operator::SetLen => {
+                if args.len() != 1 { bail!("SetLen expects 1 arg (set)"); }
+                let set_val = self.lookup_ssa_id_with_type(&args[0])?.1;
+                Ok(self.builder.build_call(self.runtime_set_len_fn, &[set_val.into()], "set_len")?
+                    .try_as_basic_value().left().ok_or(anyhow!("set_len void"))?)
+            },
             Operator::StringConcat => todo!(),
             Operator::StringLen => todo!(),
+
+            // Polymorphic collection operations — all go through runtime dispatch
+            Operator::Count | Operator::First | Operator::Rest | Operator::Seq | Operator::EmptyQ => {
+                let coll = self.ensure_boxed(&args[0])?;
+                let func = match op {
+                    Operator::Count => self.runtime_poly_count_fn,
+                    Operator::First => self.runtime_poly_first_fn,
+                    Operator::Rest => self.runtime_poly_rest_fn,
+                    Operator::Seq => self.runtime_poly_seq_fn,
+                    Operator::EmptyQ => self.runtime_poly_empty_q_fn,
+                    _ => unreachable!(),
+                };
+                let name = match op {
+                    Operator::Count => "count",
+                    Operator::First => "first",
+                    Operator::Rest => "rest",
+                    Operator::Seq => "seq",
+                    Operator::EmptyQ => "empty_q",
+                    _ => unreachable!(),
+                };
+                Ok(self.builder.build_call(func, &[coll.into()], name)?
+                    .try_as_basic_value().left().ok_or(anyhow!("{} returned void", name))?)
+            }
+            Operator::Get | Operator::Nth | Operator::Conj | Operator::ContainsQ => {
+                let a0 = self.ensure_boxed(&args[0])?;
+                let a1 = self.ensure_boxed(&args[1])?;
+                let func = match op {
+                    Operator::Get => self.runtime_poly_get_fn,
+                    Operator::Nth => self.runtime_poly_nth_fn,
+                    Operator::Conj => self.runtime_poly_conj_fn,
+                    Operator::ContainsQ => self.runtime_poly_contains_fn,
+                    _ => unreachable!(),
+                };
+                let name = match op {
+                    Operator::Get => "get",
+                    Operator::Nth => "nth",
+                    Operator::Conj => "conj",
+                    Operator::ContainsQ => "contains_q",
+                    _ => unreachable!(),
+                };
+                Ok(self.builder.build_call(func, &[a0.into(), a1.into()], name)?
+                    .try_as_basic_value().left().ok_or(anyhow!("{} returned void", name))?)
+            }
+            Operator::Assoc => {
+                let coll = self.ensure_boxed(&args[0])?;
+                let key = self.ensure_boxed(&args[1])?;
+                let val = self.ensure_boxed(&args[2])?;
+                Ok(self.builder.build_call(self.runtime_poly_assoc_fn, &[coll.into(), key.into(), val.into()], "assoc")?
+                    .try_as_basic_value().left().ok_or(anyhow!("assoc returned void"))?)
+            }
         }
     }
 
@@ -1439,7 +1976,7 @@ impl<'ctx> CodeGen<'ctx> {
         Ok(match ty {
             Type::Int => BasicMetadataTypeEnum::IntType(self.ctx.i64_type()),
             Type::Bool => BasicMetadataTypeEnum::IntType(self.ctx.bool_type()),
-            Type::String | Type::List | Type::Vector | Type::BoxedLispVal | Type::Any => {
+            Type::String | Type::List | Type::Vector | Type::Map | Type::Set | Type::BoxedLispVal | Type::Any => {
                 // All heap types are pointers to LispVal
                 BasicMetadataTypeEnum::PointerType(self.ptr_type)
             }
@@ -1462,7 +1999,7 @@ impl<'ctx> CodeGen<'ctx> {
         Ok(match ty {
             Type::Int => BasicTypeEnum::IntType(self.ctx.i64_type()),
             Type::Bool => BasicTypeEnum::IntType(self.ctx.bool_type()),
-            Type::String | Type::List | Type::Vector | Type::BoxedLispVal | Type::Any => {
+            Type::String | Type::List | Type::Vector | Type::Map | Type::Set | Type::BoxedLispVal | Type::Any => {
                 BasicTypeEnum::PointerType(self.ptr_type)
             }
             Type::Function { .. } => BasicTypeEnum::PointerType(self.ptr_type),
@@ -1522,7 +2059,7 @@ impl<'ctx> CodeGen<'ctx> {
             Type::Bool => Ok(pred_val.into_int_value()),
             Type::String => Ok(self.ctx.bool_type().const_int(1, false)),
             Type::List => self.lisp_val_to_truthy(pred_val.into_pointer_value()),
-            Type::Vector => Ok(self.ctx.bool_type().const_int(1, false)),
+            Type::Vector | Type::Map | Type::Set => Ok(self.ctx.bool_type().const_int(1, false)),
             Type::BoxedLispVal => self.lisp_val_to_truthy(pred_val.into_pointer_value()),
             Type::Function { .. } => Ok(self.ctx.bool_type().const_int(1, false)),
             Type::Any => self.lisp_val_to_truthy(pred_val.into_pointer_value()),
@@ -1843,7 +2380,33 @@ fn lisp_val_to_string(lisp_val_ptr: *mut LispValLayout) -> Result<String> {
         }
         4 => Ok("nil".to_string()),
         5 => Ok("#<lambda>".to_string()), // Lambda
-
+        TAG_VECTOR => {
+            let vec = unsafe { &*(lisp_val.data as *const runtime::TlVector) };
+            let elems: Result<Vec<String>> = vec.0.iter().map(|&e| lisp_val_to_string(e)).collect();
+            Ok(format!("[{}]", elems?.join(" ")))
+        }
+        TAG_MAP => {
+            let map = unsafe { &*(lisp_val.data as *const runtime::TlMap) };
+            let pairs: Result<Vec<String>> = map.0.iter().map(|(k, &v)| {
+                let key_str = match k {
+                    runtime::MapKey::Int(i) => format!("{}", i),
+                    runtime::MapKey::Bool(b) => if *b { ":true".to_string() } else { ":false".to_string() },
+                    runtime::MapKey::String(s) => format!("\"{}\"", s),
+                };
+                let val_str = lisp_val_to_string(v)?;
+                Ok(format!("{} {}", key_str, val_str))
+            }).collect();
+            Ok(format!("{{{}}}", pairs?.join(" ")))
+        }
+        TAG_SET => {
+            let set = unsafe { &*(lisp_val.data as *const runtime::TlSet) };
+            let elems: Vec<String> = set.0.iter().map(|k| match k {
+                runtime::MapKey::Int(i) => format!("{}", i),
+                runtime::MapKey::Bool(b) => if *b { ":true".to_string() } else { ":false".to_string() },
+                runtime::MapKey::String(s) => format!("\"{}\"", s),
+            }).collect();
+            Ok(format!("#{{{}}}", elems.join(" ")))
+        }
         _ => bail!(
             "Returning other LispVal types not implemented yet, found: {}",
             lisp_val.tag

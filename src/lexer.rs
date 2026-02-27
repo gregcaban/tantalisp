@@ -73,6 +73,25 @@ impl<'a> Tokenizer<'a> {
         }
     }
     
+    fn consume_brace(&mut self) -> Result<Token> {
+        match self.consume() {
+            Some('{') => Ok(Token::LeftBrace),
+            Some('}') => Ok(Token::RightBrace),
+            other => bail!("Expected '{{' or '}}' but found: {:?}", other)
+        }
+    }
+
+    fn consume_hash(&mut self) -> Result<Token> {
+        self.consume(); // consume '#'
+        match self.peek() {
+            Some('{') => {
+                self.consume(); // consume '{'
+                Ok(Token::HashBrace)
+            }
+            _ => bail!("Expected '{{' after '#'")
+        }
+    }
+
     fn consume_quote(&mut self) -> Result<Token> {
         self.consume();
         Ok(Token::Quote)
@@ -80,7 +99,7 @@ impl<'a> Tokenizer<'a> {
     
     fn consume_bool(&mut self) -> Result<Token> {
         self.consume();
-        let str_contents = self.consume_while(|ch| !ch.is_whitespace() && ch != ')' && ch != ']');
+        let str_contents = self.consume_while(|ch| !ch.is_whitespace() && ch != ')' && ch != ']' && ch != '}');
         match str_contents.as_str() {
             "false" => Ok(Token::Bool(false)),
             "true" => Ok(Token::Bool(true)),
@@ -100,6 +119,9 @@ pub enum Token {
     RightParen,
     LeftBracket,
     RightBracket,
+    LeftBrace,
+    RightBrace,
+    HashBrace,  // #{
     Quote
 }
 
@@ -125,6 +147,8 @@ impl<'a> Iterator for Tokenizer<'a> {
             '\'' => self.consume_quote(),
             '(' | ')' => self.consume_paren(),
             '[' | ']' => self.consume_bracket(),
+            '{' | '}' => self.consume_brace(),
+            '#' => self.consume_hash(),
             '"' => self.consume_string(),
             ':' => self.consume_bool(),
             '0'..='9' => self.consume_int(),

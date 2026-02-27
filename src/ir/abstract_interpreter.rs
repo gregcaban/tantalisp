@@ -330,6 +330,8 @@ impl<'n> AbstractInterpreter<'n> {
                 }
             },
             Instruction::MakeVector { .. } => Ok(Type::Vector),
+            Instruction::MakeMap { .. } => Ok(Type::Map),
+            Instruction::MakeSet { .. } => Ok(Type::Set),
             Instruction::MakeList { .. } => Ok(Type::List),
             Instruction::Retain { .. } | Instruction::Release { .. } => Ok(Type::Any),
             Instruction::Phi { incoming, .. } => {

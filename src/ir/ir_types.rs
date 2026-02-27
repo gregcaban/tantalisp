@@ -91,6 +91,10 @@ pub enum Type {
     List,
     // Vector (heap-allocated collection)
     Vector,
+    // Map (heap-allocated persistent hash map)
+    Map,
+    // Set (heap-allocated persistent hash set)
+    Set,
     // LispVal struct wrapping dynamic type (heap-allocated)
     BoxedLispVal, 
     Function {
@@ -302,6 +306,8 @@ impl fmt::Display for Type {
             Type::String => write!(f, "String"),
             Type::List => write!(f, "List"),
             Type::Vector => write!(f, "Vector"),
+            Type::Map => write!(f, "Map"),
+            Type::Set => write!(f, "Set"),
             Type::BoxedLispVal => write!(f, "BoxedLispVal"),
             Type::Function { params, return_type } => {
                 write!(f, "(")?;
@@ -337,6 +343,8 @@ impl Ord for Type {
             (String, String) => Ordering::Equal,
             (List, List) => Ordering::Equal,
             (Vector, Vector) => Ordering::Equal,
+            (Map, Map) => Ordering::Equal,
+            (Set, Set) => Ordering::Equal,
             (BoxedLispVal, BoxedLispVal) => Ordering::Equal,
             (Any, Any) => Ordering::Equal,
             (Bottom, Bottom) => Ordering::Equal,
@@ -366,7 +374,13 @@ impl Ord for Type {
             
             (Vector, _) => Ordering::Less,
             (_, Vector) => Ordering::Greater,
-            
+
+            (Map, _) => Ordering::Less,
+            (_, Map) => Ordering::Greater,
+
+            (Set, _) => Ordering::Less,
+            (_, Set) => Ordering::Greater,
+
             (BoxedLispVal, _) => Ordering::Less,
             (_, BoxedLispVal) => Ordering::Greater,
             
@@ -404,9 +418,40 @@ pub enum Operator {
         VectorGet,
         VectorSet,
         VectorLen,
-        // String operations 
+        VectorPush,
+        // Map operations
+        MapNew,
+        MapGet,
+        MapAssoc,
+        MapDissoc,
+        MapContains,
+        MapKeys,
+        MapVals,
+        MapLen,
+        MapMerge,
+        // Set operations
+        SetNew,
+        SetContains,
+        SetAdd,
+        SetRemove,
+        SetUnion,
+        SetIntersection,
+        SetDifference,
+        SetLen,
+        // String operations
         StringConcat,
         StringLen,
+        // Polymorphic collection operations (runtime tag dispatch)
+        Count,       // count: any collection or string → Int
+        Conj,        // conj: add element (type-aware)
+        First,       // first: first element or nil
+        Rest,        // rest: remaining elements as list
+        Get,         // get: by key/index, nil if missing
+        Assoc,       // assoc: set by key/index → same collection type
+        ContainsQ,   // contains?: membership/key check → Bool
+        EmptyQ,      // empty?: is collection empty → Bool
+        Seq,         // seq: collection → list (or nil if empty)
+        Nth,         // nth: by index (list + vector only)
 }
 
 impl Operator {
@@ -427,8 +472,31 @@ impl Operator {
             VectorSet => vec![Type::Vector, Type::Int, Type::Any],
             VectorLen => vec![Type::Vector],
             VectorNew => vec![],
+            VectorPush => vec![Type::Vector, Type::Any],
+            MapNew => vec![],
+            MapGet => vec![Type::Map, Type::Any],
+            MapAssoc => vec![Type::Map, Type::Any, Type::Any],
+            MapDissoc => vec![Type::Map, Type::Any],
+            MapContains => vec![Type::Map, Type::Any],
+            MapKeys => vec![Type::Map],
+            MapVals => vec![Type::Map],
+            MapLen => vec![Type::Map],
+            MapMerge => vec![Type::Map, Type::Map],
+            SetNew => vec![],
+            SetContains => vec![Type::Set, Type::Any],
+            SetAdd => vec![Type::Set, Type::Any],
+            SetRemove => vec![Type::Set, Type::Any],
+            SetUnion => vec![Type::Set, Type::Set],
+            SetIntersection => vec![Type::Set, Type::Set],
+            SetDifference => vec![Type::Set, Type::Set],
+            SetLen => vec![Type::Set],
             StringConcat => vec![Type::String, Type::String],
             StringLen => vec![Type::String],
+            // Polymorphic ops: first arg is any collection, no backward narrowing
+            Count | EmptyQ | Seq | First | Rest => vec![Type::BoxedLispVal],
+            Conj => vec![Type::BoxedLispVal, Type::BoxedLispVal],
+            Get | ContainsQ | Nth => vec![Type::BoxedLispVal, Type::BoxedLispVal],
+            Assoc => vec![Type::BoxedLispVal, Type::BoxedLispVal, Type::BoxedLispVal],
         }
     }
 
@@ -462,8 +530,23 @@ impl Operator {
             VectorGet => Type::Any,
             VectorSet => Type::Any,
             VectorNew => Type::Vector,
+            VectorPush => Type::Vector,
+            MapNew | MapAssoc | MapDissoc | MapMerge => Type::Map,
+            MapGet => Type::BoxedLispVal,
+            MapContains => Type::BoxedLispVal,
+            MapKeys | MapVals => Type::List,
+            MapLen => Type::Int,
+            SetNew | SetAdd | SetRemove | SetUnion | SetIntersection | SetDifference => Type::Set,
+            SetContains => Type::BoxedLispVal,
+            SetLen => Type::Int,
             StringConcat => Type::String,
             StringLen => Type::Int,
+            // Polymorphic ops: all return boxed values (runtime handles boxing)
+            Count => Type::BoxedLispVal, // runtime returns boxed int
+            EmptyQ | ContainsQ => Type::BoxedLispVal, // runtime returns boxed bool
+            First | Get | Nth => Type::BoxedLispVal,
+            Rest | Seq => Type::BoxedLispVal, // returns list or nil
+            Conj | Assoc => Type::BoxedLispVal, // returns same collection type
         }
     }
 }

@@ -193,10 +193,19 @@ fn eval_expr(env: &mut Environment, expr: SExpr) -> Result<SExpr> {
         SExpr::String(s) => Ok(SExpr::String(s)),
         SExpr::Symbol(sym) => env.get(&sym)
                                                 .map(|e| e.clone()),
-        SExpr::Vector(sexprs) =>  { 
-              let vec_of_results: Result<Vec<SExpr>> =  sexprs.into_iter().map(|e| eval_expr(env, e)).collect();
+        SExpr::Vector(sexprs) =>  {
+              let vec_of_results: Result<Vec<SExpr>> = sexprs.into_iter().map(|e| eval_expr(env, e)).collect();
               Ok(SExpr::Vector(vec_of_results?))
-          
+            },
+        SExpr::Map(pairs) => {
+              let evaled: Result<Vec<(SExpr, SExpr)>> = pairs.into_iter()
+                  .map(|(k, v)| Ok((eval_expr(env, k)?, eval_expr(env, v)?)))
+                  .collect();
+              Ok(SExpr::Map(evaled?))
+            },
+        SExpr::Set(elems) => {
+              let evaled: Result<Vec<SExpr>> = elems.into_iter().map(|e| eval_expr(env, e)).collect();
+              Ok(SExpr::Set(evaled?))
             },
         SExpr::IfExpr(pred, truthy_exprs, falsy_exprs) => {
                 let pred_value = eval_expr(env, *pred)?;

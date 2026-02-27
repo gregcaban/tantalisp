@@ -134,13 +134,16 @@ pub struct IrLoweringContext<'n> {
 
 macro_rules! emit_collection {
     ($self:expr, $collection_type:path, $instruction_type:ident, $elements_exprs:expr) => {{
-            let elements = $self.lower_sequence($elements_exprs)?;
+            let elements: Vec<SsaId> = $elements_exprs
+                .iter()
+                .map(|e| $self.lower_expr(e))
+                .collect::<Result<Vec<_>>>()?;
             let dest = $self.builder.fresh_ssa(&mut $self.namespace.next_ssa_id, $collection_type);
             let dest_id = dest.id;
             let bb = $self.current_block()?;
             bb.emit(Instruction::$instruction_type { dest: dest, elements: elements });
             Ok(dest_id)
-        
+
     }};
 }
 
@@ -231,6 +234,19 @@ impl<'n> IrLoweringContext<'n> {
                 _ => bail!("Quoted expressions Not Implemented YET")            
             },
             SExpr::Vector(sexprs) => emit_collection!(self, Type::Vector, MakeVector, &sexprs),
+            SExpr::Map(pairs) => {
+                // Flatten pairs into [k1, v1, k2, v2, ...]
+                let flat: Vec<SExpr> = pairs.iter()
+                    .flat_map(|(k, v)| [k.clone(), v.clone()])
+                    .collect();
+                let elements = self.lower_sequence(&flat)?;
+                let dest = self.builder.fresh_ssa(&mut self.namespace.next_ssa_id, Type::Map);
+                let dest_id = dest.id;
+                let bb = self.current_block()?;
+                bb.emit(Instruction::MakeMap { dest, elements });
+                Ok(dest_id)
+            },
+            SExpr::Set(elems) => emit_collection!(self, Type::Set, MakeSet, &elems),
             SExpr::BuiltinFn(_, _) => bail!("BuiltinFn is only used in Interpreted mode!"),
         }
     }
@@ -651,9 +667,31 @@ fn parse_primop(name: &str) -> Option<Operator> {
         "!=" => Some(Operator::Ne),
         "list" => Some(Operator::ListNew),
         "cons" => Some(Operator::ListCons),
-        "head" | "car" => Some(Operator::ListHead),
-        "tail" | "cdr" => Some(Operator::ListTail),
-        "count" => Some(Operator::ListLen),
+        // Polymorphic collection operations
+        "count" => Some(Operator::Count),
+        "first" | "head" | "car" => Some(Operator::First),
+        "rest" | "tail" | "cdr" => Some(Operator::Rest),
+        "seq" => Some(Operator::Seq),
+        "get" => Some(Operator::Get),
+        "nth" => Some(Operator::Nth),
+        "conj" => Some(Operator::Conj),
+        "assoc" => Some(Operator::Assoc),
+        "contains?" => Some(Operator::ContainsQ),
+        "empty?" => Some(Operator::EmptyQ),
+        // Collection constructors (list/cons already matched above)
+        "vec" => Some(Operator::VectorNew),
+        "hash-map" => Some(Operator::MapNew),
+        "hash-set" => Some(Operator::SetNew),
+        // Map-only operations
+        "dissoc" => Some(Operator::MapDissoc),
+        "keys" => Some(Operator::MapKeys),
+        "vals" => Some(Operator::MapVals),
+        "merge" => Some(Operator::MapMerge),
+        // Set-only operations
+        "disj" => Some(Operator::SetRemove),
+        "union" => Some(Operator::SetUnion),
+        "intersection" => Some(Operator::SetIntersection),
+        "difference" => Some(Operator::SetDifference),
         _ => None,
     }
 }

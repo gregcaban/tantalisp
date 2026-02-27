@@ -40,6 +40,16 @@ pub enum Instruction {
         dest: TypedValue,
         elements: Vec<SsaId>
     },
+    // Create a map literal {k1 v1 k2 v2 ...}
+    MakeMap {
+        dest: TypedValue,
+        elements: Vec<SsaId>  // [k1, v1, k2, v2, ...]
+    },
+    // Create a set literal #{e1 e2 ...}
+    MakeSet {
+        dest: TypedValue,
+        elements: Vec<SsaId>
+    },
     // Make list
     MakeList {
         dest: TypedValue,
@@ -93,8 +103,10 @@ impl Instruction {
                     | Instruction::DirectCall { dest, ..} 
                     | Instruction::Call { dest, ..} 
                     | Instruction::MakeClosure { dest, ..}
-                    | Instruction::MakeVector { dest, .. } 
-                    | Instruction::MakeList { dest, ..} 
+                    | Instruction::MakeVector { dest, .. }
+                    | Instruction::MakeMap { dest, .. }
+                    | Instruction::MakeSet { dest, .. }
+                    | Instruction::MakeList { dest, ..}
                     | Instruction::Phi { dest, ..} 
                     | Instruction::Box { dest,.. } 
                     | Instruction::Unbox { dest,.. } 
@@ -113,6 +125,8 @@ impl Instruction {
             | Instruction::Call { dest, ..}
             | Instruction::MakeClosure { dest, ..}
             | Instruction::MakeVector { dest, .. }
+            | Instruction::MakeMap { dest, .. }
+            | Instruction::MakeSet { dest, .. }
             | Instruction::MakeList { dest, ..}
             | Instruction::Phi { dest, ..}
             | Instruction::Box { dest,.. }
@@ -180,6 +194,8 @@ impl Instruction {
             // Containers take ownership of their elements
             Instruction::MakeList {  elements, .. } => elements.clone(),
             Instruction::MakeVector { elements , ..} => elements.clone(),
+            Instruction::MakeMap { elements, .. } => elements.clone(),
+            Instruction::MakeSet { elements, .. } => elements.clone(),
             Instruction::MakeClosure { captures, .. } => captures.clone(),
 
             // PrimOps that consume their arguments
@@ -188,6 +204,8 @@ impl Instruction {
                 Operator::ListNew |
                 Operator::ListCons |
                 Operator::VectorNew |
+                Operator::MapNew |
+                Operator::SetNew |
                 Operator::StringConcat => args.clone(),
 
                 // These operations BORROW (don't consume):
@@ -252,6 +270,18 @@ impl Instruction {
 
             Instruction::MakeVector { dest, elements } =>
                 Instruction::MakeVector {
+                    dest: remap_tv(dest),
+                    elements: elements.iter().map(&remap_ssa).collect(),
+                },
+
+            Instruction::MakeMap { dest, elements } =>
+                Instruction::MakeMap {
+                    dest: remap_tv(dest),
+                    elements: elements.iter().map(&remap_ssa).collect(),
+                },
+
+            Instruction::MakeSet { dest, elements } =>
+                Instruction::MakeSet {
                     dest: remap_tv(dest),
                     elements: elements.iter().map(&remap_ssa).collect(),
                 },
@@ -323,6 +353,8 @@ impl Instruction {
                     } ,
             Instruction::MakeClosure { captures, ..} => captures.clone(),
             Instruction::MakeVector { elements, .. } => elements.clone(),
+            Instruction::MakeMap { elements, .. } => elements.clone(),
+            Instruction::MakeSet { elements, .. } => elements.clone(),
             Instruction::MakeList { elements, .. } => elements.clone(),
             Instruction::Retain { value } => vec![*value],
             Instruction::Release { value } => vec![*value],
@@ -907,6 +939,22 @@ impl fmt::Display for Instruction {
                     write!(f, "{}", elem)?;
                 }
                 write!(f, "]")
+            }
+            Instruction::MakeMap { dest, elements } => {
+                write!(f, "  {}: {} = makemap {{", dest.id, dest.ty)?;
+                for (i, elem) in elements.iter().enumerate() {
+                    if i > 0 { write!(f, ", ")?; }
+                    write!(f, "{}", elem)?;
+                }
+                write!(f, "}}")
+            }
+            Instruction::MakeSet { dest, elements } => {
+                write!(f, "  {}: {} = makeset #{{", dest.id, dest.ty)?;
+                for (i, elem) in elements.iter().enumerate() {
+                    if i > 0 { write!(f, ", ")?; }
+                    write!(f, "{}", elem)?;
+                }
+                write!(f, "}}")
             }
             Instruction::MakeList { dest, elements } => {
                 write!(f, "  {}: {} = makelist (", dest.id, dest.ty)?;

@@ -21,6 +21,8 @@ pub enum SExpr {
     List(Vec<SExpr>),
     Quoted(Box<SExpr>),
     Vector(Vec<SExpr>),
+    Map(Vec<(SExpr, SExpr)>),
+    Set(Vec<SExpr>),
     BuiltinFn(String, fn(&[SExpr]) -> anyhow::Result<SExpr>),
 }
 
@@ -40,6 +42,8 @@ impl<'a> Iterator for Parser<'a> {
             Token::String(_) => self.consume_string(),
             Token::Symbol(_) => self.consume_symbol(),
             Token::LeftBracket => self.consume_vector(),
+            Token::LeftBrace => self.consume_map(),
+            Token::HashBrace => self.consume_set(),
             Token::LeftParen if self.is_def() => self.consume_def(),
             Token::LeftParen if self.is_if_expr() => self.consume_if(),
             Token::LeftParen if self.is_lambda_expr() => self.consume_lambda(),
@@ -97,6 +101,36 @@ impl<'a> Parser<'a> {
                 self.peek()
                     .map_or(" END_OF_TOKENS".to_string(), 
                     |t| format!("{:?}", t)));
+        }
+    }
+
+    fn consume_map(&mut self) -> Result<SExpr> {
+        self.consume(); // consume `{`
+        let elements = self.consume_while(|t| t != &Token::RightBrace)?;
+        if elements.len() % 2 != 0 {
+            bail!("Map literal requires even number of forms (key-value pairs), got {}", elements.len());
+        }
+        if let Some(&Token::RightBrace) = self.peek() {
+            self.consume();
+            let pairs: Vec<(SExpr, SExpr)> = elements.chunks(2)
+                .map(|chunk| (chunk[0].clone(), chunk[1].clone()))
+                .collect();
+            Ok(SExpr::Map(pairs))
+        } else {
+            bail!("Unclosed map, expected '}}', found: {:?}",
+                self.peek().map_or(" END_OF_TOKENS".to_string(), |t| format!("{:?}", t)));
+        }
+    }
+
+    fn consume_set(&mut self) -> Result<SExpr> {
+        self.consume(); // consume HashBrace `#{`
+        let elements = self.consume_while(|t| t != &Token::RightBrace)?;
+        if let Some(&Token::RightBrace) = self.peek() {
+            self.consume();
+            Ok(SExpr::Set(elements))
+        } else {
+            bail!("Unclosed set, expected '}}', found: {:?}",
+                self.peek().map_or(" END_OF_TOKENS".to_string(), |t| format!("{:?}", t)));
         }
     }
 
@@ -247,6 +281,8 @@ impl std::fmt::Debug for SExpr {
             SExpr::DefExpr(n, v) => write!(f, "DefExpr({}, {:?})", n, v),
             SExpr::List(l) => write!(f, "List({:?})", l),
             SExpr::Vector(v) => write!(f, "Vector({:?})", v),
+            SExpr::Map(pairs) => write!(f, "Map({:?})", pairs),
+            SExpr::Set(elems) => write!(f, "Set({:?})", elems),
             SExpr::BuiltinFn(name, _) => write!(f, "BuiltinFn({})", name),
             SExpr::Quoted(sexpr) => write!(f, "Quoted({:?})", *sexpr),
         }
@@ -294,12 +330,26 @@ impl std::fmt::Display for SExpr {
             SExpr::Vector(exprs) => {
                         write!(f, "[")?;
                         for (i, expr) in exprs.iter().enumerate() {
-                            if i > 0 {
-                                write!(f, " ")?;
-                            }
+                            if i > 0 { write!(f, " ")?; }
                             write!(f, "{}", expr)?;
                         }
                         write!(f, "]")
+                    }
+            SExpr::Map(pairs) => {
+                        write!(f, "{{")?;
+                        for (i, (k, v)) in pairs.iter().enumerate() {
+                            if i > 0 { write!(f, " ")?; }
+                            write!(f, "{} {}", k, v)?;
+                        }
+                        write!(f, "}}")
+                    }
+            SExpr::Set(elems) => {
+                        write!(f, "#{{")?;
+                        for (i, e) in elems.iter().enumerate() {
+                            if i > 0 { write!(f, " ")?; }
+                            write!(f, "{}", e)?;
+                        }
+                        write!(f, "}}")
                     }
             SExpr::IfExpr(pred, then_exprs, else_exprs) => {
                         write!(f, "(if {} ", pred)?;
