@@ -478,7 +478,7 @@ pub struct TypedValue {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Constant {
-    Int(i32),
+    Int(i64),
     Bool(bool),
     String(String),
     Unit, 

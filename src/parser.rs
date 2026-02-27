@@ -11,7 +11,7 @@ pub fn parse(tokens: &[Token]) -> Result<Vec<SExpr>> {
 
 #[derive(Clone)]
 pub enum SExpr {
-    Int(i32),
+    Int(i64),
     Bool(bool),
     String(String),
     Symbol(String),

@@ -601,7 +601,7 @@ impl<'ctx> CodeGen<'ctx> {
 
         Ok(
             match return_type {
-                Type::Int => self.ctx.i32_type().fn_type(&param_types, false),
+                Type::Int => self.ctx.i64_type().fn_type(&param_types, false),
                 Type::Bool => self.ctx.bool_type().fn_type(&param_types, false),
                 Type::String 
                 | Type::List 
@@ -1218,7 +1218,7 @@ impl<'ctx> CodeGen<'ctx> {
 
     fn emit_constant(&mut self, c: &Constant ) -> Result<BasicValueEnum<'ctx>> {
         match c {
-            Constant::Int(i) => Ok(self.ctx.i32_type().const_int(*i as u64, true).into()),
+            Constant::Int(i) => Ok(self.ctx.i64_type().const_int(*i as u64, true).into()),
             Constant::Bool(b) => Ok(self.ctx.bool_type().const_int(*b as u64, false).into()),
             Constant::String(str) =>  self.box_string(str).map(|r| r.into()),
             Constant::Unit => self.box_nil().map(|p| p.into()), // Could use a null pointer, but really hate the idea and unsure we really have unit types
@@ -1289,16 +1289,10 @@ impl<'ctx> CodeGen<'ctx> {
 
 
     fn box_int(&mut self, value: IntValue<'ctx>) -> Result<PointerValue<'ctx>> {
-        // allocate new value on the heap
         let new_lisp_val_ptr = self.alloc_lisp_val()?;
-        // set BOOL tag
         self.lisp_val_set_tag(new_lisp_val_ptr, TAG_INT)?;
-
-        //but first need to extend i32 to i64, as that's the type of data field 
-        // build_int_s_extend - Extends by copying the sign bit (the most significant bit) into all the new high-order bits. This is for signed integers.
-        let i64_value = self.builder.build_int_s_extend(value, self.ctx.i64_type(), "extend")?;
-        self.lisp_val_set_int_data(new_lisp_val_ptr, i64_value)?;
-
+        // value is already i64 — store directly into the i64 data field
+        self.lisp_val_set_int_data(new_lisp_val_ptr, value)?;
         Ok(new_lisp_val_ptr)
     }
 
@@ -1404,10 +1398,8 @@ impl<'ctx> CodeGen<'ctx> {
     fn unbox_int(&mut self, lisp_val_ptr: PointerValue<'ctx>) -> Result<IntValue<'ctx>>  {
         self.lisp_val_check_tag(lisp_val_ptr, TAG_INT)?;
         let int_val = self.lisp_val_data(lisp_val_ptr)?;
-        // we still need to truncate i64 to i32
-        let value = self.builder.build_int_truncate(int_val, self.ctx.i32_type(), "trunc_i64_i32")?;
-
-        Ok(value)
+        // data field is i64, which is our native int size — no truncation needed
+        Ok(int_val)
     }
 
     fn unbox_bool(&mut self, lisp_val_ptr: PointerValue<'ctx>) -> Result<IntValue<'ctx>>  {
@@ -1445,7 +1437,7 @@ impl<'ctx> CodeGen<'ctx> {
     /// Convert an IR Type to an Inkwell BasicMetadataTypeEnum
     fn type_to_metadata_type(&self, ty: &Type) -> Result<BasicMetadataTypeEnum<'ctx>> {
         Ok(match ty {
-            Type::Int => BasicMetadataTypeEnum::IntType(self.ctx.i32_type()),
+            Type::Int => BasicMetadataTypeEnum::IntType(self.ctx.i64_type()),
             Type::Bool => BasicMetadataTypeEnum::IntType(self.ctx.bool_type()),
             Type::String | Type::List | Type::Vector | Type::BoxedLispVal | Type::Any => {
                 // All heap types are pointers to LispVal
@@ -1468,7 +1460,7 @@ impl<'ctx> CodeGen<'ctx> {
     /// Convert an IR Type to an Inkwell BasicTypeEnum (for return types, locals)
     fn type_to_basic_type(&self, ty: &Type) -> Result<BasicTypeEnum<'ctx>> {
         Ok(match ty {
-            Type::Int => BasicTypeEnum::IntType(self.ctx.i32_type()),
+            Type::Int => BasicTypeEnum::IntType(self.ctx.i64_type()),
             Type::Bool => BasicTypeEnum::IntType(self.ctx.bool_type()),
             Type::String | Type::List | Type::Vector | Type::BoxedLispVal | Type::Any => {
                 BasicTypeEnum::PointerType(self.ptr_type)
@@ -1808,7 +1800,7 @@ fn list_val_data_to_str<'a>(addr: i64) -> Option<&'a str> {
 fn lisp_val_to_string(lisp_val_ptr: *mut LispValLayout) -> Result<String> {
     let lisp_val = unsafe { &*lisp_val_ptr };
     match lisp_val.tag {
-        0 => Ok(format!("{}", lisp_val.data as i32)), // Int
+        0 => Ok(format!("{}", lisp_val.data)), // Int (i64)
         1 => {
             // Bool - display as :true or :false
             if lisp_val.data != 0 {

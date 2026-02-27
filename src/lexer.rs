@@ -93,7 +93,7 @@ impl<'a> Tokenizer<'a> {
 #[derive(PartialEq, Debug)]
 pub enum Token {
     Bool(bool),
-    Int(i32),
+    Int(i64),
     String(String),
     Symbol(String),
     LeftParen,
@@ -225,8 +225,8 @@ mod lexer_tests {
 
     #[test]
     fn int_overflow() {
-        // i32::MAX is 2147483647, this should overflow
-        let result = tokenize("99999999999");
+        // i64::MAX is 9223372036854775807, this should overflow
+        let result = tokenize("99999999999999999999");
         assert!(result.is_err());
     }
 
