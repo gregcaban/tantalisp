@@ -15,16 +15,26 @@ pub enum SExpr {
     Bool(bool),
     String(String),
     Symbol(String),
-    IfExpr(Box<SExpr>, Vec<SExpr>, Vec<SExpr>),
-    LambdaExpr(Vec<SExpr>, Vec<SExpr>),
-    DefExpr(String, Box<SExpr>),
-    DefMacro(String, Vec<SExpr>, Vec<SExpr>),
     List(Vec<SExpr>),
     Quoted(Box<SExpr>),
     Vector(Vec<SExpr>),
     Map(Vec<(SExpr, SExpr)>),
     Set(Vec<SExpr>),
     BuiltinFn(String, fn(&[SExpr]) -> anyhow::Result<SExpr>),
+}
+
+impl SExpr {
+    pub fn symbol(s: &str) -> SExpr {
+        SExpr::Symbol(s.to_string())
+    }
+
+    pub fn list_of(elems: &[SExpr]) -> SExpr {
+        SExpr::List(elems.to_vec())
+    }
+
+    pub fn vector_of(elems: &[SExpr]) -> SExpr {
+        SExpr::Vector(elems.to_vec())
+    }
 }
 
 pub struct Parser<'a> {
@@ -45,10 +55,6 @@ impl<'a> Iterator for Parser<'a> {
             Token::LeftBracket => self.consume_vector(),
             Token::LeftBrace => self.consume_map(),
             Token::HashBrace => self.consume_set(),
-            Token::LeftParen if self.is_defmacro() => self.consume_defmacro(),
-            Token::LeftParen if self.is_def() => self.consume_def(),
-            Token::LeftParen if self.is_if_expr() => self.consume_if(),
-            Token::LeftParen if self.is_lambda_expr() => self.consume_lambda(),
             Token::LeftParen => self.consume_list(),
             Token::Quote => self.consume_quote(),
             c => Err(anyhow::anyhow!("Invalid Token stream, found: {:?}", c))
@@ -154,104 +160,6 @@ impl<'a> Parser<'a> {
           let vec_contents = self.consume_while(|t| t != &Token::RightParen);
           self.close_list_and_return(SExpr::List(vec_contents?))
     }
-    
-    fn is_def(&self) -> bool {
-        match self.peek_ahead(1) {
-            Some(Token::Symbol(sym)) if sym == "def" => true,
-            _ => false
-        }
-    }
-
-    fn is_defmacro(&self) -> bool {
-        match self.peek_ahead(1) {
-            Some(Token::Symbol(sym)) if sym == "defmacro" => true,
-            _ => false
-        }
-    }
-
-    fn consume_defmacro(&mut self) -> Result<SExpr> {
-        self.consume(); // consume `(`
-        self.consume(); // consume `defmacro`
-        let name_token = self.consume().ok_or(anyhow!("InvalidMacroDefinition - Failed to consume macro name"))?;
-        let macro_name = match name_token {
-            Token::Symbol(macro_name) => macro_name.to_string(),
-            _ => bail!("InvalidMacroDefinition - illegal macro name, expected symbol, got: {:?}", name_token)
-        };
-
-        if let SExpr::Vector(macro_args) = self.consume_vector()? {
-            let macro_body = self.consume_while(|t| t != &Token::RightParen)?;
-            let def_macro_expr = SExpr::DefMacro(macro_name, macro_args, macro_body);
-            self.close_list_and_return(def_macro_expr)
-
-        } else {
-            bail!("InvalidMacroDefinition - invalid macro params, expecting vector of symbols!")
-        }
-
-    }
-    
-    fn consume_def(&mut self) -> Result<SExpr> {
-        self.consume(); // consume `(`
-        self.consume(); // consume 'def' keyword
-        let var = self.consume().ok_or(anyhow!("InvalidDefinition - Failed to consume variable name"))?;
-        let var_name = 
-            match var {
-                Token::Symbol(var_name) => var_name.to_string(),
-                _ => bail!("InvalidDefinition variable name, expected symbol, got: {:?}", var) 
-            };
-
-        let val = self.next().ok_or(anyhow!("InvalidDefinition - Failed to get variable value"))?;
-        match val {
-            Ok(val_expr) => {
-                let def_expr = SExpr::DefExpr(var_name.to_string(), Box::new(val_expr));
-                self.close_list_and_return(def_expr)
-            },
-            Err(e) => bail!("InvalidDefinition bad variable value, error {} ", e)
-        }
-    }
-    
-    fn is_if_expr(&self) -> bool {
-        match self.peek_ahead(1) {
-            Some(Token::Symbol(sym)) if sym == "if" => true,
-            _ => false
-        }
-    }
-
-
-    
-    fn consume_if(&mut self) -> Result<SExpr> {
-        self.consume(); // consume `(`
-        self.consume(); // consume 'if' keyword
-
-        let pred_expr = self.next().ok_or(anyhow!("InvalidIf - Failed to get predicate expr"))??;
-   
-   //TODO - should really parse a list (block) for truthy and falsy
-        let truthy_exprs = self.next().ok_or(anyhow!("InvalidIf - Failed to get truthy expr"))??;
-        let falsy_expr = self.next().ok_or(anyhow!("InvalidIf - Failed to get falsy expr"))??;
-
-        let if_expr = SExpr::IfExpr(Box::new(pred_expr), vec![truthy_exprs], vec![falsy_expr]);
-        self.close_list_and_return(if_expr)
-    }
-    
-    fn is_lambda_expr(&self) -> bool {
-        match self.peek_ahead(1) {
-            Some(Token::Symbol(sym)) if sym == "fn" => true,
-            _ => false
-        }
-    }
-    
-    fn consume_lambda(&mut self) -> Result<SExpr> {
-        self.consume(); // consume `(`
-        self.consume(); // consume 'fn' keyword
-
-        if let SExpr::Vector(param_vec_expr) = self.consume_vector()? {
-            // Consume body expressions until we hit ')'
-            let body = self.consume_while(|t| t != &Token::RightParen)?;
-            let lambda_expr = SExpr::LambdaExpr(param_vec_expr, body);
-            self.close_list_and_return(lambda_expr)
-        } else {
-            bail!("InvalidLambdaExpr - param list needs to be a vector")
-        }
-    }
 
     fn consume_bool(&mut self) -> Result<SExpr> {
         if let Some(Token::Bool(b)) = self.consume() {
@@ -305,16 +213,12 @@ impl std::fmt::Debug for SExpr {
             SExpr::Bool(b) => write!(f, "Bool({})", b),
             SExpr::String(s) => write!(f, "String({:?})", s),
             SExpr::Symbol(s) => write!(f, "Symbol({})", s),
-            SExpr::IfExpr(p, t, e) => write!(f, "IfExpr({:?}, {:?}, {:?})", p, t, e),
-            SExpr::LambdaExpr(p, b) => write!(f, "LambdaExpr({:?}, {:?})", p, b),
-            SExpr::DefExpr(n, v) => write!(f, "DefExpr({}, {:?})", n, v),
             SExpr::List(l) => write!(f, "List({:?})", l),
             SExpr::Vector(v) => write!(f, "Vector({:?})", v),
             SExpr::Map(pairs) => write!(f, "Map({:?})", pairs),
             SExpr::Set(elems) => write!(f, "Set({:?})", elems),
             SExpr::BuiltinFn(name, _) => write!(f, "BuiltinFn({})", name),
             SExpr::Quoted(sexpr) => write!(f, "Quoted({:?})", *sexpr),
-            SExpr::DefMacro(name, params, body) => write!(f, "DefMacro({}, {:?}, {:?})", name, params, body)
         }
     }
 }
@@ -326,12 +230,6 @@ impl PartialEq for SExpr {
             (SExpr::Bool(a), SExpr::Bool(b)) => a == b,
             (SExpr::String(a), SExpr::String(b)) => a == b,
             (SExpr::Symbol(a), SExpr::Symbol(b)) => a == b,
-            (SExpr::IfExpr(p1, t1, e1), SExpr::IfExpr(p2, t2, e2)) => {
-                p1 == p2 && t1 == t2 && e1 == e2
-            }
-            (SExpr::LambdaExpr(p1, b1), SExpr::LambdaExpr(p2, b2)) => p1 == p2 && b1 == b2,
-            (SExpr::DefExpr(n1, v1), SExpr::DefExpr(n2, v2)) => n1 == n2 && v1 == v2,
-            (SExpr::DefMacro(n1, p1, b1), SExpr::DefMacro(n2, p2, b2)) => n1 == n2 && p1 == p2 && b1 == b2,
             (SExpr::List(a), SExpr::List(b)) => a == b,
             (SExpr::Vector(a), SExpr::Vector(b)) => a == b,
             (SExpr::BuiltinFn(n1, _), SExpr::BuiltinFn(n2, _)) => n1 == n2,
@@ -382,61 +280,6 @@ impl std::fmt::Display for SExpr {
                         }
                         write!(f, "}}")
                     }
-            SExpr::IfExpr(pred, then_exprs, else_exprs) => {
-                        write!(f, "(if {} ", pred)?;
-                        if then_exprs.len() == 1 {
-                            write!(f, "{}", then_exprs[0])?;
-                        } else {
-                            write!(f, "(do")?;
-                            for expr in then_exprs {
-                                write!(f, " {}", expr)?;
-                            }
-                            write!(f, ")")?;
-                        }
-                        write!(f, " ")?;
-                        if else_exprs.len() == 1 {
-                            write!(f, "{}", else_exprs[0])?;
-                        } else {
-                            write!(f, "(do")?;
-                            for expr in else_exprs {
-                                write!(f, " {}", expr)?;
-                            }
-                            write!(f, ")")?;
-                        }
-                        write!(f, ")")
-                    }
-            SExpr::LambdaExpr(params, body) => {
-                        write!(f, "(fn [")?;
-                        for (i, param) in params.iter().enumerate() {
-                            if i > 0 {
-                                write!(f, " ")?;
-                            }
-                            write!(f, "{}", param)?;
-                        }
-                        write!(f, "]")?;
-                        for expr in body {
-                            write!(f, " {}", expr)?;
-                        }
-                        write!(f, ")")
-                    }
-            SExpr::DefExpr(name, value) => {
-                        write!(f, "(def {} {})", name, value)
-                    }
-
-            SExpr::DefMacro(name, params, body) => {      
-                write!(f, "(defmacro {} [", name)?;
-                for (i, param) in params.iter().enumerate() {
-                    if i > 0 {
-                        write!(f, " ")?;
-                    }
-                    write!(f, "{}", param)?;
-                }
-                write!(f, "]")?;
-                for expr in body {
-                    write!(f, " {}", expr)?;
-                }
-                write!(f, ")")
-            },
             SExpr::BuiltinFn(name, _) => write!(f, "#<builtin:{}>", name),
                         SExpr::Quoted(sexpr) => write!(f, "{}", *sexpr),
         }
@@ -512,22 +355,7 @@ mod parser_tests {
         );
     }
 
-    #[test]
-    fn parse_empty_body_fn() {
-        assert_eq!(
-            parse_one(&[
-                Token::LeftParen,
-                Token::Symbol("fn".to_string()),
-                Token::LeftBracket,
-                Token::Symbol("x".to_string()),
-                Token::RightBracket,
-                Token::Int(42),
-                Token::RightParen
-            ]),
-            SExpr::LambdaExpr(vec![SExpr::Symbol("x".to_string())], vec![SExpr::Int(42)]));
-    }
-
-    #[test]
+#[test]
     fn parse_nested_list() {
         assert_eq!(
             parse_one(&[
@@ -718,9 +546,9 @@ mod parser_tests {
                 Token::RightParen,
                 Token::RightParen
             ]),
-            SExpr::List(vec![
-                SExpr::List(vec![
-                    SExpr::List(vec![SExpr::Int(42)])
+            SExpr::list_of(&[
+                SExpr::list_of(&[
+                    SExpr::list_of(&[SExpr::Int(42)])
                 ])
             ])
         );
@@ -740,10 +568,11 @@ mod parser_tests {
                 Token::Int(42),
                 Token::RightParen
             ]),
-            SExpr::LambdaExpr(
-                vec![SExpr::Symbol("x".to_string())],
-                vec![SExpr::Int(42)]
-            )
+            SExpr::list_of(&[
+                SExpr::symbol("fn"),
+                SExpr::vector_of(&[SExpr::symbol("x")]),
+                SExpr::Int(42)
+            ])
         );
     }
 
@@ -764,14 +593,15 @@ mod parser_tests {
                 Token::RightParen,
                 Token::RightParen
             ]),
-            SExpr::LambdaExpr(
-                vec![SExpr::Symbol("x".to_string()), SExpr::Symbol("y".to_string())],
-                vec![SExpr::List(vec![
+            SExpr::list_of(&[
+                SExpr::symbol("fn"),
+                SExpr::vector_of(&[SExpr::Symbol("x".to_string()), SExpr::Symbol("y".to_string())]),
+                SExpr::list_of(&[
                     SExpr::Symbol("+".to_string()),
                     SExpr::Symbol("x".to_string()),
                     SExpr::Symbol("y".to_string())
-                ])]
-            )
+                ])
+            ])
         );
     }
 
@@ -786,10 +616,11 @@ mod parser_tests {
                 Token::Int(42),
                 Token::RightParen
             ]),
-            SExpr::LambdaExpr(
-                vec![],
-                vec![SExpr::Int(42)]
-            )
+            SExpr::list_of(&[
+                SExpr::symbol("fn"),
+                SExpr::vector_of(&[]),
+                SExpr::Int(42)
+            ])
         );
     }
 
@@ -806,11 +637,12 @@ mod parser_tests {
                 Token::Int(3),
                 Token::RightParen
             ]),
-            SExpr::IfExpr(
-                Box::new(SExpr::Int(1)),
-                vec![SExpr::Int(2)],
-                vec![SExpr::Int(3)]
-            )
+            SExpr::list_of(&[
+                SExpr::symbol("if"),
+                SExpr::Int(1),
+                SExpr::Int(2),
+                SExpr::Int(3)
+            ])
         );
     }
 
@@ -829,15 +661,16 @@ mod parser_tests {
                 Token::Int(0),
                 Token::RightParen
             ]),
-            SExpr::IfExpr(
-                Box::new(SExpr::List(vec![
-                    SExpr::Symbol(">".to_string()),
-                    SExpr::Symbol("x".to_string()),
+            SExpr::list_of(&[
+                SExpr::symbol("if"),
+                SExpr::list_of(&[
+                    SExpr::symbol(">"),
+                    SExpr::symbol("x"),
                     SExpr::Int(0)
-                ])),
-                vec![SExpr::Symbol("x".to_string())],
-                vec![SExpr::Int(0)]
-            )
+                ]),
+                SExpr::symbol("x"),
+                SExpr::Int(0)
+            ])
         );
     }
 
@@ -853,10 +686,11 @@ mod parser_tests {
                 Token::Int(42),
                 Token::RightParen
             ]),
-            SExpr::DefExpr(
-                "x".to_string(),
-                Box::new(SExpr::Int(42))
-            )
+            SExpr::list_of(&[
+                SExpr::symbol("def"),
+                SExpr::symbol("x"),
+                SExpr::Int(42)
+            ])
         );
     }
 
@@ -874,14 +708,15 @@ mod parser_tests {
                 Token::RightParen,
                 Token::RightParen
             ]),
-            SExpr::DefExpr(
-                "y".to_string(),
-                Box::new(SExpr::List(vec![
-                    SExpr::Symbol("+".to_string()),
+            SExpr::list_of(&[
+                SExpr::symbol("def"),
+                SExpr::symbol("y"),
+                SExpr::list_of(&[
+                    SExpr::symbol("+"),
                     SExpr::Int(2),
                     SExpr::Int(3)
-                ]))
-            )
+                ])
+            ])
         );
     }
 
@@ -905,17 +740,19 @@ mod parser_tests {
                 Token::RightParen,
                 Token::RightParen
             ]),
-            SExpr::DefExpr(
-                "square".to_string(),
-                Box::new(SExpr::LambdaExpr(
-                    vec![SExpr::Symbol("x".to_string())],
-                    vec![SExpr::List(vec![
-                        SExpr::Symbol("*".to_string()),
-                        SExpr::Symbol("x".to_string()),
-                        SExpr::Symbol("x".to_string())
-                    ])]
-                ))
-            )
+            SExpr::list_of(&[
+                SExpr::symbol("def"),
+                SExpr::symbol("square"),
+                SExpr::list_of(&[
+                    SExpr::symbol("fn"),
+                    SExpr::vector_of(&[SExpr::symbol("x")]),
+                    SExpr::list_of(&[
+                        SExpr::symbol("*"),
+                        SExpr::symbol("x"),
+                        SExpr::symbol("x")
+                    ])
+                ])
+            ])
         );
     }
 
@@ -943,17 +780,18 @@ mod parser_tests {
 
                 Token::RightParen
             ]),
-            SExpr::DefMacro(
-                "when".to_string(),
-                vec![SExpr::Symbol("test".to_string()), SExpr::Symbol("body".to_string())],
-                vec![SExpr::List(vec![
-                        SExpr::Symbol("list".to_string()),
-                        SExpr::Symbol("if".to_string()),
-                        SExpr::Symbol("test".to_string()),
-                        SExpr::Symbol("body".to_string()),
-                        SExpr::Symbol("nil".to_string()),
-                    ])]
-            )
+            SExpr::list_of(&[
+                SExpr::symbol("defmacro"),
+                SExpr::symbol("when"),
+                SExpr::vector_of(&[SExpr::symbol("test"), SExpr::symbol("body")]),
+                SExpr::list_of(&[
+                    SExpr::symbol("list"),
+                    SExpr::symbol("if"),
+                    SExpr::symbol("test"),
+                    SExpr::symbol("body"),
+                    SExpr::symbol("nil"),
+                ])
+            ])
         );
     }
 }

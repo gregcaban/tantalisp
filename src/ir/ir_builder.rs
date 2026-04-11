@@ -217,6 +217,14 @@ impl<'n> IrLoweringContext<'n> {
     }
 
 
+    fn lower_list(&mut self, items:&[SExpr]) -> Result<SsaId> {
+        match items {
+            [SExpr::Symbol(if_sym), pred, truthy_exprs, falsy_exprs] if if_sym == "if" => self.emit_if(pred, truthy_exprs, falsy_exprs),
+            [SExpr::Symbol(fn_sym), SExpr::Vector(params), body] if fn_sym == "fn" => self.emit_lambda(params, body),
+            [SExpr::Symbol(def_sym), SExpr::Symbol(var_sym), val] if def_sym == "def" => self.lower_def(var_sym, val),
+            _ => self.emit_call(items)      
+         }
+    }
 
     pub fn lower_expr(&mut self, expr: &SExpr) -> Result<SsaId> {
         match expr {
@@ -224,10 +232,7 @@ impl<'n> IrLoweringContext<'n> {
             SExpr::Bool(b) => self.emit_constant( Type::Bool, Constant::Bool(*b)),
             SExpr::String(s) =>  self.emit_constant( Type::String, Constant::String(s.clone())),
             SExpr::Symbol(sym   ) => self.lower_get_var(sym),
-            SExpr::IfExpr(pred, truthy_exprs, falsy_exprs) => self.emit_if(pred, truthy_exprs, falsy_exprs),
-            SExpr::LambdaExpr(params, body) => self.emit_lambda(params, body),
-            SExpr::DefExpr(sym, sexpr) => self.lower_def(sym, sexpr.as_ref()),
-            SExpr::List(args) => self.emit_call(args),
+            SExpr::List(args) => self.lower_list(args),
             SExpr::Quoted(sexpr) => match sexpr.as_ref() {
                 SExpr::List(xs) if xs.is_empty() => self.emit_nil(), 
                 SExpr::List(xs) =>  emit_collection!(self, Type::List, MakeList, xs),
@@ -247,7 +252,6 @@ impl<'n> IrLoweringContext<'n> {
                 Ok(dest_id)
             },
             SExpr::Set(elems) => emit_collection!(self, Type::Set, MakeSet, &elems),
-            SExpr::DefMacro(_, _, _) => bail!("DefMacro needs to be consumed before IR building!"),
             SExpr::BuiltinFn(_, _) => bail!("BuiltinFn is only used in Interpreted mode!"),
         }
     }
@@ -353,7 +357,7 @@ impl<'n> IrLoweringContext<'n> {
             .collect()
     }
     
-    fn emit_if(&mut self, pred: &SExpr, truthy_exprs: &[SExpr], falsy_exprs: &[SExpr]) -> Result<SsaId> {
+    fn emit_if(&mut self, pred: &SExpr, truthy_exprs: &SExpr, falsy_exprs: &SExpr) -> Result<SsaId> {
         let cond_val = self.lower_expr(pred)?;
         
         //define Basic Blocks for the branch
@@ -366,14 +370,14 @@ impl<'n> IrLoweringContext<'n> {
 
         // truthy (then) block 
         self.builder.switch_block(truthy_bb);
-        let t_val = self.lower_block(truthy_exprs)?;
+        let t_val = self.lower_expr(truthy_exprs)?;
         let t_end_block = self.current_block()?;
         t_end_block.terminate(Terminator::Jump { target: merge_bb });
         let t_end_block = self.builder.current_block;
 
         // falsy (else) block
         self.builder.switch_block(falsy_bb);
-        let f_val = self.lower_block(falsy_exprs)?;
+        let f_val = self.lower_expr(falsy_exprs)?;
         let f_end_block = self.current_block()?;
         f_end_block.terminate(Terminator::Jump { target: merge_bb });
         let f_end_block = self.builder.current_block;
@@ -394,7 +398,7 @@ impl<'n> IrLoweringContext<'n> {
         Ok(result_id)
     }
 
-    fn collect_free_vars(&self, body: &[SExpr], bound_params: &HashSet<String>) -> HashSet<String> {
+    fn collect_free_vars(&self, body: &SExpr, bound_params: &HashSet<String>) -> HashSet<String> {
         let mut free_vars = HashSet::new();
   
         fn visit(expr: &SExpr, bound: &HashSet<String>, free: &mut HashSet<String>) {
@@ -402,44 +406,41 @@ impl<'n> IrLoweringContext<'n> {
                 SExpr::Symbol(name) if !bound.contains(name) => {
                     free.insert(name.clone());
                 }
-                SExpr::LambdaExpr(params, body) => {
-                    let mut new_bound = bound.clone();
-                    for param in params {
-                        if let SExpr::Symbol(p) = param {
-                            new_bound.insert(p.clone());
+                SExpr::List(exprs)  => {
+                    match &exprs[..] {
+                        [SExpr::Symbol(fn_sym), SExpr::Vector(params), body] if fn_sym == "fn" => {
+                            let mut new_bound = bound.clone();
+                            for param in params {
+                                if let SExpr::Symbol(p) = param {
+                                    new_bound.insert(p.clone());
+                                }
+                            }
+                            visit(&body, &new_bound, free);
+                        },
+                        _ => {
+                            for e in exprs {
+                                visit(e, bound, free);
+                            }
                         }
                     }
-                    for e in body {
-                        visit(e, &new_bound, free);
-                    }
-                }
-                SExpr::List(exprs) | SExpr::Vector(exprs) => {
+                },
+                SExpr::Vector(exprs) => {
                     for e in exprs {
                         visit(e, bound, free);
                     }
-                }
-                SExpr::IfExpr(pred, t_exprs, f_exprs) => {
-                    visit(pred, bound, free);
-                    for e in t_exprs { visit(e, bound, free); }
-                    for e in f_exprs { visit(e, bound, free); }
-                }
-                SExpr::DefExpr(_, val) => {
-                    visit(val, bound, free);
-                    // 'def' binds in the current scope, so don't mark as free
                 }
                 SExpr::Quoted(e) => visit(e, bound, free),
                 _ => {}
             }
         }
   
-        for expr in body {
-            visit(expr, bound_params, &mut free_vars);
-        }
+
+        visit(body, bound_params, &mut free_vars);
   
         free_vars
     }
     
-    fn emit_lambda(&mut self, params: &[SExpr], body: &[SExpr]) -> Result<SsaId> {
+    fn emit_lambda(&mut self, params: &[SExpr], body: &SExpr) -> Result<SsaId> {
         // need to store current state, as new function needs fresh env and builder
         let old_builder = std::mem::replace(&mut self.builder, FunctionIrBuilder::new());
         let old_env = std::mem::replace(&mut self.env, HashMap::new());
@@ -483,7 +484,7 @@ impl<'n> IrLoweringContext<'n> {
          }).collect::<Result<_>>()?;
          self.current_params = typed_params.clone();
 
-         let mut result = self.lower_block(body)?;
+         let mut result = self.lower_expr(body)?;
          let result_type = self.get_ssa_type(result)?;
 
          // Originals always return BoxedLispVal (ptr ABI) so they can be called

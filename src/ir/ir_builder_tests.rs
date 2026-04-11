@@ -182,15 +182,13 @@ mod ir_lowering_tests {
     #[test]
     fn test_lower_if_expression() {
         // (if (= 1 1) 42 99)
-        let expr = SExpr::IfExpr(
-            Box::new(SExpr::List(vec![
-                SExpr::Symbol("=".to_string()),
-                SExpr::Int(1),
-                SExpr::Int(1),
-            ])),
-            vec![SExpr::Int(42)],
-            vec![SExpr::Int(99)],
-        );
+        // (if (= 1 1) 42 99)
+        let expr = SExpr::list_of(&[
+            SExpr::symbol("if"),
+            SExpr::list_of(&[SExpr::symbol("="), SExpr::Int(1), SExpr::Int(1)]),
+            SExpr::Int(42),
+            SExpr::Int(99),
+        ]);
 
         let ns = lower_expr_to_namespace(&expr).expect("Failed to lower");
         let toplevel = get_toplevel_function(&ns).expect("No toplevel function");
@@ -214,10 +212,12 @@ mod ir_lowering_tests {
     #[test]
     fn test_lower_def_expression() {
         // (def x 42)
-        let expr = SExpr::DefExpr(
-            "x".to_string(),
-            Box::new(SExpr::Int(42)),
-        );
+        // (def x 42)
+        let expr = SExpr::list_of(&[
+            SExpr::symbol("def"),
+            SExpr::symbol("x"),
+            SExpr::Int(42),
+        ]);
 
         let ns = lower_expr_to_namespace(&expr).expect("Failed to lower");
 
@@ -248,8 +248,8 @@ mod ir_lowering_tests {
     fn test_lower_global_variable_lookup() {
         // Two expressions: (def x 42) and then x
         let exprs = vec![
-            SExpr::DefExpr("x".to_string(), Box::new(SExpr::Int(42))),
-            SExpr::Symbol("x".to_string()),
+            SExpr::list_of(&[SExpr::symbol("def"), SExpr::symbol("x"), SExpr::Int(42)]),
+            SExpr::symbol("x"),
         ];
 
         let ns = lower_exprs_to_namespace(&exprs).expect("Failed to lower");
@@ -267,17 +267,12 @@ mod ir_lowering_tests {
     #[test]
     fn test_lower_lambda_expression() {
         // (fn [x y] (+ x y))
-        let expr = SExpr::LambdaExpr(
-            vec![
-                SExpr::Symbol("x".to_string()),
-                SExpr::Symbol("y".to_string()),
-            ],
-            vec![SExpr::List(vec![
-                SExpr::Symbol("+".to_string()),
-                SExpr::Symbol("x".to_string()),
-                SExpr::Symbol("y".to_string()),
-            ])],
-        );
+        // (fn [x y] (+ x y))
+        let expr = SExpr::list_of(&[
+            SExpr::symbol("fn"),
+            SExpr::vector_of(&[SExpr::symbol("x"), SExpr::symbol("y")]),
+            SExpr::list_of(&[SExpr::symbol("+"), SExpr::symbol("x"), SExpr::symbol("y")]),
+        ]);
 
         let ns = lower_expr_to_namespace(&expr).expect("Failed to lower");
 
@@ -309,15 +304,13 @@ mod ir_lowering_tests {
     #[test]
     fn test_lower_lambda_call() {
         // ((fn [x] (* x 2)) 21)
-        let expr = SExpr::List(vec![
-            SExpr::LambdaExpr(
-                vec![SExpr::Symbol("x".to_string())],
-                vec![SExpr::List(vec![
-                    SExpr::Symbol("*".to_string()),
-                    SExpr::Symbol("x".to_string()),
-                    SExpr::Int(2),
-                ])],
-            ),
+        // ((fn [x] (* x 2)) 21)
+        let expr = SExpr::list_of(&[
+            SExpr::list_of(&[
+                SExpr::symbol("fn"),
+                SExpr::vector_of(&[SExpr::symbol("x")]),
+                SExpr::list_of(&[SExpr::symbol("*"), SExpr::symbol("x"), SExpr::Int(2)]),
+            ]),
             SExpr::Int(21),
         ]);
 
@@ -378,15 +371,12 @@ mod ir_lowering_tests {
         // (def x 10)
         // (fn [y] (+ x y))  -- captures x
         let exprs = vec![
-            SExpr::DefExpr("x".to_string(), Box::new(SExpr::Int(10))),
-            SExpr::LambdaExpr(
-                vec![SExpr::Symbol("y".to_string())],
-                vec![SExpr::List(vec![
-                    SExpr::Symbol("+".to_string()),
-                    SExpr::Symbol("x".to_string()),
-                    SExpr::Symbol("y".to_string()),
-                ])],
-            ),
+            SExpr::list_of(&[SExpr::symbol("def"), SExpr::symbol("x"), SExpr::Int(10)]),
+            SExpr::list_of(&[
+                SExpr::symbol("fn"),
+                SExpr::vector_of(&[SExpr::symbol("y")]),
+                SExpr::list_of(&[SExpr::symbol("+"), SExpr::symbol("x"), SExpr::symbol("y")]),
+            ]),
         ];
 
         let ns = lower_exprs_to_namespace(&exprs).expect("Failed to lower");
@@ -426,18 +416,17 @@ mod ir_lowering_tests {
     fn test_lower_lambda_with_local_capture() {
         // ((fn [x] (fn [y] (+ x y))) 10)
         // Inner lambda should capture x (a local parameter)
-        let expr = SExpr::List(vec![
-            SExpr::LambdaExpr(
-                vec![SExpr::Symbol("x".to_string())],
-                vec![SExpr::LambdaExpr(
-                    vec![SExpr::Symbol("y".to_string())],
-                    vec![SExpr::List(vec![
-                        SExpr::Symbol("+".to_string()),
-                        SExpr::Symbol("x".to_string()),
-                        SExpr::Symbol("y".to_string()),
-                    ])],
-                )],
-            ),
+        // ((fn [x] (fn [y] (+ x y))) 10)
+        let expr = SExpr::list_of(&[
+            SExpr::list_of(&[
+                SExpr::symbol("fn"),
+                SExpr::vector_of(&[SExpr::symbol("x")]),
+                SExpr::list_of(&[
+                    SExpr::symbol("fn"),
+                    SExpr::vector_of(&[SExpr::symbol("y")]),
+                    SExpr::list_of(&[SExpr::symbol("+"), SExpr::symbol("x"), SExpr::symbol("y")]),
+                ]),
+            ]),
             SExpr::Int(10),
         ]);
 
@@ -738,8 +727,8 @@ mod ir_lowering_tests {
     #[test]
     fn test_types_global_var_tracking() {
         let exprs = vec![
-            SExpr::DefExpr("x".to_string(), Box::new(SExpr::Int(42))),
-            SExpr::DefExpr("y".to_string(), Box::new(SExpr::Bool(true))),
+            SExpr::list_of(&[SExpr::symbol("def"), SExpr::symbol("x"), SExpr::Int(42)]),
+            SExpr::list_of(&[SExpr::symbol("def"), SExpr::symbol("y"), SExpr::Bool(true)]),
         ];
 
         let ns = lower_exprs_to_namespace(&exprs).expect("Failed to lower");
@@ -796,15 +785,13 @@ mod ir_lowering_tests {
     #[test]
     fn test_ssa_phi_node_has_correct_predecessors() {
         // (if (= 1 1) 42 99)
-        let expr = SExpr::IfExpr(
-            Box::new(SExpr::List(vec![
-                SExpr::Symbol("=".to_string()),
-                SExpr::Int(1),
-                SExpr::Int(1),
-            ])),
-            vec![SExpr::Int(42)],
-            vec![SExpr::Int(99)],
-        );
+        // (if (= 1 1) 42 99)
+        let expr = SExpr::list_of(&[
+            SExpr::symbol("if"),
+            SExpr::list_of(&[SExpr::symbol("="), SExpr::Int(1), SExpr::Int(1)]),
+            SExpr::Int(42),
+            SExpr::Int(99),
+        ]);
 
         let ns = lower_expr_to_namespace(&expr).expect("Failed to lower");
         let mut func = get_toplevel_function(&ns).expect("No toplevel function").clone();
@@ -889,9 +876,9 @@ mod ir_lowering_tests {
     #[test]
     fn test_multiple_defs_and_lookups() {
         let exprs = vec![
-            SExpr::DefExpr("a".to_string(), Box::new(SExpr::Int(1))),
-            SExpr::DefExpr("b".to_string(), Box::new(SExpr::Int(2))),
-            SExpr::DefExpr("c".to_string(), Box::new(SExpr::Int(3))),
+            SExpr::list_of(&[SExpr::symbol("def"), SExpr::symbol("a"), SExpr::Int(1)]),
+            SExpr::list_of(&[SExpr::symbol("def"), SExpr::symbol("b"), SExpr::Int(2)]),
+            SExpr::list_of(&[SExpr::symbol("def"), SExpr::symbol("c"), SExpr::Int(3)]),
             SExpr::List(vec![
                 SExpr::Symbol("+".to_string()),
                 SExpr::Symbol("a".to_string()),
@@ -933,22 +920,16 @@ mod ir_lowering_tests {
     #[test]
     fn test_lambda_with_multiple_params() {
         // (fn [a b c] (+ a (+ b c)))
-        let expr = SExpr::LambdaExpr(
-            vec![
-                SExpr::Symbol("a".to_string()),
-                SExpr::Symbol("b".to_string()),
-                SExpr::Symbol("c".to_string()),
-            ],
-            vec![SExpr::List(vec![
-                SExpr::Symbol("+".to_string()),
-                SExpr::Symbol("a".to_string()),
-                SExpr::List(vec![
-                    SExpr::Symbol("+".to_string()),
-                    SExpr::Symbol("b".to_string()),
-                    SExpr::Symbol("c".to_string()),
-                ]),
-            ])],
-        );
+        // (fn [a b c] (+ a (+ b c)))
+        let expr = SExpr::list_of(&[
+            SExpr::symbol("fn"),
+            SExpr::vector_of(&[SExpr::symbol("a"), SExpr::symbol("b"), SExpr::symbol("c")]),
+            SExpr::list_of(&[
+                SExpr::symbol("+"),
+                SExpr::symbol("a"),
+                SExpr::list_of(&[SExpr::symbol("+"), SExpr::symbol("b"), SExpr::symbol("c")]),
+            ]),
+        ]);
 
         let ns = lower_expr_to_namespace(&expr).expect("Failed to lower");
         let lambda_func = ns.functions.get(&FunctionId(1))
@@ -966,15 +947,18 @@ mod ir_lowering_tests {
     #[test]
     fn test_nested_if_expressions() {
         // (if cond1 (if cond2 1 2) 3)
-        let expr = SExpr::IfExpr(
-            Box::new(SExpr::Bool(true)),
-            vec![SExpr::IfExpr(
-                Box::new(SExpr::Bool(false)),
-                vec![SExpr::Int(1)],
-                vec![SExpr::Int(2)],
-            )],
-            vec![SExpr::Int(3)],
-        );
+        // (if true (if false 1 2) 3)
+        let expr = SExpr::list_of(&[
+            SExpr::symbol("if"),
+            SExpr::Bool(true),
+            SExpr::list_of(&[
+                SExpr::symbol("if"),
+                SExpr::Bool(false),
+                SExpr::Int(1),
+                SExpr::Int(2),
+            ]),
+            SExpr::Int(3),
+        ]);
 
         let ns = lower_expr_to_namespace(&expr).expect("Failed to lower");
         let toplevel = get_toplevel_function(&ns).expect("No toplevel function");
@@ -995,34 +979,28 @@ mod ir_lowering_tests {
     #[test]
     fn test_pretty_print_ir() {
         // This test demonstrates the LLVM-style pretty printing
-        let expr = SExpr::DefExpr(
-            "factorial".to_string(),
-            Box::new(SExpr::LambdaExpr(
-                vec![SExpr::Symbol("n".to_string())],
-                vec![
-                    SExpr::IfExpr(
-                        Box::new(SExpr::List(vec![
-                            SExpr::Symbol("<=".to_string()),
-                            SExpr::Symbol("n".to_string()),
-                            SExpr::Int(1),
-                        ])),
-                        vec![SExpr::Int(1)],
-                        vec![SExpr::List(vec![
-                            SExpr::Symbol("*".to_string()),
-                            SExpr::Symbol("n".to_string()),
-                            SExpr::List(vec![
-                                SExpr::Symbol("factorial".to_string()),
-                                SExpr::List(vec![
-                                    SExpr::Symbol("-".to_string()),
-                                    SExpr::Symbol("n".to_string()),
-                                    SExpr::Int(1),
-                                ]),
-                            ]),
-                        ])],
-                    ),
-                ],
-            )),
-        );
+        // (def factorial (fn [n] (if (<= n 1) 1 (* n (factorial (- n 1))))))
+        let expr = SExpr::list_of(&[
+            SExpr::symbol("def"),
+            SExpr::symbol("factorial"),
+            SExpr::list_of(&[
+                SExpr::symbol("fn"),
+                SExpr::vector_of(&[SExpr::symbol("n")]),
+                SExpr::list_of(&[
+                    SExpr::symbol("if"),
+                    SExpr::list_of(&[SExpr::symbol("<="), SExpr::symbol("n"), SExpr::Int(1)]),
+                    SExpr::Int(1),
+                    SExpr::list_of(&[
+                        SExpr::symbol("*"),
+                        SExpr::symbol("n"),
+                        SExpr::list_of(&[
+                            SExpr::symbol("factorial"),
+                            SExpr::list_of(&[SExpr::symbol("-"), SExpr::symbol("n"), SExpr::Int(1)]),
+                        ]),
+                    ]),
+                ]),
+            ]),
+        ]);
 
         let ns = lower_expr_to_namespace(&expr).unwrap();
 

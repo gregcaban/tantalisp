@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use crate::parser::SExpr;
-use anyhow::{bail, anyhow, Result};
+use anyhow::{bail, Result};
 
 // ===== Builtin Functions =====
 
@@ -183,8 +183,44 @@ pub fn eval_with_env(env: &mut Environment, exprs: Vec<SExpr>) -> Result<SExpr> 
         .last()
         .unwrap()
 }
-// (def fib (fn [n] (if (< n 2) n (+ (fib (- n 1)) (fib (- n 2))))))
 
+fn eval_if(env: &mut Environment, pred: SExpr, truthy_expr: SExpr, falsy_exprs: SExpr) -> Result<SExpr> {
+    let pred_value = eval_expr(env, pred)?;
+    if is_expr_true(pred_value) {
+        eval_expr(env, truthy_expr)
+    } else {
+        eval_expr(env, falsy_exprs)
+    }
+}
+
+fn eval_list(env: &mut Environment, items:Vec<SExpr>) -> Result<SExpr> {
+    match &items[..] {
+        [SExpr::Symbol(if_sym), pred, truthy_expr, falsy_expr] 
+            if if_sym == "if" => eval_if(env, pred.clone(), truthy_expr.clone(), falsy_expr.clone()),
+        [SExpr::Symbol(fn_sym), SExpr::Vector(params), body] 
+            if fn_sym == "fn" => Ok(SExpr::List(vec![SExpr::Vector(params.clone()), body.clone()])),
+        [SExpr::Symbol(fn_sym), SExpr::Symbol(macro_name), SExpr::Vector(params), body] 
+            if fn_sym == "defmacro" => eval_defmacro(env, 
+                    macro_name, 
+                        SExpr::List(vec![SExpr::Vector(params.clone()), body.clone(), SExpr::Bool(true)])),
+        [SExpr::Symbol(def_sym), SExpr::Symbol(var_sym), val] 
+            if def_sym == "def" =>  eval_def(env,var_sym,  val.clone()),
+        _ => eval_apply(env, items)      
+    }
+}
+
+fn eval_def(env: &mut Environment, var_name: &str, val: SExpr) -> Result<SExpr> {
+    let val = eval_expr(env, val)?;
+    let res = val.clone();
+    env.define(var_name.to_string(), val);
+    Ok(res)
+}
+
+fn eval_defmacro(env: &mut Environment, macro_name: &str, val: SExpr) -> Result<SExpr> {
+    let res = val.clone();
+    env.define(macro_name.to_string(), val);
+    Ok(res)
+}
 
 fn eval_expr(env: &mut Environment, expr: SExpr) -> Result<SExpr> {
     match expr {
@@ -206,70 +242,53 @@ fn eval_expr(env: &mut Environment, expr: SExpr) -> Result<SExpr> {
         SExpr::Set(elems) => {
               let evaled: Result<Vec<SExpr>> = elems.into_iter().map(|e| eval_expr(env, e)).collect();
               Ok(SExpr::Set(evaled?))
-            },
-        SExpr::IfExpr(pred, truthy_exprs, falsy_exprs) => {
-                let pred_value = eval_expr(env, *pred)?;
-                if is_expr_true(pred_value) {
-                    truthy_exprs.into_iter().map(|e| eval_expr(env, e)).last().ok_or(anyhow!("empty truthy exprs"))?
-                } else {
-                    falsy_exprs.into_iter().map(|e| eval_expr(env, e)).last().ok_or(anyhow!("empty falsy exprs"))?
-                }
-            },
-        SExpr::LambdaExpr(params, body) => Ok(SExpr::LambdaExpr(params, body)),
-        SExpr::BuiltinFn(name, func) => Ok(SExpr::BuiltinFn(name, func)),
-        SExpr::DefExpr(var_name, var_value) => {
-                let val = eval_expr(env, *var_value)?;
-                let res = val.clone();
-                env.define(var_name, val);
-                Ok(res)
-            },
-        SExpr::DefMacro(macro_name, params , body) => {
-            let val = SExpr::DefMacro(macro_name.clone(), params, body);
-            env.define(macro_name, val.clone());
-            Ok(val)
         },
+        SExpr::BuiltinFn(name, func) => Ok(SExpr::BuiltinFn(name, func)),
         SExpr::Quoted(sexpr) =>  Ok(*sexpr),
         SExpr::List(sexprs) => {
             if sexprs.is_empty() {
                 bail!("Cannot evaluate empty list ()");
             }
 
-            let fn_value = eval_expr(env, sexprs[0].clone())?;
+            eval_list(env, sexprs)
+        },
+    }
+}
 
+fn eval_apply(env: &mut Environment, sexprs: Vec<SExpr>) -> Result<SExpr> {
+    let fn_value = eval_expr(env, sexprs[0].clone())?;
 
-            match fn_value {
-                SExpr::DefMacro(_, params, body) => {
+    match fn_value {
+        SExpr::BuiltinFn(_, func) => { 
+            // Evaluate arguments
+            let args: Result<Vec<SExpr>> = sexprs[1..]
+                .iter()
+                .map(|e| eval_expr(env, e.clone()))
+                .collect();
+            let args = args?;
+
+            func(&args) 
+        },
+        SExpr::List(exprs) => {
+                    match &exprs[..] {
+                [SExpr::Vector(params), body, SExpr::Bool(is_macro)] if *is_macro == true => {
                     // Don't evaluate arguments, extends new_env with unevaluated sexprs
                     let mut new_env = Environment::with_parent(env);
 
                     for (i, p) in params.iter().enumerate() {
                         if let SExpr::Symbol(param_sym) = p {
-                            new_env.define(param_sym.to_string(), sexprs[i].clone());
+                            new_env.define(param_sym.to_string(), sexprs[i+1].clone());
                         } else {
                             bail!("Function parameter must be a symbol, got: {:?}", p);
                         }
                     }
 
-                    let expanded_macro = body.iter()
-                        .map(|e| eval_expr(&mut new_env, e.clone()))
-                        .last()
-                        .ok_or(anyhow!("Empty macro body"))?;
-                    let expanded_macro = expanded_macro?;
+                    let expanded_macro = eval_expr(&mut new_env, body.clone())?;
 
                     // now evaluate that expanded expression
                     eval_expr(env, expanded_macro)
                 },
-                SExpr::BuiltinFn(_, func) => { 
-                    // Evaluate arguments
-                    let args: Result<Vec<SExpr>> = sexprs[1..]
-                        .iter()
-                        .map(|e| eval_expr(env, e.clone()))
-                        .collect();
-                    let args = args?;
-
-                    func(&args) 
-                },
-                SExpr::LambdaExpr(params, body) => {
+                [SExpr::Vector(params), body] => {
                     // Evaluate arguments
                     let args: Result<Vec<SExpr>> = sexprs[1..]
                         .iter()
@@ -295,15 +314,15 @@ fn eval_expr(env: &mut Environment, expr: SExpr) -> Result<SExpr> {
                         }
                     }
 
-                    body.iter()
-                        .map(|e| eval_expr(&mut new_env, e.clone()))
-                        .last()
-                        .ok_or(anyhow!("Empty function body"))?
+                    eval_expr(&mut new_env, body.clone())
                 }
-                _ => bail!("Not a function: {:?}", fn_value),
+                fn_val => bail!("Not a function: {:?}", fn_val),
             }
-        },
+        }
+        _ => bail!("Not a function: {:?}", fn_value),
     }
+
+
 }
 
 //TODO - this needs some actual design and thinking
