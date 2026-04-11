@@ -223,7 +223,11 @@ fn eval_expr(env: &mut Environment, expr: SExpr) -> Result<SExpr> {
                 env.define(var_name, val);
                 Ok(res)
             },
-        SExpr::DefMacro(_, _, _) => todo!(),
+        SExpr::DefMacro(macro_name, params , body) => {
+            let val = SExpr::DefMacro(macro_name.clone(), params, body);
+            env.define(macro_name, val.clone());
+            Ok(val)
+        },
         SExpr::Quoted(sexpr) =>  Ok(*sexpr),
         SExpr::List(sexprs) => {
             if sexprs.is_empty() {
@@ -232,16 +236,47 @@ fn eval_expr(env: &mut Environment, expr: SExpr) -> Result<SExpr> {
 
             let fn_value = eval_expr(env, sexprs[0].clone())?;
 
-            // Evaluate arguments
-            let args: Result<Vec<SExpr>> = sexprs[1..]
-                .iter()
-                .map(|e| eval_expr(env, e.clone()))
-                .collect();
-            let args = args?;
 
             match fn_value {
-                SExpr::BuiltinFn(_, func) => func(&args),
+                SExpr::DefMacro(_, params, body) => {
+                    // Don't evaluate arguments, extends new_env with unevaluated sexprs
+                    let mut new_env = Environment::with_parent(env);
+
+                    for (i, p) in params.iter().enumerate() {
+                        if let SExpr::Symbol(param_sym) = p {
+                            new_env.define(param_sym.to_string(), sexprs[i].clone());
+                        } else {
+                            bail!("Function parameter must be a symbol, got: {:?}", p);
+                        }
+                    }
+
+                    let expanded_macro = body.iter()
+                        .map(|e| eval_expr(&mut new_env, e.clone()))
+                        .last()
+                        .ok_or(anyhow!("Empty macro body"))?;
+                    let expanded_macro = expanded_macro?;
+
+                    // now evaluate that expanded expression
+                    eval_expr(env, expanded_macro)
+                },
+                SExpr::BuiltinFn(_, func) => { 
+                    // Evaluate arguments
+                    let args: Result<Vec<SExpr>> = sexprs[1..]
+                        .iter()
+                        .map(|e| eval_expr(env, e.clone()))
+                        .collect();
+                    let args = args?;
+
+                    func(&args) 
+                },
                 SExpr::LambdaExpr(params, body) => {
+                    // Evaluate arguments
+                    let args: Result<Vec<SExpr>> = sexprs[1..]
+                        .iter()
+                        .map(|e| eval_expr(env, e.clone()))
+                        .collect();
+                    let args = args?;
+
                     if params.len() != args.len() {
                         bail!(
                             "Arity mismatch: expected {} args, got {}",
