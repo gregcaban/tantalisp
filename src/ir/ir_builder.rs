@@ -247,6 +247,7 @@ impl<'n> IrLoweringContext<'n> {
                 Ok(dest_id)
             },
             SExpr::Set(elems) => emit_collection!(self, Type::Set, MakeSet, &elems),
+            SExpr::DefMacro(_, _, _) => bail!("DefMacro needs to be consumed before IR building!"),
             SExpr::BuiltinFn(_, _) => bail!("BuiltinFn is only used in Interpreted mode!"),
         }
     }

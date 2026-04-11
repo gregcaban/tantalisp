@@ -223,51 +223,51 @@ fn eval_expr(env: &mut Environment, expr: SExpr) -> Result<SExpr> {
                 env.define(var_name, val);
                 Ok(res)
             },
+        SExpr::DefMacro(_, _, _) => todo!(),
         SExpr::Quoted(sexpr) =>  Ok(*sexpr),
         SExpr::List(sexprs) => {
-                if sexprs.is_empty() {
-                    bail!("Cannot evaluate empty list ()");
-                }
+            if sexprs.is_empty() {
+                bail!("Cannot evaluate empty list ()");
+            }
 
-                let fn_value = eval_expr(env, sexprs[0].clone())?;
+            let fn_value = eval_expr(env, sexprs[0].clone())?;
 
-                // Evaluate arguments
-                let args: Result<Vec<SExpr>> = sexprs[1..]
-                    .iter()
-                    .map(|e| eval_expr(env, e.clone()))
-                    .collect();
-                let args = args?;
+            // Evaluate arguments
+            let args: Result<Vec<SExpr>> = sexprs[1..]
+                .iter()
+                .map(|e| eval_expr(env, e.clone()))
+                .collect();
+            let args = args?;
 
-                match fn_value {
-                    SExpr::BuiltinFn(_, func) => func(&args),
-                    SExpr::LambdaExpr(params, body) => {
-                        if params.len() != args.len() {
-                            bail!(
-                                "Arity mismatch: expected {} args, got {}",
-                                params.len(),
-                                args.len()
-                            );
-                        }
-
-                        let mut new_env = Environment::with_parent(env);
-
-                        for (i, p) in params.iter().enumerate() {
-                            if let SExpr::Symbol(param_sym) = p {
-                                new_env.define(param_sym.to_string(), args[i].clone());
-                            } else {
-                                bail!("Function parameter must be a symbol, got: {:?}", p);
-                            }
-                        }
-
-                        body.iter()
-                            .map(|e| eval_expr(&mut new_env, e.clone()))
-                            .last()
-                            .ok_or(anyhow!("Empty function body"))?
+            match fn_value {
+                SExpr::BuiltinFn(_, func) => func(&args),
+                SExpr::LambdaExpr(params, body) => {
+                    if params.len() != args.len() {
+                        bail!(
+                            "Arity mismatch: expected {} args, got {}",
+                            params.len(),
+                            args.len()
+                        );
                     }
-                    _ => bail!("Not a function: {:?}", fn_value),
-                }
-            },
 
+                    let mut new_env = Environment::with_parent(env);
+
+                    for (i, p) in params.iter().enumerate() {
+                        if let SExpr::Symbol(param_sym) = p {
+                            new_env.define(param_sym.to_string(), args[i].clone());
+                        } else {
+                            bail!("Function parameter must be a symbol, got: {:?}", p);
+                        }
+                    }
+
+                    body.iter()
+                        .map(|e| eval_expr(&mut new_env, e.clone()))
+                        .last()
+                        .ok_or(anyhow!("Empty function body"))?
+                }
+                _ => bail!("Not a function: {:?}", fn_value),
+            }
+        },
     }
 }
 

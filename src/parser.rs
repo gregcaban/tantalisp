@@ -18,6 +18,7 @@ pub enum SExpr {
     IfExpr(Box<SExpr>, Vec<SExpr>, Vec<SExpr>),
     LambdaExpr(Vec<SExpr>, Vec<SExpr>),
     DefExpr(String, Box<SExpr>),
+    DefMacro(String, Vec<SExpr>, Vec<SExpr>),
     List(Vec<SExpr>),
     Quoted(Box<SExpr>),
     Vector(Vec<SExpr>),
@@ -44,6 +45,7 @@ impl<'a> Iterator for Parser<'a> {
             Token::LeftBracket => self.consume_vector(),
             Token::LeftBrace => self.consume_map(),
             Token::HashBrace => self.consume_set(),
+            Token::LeftParen if self.is_defmacro() => self.consume_defmacro(),
             Token::LeftParen if self.is_def() => self.consume_def(),
             Token::LeftParen if self.is_if_expr() => self.consume_if(),
             Token::LeftParen if self.is_lambda_expr() => self.consume_lambda(),
@@ -158,6 +160,33 @@ impl<'a> Parser<'a> {
             Some(Token::Symbol(sym)) if sym == "def" => true,
             _ => false
         }
+    }
+
+    fn is_defmacro(&self) -> bool {
+        match self.peek_ahead(1) {
+            Some(Token::Symbol(sym)) if sym == "defmacro" => true,
+            _ => false
+        }
+    }
+
+    fn consume_defmacro(&mut self) -> Result<SExpr> {
+        self.consume(); // consume `(`
+        self.consume(); // consume `defmacro`
+        let name_token = self.consume().ok_or(anyhow!("InvalidMacroDefinition - Failed to consume macro name"))?;
+        let macro_name = match name_token {
+            Token::Symbol(macro_name) => macro_name.to_string(),
+            _ => bail!("InvalidMacroDefinition - illegal macro name, expected symbol, got: {:?}", name_token)
+        };
+
+        if let SExpr::Vector(macro_args) = self.consume_vector()? {
+            let macro_body = self.consume_while(|t| t != &Token::RightParen)?;
+            let def_macro_expr = SExpr::DefMacro(macro_name, macro_args, macro_body);
+            self.close_list_and_return(def_macro_expr)
+
+        } else {
+            bail!("InvalidMacroDefinition - invalid macro params, expecting vector of symbols!")
+        }
+
     }
     
     fn consume_def(&mut self) -> Result<SExpr> {
@@ -285,6 +314,7 @@ impl std::fmt::Debug for SExpr {
             SExpr::Set(elems) => write!(f, "Set({:?})", elems),
             SExpr::BuiltinFn(name, _) => write!(f, "BuiltinFn({})", name),
             SExpr::Quoted(sexpr) => write!(f, "Quoted({:?})", *sexpr),
+            SExpr::DefMacro(name, params, body) => write!(f, "DefMacro({}, {:?}, {:?})", name, params, body)
         }
     }
 }
@@ -301,6 +331,7 @@ impl PartialEq for SExpr {
             }
             (SExpr::LambdaExpr(p1, b1), SExpr::LambdaExpr(p2, b2)) => p1 == p2 && b1 == b2,
             (SExpr::DefExpr(n1, v1), SExpr::DefExpr(n2, v2)) => n1 == n2 && v1 == v2,
+            (SExpr::DefMacro(n1, p1, b1), SExpr::DefMacro(n2, p2, b2)) => n1 == n2 && p1 == p2 && b1 == b2,
             (SExpr::List(a), SExpr::List(b)) => a == b,
             (SExpr::Vector(a), SExpr::Vector(b)) => a == b,
             (SExpr::BuiltinFn(n1, _), SExpr::BuiltinFn(n2, _)) => n1 == n2,
@@ -391,6 +422,21 @@ impl std::fmt::Display for SExpr {
             SExpr::DefExpr(name, value) => {
                         write!(f, "(def {} {})", name, value)
                     }
+
+            SExpr::DefMacro(name, params, body) => {      
+                write!(f, "(defmacro {} [", name)?;
+                for (i, param) in params.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, " ")?;
+                    }
+                    write!(f, "{}", param)?;
+                }
+                write!(f, "]")?;
+                for expr in body {
+                    write!(f, " {}", expr)?;
+                }
+                write!(f, ")")
+            },
             SExpr::BuiltinFn(name, _) => write!(f, "#<builtin:{}>", name),
                         SExpr::Quoted(sexpr) => write!(f, "{}", *sexpr),
         }
@@ -869,6 +915,44 @@ mod parser_tests {
                         SExpr::Symbol("x".to_string())
                     ])]
                 ))
+            )
+        );
+    }
+
+
+        #[test]
+    fn parse_def_macro() {
+        assert_eq!(
+            parse_one(&[
+                Token::LeftParen,
+                Token::Symbol("defmacro".to_string()),
+                Token::Symbol("when".to_string()),
+                
+                Token::LeftBracket,
+                Token::Symbol("test".to_string()),
+                Token::Symbol("body".to_string()),
+                Token::RightBracket,
+
+                Token::LeftParen,
+                Token::Symbol("list".to_string()),
+                Token::Symbol("if".to_string()),
+                Token::Symbol("test".to_string()),
+                Token::Symbol("body".to_string()),
+                Token::Symbol("nil".to_string()),
+                Token::RightParen,
+
+                Token::RightParen
+            ]),
+            SExpr::DefMacro(
+                "when".to_string(),
+                vec![SExpr::Symbol("test".to_string()), SExpr::Symbol("body".to_string())],
+                vec![SExpr::List(vec![
+                        SExpr::Symbol("list".to_string()),
+                        SExpr::Symbol("if".to_string()),
+                        SExpr::Symbol("test".to_string()),
+                        SExpr::Symbol("body".to_string()),
+                        SExpr::Symbol("nil".to_string()),
+                    ])]
             )
         );
     }
