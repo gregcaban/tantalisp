@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use crate::parser::SExpr;
+use crate::{MacroEvaluator, parser::SExpr};
 use anyhow::{bail, Result};
 
 // ===== Builtin Functions =====
@@ -75,6 +75,42 @@ fn builtin_div(args: &[SExpr]) -> Result<SExpr> {
 
 fn builtin_list(args: &[SExpr]) -> Result<SExpr> {
     Ok(SExpr::List(args.to_vec()))
+}
+
+fn builtin_cons(args: &[SExpr]) -> Result<SExpr> {
+    if args.len() != 2 {
+        bail!("cons requires exactly 2 arguments");
+    }
+    match &args[1] {
+        SExpr::List(tail) => {
+            let mut new_list = vec![args[0].clone()];
+            new_list.extend(tail.iter().cloned());
+            Ok(SExpr::List(new_list))
+        }
+        _ => bail!("cons: second argument must be a list, got: {:?}", args[1]),
+    }
+}
+
+fn builtin_first(args: &[SExpr]) -> Result<SExpr> {
+    if args.len() != 1 {
+        bail!("first requires exactly 1 argument");
+    }
+    match &args[0] {
+        SExpr::List(items) if !items.is_empty() => Ok(items[0].clone()),
+        SExpr::List(_) => bail!("first: empty list"),
+        _ => bail!("first: expected a list, got: {:?}", args[0]),
+    }
+}
+
+fn builtin_rest(args: &[SExpr]) -> Result<SExpr> {
+    if args.len() != 1 {
+        bail!("rest requires exactly 1 argument");
+    }
+    match &args[0] {
+        SExpr::List(items) if !items.is_empty() => Ok(SExpr::List(items[1..].to_vec())),
+        SExpr::List(_) => Ok(SExpr::List(vec![])),
+        _ => bail!("rest: expected a list, got: {:?}", args[0]),
+    }
 }
 
 fn builtin_vec(args: &[SExpr]) -> Result<SExpr> {
@@ -167,6 +203,30 @@ fn builtin_ge(args: &[SExpr]) -> Result<SExpr> {
     match (&args[0], &args[1]) {
         (SExpr::Int(a), SExpr::Int(b)) => Ok(SExpr::Bool(a >= b)),
         _ => bail!(">= expects integers"),
+    }
+}
+
+pub struct Interpreter<'a> {
+    env: Environment<'a>,
+}
+
+impl<'a> Interpreter<'a> {
+    pub fn new() -> Interpreter<'a> {
+        Self { env: Environment::global() }
+    }
+
+    pub fn eval(&mut self, exprs: Vec<SExpr>) -> Result<SExpr> {
+        eval_with_env(&mut self.env, exprs)
+    }
+
+    pub fn eval_expr(&mut self, expr: SExpr) -> Result<SExpr> {
+        eval_expr(&mut self.env, expr)
+    }
+}
+
+impl<'a> MacroEvaluator for Interpreter<'a> {
+    fn eval(&mut self, expr: &SExpr) -> Result<SExpr> {
+        self.eval(vec![expr.clone()])
     }
 }
 
@@ -378,6 +438,11 @@ impl<'a> Environment<'a> {
         // Data structure constructors
         env.define("list".to_string(), SExpr::BuiltinFn("list".to_string(), builtin_list));
         env.define("vec".to_string(), SExpr::BuiltinFn("vec".to_string(), builtin_vec));
+        env.define("cons".to_string(), SExpr::BuiltinFn("cons".to_string(), builtin_cons));
+        env.define("first".to_string(), SExpr::BuiltinFn("first".to_string(), builtin_first));
+        env.define("rest".to_string(), SExpr::BuiltinFn("rest".to_string(), builtin_rest));
+        env.define("car".to_string(), SExpr::BuiltinFn("car".to_string(), builtin_first));
+        env.define("cdr".to_string(), SExpr::BuiltinFn("cdr".to_string(), builtin_rest));
 
         // I/O
         env.define("print".to_string(), SExpr::BuiltinFn("print".to_string(), builtin_print));

@@ -12,11 +12,11 @@ use rustyline::error::ReadlineError;
 use rustyline::DefaultEditor;
 use lexer::tokenize;
 use parser::parse;
-use evaluator::{eval, eval_with_env};
+use evaluator::{eval};
 use codegen::CodeGen;
 
 // Re-export Environment for REPL
-pub use evaluator::Environment;
+pub use evaluator::Interpreter;
 
 // Re-export GC debug functions
 pub use codegen::{set_gc_debug_mode, start_gc_monitor};
@@ -28,7 +28,7 @@ pub struct Tantalisp<'l> {
     interpreted_mode: bool,
     print_ir: bool,
     macro_expander: MacroExpander,
-    interpreter_env: Option<Environment<'l>>,
+    interpreter: Option<Interpreter<'l>>,
     codegen: Option<CodeGen<'l>>
 }
 
@@ -44,7 +44,7 @@ impl<'l> Tantalisp<'l> {
                 debug_mode,
                 interpreted_mode,
                 print_ir,
-                interpreter_env: Some(Environment::global()),
+                interpreter: Some(Interpreter::new()),
                 macro_expander: MacroExpander::new(),
                 codegen: None,
             }
@@ -57,7 +57,7 @@ impl<'l> Tantalisp<'l> {
                 debug_mode,
                 interpreted_mode,
                 print_ir,
-                interpreter_env: None,
+                interpreter: None,
                 macro_expander: MacroExpander::new(),
                 codegen: Some(CodeGen::new(ctx, debug_mode))
             }
@@ -194,21 +194,27 @@ impl<'l> Tantalisp<'l> {
     // REPL-friendly version that takes a mutable environment
     pub fn rep_with_env(&mut self, input: &str) -> Result<()> {
 
+        let mut result = None;
         let tokens = tokenize(input)?;
         let ast = parse(&tokens[..])?;
         if self.interpreted_mode {
-            let env = self.interpreter_env.as_mut().ok_or(anyhow!("interpreter_mode: ON but missing interpreter_env!"))?;
-            let result = eval_with_env(env, ast)?;
-            println!("{}", result);
+            let interpreter = self.interpreter
+                .as_mut()
+                .ok_or(anyhow!("interpreter_mode: ON but missing interpreter_env!"))?;
+            
+            
+            for expr in ast {
+                let expr = self.macro_expander.expand(interpreter, expr)?;
+                let expr_val = interpreter.eval_expr(expr)?;
+                result = Some(expr_val.to_string())
+            }
 
         } else {
             let codegen = self.codegen.as_mut().ok_or(anyhow!("compiled_mode but empty codegen"))?;
 
-            
-            let mut result = None;
             for expr in ast {
-                let mut ns = std::mem::take(&mut codegen.namespace).ok_or(anyhow!("codegen with empty namespace!"))?;
                 let expr = self.macro_expander.expand(codegen, expr)?;
+                let mut ns = std::mem::take(&mut codegen.namespace).ok_or(anyhow!("codegen with empty namespace!"))?;                
                 lower_to_ir(
                     &mut ns,
                     &[expr],
@@ -217,13 +223,10 @@ impl<'l> Tantalisp<'l> {
                 codegen.namespace = Some(ns);
 
                 result = Some(codegen.repl_compile()?);
-
             }
-         
-
-            println!("{}", result.unwrap_or(":ok".to_string())); // TODO better handling of empty results
         }
 
+        println!("{}", result.unwrap_or(":ok".to_string())); // TODO better handling of empty results
         Ok(())
     }
 
@@ -245,17 +248,19 @@ impl<'l> Tantalisp<'l> {
                 let ast = parse(&tokens[..])?;
 
                 if self.interpreted_mode {
-                    let env = self.interpreter_env.as_mut()
+                    let interpreter = self.interpreter.as_mut()
                         .ok_or(anyhow!("interpreter_mode: ON but missing interpreter_env!"))?;
                     for expr in ast {
-                        let _ = eval_with_env(env, vec![expr])?;
+                        let expr = self.macro_expander.expand( interpreter, expr)?;                        
+                        let _ = interpreter.eval_expr(expr)?;
                     }
                 } else {
                     let codegen = self.codegen.as_mut()
                         .ok_or(anyhow!("compiled_mode but empty codegen"))?;            
                     for expr in ast {
-                        let mut ns = std::mem::take(&mut codegen.namespace).ok_or(anyhow!("codegen with empty namespace!"))?;
                         let expr = self.macro_expander.expand( codegen, expr)?;
+
+                        let mut ns = std::mem::take(&mut codegen.namespace).ok_or(anyhow!("codegen with empty namespace!"))?;                        
                         lower_to_ir(
                             &mut ns,
                             &[expr],

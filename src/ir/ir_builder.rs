@@ -219,10 +219,11 @@ impl<'n> IrLoweringContext<'n> {
 
     fn lower_list(&mut self, items:&[SExpr]) -> Result<SsaId> {
         match items {
+            [] => self.emit_nil(),
             [SExpr::Symbol(if_sym), pred, truthy_exprs, falsy_exprs] if if_sym == "if" => self.emit_if(pred, truthy_exprs, falsy_exprs),
             [SExpr::Symbol(fn_sym), SExpr::Vector(params), body] if fn_sym == "fn" => self.emit_lambda(params, body),
             [SExpr::Symbol(def_sym), SExpr::Symbol(var_sym), val] if def_sym == "def" => self.lower_def(var_sym, val),
-            _ => self.emit_call(items)      
+            _ => self.emit_call(items)
          }
     }
 
