@@ -580,6 +580,7 @@ pub enum Constant {
     Int(i64),
     Bool(bool),
     String(String),
+    Symbol(String),
     Unit, 
     Nil
 }
@@ -591,7 +592,8 @@ impl Constant {
             Constant::Bool(_) => Type::Bool,
             Constant::String(_) => Type::String,
             Constant::Unit => Type::Any, 
-            Constant::Nil => Type::List // technically '() is a list? but also acts as bool 
+            Constant::Nil => Type::List, // technically '() is a list? but also acts as bool 
+            Constant::Symbol(_) => Type::BoxedLispVal,
         }
     }
 }

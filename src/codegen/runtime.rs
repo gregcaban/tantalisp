@@ -10,6 +10,7 @@ pub const TAG_LAMBDA: u8 = 5;
 pub const TAG_VECTOR: u8 = 6;
 pub const TAG_MAP: u8 = 7;
 pub const TAG_SET: u8 = 8;
+pub const TAG_SYMBOL: u8 =  9;
 
 // ┌─────────────────┐
 // │ LispVal         │
@@ -460,7 +461,7 @@ fn lisp_val_to_map_key(val: *mut LispValLayout) -> Option<MapKey> {
         match (*val).tag {
             TAG_INT => Some(MapKey::Int((*val).data)),
             TAG_BOOL => Some(MapKey::Bool((*val).data != 0)),
-            TAG_STRING => {
+            TAG_STRING | TAG_SYMBOL => {
                 let str_ptr = (*val).data as *const i8;
                 if str_ptr.is_null() { return None; }
                 let c_str = std::ffi::CStr::from_ptr(str_ptr);
@@ -1388,7 +1389,7 @@ fn free_lisp_val(val: *mut LispValLayout) {
 
     let tag = unsafe { (*val).tag };
     match tag {
-        TAG_STRING => {
+        TAG_STRING | TAG_SYMBOL => {
             unsafe {
                 let str_ptr =  (*val).data as *mut u8 ;
                 if !str_ptr.is_null() {
@@ -1472,7 +1473,7 @@ pub extern "C" fn lisp_val_print_refcount(val: *const LispValLayout) {
         match v.tag {
             TAG_NIL =>  println!("LispVal(tag={}, refcount={}, data=nil)", v.tag, v.refcount),
             TAG_INT | TAG_BOOL  =>  println!("LispVal(tag={}, refcount={}, data={})", v.tag, v.refcount, v.data),
-            TAG_LAMBDA | TAG_LIST | TAG_STRING | TAG_VECTOR | TAG_MAP | TAG_SET =>  println!("LispVal(tag={}, refcount={}, data={:#x})", v.tag, v.refcount, v.data as usize),
+            TAG_LAMBDA | TAG_LIST | TAG_STRING | TAG_SYMBOL | TAG_VECTOR | TAG_MAP | TAG_SET =>  println!("LispVal(tag={}, refcount={}, data={:#x})", v.tag, v.refcount, v.data as usize),
             _ => {
                 eprintln!("Warning: Unknown tag {} in lval_print_refcount", v.tag);
             }

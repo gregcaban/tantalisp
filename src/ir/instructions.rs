@@ -898,6 +898,7 @@ impl fmt::Display for Instruction {
                     Constant::String(s) => write!(f, "\"{}\"", s.escape_debug()),
                     Constant::Unit => write!(f, "unit"),
                     Constant::Nil => write!(f, "nil"),
+                    Constant::Symbol(s) => write!(f, "{}", s.escape_debug()),
                 }
             }
             Instruction::PrimOp { dest, op, args } => {

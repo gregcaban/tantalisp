@@ -236,6 +236,7 @@ impl<'n> IrLoweringContext<'n> {
             SExpr::Quoted(sexpr) => match sexpr.as_ref() {
                 SExpr::List(xs) if xs.is_empty() => self.emit_nil(), 
                 SExpr::List(xs) =>  emit_collection!(self, Type::List, MakeList, xs),
+                SExpr::Symbol(s) => self.emit_constant(Type::BoxedLispVal, Constant::Symbol(s.clone())),
                 _ => bail!("Quoted expressions Not Implemented YET")            
             },
             SExpr::Vector(sexprs) => emit_collection!(self, Type::Vector, MakeVector, &sexprs),

@@ -170,7 +170,6 @@ fn builtin_ge(args: &[SExpr]) -> Result<SExpr> {
     }
 }
 
-
 pub fn eval(exprs: Vec<SExpr>) -> Result<SExpr> {
     let mut env = Environment::global();
     eval_with_env(&mut env, exprs)

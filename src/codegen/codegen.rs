@@ -4,14 +4,11 @@ use std::{
 };
 
 use crate::{
-    codegen::runtime::{
-        self, DispatchCache, JitCompilerHandle, TAG_LIST, alloc_closure, alloc_cons_cell, alloc_lisp_val, alloc_string, lisp_val_decref, lisp_val_incref, lisp_val_print_refcount, runtime_get_var, runtime_lookup_fn, runtime_map_assoc, runtime_map_contains, runtime_map_dissoc, runtime_map_get, runtime_map_keys, runtime_map_len, runtime_map_merge, runtime_map_new, runtime_map_vals, runtime_poly_assoc, runtime_poly_conj, runtime_poly_contains, runtime_poly_count, runtime_poly_empty_q, runtime_poly_first, runtime_poly_get, runtime_poly_nth, runtime_poly_rest, runtime_poly_seq, runtime_register_fn, runtime_set_add, runtime_set_contains, runtime_set_difference, runtime_set_intersection, runtime_set_len, runtime_set_new, runtime_set_remove, runtime_set_union, runtime_set_var, runtime_specialize_and_call, runtime_vector_get, runtime_vector_len, runtime_vector_new, runtime_vector_push, runtime_vector_set
+    MacroEvaluator, codegen::runtime::{
+        self, DispatchCache, JitCompilerHandle, TAG_LIST, TAG_SYMBOL, alloc_closure, alloc_cons_cell, alloc_lisp_val, alloc_string, lisp_val_decref, lisp_val_incref, lisp_val_print_refcount, runtime_get_var, runtime_lookup_fn, runtime_map_assoc, runtime_map_contains, runtime_map_dissoc, runtime_map_get, runtime_map_keys, runtime_map_len, runtime_map_merge, runtime_map_new, runtime_map_vals, runtime_poly_assoc, runtime_poly_conj, runtime_poly_contains, runtime_poly_count, runtime_poly_empty_q, runtime_poly_first, runtime_poly_get, runtime_poly_nth, runtime_poly_rest, runtime_poly_seq, runtime_register_fn, runtime_set_add, runtime_set_contains, runtime_set_difference, runtime_set_intersection, runtime_set_len, runtime_set_new, runtime_set_remove, runtime_set_union, runtime_set_var, runtime_specialize_and_call, runtime_vector_get, runtime_vector_len, runtime_vector_new, runtime_vector_push, runtime_vector_set
     }, ir::{
-        abstract_interpreter::AbstractInterpreter,
-        instructions::{self, Function, Instruction, Namespace, Terminator},
-        ir_types::{BlockId, Constant, FunctionId, FunctionSpecializationInterner, Operator, SpecializationKey, SsaId, SymbolId, Type, TypedValue},
-        type_applicator::TypeApplicator,
-    }, macro_expander::MacroExpander
+        abstract_interpreter::AbstractInterpreter, instructions::{self, Function, Instruction, Namespace, Terminator}, ir_types::{BlockId, Constant, FunctionId, FunctionSpecializationInterner, Operator, SpecializationKey, SsaId, SymbolId, Type, TypedValue}, lower_to_ir, type_applicator::TypeApplicator
+    }, macro_expander::MacroExpander, parser::SExpr
 };
 use anyhow::{Result, anyhow, bail};
 use inkwell::{
@@ -153,6 +150,12 @@ macro_rules! emit_int_cmp_binop {
     }};
 }
 
+impl<'ctx> MacroEvaluator for CodeGen<'ctx> {
+    fn eval(&mut self, expr: &SExpr) -> Result<SExpr> {
+        self.eval_to_sexpr(expr)
+    }
+}
+
 impl<'ctx> CodeGen<'ctx> {
     pub fn repl_compile(&mut self) -> Result<String> {
 
@@ -207,6 +210,66 @@ impl<'ctx> CodeGen<'ctx> {
             // Ok("TODO - Learn how to print results".to_string())
             // let res = lisp_val_ptr ;
             // Ok(format!("{}", res))
+        }
+    }
+
+    pub fn eval_to_sexpr(&mut self, expr: &SExpr) -> Result<SExpr> {
+
+        let mut ns = std::mem::take(&mut self.namespace).ok_or(anyhow!("codegen with empty namespace!"))?;
+        lower_to_ir(
+            &mut ns,
+            &[expr.clone()],
+            self.debug
+        )?;      
+        self.namespace = Some(ns);
+
+        // Delete old entry function from LLVM module and our tracking maps
+        if let Some(ns) = self.namespace.as_ref() {
+            if let Some(entry_fn) = ns.get_entry_fn() {
+                if let Some(llvm_fn) = self.module.get_function(&entry_fn.name) {
+                    unsafe { llvm_fn.delete(); }
+                }
+                self.emitted_functions.remove(&entry_fn.id);
+            }
+        }
+
+        if self.debug {
+            println!("-------- SSA IR ----------");
+            println!("{}", self.namespace.as_ref()
+                .map(|ns| ns.to_string())
+                .unwrap_or("repl_compile got EMPTY Namespace".to_string()));
+            println!("--------------------------\n");
+        }
+
+        let entry_fn_name = self.emit_ns()?;
+
+
+        if self.debug {
+            println!("-------- LLVM IR ---------");
+            self.module.print_to_stderr();
+            println!("--------------------------");
+        }
+
+        // Set up compiler handle BEFORE creating engine (avoids borrow conflict)
+        self.setup_compiler_handle();
+
+        let engine = self.create_execution_engine_for_repl()?;
+
+        unsafe {
+            type MainFunc = unsafe extern "C" fn() -> *mut LispValLayout;
+            let jit_function: JitFunction<MainFunc> = engine.get_function(&entry_fn_name)?;
+
+            let lisp_val_ptr = jit_function.call();
+
+            // Clear compiler handle after execution
+            self.clear_compiler_handle();
+            if let Some(err) = runtime::take_runtime_error() {
+                bail!(err);
+            }
+            if lisp_val_ptr.is_null() {
+                bail!("JIT returned null pointer");
+            }
+            lisp_val_to_sexpr(lisp_val_ptr)
         }
     }
 
@@ -1756,6 +1819,7 @@ impl<'ctx> CodeGen<'ctx> {
             Constant::String(str) =>  self.box_string(str).map(|r| r.into()),
             Constant::Unit => self.box_nil().map(|p| p.into()), // Could use a null pointer, but really hate the idea and unsure we really have unit types
             Constant::Nil => self.box_nil().map(|p| p.into()),
+            Constant::Symbol(str) => self.box_symbol(str).map(|r| r.into()),
         }
     }
 
@@ -1872,6 +1936,40 @@ impl<'ctx> CodeGen<'ctx> {
 
         // write STRING_TAG 
         self.lisp_val_set_tag(new_lisp_val_ptr, TAG_STRING)?;
+
+
+        //allocate space for the string itself (null-terminated )
+        let str_len = value.len() + 1; //+1 for null
+        let str_size = self.ctx.i64_type().const_int(str_len as u64, false);
+
+        let str_ptr = self.alloc_string(str_size)?;
+
+        // Create a global constant for the source string, as it will come from literal values in source code (list "a" )
+        // This creates a read-only string in the data section
+        let src_str = self.builder.build_global_string_ptr(value, "str_literal")?;
+
+        //Copy the string data using memcpy
+        //memcpy(dest, src, size)
+        self.builder.build_call(self.memcpy_fn, 
+            &[
+            str_ptr.into(),
+            src_str.as_pointer_value().into(),
+            str_size.into() 
+        ], "memcpy_call")?;
+        
+
+        // set actual data
+        self.lisp_val_set_ptr_data(new_lisp_val_ptr, str_ptr)?;
+
+        Ok(new_lisp_val_ptr)
+
+    }
+
+    fn box_symbol(&mut self, value: &str) -> Result<PointerValue<'ctx>> {
+        let new_lisp_val_ptr = self.alloc_lisp_val()?;
+
+        // write STRING_TAG 
+        self.lisp_val_set_tag(new_lisp_val_ptr, TAG_SYMBOL)?;
 
 
         //allocate space for the string itself (null-terminated )
@@ -2333,8 +2431,8 @@ fn list_val_data_to_str<'a>(addr: i64) -> Option<&'a str> {
 fn lisp_val_to_string(lisp_val_ptr: *mut LispValLayout) -> Result<String> {
     let lisp_val = unsafe { &*lisp_val_ptr };
     match lisp_val.tag {
-        0 => Ok(format!("{}", lisp_val.data)), // Int (i64)
-        1 => {
+        TAG_INT => Ok(format!("{}", lisp_val.data)), // Int (i64)
+        TAG_BOOL => {
             // Bool - display as :true or :false
             if lisp_val.data != 0 {
                 Ok(":true".to_string())
@@ -2342,12 +2440,12 @@ fn lisp_val_to_string(lisp_val_ptr: *mut LispValLayout) -> Result<String> {
                 Ok(":false".to_string())
             }
         }
-        2 => {
+        TAG_STRING | TAG_SYMBOL => {
             let str_ptr = list_val_data_to_str(lisp_val.data)
                 .ok_or(anyhow!("Failed to read String out of lisp_val"))?;
             Ok(str_ptr.to_string())
         }
-        3 => {
+        TAG_LIST => {
             // TODO write a Rust Iterator impl for this !!
             let cons_cell = cons_cell_ptr_from_data_ptr(lisp_val.data);
             let mut cons_cell_maybe = unsafe { cons_cell.as_ref() };
@@ -2374,8 +2472,8 @@ fn lisp_val_to_string(lisp_val_ptr: *mut LispValLayout) -> Result<String> {
 
             Ok(format!("({})", list_contents.join(" ")))
         }
-        4 => Ok("nil".to_string()),
-        5 => Ok("#<lambda>".to_string()), // Lambda
+        TAG_NIL => Ok("nil".to_string()),
+        TAG_LAMBDA => Ok("#<lambda>".to_string()), // Lambda
         TAG_VECTOR => {
             let vec = unsafe { &*(lisp_val.data as *const runtime::TlVector) };
             let elems: Result<Vec<String>> = vec.0.iter().map(|&e| lisp_val_to_string(e)).collect();
@@ -2407,6 +2505,49 @@ fn lisp_val_to_string(lisp_val_ptr: *mut LispValLayout) -> Result<String> {
             "Returning other LispVal types not implemented yet, found: {}",
             lisp_val.tag
         ),
+    }
+}
+
+/// Convert a runtime LispValLayout back to an SExpr.
+/// Used by macro expansion to get the expansion result as an AST node.
+pub fn lisp_val_to_sexpr(lisp_val_ptr: *mut LispValLayout) -> Result<SExpr> {
+    let lisp_val = unsafe { &*lisp_val_ptr };
+    match lisp_val.tag {
+        TAG_INT => Ok(SExpr::Int(lisp_val.data)),
+        TAG_BOOL => Ok(SExpr::Bool(lisp_val.data != 0)),
+        TAG_STRING => {
+            let str_val = list_val_data_to_str(lisp_val.data)
+                .ok_or(anyhow!("Failed to read String out of lisp_val"))?;
+            Ok(SExpr::String(str_val.to_string()))
+        }
+        TAG_SYMBOL => {
+            let str_val = list_val_data_to_str(lisp_val.data)
+                .ok_or(anyhow!("Failed to read String out of lisp_val"))?;
+            Ok(SExpr::Symbol(str_val.to_string()))
+        }
+        TAG_LIST => {
+            let cons_cell = cons_cell_ptr_from_data_ptr(lisp_val.data);
+            let mut cons_cell_maybe = unsafe { cons_cell.as_ref() };
+            let mut items = vec![];
+            while let Some(cons_cell_ref) = cons_cell_maybe {
+                items.push(lisp_val_to_sexpr(cons_cell_ref.head)?);
+                let tail_lisp_val = unsafe { cons_cell_ref.tail.as_ref() };
+                if let Some(tail_val) = tail_lisp_val {
+                    if tail_val.tag == TAG_LIST {
+                        let next_cons_cell = cons_cell_ptr_from_data_ptr(tail_val.data);
+                        cons_cell_maybe = unsafe { next_cons_cell.as_ref() };
+                    } else {
+                        cons_cell_maybe = None;
+                    }
+                } else {
+                    cons_cell_maybe = None;
+                }
+            }
+            Ok(SExpr::List(items))
+        }
+        TAG_NIL => Ok(SExpr::List(vec![])),
+        TAG_LAMBDA => Ok(SExpr::symbol("#<lambda>")),
+        _ => bail!("lisp_val_to_sexpr: unsupported tag {}", lisp_val.tag),
     }
 }
 

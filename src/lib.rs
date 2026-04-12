@@ -21,7 +21,7 @@ pub use evaluator::Environment;
 // Re-export GC debug functions
 pub use codegen::{set_gc_debug_mode, start_gc_monitor};
 
-use crate::macro_expander::MacroExpander;
+use crate::{macro_expander::MacroExpander, parser::SExpr};
 
 pub struct Tantalisp<'l> {
     debug_mode: bool,
@@ -30,6 +30,10 @@ pub struct Tantalisp<'l> {
     macro_expander: MacroExpander,
     interpreter_env: Option<Environment<'l>>,
     codegen: Option<CodeGen<'l>>
+}
+
+pub trait MacroEvaluator { 
+    fn eval(&mut self, expr: &SExpr) -> Result<SExpr>;
 }
 
 impl<'l> Tantalisp<'l> {
@@ -199,12 +203,12 @@ impl<'l> Tantalisp<'l> {
 
         } else {
             let codegen = self.codegen.as_mut().ok_or(anyhow!("compiled_mode but empty codegen"))?;
-            
+
             
             let mut result = None;
             for expr in ast {
                 let mut ns = std::mem::take(&mut codegen.namespace).ok_or(anyhow!("codegen with empty namespace!"))?;
-                let expr = self.macro_expander.expand(expr)?;
+                let expr = self.macro_expander.expand(codegen, expr)?;
                 lower_to_ir(
                     &mut ns,
                     &[expr],
@@ -251,7 +255,7 @@ impl<'l> Tantalisp<'l> {
                         .ok_or(anyhow!("compiled_mode but empty codegen"))?;            
                     for expr in ast {
                         let mut ns = std::mem::take(&mut codegen.namespace).ok_or(anyhow!("codegen with empty namespace!"))?;
-                        let expr = self.macro_expander.expand(expr)?;
+                        let expr = self.macro_expander.expand( codegen, expr)?;
                         lower_to_ir(
                             &mut ns,
                             &[expr],
