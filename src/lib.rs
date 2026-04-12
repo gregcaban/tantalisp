@@ -21,10 +21,13 @@ pub use evaluator::Environment;
 // Re-export GC debug functions
 pub use codegen::{set_gc_debug_mode, start_gc_monitor};
 
+use crate::macro_expander::MacroExpander;
+
 pub struct Tantalisp<'l> {
     debug_mode: bool,
     interpreted_mode: bool,
     print_ir: bool,
+    macro_expander: MacroExpander,
     interpreter_env: Option<Environment<'l>>,
     codegen: Option<CodeGen<'l>>
 }
@@ -38,6 +41,7 @@ impl<'l> Tantalisp<'l> {
                 interpreted_mode,
                 print_ir,
                 interpreter_env: Some(Environment::global()),
+                macro_expander: MacroExpander::new(),
                 codegen: None,
             }
         } else {
@@ -50,6 +54,7 @@ impl<'l> Tantalisp<'l> {
                 interpreted_mode,
                 print_ir,
                 interpreter_env: None,
+                macro_expander: MacroExpander::new(),
                 codegen: Some(CodeGen::new(ctx, debug_mode))
             }
         }
@@ -194,18 +199,25 @@ impl<'l> Tantalisp<'l> {
 
         } else {
             let codegen = self.codegen.as_mut().ok_or(anyhow!("compiled_mode but empty codegen"))?;
-            let mut ns = std::mem::take(&mut codegen.namespace).ok_or(anyhow!("codegen with empty namespace!"))?;
             
-            lower_to_ir(
-                &mut ns,
-                &ast,
-                self.debug_mode
-            )?;
-              
-            codegen.namespace = Some(ns);
+            
+            let mut result = None;
+            for expr in ast {
+                let mut ns = std::mem::take(&mut codegen.namespace).ok_or(anyhow!("codegen with empty namespace!"))?;
+                let expr = self.macro_expander.expand(expr)?;
+                lower_to_ir(
+                    &mut ns,
+                    &[expr],
+                    self.debug_mode
+                )?;      
+                codegen.namespace = Some(ns);
 
-            let result = codegen.repl_compile()?;
-            println!("{}", result);
+                result = Some(codegen.repl_compile()?);
+
+            }
+         
+
+            println!("{}", result.unwrap_or(":ok".to_string())); // TODO better handling of empty results
         }
 
         Ok(())
@@ -236,17 +248,20 @@ impl<'l> Tantalisp<'l> {
                     }
                 } else {
                     let codegen = self.codegen.as_mut()
-                        .ok_or(anyhow!("compiled_mode but empty codegen"))?;
-                    let mut ns = std::mem::take(&mut codegen.namespace).ok_or(anyhow!("codegen with empty namespace!"))?;
-            
-                    lower_to_ir(
-                        &mut ns,
-                        &ast,
-                        self.debug_mode
-                    )?;
+                        .ok_or(anyhow!("compiled_mode but empty codegen"))?;            
+                    for expr in ast {
+                        let mut ns = std::mem::take(&mut codegen.namespace).ok_or(anyhow!("codegen with empty namespace!"))?;
+                        let expr = self.macro_expander.expand(expr)?;
+                        lower_to_ir(
+                            &mut ns,
+                            &[expr],
+                            self.debug_mode
+                        )?;      
+                        codegen.namespace = Some(ns);
 
-                    codegen.namespace = Some(ns);
-                    codegen.repl_compile()?;
+                        codegen.repl_compile()?;
+                    }
+                          
                 }
 
                 println!("Loaded standard library from {}", prelude_path);

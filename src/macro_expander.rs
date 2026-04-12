@@ -82,7 +82,7 @@ impl MacroExpander {
         let def = MacroDef { name, params: param_names, body };
         self.macro_table.insert(macro_name, def); 
 
-        Ok(res)
+        Ok(SExpr::Quoted(Box::new(SExpr::empty())))
     }
 }
 
@@ -135,10 +135,10 @@ mod macro_expander_tests {
 
       assert_eq!(result, SExpr::list_of(&[
           SExpr::symbol("list"),
-          SExpr::symbol("if"),
+          SExpr::Quoted(Box::new(SExpr::symbol("if"))),
           SExpr::list_of(&[SExpr::symbol(">"), SExpr::Int(2), SExpr::Int(1)]),
           SExpr::Int(42),
-          SExpr::List(vec![]),
+          SExpr::Quoted(Box::new(SExpr::List(vec![]))),
       ]));
     }
 }

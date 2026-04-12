@@ -32,6 +32,10 @@ impl SExpr {
         SExpr::List(elems.to_vec())
     }
 
+    pub fn empty() -> SExpr {
+        SExpr::list_of(&[])
+    }
+
     pub fn vector_of(elems: &[SExpr]) -> SExpr {
         SExpr::Vector(elems.to_vec())
     }
