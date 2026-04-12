@@ -3,7 +3,7 @@ pub mod parser;
 mod evaluator;
 pub mod ir;
 pub mod codegen;
-
+pub mod macro_expander;
 
 use anyhow::{anyhow, Result};
 use inkwell::context::Context;
