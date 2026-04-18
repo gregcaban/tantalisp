@@ -95,7 +95,7 @@ fn substitude(expr: &SExpr, params: &[String], args: &[SExpr]) -> SExpr {
         SExpr::BuiltinFn(_, _) => expr.clone(),
         SExpr::Symbol(s) => {
             if let Some(i) = params.iter().position(|p| p == s) {
-                args[i].clone()
+                SExpr::Quoted(Box::new(args[i].clone()))
             } else {
                 expr.clone()
             }
