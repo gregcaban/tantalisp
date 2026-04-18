@@ -52,7 +52,7 @@ impl<'a> Tokenizer<'a> {
 
     fn consume_symbol(&mut self) -> Result<Token> {
         let sym_contents = self.consume_while(|c|is_symbol_char(&c));
-        Ok(Token::Symbol(sym_contents))
+        Ok(Token::Symbol(sym_contents))   
     }
 
     fn consume_paren(&mut self) -> Result<Token> {
@@ -96,6 +96,21 @@ impl<'a> Tokenizer<'a> {
         self.consume();
         Ok(Token::Quote)
     }
+
+    fn consume_backtick(&mut self) -> Result<Token> {
+        self.consume();
+        Ok(Token::Backtick)
+    }
+
+    fn consume_unquote(&mut self) -> Result<Token> {
+        self.consume();
+        if self.peek() == Some(&'@') {
+            self.consume();
+            Ok(Token::UnquoteSplice)
+        } else {
+            Ok(Token::Unquote)
+        }
+    }
     
     fn consume_bool(&mut self) -> Result<Token> {
         self.consume();
@@ -122,12 +137,25 @@ pub enum Token {
     LeftBrace,
     RightBrace,
     HashBrace,  // #{
-    Quote
+    Quote,    // '
+    Backtick, // `
+    Unquote,  // ~
+    UnquoteSplice, // ~@
+}
+
+impl Token {
+    fn string(s: &str) -> Token {
+        Token::String(s.to_string())
+    }
+
+    fn symbol(s: &str) -> Token {
+        Token::Symbol(s.to_string())
+    }
 }
 
 fn is_symbol_char(c: &char) -> bool {
     match c {
-        '(' | ')' | '[' | ']' | '{' | '}' | '"' | '\'' | ',' | ';' => false,
+        '(' | ')' | '[' | ']' | '{' | '}' | '"' | '\'' | ',' | ';' | '~' | '@' => false,
         c if c.is_whitespace() => false,
         _ => true
     }
@@ -145,11 +173,13 @@ impl<'a> Iterator for Tokenizer<'a> {
         Some(
         match self.peek()? {
             '\'' => self.consume_quote(),
+            '`'  => self.consume_backtick(),
+            '~' => self.consume_unquote(),
             '(' | ')' => self.consume_paren(),
             '[' | ']' => self.consume_bracket(),
             '{' | '}' => self.consume_brace(),
             '#' => self.consume_hash(),
-            '"' => self.consume_string(),
+            '"' => self.consume_string(), 
             ':' => self.consume_bool(),
             '0'..='9' => self.consume_int(),
             c if is_symbol_char(c) => self.consume_symbol(),
@@ -180,7 +210,7 @@ mod lexer_tests {
 
     #[test]
     fn empty_paren() {
-        assert_eq!(tokenize("()").unwrap(), vec![Token::LeftParen, Token::RightParen])
+        assert_eq!(tokenize("()").unwrap(), vec![LeftParen, RightParen])
     }
 
 
@@ -290,58 +320,182 @@ mod lexer_tests {
             vec![LeftParen, LeftBracket, RightBracket, RightParen])
     }
 
+    // ===== Quasiquote Tests =====
+
+    #[test]
+    fn backtick_alone() {
+        assert_eq!(tokenize("`x").unwrap(),
+            vec![Backtick, Token::symbol("x")]);
+    }
+
+    #[test]
+    fn unquote_alone() {
+        assert_eq!(tokenize("~x").unwrap(),
+            vec![Unquote, Token::symbol("x")]);
+    }
+
+    #[test]
+    fn unquote_splice_alone() {
+        assert_eq!(tokenize("~@xs").unwrap(),
+            vec![UnquoteSplice, Token::symbol("xs")]);
+    }
+
+    #[test]
+    fn backtick_with_list() {
+        assert_eq!(tokenize("`(a b c)").unwrap(),
+            vec![Backtick, LeftParen,
+                 Token::symbol("a"), Token::symbol("b"), Token::symbol("c"),
+                 RightParen]);
+    }
+
+    #[test]
+    fn quasiquote_with_unquote() {
+        assert_eq!(tokenize("`(+ ~(* 2 3) 4)").unwrap(),
+            vec![Backtick, LeftParen, Token::symbol("+"), Unquote,
+                    LeftParen, Token::symbol("*"), Int(2), Int(3), RightParen,
+                    Int(4),
+                    RightParen]);
+    }
+
+    #[test]
+    fn quasiquote_with_splice() {
+        assert_eq!(tokenize("`(do ~@body)").unwrap(),
+            vec![Backtick, LeftParen, Token::symbol("do"),
+                 UnquoteSplice, Token::symbol("body"),
+                 RightParen]);
+    }
+
+    #[test]
+    fn quasiquote_with_unquote_and_splice() {
+        assert_eq!(tokenize("`(if ~test (do ~@body) nil)").unwrap(),
+            vec![Backtick, LeftParen, Token::symbol("if"),
+                 Unquote, Token::symbol("test"),
+                 LeftParen, Token::symbol("do"), UnquoteSplice, Token::symbol("body"), RightParen,
+                 Token::symbol("nil"),
+                 RightParen]);
+    }
+
+    #[test]
+    fn mixed_quote_and_quasiquote() {
+        assert_eq!(tokenize("'a `b ~c ~@d").unwrap(),
+            vec![Quote, Token::symbol("a"),
+                 Backtick, Token::symbol("b"),
+                 Unquote, Token::symbol("c"),
+                 UnquoteSplice, Token::symbol("d")]);
+    }
+
+    #[test]
+    fn nested_quasiquote_2_levels() {
+        // `(if ~test `(inner ~@body))
+        assert_eq!(tokenize("`(if ~test `(inner ~@body))").unwrap(),
+            vec![Backtick, LeftParen, Token::symbol("if"),
+                 Unquote, Token::symbol("test"),
+                 Backtick, LeftParen, Token::symbol("inner"),
+                 UnquoteSplice, Token::symbol("body"), RightParen,
+                 RightParen]);
+    }
+
+    #[test]
+    fn nested_quasiquote_3_levels() {
+        // `(a `(b `(c ~d ~@e)))
+        assert_eq!(tokenize("`(a `(b `(c ~d ~@e)))").unwrap(),
+            vec![Backtick, LeftParen, Token::symbol("a"),
+                 Backtick, LeftParen, Token::symbol("b"),
+                 Backtick, LeftParen, Token::symbol("c"),
+                 Unquote, Token::symbol("d"),
+                 UnquoteSplice, Token::symbol("e"),
+                 RightParen, RightParen, RightParen]);
+    }
+
+    #[test]
+    fn unquote_with_expression() {
+        // ~(+ 1 2) — unquote wrapping a full expression
+        assert_eq!(tokenize("~(+ 1 2)").unwrap(),
+            vec![Unquote, LeftParen, Token::symbol("+"), Int(1), Int(2), RightParen]);
+    }
+
+    #[test]
+    fn splice_with_expression() {
+        // ~@(rest args)
+        assert_eq!(tokenize("~@(rest args)").unwrap(),
+            vec![UnquoteSplice, LeftParen, Token::symbol("rest"),
+                 Token::symbol("args"), RightParen]);
+    }
+
+    #[test]
+    fn quasiquote_no_space_between_tokens() {
+        assert_eq!(tokenize("`(~a~@b)").unwrap(),
+            vec![Backtick, LeftParen,
+                 Unquote, Token::symbol("a"),
+                 UnquoteSplice, Token::symbol("b"),
+                 RightParen]);
+    }
+
+    #[test]
+    fn quasiquote_macro_defn_style() {
+        // Full macro-style usage: (defmacro when [test body] `(if ~test ~body nil))
+        assert_eq!(tokenize("(defmacro when [test body] `(if ~test ~body nil))").unwrap(),
+            vec![LeftParen, Token::symbol("defmacro"), Token::symbol("when"),
+                 LeftBracket, Token::symbol("test"), Token::symbol("body"), RightBracket,
+                 Backtick, LeftParen, Token::symbol("if"),
+                 Unquote, Token::symbol("test"),
+                 Unquote, Token::symbol("body"),
+                 Token::symbol("nil"), RightParen,
+                 RightParen]);
+    }
+
     // ===== Symbol Tests =====
 
     #[test]
     fn single_letter_symbol() {
-        assert_eq!(tokenize("x").unwrap(), vec![Symbol("x".to_string())])
+        assert_eq!(tokenize("x").unwrap(), vec![Token::symbol("x")])
     }
 
     #[test]
     fn simple_symbol() {
-        assert_eq!(tokenize("foo").unwrap(), vec![Symbol("foo".to_string())])
+        assert_eq!(tokenize("foo").unwrap(), vec![Token::symbol("foo")])
     }
 
     #[test]
     fn symbol_with_parens() {
         assert_eq!(tokenize("(foo)").unwrap(),
-            vec![LeftParen, Symbol("foo".to_string()), RightParen])
+            vec![LeftParen, Token::symbol("foo"), RightParen])
     }
 
     #[test]
     fn multiple_symbols() {
         assert_eq!(tokenize("foo bar baz").unwrap(),
-            vec![Symbol("foo".to_string()), Symbol("bar".to_string()), Symbol("baz".to_string())])
+            vec![Symbol("foo".to_string()), Token::symbol("bar"), Token::symbol("baz")])
     }
 
     #[test]
     fn symbol_ends_at_paren() {
         // Symbol should stop consuming when it hits '('
         assert_eq!(tokenize("foo(bar)").unwrap(),
-            vec![Symbol("foo".to_string()), LeftParen, Symbol("bar".to_string()), RightParen])
+            vec![Token::symbol("foo"), LeftParen, Token::symbol("bar"), RightParen])
     }
 
     // ===== String Tests =====
 
     #[test]
     fn empty_string() {
-        assert_eq!(tokenize(r#""""#).unwrap(), vec![String("".to_string())])
+        assert_eq!(tokenize(r#""""#).unwrap(), vec![Token::string("")])
     }
 
     #[test]
     fn simple_string() {
-        assert_eq!(tokenize(r#""hello""#).unwrap(), vec![String("hello".to_string())])
+        assert_eq!(tokenize(r#""hello""#).unwrap(), vec![Token::string("hello")])
     }
 
     #[test]
     fn string_with_spaces() {
-        assert_eq!(tokenize(r#""hello world""#).unwrap(), vec![String("hello world".to_string())])
+        assert_eq!(tokenize(r#""hello world""#).unwrap(), vec![Token::string("hello world")])
     }
 
     #[test]
     fn string_in_expression() {
         assert_eq!(tokenize(r#"("hello")"#).unwrap(),
-            vec![LeftParen, String("hello".to_string()), RightParen])
+            vec![LeftParen, Token::string("hello"), RightParen])
     }
 
     // ===== Whitespace Tests =====
@@ -377,22 +531,22 @@ mod lexer_tests {
     #[test]
     fn simple_addition() {
         assert_eq!(tokenize("(+ 1 2)").unwrap(),
-            vec![LeftParen, Symbol("+".to_string()), Int(1), Int(2), RightParen])
+            vec![LeftParen, Token::symbol("+"), Int(1), Int(2), RightParen])
     }
 
     #[test]
     fn nested_expression() {
         assert_eq!(tokenize("(+ (* 2 3) 4)").unwrap(),
-            vec![LeftParen, Symbol("+".to_string()),
-                 LeftParen, Symbol("*".to_string()), Int(2), Int(3), RightParen,
+            vec![LeftParen, Token::symbol("+"),
+                 LeftParen, Token::symbol("*"), Int(2), Int(3), RightParen,
                  Int(4), RightParen])
     }
 
     #[test]
     fn multiple_expressions() {
         assert_eq!(tokenize("(foo 1) (bar 2)").unwrap(),
-            vec![LeftParen, Symbol("foo".to_string()), Int(1), RightParen,
-                 LeftParen, Symbol("bar".to_string()), Int(2), RightParen])
+            vec![LeftParen, Token::symbol("foo"), Int(1), RightParen,
+                 LeftParen, Token::symbol("bar"), Int(2), RightParen])
     }
 
     // ===== Edge Cases =====
@@ -406,19 +560,19 @@ mod lexer_tests {
     #[test]
     fn no_space_between_symbol_and_paren() {
         assert_eq!(tokenize("(foo)").unwrap(),
-            vec![LeftParen, Symbol("foo".to_string()), RightParen])
+            vec![LeftParen, Token::symbol("foo"), RightParen])
     }
 
     #[test]
     fn int_at_start() {
         assert_eq!(tokenize("42 foo").unwrap(),
-            vec![Int(42), Symbol("foo".to_string())])
+            vec![Int(42), Token::symbol("foo")])
     }
 
     #[test]
     fn symbol_at_start() {
         assert_eq!(tokenize("foo 42").unwrap(),
-            vec![Symbol("foo".to_string()), Int(42)])
+            vec![Token::symbol("foo"), Int(42)])
     }
 
     #[test]
@@ -447,6 +601,6 @@ mod lexer_tests {
     #[ignore] // Not yet implemented
     fn string_with_escaped_quote() {
         assert_eq!(tokenize(r#""hello \"world\"""#).unwrap(),
-            vec![String(r#"hello "world""#.to_string())])
+            vec![Token::string(r#"hello "world""#)])
     }
 }
