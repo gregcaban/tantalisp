@@ -17,6 +17,9 @@ pub enum SExpr {
     Symbol(String),
     List(Vec<SExpr>),
     Quoted(Box<SExpr>),
+    QuasiQuoted(Box<SExpr>),
+    Unquote(Box<SExpr>),
+    UnquoteSplice(Box<SExpr>),
     Vector(Vec<SExpr>),
     Map(Vec<(SExpr, SExpr)>),
     Set(Vec<SExpr>),
@@ -26,6 +29,10 @@ pub enum SExpr {
 impl SExpr {
     pub fn symbol(s: &str) -> SExpr {
         SExpr::Symbol(s.to_string())
+    }
+
+    pub fn string(s: &str) -> SExpr {
+        SExpr::String(s.to_string())
     }
 
     pub fn list_of(elems: &[SExpr]) -> SExpr {
@@ -38,6 +45,22 @@ impl SExpr {
 
     pub fn vector_of(elems: &[SExpr]) -> SExpr {
         SExpr::Vector(elems.to_vec())
+    }
+
+    pub fn quoted(expr: SExpr) -> SExpr {
+        SExpr::Quoted(Box::new(expr))
+    }
+
+    pub fn quasiquoted(expr: SExpr) -> SExpr {
+        SExpr::QuasiQuoted(Box::new(expr))
+    }
+
+    pub fn unquote(expr: SExpr) -> SExpr {
+        SExpr::Unquote(Box::new(expr))
+    }
+
+    pub fn unquote_splice(expr: SExpr) -> SExpr {
+        SExpr::UnquoteSplice(Box::new(expr))
     }
 }
 
@@ -61,6 +84,9 @@ impl<'a> Iterator for Parser<'a> {
             Token::HashBrace => self.consume_set(),
             Token::LeftParen => self.consume_list(),
             Token::Quote => self.consume_quote(),
+            Token::QuasiQuote => self.consume_quasi_quote(),
+            Token::Unquote => self.consume_unquote(),
+            Token::UnquoteSplice => self.consume_unquote_splice(),
             c => Err(anyhow::anyhow!("Invalid Token stream, found: {:?}", c))
         })
     }
@@ -206,6 +232,32 @@ impl<'a> Parser<'a> {
             .map(|e| SExpr::Quoted(Box::new(e)))
     }
 
+    fn consume_quasi_quote(&mut self) -> Result<SExpr> {
+        self.consume(); // consume ` 
+        self.next()
+            .ok_or(anyhow!("Invalid QuasiQuoted expression, no expr after \'"))
+            .flatten()
+            .map(|e| SExpr::QuasiQuoted(Box::new(e)))
+    }
+
+    fn consume_unquote(&mut self) -> Result<SExpr> {
+        self.consume(); // consume ~
+        self.next()
+            .ok_or(anyhow!("Invalid Unquote expression, no expr after \'"))
+            .flatten()
+            .map(|e| SExpr::Unquote(Box::new(e)))
+    }
+
+    fn consume_unquote_splice(&mut self) -> Result<SExpr> {
+        self.consume(); // consume ~
+        self.next()
+            .ok_or(anyhow!("Invalid UnquoteSplice expression, no expr after \'"))
+            .flatten()
+            .map(|e| SExpr::UnquoteSplice(Box::new(e)))
+    }
+
+    
+
 }
 
 
@@ -223,6 +275,9 @@ impl std::fmt::Debug for SExpr {
             SExpr::Set(elems) => write!(f, "Set({:?})", elems),
             SExpr::BuiltinFn(name, _) => write!(f, "BuiltinFn({})", name),
             SExpr::Quoted(sexpr) => write!(f, "Quoted({:?})", *sexpr),
+            SExpr::QuasiQuoted(sexpr) => write!(f, "QuasiQuoted({:?})", *sexpr),
+            SExpr::Unquote(sexpr) => write!(f, "Unquote({:?})", *sexpr),
+            SExpr::UnquoteSplice(sexpr) => write!(f, "UnquoteSplice({:?})", *sexpr),
         }
     }
 }
@@ -238,6 +293,9 @@ impl PartialEq for SExpr {
             (SExpr::Vector(a), SExpr::Vector(b)) => a == b,
             (SExpr::BuiltinFn(n1, _), SExpr::BuiltinFn(n2, _)) => n1 == n2,
             (SExpr::Quoted(xs), SExpr::Quoted(ys)) => *xs == *ys,
+            (SExpr::QuasiQuoted(xs), SExpr::QuasiQuoted(ys)) => *xs == *ys,
+            (SExpr::Unquote(xs), SExpr::Unquote(ys)) => *xs == *ys,
+            (SExpr::UnquoteSplice(xs), SExpr::UnquoteSplice(ys)) => *xs == *ys,
             _ => false,
         }
     }
@@ -285,7 +343,10 @@ impl std::fmt::Display for SExpr {
                         write!(f, "}}")
                     }
             SExpr::BuiltinFn(name, _) => write!(f, "#<builtin:{}>", name),
-                        SExpr::Quoted(sexpr) => write!(f, "{}", *sexpr),
+            SExpr::Quoted(expr) => write!(f, "'{}", expr),
+            SExpr::QuasiQuoted(expr) => write!(f, "`{}", expr),
+            SExpr::Unquote(expr) => write!(f, "~{}", expr),
+            SExpr::UnquoteSplice(expr) => write!(f, "~@{}", expr),
         }
     }
 }
@@ -322,16 +383,16 @@ mod parser_tests {
     #[test]
     fn parse_string() {
         assert_eq!(
-            parse_one(&[Token::String("BOOM!".to_string())]),
-            SExpr::String("BOOM!".to_string())
+            parse_one(&[Token::string("BOOM!")]),
+            SExpr::string("BOOM!")
         );
     }
 
     #[test]
     fn parse_symbol() {
         assert_eq!(
-            parse_one(&[Token::Symbol("fn".to_string())]),
-            SExpr::Symbol("fn".to_string())
+            parse_one(&[Token::symbol("fn")]),
+            SExpr::symbol("fn")
         );
     }
 
@@ -341,7 +402,7 @@ mod parser_tests {
     fn parse_empty_list() {
         assert_eq!(
             parse_one(&[Token::LeftParen, Token::RightParen]),
-            SExpr::List(vec![])
+            SExpr::empty()
         );
     }
 
@@ -350,54 +411,241 @@ mod parser_tests {
         assert_eq!(
             parse_one(&[
                 Token::LeftParen,
-                Token::Int(1),
-                Token::Int(2),
-                Token::Int(3),
+                Token::Int(1), Token::Int(2), Token::Int(3),
                 Token::RightParen
             ]),
-            SExpr::List(vec![SExpr::Int(1), SExpr::Int(2), SExpr::Int(3)])
+            SExpr::list_of(&[SExpr::Int(1), SExpr::Int(2), SExpr::Int(3)])
         );
     }
 
-#[test]
+    #[test]
     fn parse_nested_list() {
         assert_eq!(
             parse_one(&[
                 Token::LeftParen,
-                Token::Symbol("+".to_string()),
+                Token::symbol("+"),
                 Token::LeftParen,
-                Token::Symbol("*".to_string()),
-                Token::Int(2),
-                Token::Int(3),
+                Token::symbol("*"), Token::Int(2), Token::Int(3),
                 Token::RightParen,
                 Token::Int(4),
                 Token::RightParen
             ]),
-            SExpr::List(vec![
-                SExpr::Symbol("+".to_string()),
-                SExpr::List(vec![
-                    SExpr::Symbol("*".to_string()),
-                    SExpr::Int(2),
-                    SExpr::Int(3)
-                ]),
+            SExpr::list_of(&[
+                SExpr::symbol("+"),
+                SExpr::list_of(&[SExpr::symbol("*"), SExpr::Int(2), SExpr::Int(3)]),
                 SExpr::Int(4)
             ])
         );
     }
 
-    // ===== Quoted List ===== 
+    // ===== Quote =====
+
     #[test]
     fn parse_quoted_list_with_ints() {
         assert_eq!(
             parse_one(&[
                 Token::Quote,
                 Token::LeftParen,
-                Token::Int(1),
-                Token::Int(2),
-                Token::Int(3),
+                Token::Int(1), Token::Int(2), Token::Int(3),
                 Token::RightParen
             ]),
-            SExpr::Quoted(Box::new(SExpr::List(vec![SExpr::Int(1), SExpr::Int(2), SExpr::Int(3)])))
+            SExpr::quoted(SExpr::list_of(&[SExpr::Int(1), SExpr::Int(2), SExpr::Int(3)]))
+        );
+    }
+
+    // ===== Quasiquote =====
+
+    #[test]
+    fn parse_quasiquoted_symbol() {
+        assert_eq!(
+            parse_one(&[Token::Backtick, Token::symbol("x")]),
+            SExpr::quasiquoted(SExpr::symbol("x"))
+        );
+    }
+
+    #[test]
+    fn parse_quasiquoted_list() {
+        assert_eq!(
+            parse_one(&[
+                Token::Backtick,
+                Token::LeftParen,
+                Token::symbol("a"), Token::symbol("b"), Token::symbol("c"),
+                Token::RightParen
+            ]),
+            SExpr::quasiquoted(SExpr::list_of(&[
+                SExpr::symbol("a"), SExpr::symbol("b"), SExpr::symbol("c"),
+            ]))
+        );
+    }
+
+    #[test]
+    fn parse_unquote_symbol() {
+        assert_eq!(
+            parse_one(&[Token::Unquote, Token::symbol("x")]),
+            SExpr::unquote(SExpr::symbol("x"))
+        );
+    }
+
+    #[test]
+    fn parse_unquote_splice_symbol() {
+        assert_eq!(
+            parse_one(&[Token::UnquoteSplice, Token::symbol("xs")]),
+            SExpr::unquote_splice(SExpr::symbol("xs"))
+        );
+    }
+
+    #[test]
+    fn parse_quasiquote_with_unquote() {
+        // `(+ ~(* 2 3) 4)
+        assert_eq!(
+            parse_one(&[
+                Token::Backtick,
+                Token::LeftParen,
+                Token::symbol("+"),
+                Token::Unquote,
+                Token::LeftParen,
+                Token::symbol("*"), Token::Int(2), Token::Int(3),
+                Token::RightParen,
+                Token::Int(4),
+                Token::RightParen
+            ]),
+            SExpr::quasiquoted(SExpr::list_of(&[
+                SExpr::symbol("+"),
+                SExpr::unquote(SExpr::list_of(&[SExpr::symbol("*"), SExpr::Int(2), SExpr::Int(3)])),
+                SExpr::Int(4),
+            ]))
+        );
+    }
+
+    #[test]
+    fn parse_quasiquote_with_splice() {
+        // `(do ~@body)
+        assert_eq!(
+            parse_one(&[
+                Token::Backtick,
+                Token::LeftParen,
+                Token::symbol("do"),
+                Token::UnquoteSplice, Token::symbol("body"),
+                Token::RightParen
+            ]),
+            SExpr::quasiquoted(SExpr::list_of(&[
+                SExpr::symbol("do"),
+                SExpr::unquote_splice(SExpr::symbol("body")),
+            ]))
+        );
+    }
+
+    #[test]
+    fn parse_quasiquote_with_unquote_and_splice() {
+        // `(if ~test (do ~@body) nil)
+        assert_eq!(
+            parse_one(&[
+                Token::Backtick,
+                Token::LeftParen,
+                Token::symbol("if"),
+                Token::Unquote, Token::symbol("test"),
+                Token::LeftParen,
+                Token::symbol("do"),
+                Token::UnquoteSplice, Token::symbol("body"),
+                Token::RightParen,
+                Token::symbol("nil"),
+                Token::RightParen
+            ]),
+            SExpr::quasiquoted(SExpr::list_of(&[
+                SExpr::symbol("if"),
+                SExpr::unquote(SExpr::symbol("test")),
+                SExpr::list_of(&[
+                    SExpr::symbol("do"),
+                    SExpr::unquote_splice(SExpr::symbol("body")),
+                ]),
+                SExpr::symbol("nil"),
+            ]))
+        );
+    }
+
+    #[test]
+    fn parse_nested_quasiquote() {
+        // `(a `(b ~c))
+        assert_eq!(
+            parse_one(&[
+                Token::Backtick,
+                Token::LeftParen,
+                Token::symbol("a"),
+                Token::Backtick,
+                Token::LeftParen,
+                Token::symbol("b"),
+                Token::Unquote, Token::symbol("c"),
+                Token::RightParen,
+                Token::RightParen
+            ]),
+            SExpr::quasiquoted(SExpr::list_of(&[
+                SExpr::symbol("a"),
+                SExpr::quasiquoted(SExpr::list_of(&[
+                    SExpr::symbol("b"),
+                    SExpr::unquote(SExpr::symbol("c")),
+                ])),
+            ]))
+        );
+    }
+
+    #[test]
+    fn parse_unquote_expression() {
+        // ~(+ 1 2)
+        assert_eq!(
+            parse_one(&[
+                Token::Unquote,
+                Token::LeftParen,
+                Token::symbol("+"), Token::Int(1), Token::Int(2),
+                Token::RightParen
+            ]),
+            SExpr::unquote(SExpr::list_of(&[SExpr::symbol("+"), SExpr::Int(1), SExpr::Int(2)]))
+        );
+    }
+
+    #[test]
+    fn parse_splice_expression() {
+        // ~@(rest args)
+        assert_eq!(
+            parse_one(&[
+                Token::UnquoteSplice,
+                Token::LeftParen,
+                Token::symbol("rest"), Token::symbol("args"),
+                Token::RightParen
+            ]),
+            SExpr::unquote_splice(SExpr::list_of(&[SExpr::symbol("rest"), SExpr::symbol("args")]))
+        );
+    }
+
+    #[test]
+    fn parse_macro_defn_style() {
+        // (defmacro when [test body] `(if ~test ~body nil))
+        assert_eq!(
+            parse_one(&[
+                Token::LeftParen,
+                Token::symbol("defmacro"), Token::symbol("when"),
+                Token::LeftBracket,
+                Token::symbol("test"), Token::symbol("body"),
+                Token::RightBracket,
+                Token::Backtick,
+                Token::LeftParen,
+                Token::symbol("if"),
+                Token::Unquote, Token::symbol("test"),
+                Token::Unquote, Token::symbol("body"),
+                Token::symbol("nil"),
+                Token::RightParen,
+                Token::RightParen
+            ]),
+            SExpr::list_of(&[
+                SExpr::symbol("defmacro"),
+                SExpr::symbol("when"),
+                SExpr::vector_of(&[SExpr::symbol("test"), SExpr::symbol("body")]),
+                SExpr::quasiquoted(SExpr::list_of(&[
+                    SExpr::symbol("if"),
+                    SExpr::unquote(SExpr::symbol("test")),
+                    SExpr::unquote(SExpr::symbol("body")),
+                    SExpr::symbol("nil"),
+                ])),
+            ])
         );
     }
 
@@ -407,7 +655,7 @@ mod parser_tests {
     fn parse_empty_vector() {
         assert_eq!(
             parse_one(&[Token::LeftBracket, Token::RightBracket]),
-            SExpr::Vector(vec![])
+            SExpr::vector_of(&[])
         );
     }
 
@@ -416,12 +664,10 @@ mod parser_tests {
         assert_eq!(
             parse_one(&[
                 Token::LeftBracket,
-                Token::Int(1),
-                Token::Int(2),
-                Token::Int(3),
+                Token::Int(1), Token::Int(2), Token::Int(3),
                 Token::RightBracket
             ]),
-            SExpr::Vector(vec![SExpr::Int(1), SExpr::Int(2), SExpr::Int(3)])
+            SExpr::vector_of(&[SExpr::Int(1), SExpr::Int(2), SExpr::Int(3)])
         );
     }
 
@@ -430,17 +676,13 @@ mod parser_tests {
         assert_eq!(
             parse_one(&[
                 Token::LeftBracket,
-                Token::LeftBracket,
-                Token::Int(1),
-                Token::RightBracket,
-                Token::LeftBracket,
-                Token::Int(2),
-                Token::RightBracket,
+                Token::LeftBracket, Token::Int(1), Token::RightBracket,
+                Token::LeftBracket, Token::Int(2), Token::RightBracket,
                 Token::RightBracket
             ]),
-            SExpr::Vector(vec![
-                SExpr::Vector(vec![SExpr::Int(1)]),
-                SExpr::Vector(vec![SExpr::Int(2)])
+            SExpr::vector_of(&[
+                SExpr::vector_of(&[SExpr::Int(1)]),
+                SExpr::vector_of(&[SExpr::Int(2)]),
             ])
         );
     }
@@ -450,16 +692,13 @@ mod parser_tests {
         assert_eq!(
             parse_one(&[
                 Token::LeftParen,
-                Token::Symbol("vec".to_string()),
-                Token::LeftBracket,
-                Token::Int(1),
-                Token::Int(2),
-                Token::RightBracket,
+                Token::symbol("vec"),
+                Token::LeftBracket, Token::Int(1), Token::Int(2), Token::RightBracket,
                 Token::RightParen
             ]),
-            SExpr::List(vec![
-                SExpr::Symbol("vec".to_string()),
-                SExpr::Vector(vec![SExpr::Int(1), SExpr::Int(2)])
+            SExpr::list_of(&[
+                SExpr::symbol("vec"),
+                SExpr::vector_of(&[SExpr::Int(1), SExpr::Int(2)]),
             ])
         );
     }
@@ -470,18 +709,12 @@ mod parser_tests {
             parse_one(&[
                 Token::LeftBracket,
                 Token::LeftParen,
-                Token::Symbol("+".to_string()),
-                Token::Int(1),
-                Token::Int(2),
+                Token::symbol("+"), Token::Int(1), Token::Int(2),
                 Token::RightParen,
                 Token::RightBracket
             ]),
-            SExpr::Vector(vec![
-                SExpr::List(vec![
-                    SExpr::Symbol("+".to_string()),
-                    SExpr::Int(1),
-                    SExpr::Int(2)
-                ])
+            SExpr::vector_of(&[
+                SExpr::list_of(&[SExpr::symbol("+"), SExpr::Int(1), SExpr::Int(2)]),
             ])
         );
     }
@@ -493,21 +726,15 @@ mod parser_tests {
         assert_eq!(
             parse_ok(&[
                 Token::Int(42),
-                Token::Symbol("foo".to_string()),
+                Token::symbol("foo"),
                 Token::LeftParen,
-                Token::Symbol("+".to_string()),
-                Token::Int(1),
-                Token::Int(2),
+                Token::symbol("+"), Token::Int(1), Token::Int(2),
                 Token::RightParen
             ]),
             vec![
                 SExpr::Int(42),
-                SExpr::Symbol("foo".to_string()),
-                SExpr::List(vec![
-                    SExpr::Symbol("+".to_string()),
-                    SExpr::Int(1),
-                    SExpr::Int(2)
-                ])
+                SExpr::symbol("foo"),
+                SExpr::list_of(&[SExpr::symbol("+"), SExpr::Int(1), SExpr::Int(2)]),
             ]
         );
     }
@@ -565,17 +792,15 @@ mod parser_tests {
         assert_eq!(
             parse_one(&[
                 Token::LeftParen,
-                Token::Symbol("fn".to_string()),
-                Token::LeftBracket,
-                Token::Symbol("x".to_string()),
-                Token::RightBracket,
+                Token::symbol("fn"),
+                Token::LeftBracket, Token::symbol("x"), Token::RightBracket,
                 Token::Int(42),
                 Token::RightParen
             ]),
             SExpr::list_of(&[
                 SExpr::symbol("fn"),
                 SExpr::vector_of(&[SExpr::symbol("x")]),
-                SExpr::Int(42)
+                SExpr::Int(42),
             ])
         );
     }
@@ -585,26 +810,17 @@ mod parser_tests {
         assert_eq!(
             parse_one(&[
                 Token::LeftParen,
-                Token::Symbol("fn".to_string()),
-                Token::LeftBracket,
-                Token::Symbol("x".to_string()),
-                Token::Symbol("y".to_string()),
-                Token::RightBracket,
+                Token::symbol("fn"),
+                Token::LeftBracket, Token::symbol("x"), Token::symbol("y"), Token::RightBracket,
                 Token::LeftParen,
-                Token::Symbol("+".to_string()),
-                Token::Symbol("x".to_string()),
-                Token::Symbol("y".to_string()),
+                Token::symbol("+"), Token::symbol("x"), Token::symbol("y"),
                 Token::RightParen,
                 Token::RightParen
             ]),
             SExpr::list_of(&[
                 SExpr::symbol("fn"),
-                SExpr::vector_of(&[SExpr::Symbol("x".to_string()), SExpr::Symbol("y".to_string())]),
-                SExpr::list_of(&[
-                    SExpr::Symbol("+".to_string()),
-                    SExpr::Symbol("x".to_string()),
-                    SExpr::Symbol("y".to_string())
-                ])
+                SExpr::vector_of(&[SExpr::symbol("x"), SExpr::symbol("y")]),
+                SExpr::list_of(&[SExpr::symbol("+"), SExpr::symbol("x"), SExpr::symbol("y")]),
             ])
         );
     }
@@ -614,16 +830,15 @@ mod parser_tests {
         assert_eq!(
             parse_one(&[
                 Token::LeftParen,
-                Token::Symbol("fn".to_string()),
-                Token::LeftBracket,
-                Token::RightBracket,
+                Token::symbol("fn"),
+                Token::LeftBracket, Token::RightBracket,
                 Token::Int(42),
                 Token::RightParen
             ]),
             SExpr::list_of(&[
                 SExpr::symbol("fn"),
                 SExpr::vector_of(&[]),
-                SExpr::Int(42)
+                SExpr::Int(42),
             ])
         );
     }
@@ -635,18 +850,10 @@ mod parser_tests {
         assert_eq!(
             parse_one(&[
                 Token::LeftParen,
-                Token::Symbol("if".to_string()),
-                Token::Int(1),
-                Token::Int(2),
-                Token::Int(3),
+                Token::symbol("if"), Token::Int(1), Token::Int(2), Token::Int(3),
                 Token::RightParen
             ]),
-            SExpr::list_of(&[
-                SExpr::symbol("if"),
-                SExpr::Int(1),
-                SExpr::Int(2),
-                SExpr::Int(3)
-            ])
+            SExpr::list_of(&[SExpr::symbol("if"), SExpr::Int(1), SExpr::Int(2), SExpr::Int(3)])
         );
     }
 
@@ -655,25 +862,18 @@ mod parser_tests {
         assert_eq!(
             parse_one(&[
                 Token::LeftParen,
-                Token::Symbol("if".to_string()),
+                Token::symbol("if"),
                 Token::LeftParen,
-                Token::Symbol(">".to_string()),
-                Token::Symbol("x".to_string()),
-                Token::Int(0),
+                Token::symbol(">"), Token::symbol("x"), Token::Int(0),
                 Token::RightParen,
-                Token::Symbol("x".to_string()),
-                Token::Int(0),
+                Token::symbol("x"), Token::Int(0),
                 Token::RightParen
             ]),
             SExpr::list_of(&[
                 SExpr::symbol("if"),
-                SExpr::list_of(&[
-                    SExpr::symbol(">"),
-                    SExpr::symbol("x"),
-                    SExpr::Int(0)
-                ]),
+                SExpr::list_of(&[SExpr::symbol(">"), SExpr::symbol("x"), SExpr::Int(0)]),
                 SExpr::symbol("x"),
-                SExpr::Int(0)
+                SExpr::Int(0),
             ])
         );
     }
@@ -685,16 +885,10 @@ mod parser_tests {
         assert_eq!(
             parse_one(&[
                 Token::LeftParen,
-                Token::Symbol("def".to_string()),
-                Token::Symbol("x".to_string()),
-                Token::Int(42),
+                Token::symbol("def"), Token::symbol("x"), Token::Int(42),
                 Token::RightParen
             ]),
-            SExpr::list_of(&[
-                SExpr::symbol("def"),
-                SExpr::symbol("x"),
-                SExpr::Int(42)
-            ])
+            SExpr::list_of(&[SExpr::symbol("def"), SExpr::symbol("x"), SExpr::Int(42)])
         );
     }
 
@@ -703,23 +897,16 @@ mod parser_tests {
         assert_eq!(
             parse_one(&[
                 Token::LeftParen,
-                Token::Symbol("def".to_string()),
-                Token::Symbol("y".to_string()),
+                Token::symbol("def"), Token::symbol("y"),
                 Token::LeftParen,
-                Token::Symbol("+".to_string()),
-                Token::Int(2),
-                Token::Int(3),
+                Token::symbol("+"), Token::Int(2), Token::Int(3),
                 Token::RightParen,
                 Token::RightParen
             ]),
             SExpr::list_of(&[
                 SExpr::symbol("def"),
                 SExpr::symbol("y"),
-                SExpr::list_of(&[
-                    SExpr::symbol("+"),
-                    SExpr::Int(2),
-                    SExpr::Int(3)
-                ])
+                SExpr::list_of(&[SExpr::symbol("+"), SExpr::Int(2), SExpr::Int(3)]),
             ])
         );
     }
@@ -729,17 +916,12 @@ mod parser_tests {
         assert_eq!(
             parse_one(&[
                 Token::LeftParen,
-                Token::Symbol("def".to_string()),
-                Token::Symbol("square".to_string()),
+                Token::symbol("def"), Token::symbol("square"),
                 Token::LeftParen,
-                Token::Symbol("fn".to_string()),
-                Token::LeftBracket,
-                Token::Symbol("x".to_string()),
-                Token::RightBracket,
+                Token::symbol("fn"),
+                Token::LeftBracket, Token::symbol("x"), Token::RightBracket,
                 Token::LeftParen,
-                Token::Symbol("*".to_string()),
-                Token::Symbol("x".to_string()),
-                Token::Symbol("x".to_string()),
+                Token::symbol("*"), Token::symbol("x"), Token::symbol("x"),
                 Token::RightParen,
                 Token::RightParen,
                 Token::RightParen
@@ -750,38 +932,23 @@ mod parser_tests {
                 SExpr::list_of(&[
                     SExpr::symbol("fn"),
                     SExpr::vector_of(&[SExpr::symbol("x")]),
-                    SExpr::list_of(&[
-                        SExpr::symbol("*"),
-                        SExpr::symbol("x"),
-                        SExpr::symbol("x")
-                    ])
-                ])
+                    SExpr::list_of(&[SExpr::symbol("*"), SExpr::symbol("x"), SExpr::symbol("x")]),
+                ]),
             ])
         );
     }
 
-
-        #[test]
+    #[test]
     fn parse_def_macro() {
         assert_eq!(
             parse_one(&[
                 Token::LeftParen,
-                Token::Symbol("defmacro".to_string()),
-                Token::Symbol("when".to_string()),
-                
-                Token::LeftBracket,
-                Token::Symbol("test".to_string()),
-                Token::Symbol("body".to_string()),
-                Token::RightBracket,
-
+                Token::symbol("defmacro"), Token::symbol("when"),
+                Token::LeftBracket, Token::symbol("test"), Token::symbol("body"), Token::RightBracket,
                 Token::LeftParen,
-                Token::Symbol("list".to_string()),
-                Token::Symbol("if".to_string()),
-                Token::Symbol("test".to_string()),
-                Token::Symbol("body".to_string()),
-                Token::Symbol("nil".to_string()),
+                Token::symbol("list"), Token::symbol("if"),
+                Token::symbol("test"), Token::symbol("body"), Token::symbol("nil"),
                 Token::RightParen,
-
                 Token::RightParen
             ]),
             SExpr::list_of(&[
@@ -789,12 +956,9 @@ mod parser_tests {
                 SExpr::symbol("when"),
                 SExpr::vector_of(&[SExpr::symbol("test"), SExpr::symbol("body")]),
                 SExpr::list_of(&[
-                    SExpr::symbol("list"),
-                    SExpr::symbol("if"),
-                    SExpr::symbol("test"),
-                    SExpr::symbol("body"),
-                    SExpr::symbol("nil"),
-                ])
+                    SExpr::symbol("list"), SExpr::symbol("if"),
+                    SExpr::symbol("test"), SExpr::symbol("body"), SExpr::symbol("nil"),
+                ]),
             ])
         );
     }

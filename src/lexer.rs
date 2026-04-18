@@ -99,7 +99,7 @@ impl<'a> Tokenizer<'a> {
 
     fn consume_backtick(&mut self) -> Result<Token> {
         self.consume();
-        Ok(Token::Backtick)
+        Ok(Token::QuasiQuote)
     }
 
     fn consume_unquote(&mut self) -> Result<Token> {
@@ -138,17 +138,17 @@ pub enum Token {
     RightBrace,
     HashBrace,  // #{
     Quote,    // '
-    Backtick, // `
+    QuasiQuote, // `
     Unquote,  // ~
     UnquoteSplice, // ~@
 }
 
 impl Token {
-    fn string(s: &str) -> Token {
+    pub fn string(s: &str) -> Token {
         Token::String(s.to_string())
     }
 
-    fn symbol(s: &str) -> Token {
+    pub fn symbol(s: &str) -> Token {
         Token::Symbol(s.to_string())
     }
 }
@@ -230,22 +230,57 @@ mod lexer_tests {
 
 
     #[test]
+    fn quoted_symbol() {
+        assert_eq!(tokenize("'foo").unwrap(),
+            vec![Quote, Token::symbol("foo")]);
+    }
+
+    #[test]
+    fn quoted_int() {
+        assert_eq!(tokenize("'42").unwrap(),
+            vec![Quote, Int(42)]);
+    }
+
+    #[test]
     fn quoted_empty_list() {
-        assert_eq!(tokenize("'()").unwrap(), vec![Quote, 
-                                                            LeftParen,                         
-                                                            RightParen])
+        assert_eq!(tokenize("'()").unwrap(),
+            vec![Quote, LeftParen, RightParen]);
     }
 
     #[test]
     fn quoted_list_of_ints() {
-        assert_eq!(tokenize("'(1 2 3 4 5)").unwrap(), vec![Quote, 
-                                                            LeftParen, 
-                                                            Int(1), 
-                                                            Int(2),
-                                                            Int(3),
-                                                            Int(4),
-                                                            Int(5), 
-                                                            RightParen])
+        assert_eq!(tokenize("'(1 2 3 4 5)").unwrap(),
+            vec![Quote, LeftParen, Int(1), Int(2), Int(3), Int(4), Int(5), RightParen]);
+    }
+
+    #[test]
+    fn quoted_nested_list() {
+        assert_eq!(tokenize("'(a (b c))").unwrap(),
+            vec![Quote, LeftParen,
+                 Token::symbol("a"),
+                 LeftParen, Token::symbol("b"), Token::symbol("c"), RightParen,
+                 RightParen]);
+    }
+
+    #[test]
+    fn quoted_list_of_symbols() {
+        assert_eq!(tokenize("'(+ 1 2)").unwrap(),
+            vec![Quote, LeftParen, Token::symbol("+"), Int(1), Int(2), RightParen]);
+    }
+
+    #[test]
+    fn nested_quotes() {
+        assert_eq!(tokenize("''x").unwrap(),
+            vec![Quote, Quote, Token::symbol("x")]);
+    }
+
+    #[test]
+    fn quote_in_list() {
+        assert_eq!(tokenize("(list 'a 'b)").unwrap(),
+            vec![LeftParen, Token::symbol("list"),
+                 Quote, Token::symbol("a"),
+                 Quote, Token::symbol("b"),
+                 RightParen]);
     }
 
 
@@ -325,7 +360,7 @@ mod lexer_tests {
     #[test]
     fn backtick_alone() {
         assert_eq!(tokenize("`x").unwrap(),
-            vec![Backtick, Token::symbol("x")]);
+            vec![QuasiQuote, Token::symbol("x")]);
     }
 
     #[test]
@@ -343,7 +378,7 @@ mod lexer_tests {
     #[test]
     fn backtick_with_list() {
         assert_eq!(tokenize("`(a b c)").unwrap(),
-            vec![Backtick, LeftParen,
+            vec![QuasiQuote, LeftParen,
                  Token::symbol("a"), Token::symbol("b"), Token::symbol("c"),
                  RightParen]);
     }
@@ -351,7 +386,7 @@ mod lexer_tests {
     #[test]
     fn quasiquote_with_unquote() {
         assert_eq!(tokenize("`(+ ~(* 2 3) 4)").unwrap(),
-            vec![Backtick, LeftParen, Token::symbol("+"), Unquote,
+            vec![QuasiQuote, LeftParen, Token::symbol("+"), Unquote,
                     LeftParen, Token::symbol("*"), Int(2), Int(3), RightParen,
                     Int(4),
                     RightParen]);
@@ -360,7 +395,7 @@ mod lexer_tests {
     #[test]
     fn quasiquote_with_splice() {
         assert_eq!(tokenize("`(do ~@body)").unwrap(),
-            vec![Backtick, LeftParen, Token::symbol("do"),
+            vec![QuasiQuote, LeftParen, Token::symbol("do"),
                  UnquoteSplice, Token::symbol("body"),
                  RightParen]);
     }
@@ -368,7 +403,7 @@ mod lexer_tests {
     #[test]
     fn quasiquote_with_unquote_and_splice() {
         assert_eq!(tokenize("`(if ~test (do ~@body) nil)").unwrap(),
-            vec![Backtick, LeftParen, Token::symbol("if"),
+            vec![QuasiQuote, LeftParen, Token::symbol("if"),
                  Unquote, Token::symbol("test"),
                  LeftParen, Token::symbol("do"), UnquoteSplice, Token::symbol("body"), RightParen,
                  Token::symbol("nil"),
@@ -379,7 +414,7 @@ mod lexer_tests {
     fn mixed_quote_and_quasiquote() {
         assert_eq!(tokenize("'a `b ~c ~@d").unwrap(),
             vec![Quote, Token::symbol("a"),
-                 Backtick, Token::symbol("b"),
+                 QuasiQuote, Token::symbol("b"),
                  Unquote, Token::symbol("c"),
                  UnquoteSplice, Token::symbol("d")]);
     }
@@ -388,9 +423,9 @@ mod lexer_tests {
     fn nested_quasiquote_2_levels() {
         // `(if ~test `(inner ~@body))
         assert_eq!(tokenize("`(if ~test `(inner ~@body))").unwrap(),
-            vec![Backtick, LeftParen, Token::symbol("if"),
+            vec![QuasiQuote, LeftParen, Token::symbol("if"),
                  Unquote, Token::symbol("test"),
-                 Backtick, LeftParen, Token::symbol("inner"),
+                 QuasiQuote, LeftParen, Token::symbol("inner"),
                  UnquoteSplice, Token::symbol("body"), RightParen,
                  RightParen]);
     }
@@ -399,9 +434,9 @@ mod lexer_tests {
     fn nested_quasiquote_3_levels() {
         // `(a `(b `(c ~d ~@e)))
         assert_eq!(tokenize("`(a `(b `(c ~d ~@e)))").unwrap(),
-            vec![Backtick, LeftParen, Token::symbol("a"),
-                 Backtick, LeftParen, Token::symbol("b"),
-                 Backtick, LeftParen, Token::symbol("c"),
+            vec![QuasiQuote, LeftParen, Token::symbol("a"),
+                 QuasiQuote, LeftParen, Token::symbol("b"),
+                 QuasiQuote, LeftParen, Token::symbol("c"),
                  Unquote, Token::symbol("d"),
                  UnquoteSplice, Token::symbol("e"),
                  RightParen, RightParen, RightParen]);
@@ -425,7 +460,7 @@ mod lexer_tests {
     #[test]
     fn quasiquote_no_space_between_tokens() {
         assert_eq!(tokenize("`(~a~@b)").unwrap(),
-            vec![Backtick, LeftParen,
+            vec![QuasiQuote, LeftParen,
                  Unquote, Token::symbol("a"),
                  UnquoteSplice, Token::symbol("b"),
                  RightParen]);
@@ -437,7 +472,7 @@ mod lexer_tests {
         assert_eq!(tokenize("(defmacro when [test body] `(if ~test ~body nil))").unwrap(),
             vec![LeftParen, Token::symbol("defmacro"), Token::symbol("when"),
                  LeftBracket, Token::symbol("test"), Token::symbol("body"), RightBracket,
-                 Backtick, LeftParen, Token::symbol("if"),
+                 QuasiQuote, LeftParen, Token::symbol("if"),
                  Unquote, Token::symbol("test"),
                  Unquote, Token::symbol("body"),
                  Token::symbol("nil"), RightParen,
@@ -465,7 +500,7 @@ mod lexer_tests {
     #[test]
     fn multiple_symbols() {
         assert_eq!(tokenize("foo bar baz").unwrap(),
-            vec![Symbol("foo".to_string()), Token::symbol("bar"), Token::symbol("baz")])
+            vec![Token::symbol("foo"), Token::symbol("bar"), Token::symbol("baz")])
     }
 
     #[test]
