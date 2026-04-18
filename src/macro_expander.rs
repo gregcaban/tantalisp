@@ -100,6 +100,7 @@ fn substitude(expr: &SExpr, params: &[String], args: &[SExpr]) -> SExpr {
                 expr.clone()
             }
         }
+        
         SExpr::List(sexprs) => SExpr::List(sexprs.iter().map(|e| substitude(e, params, args)).collect()),
         SExpr::Vector(sexprs) => SExpr::Vector(sexprs.iter().map(|e| substitude(e, params, args)).collect()),
         SExpr::Map(items) => SExpr::Map(items.into_iter()
@@ -138,11 +139,11 @@ mod macro_expander_tests {
         let expr = source_to_ast("(when (> 2 1) 42)").expect("failed to parse");
         let result = e.expand(&mut codegen, expr).expect("failed to expand");
 
-        // JIT evaluates (list 'if (> 2 1) 42 '())
-        // Note: (> 2 1) is evaluated to true by the JIT, not kept as syntax
+        // Auto-quoting: args stay as syntax trees
+        // (list 'if '(> 2 1) '42 '()) => (if (> 2 1) 42 ())
         assert_eq!(result, SExpr::list_of(&[
             SExpr::symbol("if"),
-            SExpr::Bool(true),
+            SExpr::list_of(&[SExpr::symbol(">"), SExpr::Int(2), SExpr::Int(1)]),
             SExpr::Int(42),
             SExpr::List(vec![]),
         ]));
@@ -172,8 +173,8 @@ mod macro_expander_tests {
         let expr = source_to_ast("(defmacro identity [x] x)").expect("failed to parse");
         e.expand(&mut codegen, expr).expect("macro definition");
 
-        // (identity 42) — body is just `x`, substitution produces `42`,
-        // JIT evaluates 42 → 42
+        // (identity 42) — body is just `x`, substitution produces '42,
+        // JIT evaluates '42 → 42
         let expr = source_to_ast("(identity 42)").expect("failed to parse");
         let result = e.expand(&mut codegen, expr).expect("failed to expand");
         assert_eq!(result, SExpr::Int(42));
@@ -192,10 +193,11 @@ mod macro_expander_tests {
         let expr = source_to_ast("(unless (> 1 2) 99)").expect("failed to parse");
         let result = e.expand(&mut codegen, expr).expect("failed to expand");
 
-        // (> 1 2) evaluates to false, 99 stays as 99
+        // Auto-quoting: args stay as syntax trees
+        // (list 'if '(> 1 2) '() '99) => (if (> 1 2) () 99)
         assert_eq!(result, SExpr::list_of(&[
             SExpr::symbol("if"),
-            SExpr::Bool(false),
+            SExpr::list_of(&[SExpr::symbol(">"), SExpr::Int(1), SExpr::Int(2)]),
             SExpr::List(vec![]),
             SExpr::Int(99),
         ]));

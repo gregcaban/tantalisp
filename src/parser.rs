@@ -17,9 +17,6 @@ pub enum SExpr {
     Symbol(String),
     List(Vec<SExpr>),
     Quoted(Box<SExpr>),
-    QuasiQuoted(Box<SExpr>),
-    Unquote(Box<SExpr>),
-    UnquoteSplice(Box<SExpr>),
     Vector(Vec<SExpr>),
     Map(Vec<(SExpr, SExpr)>),
     Set(Vec<SExpr>),
@@ -49,18 +46,6 @@ impl SExpr {
 
     pub fn quoted(expr: SExpr) -> SExpr {
         SExpr::Quoted(Box::new(expr))
-    }
-
-    pub fn quasiquoted(expr: SExpr) -> SExpr {
-        SExpr::QuasiQuoted(Box::new(expr))
-    }
-
-    pub fn unquote(expr: SExpr) -> SExpr {
-        SExpr::Unquote(Box::new(expr))
-    }
-
-    pub fn unquote_splice(expr: SExpr) -> SExpr {
-        SExpr::UnquoteSplice(Box::new(expr))
     }
 }
 
@@ -99,6 +84,48 @@ impl<'a> Parser<'a> {
             tokens: tokens, 
             pos: 0
         }
+    }
+
+    /// Parse a quasiquoted list body: elements between ( and ), desugared to (concat ...).
+    /// Caller must consume the opening '(' before calling. Consumes the closing ')'.
+    fn consume_qq_list(&mut self) -> Result<SExpr> {
+        let mut parts = vec![SExpr::symbol("concat")];
+        while self.peek() != Some(&Token::RightParen) {
+            match self.next_quoted() {
+                Some(Ok(expr)) => parts.push(expr),
+                Some(Err(e)) => return Err(e),
+                None => bail!("unclosed quasiquoted list"),
+            }
+        }
+        self.consume(); // consume )
+        Ok(SExpr::List(parts))
+    }
+
+    /// Parse the next element inside a quasiquoted list.
+    /// Wraps result for use as an arg to (concat ...):
+    ///   bare expr => (list 'expr)
+    ///   ~expr     => (list expr)
+    ///   ~@expr    => expr
+    ///   (...)     => (list (concat ...))
+    fn next_quoted(&mut self) -> Option<Result<SExpr>> {
+        Some(match self.peek()? {
+            Token::Unquote => {
+                self.consume();
+                self.next()?
+                    .map(|e| SExpr::list_of(&[SExpr::symbol("list"), e]))
+            },
+            Token::UnquoteSplice => {
+                self.consume();
+                self.next()?
+            },
+            Token::LeftParen => {
+                self.consume();
+                self.consume_qq_list()
+                    .map(|concat| SExpr::list_of(&[SExpr::symbol("list"), concat]))
+            }
+            _ => self.next()?
+                .map(|e| SExpr::list_of(&[SExpr::symbol("list"), SExpr::quoted(e)]))
+        })
     }
 
     fn peek(&self) -> Option<&Token> {
@@ -233,11 +260,18 @@ impl<'a> Parser<'a> {
     }
 
     fn consume_quasi_quote(&mut self) -> Result<SExpr> {
-        self.consume(); // consume ` 
-        self.next()
-            .ok_or(anyhow!("Invalid QuasiQuoted expression, no expr after \'"))
-            .flatten()
-            .map(|e| SExpr::QuasiQuoted(Box::new(e)))
+        self.consume(); // consume `
+        match self.peek() {
+            // `(a ~b ~@c) => (concat (list 'a) (list b) c)
+            Some(Token::LeftParen) => {
+                self.consume();
+                self.consume_qq_list()
+            }
+            // `x => 'x
+            _ => self.next()
+                .ok_or(anyhow!("expected expression after `"))?
+                .map(|e| SExpr::quoted(e))
+        }
     }
 
     fn consume_unquote(&mut self) -> Result<SExpr> {
@@ -245,7 +279,7 @@ impl<'a> Parser<'a> {
         self.next()
             .ok_or(anyhow!("Invalid Unquote expression, no expr after \'"))
             .flatten()
-            .map(|e| SExpr::Unquote(Box::new(e)))
+            .map(|e| SExpr::list_of(&[e]))
     }
 
     fn consume_unquote_splice(&mut self) -> Result<SExpr> {
@@ -253,7 +287,7 @@ impl<'a> Parser<'a> {
         self.next()
             .ok_or(anyhow!("Invalid UnquoteSplice expression, no expr after \'"))
             .flatten()
-            .map(|e| SExpr::UnquoteSplice(Box::new(e)))
+            .map(|e| e)
     }
 
     
@@ -274,10 +308,7 @@ impl std::fmt::Debug for SExpr {
             SExpr::Map(pairs) => write!(f, "Map({:?})", pairs),
             SExpr::Set(elems) => write!(f, "Set({:?})", elems),
             SExpr::BuiltinFn(name, _) => write!(f, "BuiltinFn({})", name),
-            SExpr::Quoted(sexpr) => write!(f, "Quoted({:?})", *sexpr),
-            SExpr::QuasiQuoted(sexpr) => write!(f, "QuasiQuoted({:?})", *sexpr),
-            SExpr::Unquote(sexpr) => write!(f, "Unquote({:?})", *sexpr),
-            SExpr::UnquoteSplice(sexpr) => write!(f, "UnquoteSplice({:?})", *sexpr),
+            SExpr::Quoted(sexpr) => write!(f, "Quoted({:?})", *sexpr)
         }
     }
 }
@@ -293,9 +324,6 @@ impl PartialEq for SExpr {
             (SExpr::Vector(a), SExpr::Vector(b)) => a == b,
             (SExpr::BuiltinFn(n1, _), SExpr::BuiltinFn(n2, _)) => n1 == n2,
             (SExpr::Quoted(xs), SExpr::Quoted(ys)) => *xs == *ys,
-            (SExpr::QuasiQuoted(xs), SExpr::QuasiQuoted(ys)) => *xs == *ys,
-            (SExpr::Unquote(xs), SExpr::Unquote(ys)) => *xs == *ys,
-            (SExpr::UnquoteSplice(xs), SExpr::UnquoteSplice(ys)) => *xs == *ys,
             _ => false,
         }
     }
@@ -343,10 +371,7 @@ impl std::fmt::Display for SExpr {
                         write!(f, "}}")
                     }
             SExpr::BuiltinFn(name, _) => write!(f, "#<builtin:{}>", name),
-            SExpr::Quoted(expr) => write!(f, "'{}", expr),
-            SExpr::QuasiQuoted(expr) => write!(f, "`{}", expr),
-            SExpr::Unquote(expr) => write!(f, "~{}", expr),
-            SExpr::UnquoteSplice(expr) => write!(f, "~@{}", expr),
+            SExpr::Quoted(expr) => write!(f, "'{}", expr)
         }
     }
 }
@@ -455,51 +480,78 @@ mod parser_tests {
 
     // ===== Quasiquote =====
 
+    // Quasiquote tests — parser desugars inline to concat/list calls.
+    // `(a b)        => (concat (list 'a) (list 'b))
+    // `(a ~x b)     => (concat (list 'a) (list x) (list 'b))
+    // `(a ~@xs b)   => (concat (list 'a) xs (list 'b))
+    // `(a (b c))    => (concat (list 'a) (list (concat (list 'b) (list 'c))))
+
+    fn qq_list(sym: &str) -> SExpr {
+        SExpr::list_of(&[SExpr::symbol("list"), SExpr::quoted(SExpr::symbol(sym))])
+    }
+
+    fn qq_int(n: i64) -> SExpr {
+        SExpr::list_of(&[SExpr::symbol("list"), SExpr::quoted(SExpr::Int(n))])
+    }
+
+    fn qq_unquote(expr: SExpr) -> SExpr {
+        SExpr::list_of(&[SExpr::symbol("list"), expr])
+    }
+
+    fn qq_concat(parts: &[SExpr]) -> SExpr {
+        let mut v = vec![SExpr::symbol("concat")];
+        v.extend_from_slice(parts);
+        SExpr::List(v)
+    }
+
     #[test]
     fn parse_quasiquoted_symbol() {
+        // `x => 'x
         assert_eq!(
-            parse_one(&[Token::Backtick, Token::symbol("x")]),
-            SExpr::quasiquoted(SExpr::symbol("x"))
+            parse_one(&[Token::QuasiQuote, Token::symbol("x")]),
+            SExpr::quoted(SExpr::symbol("x"))
         );
     }
 
     #[test]
     fn parse_quasiquoted_list() {
+        // `(a b c) => (concat (list 'a) (list 'b) (list 'c))
         assert_eq!(
             parse_one(&[
-                Token::Backtick,
+                Token::QuasiQuote,
                 Token::LeftParen,
                 Token::symbol("a"), Token::symbol("b"), Token::symbol("c"),
                 Token::RightParen
             ]),
-            SExpr::quasiquoted(SExpr::list_of(&[
-                SExpr::symbol("a"), SExpr::symbol("b"), SExpr::symbol("c"),
-            ]))
+            qq_concat(&[qq_list("a"), qq_list("b"), qq_list("c")])
         );
     }
 
     #[test]
     fn parse_unquote_symbol() {
+        // ~x => (list x)  (bare unquote outside quasiquote)
         assert_eq!(
             parse_one(&[Token::Unquote, Token::symbol("x")]),
-            SExpr::unquote(SExpr::symbol("x"))
+            SExpr::list_of(&[SExpr::symbol("x")])
         );
     }
 
     #[test]
     fn parse_unquote_splice_symbol() {
+        // ~@xs => xs  (bare splice outside quasiquote)
         assert_eq!(
             parse_one(&[Token::UnquoteSplice, Token::symbol("xs")]),
-            SExpr::unquote_splice(SExpr::symbol("xs"))
+            SExpr::symbol("xs")
         );
     }
 
     #[test]
     fn parse_quasiquote_with_unquote() {
         // `(+ ~(* 2 3) 4)
+        // => (concat (list '+) (list (* 2 3)) (list '4))
         assert_eq!(
             parse_one(&[
-                Token::Backtick,
+                Token::QuasiQuote,
                 Token::LeftParen,
                 Token::symbol("+"),
                 Token::Unquote,
@@ -509,38 +561,36 @@ mod parser_tests {
                 Token::Int(4),
                 Token::RightParen
             ]),
-            SExpr::quasiquoted(SExpr::list_of(&[
-                SExpr::symbol("+"),
-                SExpr::unquote(SExpr::list_of(&[SExpr::symbol("*"), SExpr::Int(2), SExpr::Int(3)])),
-                SExpr::Int(4),
-            ]))
+            qq_concat(&[
+                qq_list("+"),
+                qq_unquote(SExpr::list_of(&[SExpr::symbol("*"), SExpr::Int(2), SExpr::Int(3)])),
+                qq_int(4),
+            ])
         );
     }
 
     #[test]
     fn parse_quasiquote_with_splice() {
-        // `(do ~@body)
+        // `(do ~@body) => (concat (list 'do) body)
         assert_eq!(
             parse_one(&[
-                Token::Backtick,
+                Token::QuasiQuote,
                 Token::LeftParen,
                 Token::symbol("do"),
                 Token::UnquoteSplice, Token::symbol("body"),
                 Token::RightParen
             ]),
-            SExpr::quasiquoted(SExpr::list_of(&[
-                SExpr::symbol("do"),
-                SExpr::unquote_splice(SExpr::symbol("body")),
-            ]))
+            qq_concat(&[qq_list("do"), SExpr::symbol("body")])
         );
     }
 
     #[test]
     fn parse_quasiquote_with_unquote_and_splice() {
         // `(if ~test (do ~@body) nil)
+        // => (concat (list 'if) (list test) (list (concat (list 'do) body)) (list 'nil))
         assert_eq!(
             parse_one(&[
-                Token::Backtick,
+                Token::QuasiQuote,
                 Token::LeftParen,
                 Token::symbol("if"),
                 Token::Unquote, Token::symbol("test"),
@@ -551,46 +601,51 @@ mod parser_tests {
                 Token::symbol("nil"),
                 Token::RightParen
             ]),
-            SExpr::quasiquoted(SExpr::list_of(&[
-                SExpr::symbol("if"),
-                SExpr::unquote(SExpr::symbol("test")),
-                SExpr::list_of(&[
-                    SExpr::symbol("do"),
-                    SExpr::unquote_splice(SExpr::symbol("body")),
-                ]),
-                SExpr::symbol("nil"),
-            ]))
+            qq_concat(&[
+                qq_list("if"),
+                qq_unquote(SExpr::symbol("test")),
+                SExpr::list_of(&[SExpr::symbol("list"), qq_concat(&[qq_list("do"), SExpr::symbol("body")])]),
+                qq_list("nil"),
+            ])
         );
     }
 
     #[test]
     fn parse_nested_quasiquote() {
         // `(a `(b ~c))
+        // inner `(b ~c) => (concat (list 'b) (list c))
+        // outer wraps it: (concat (list 'a) (list (concat (list 'b) (list c))))
+        // BUT: inner ` hits next_quoted's fallback (not LeftParen), so it goes through
+        // self.next() which calls consume_quasi_quote, producing the desugared inner form,
+        // then next_quoted wraps it in (list '...)
+        // Actually: Token::QuasiQuote in next_quoted hits the _ arm, calls self.next()
+        // which dispatches to consume_quasi_quote, returning the desugared inner.
+        // Then wraps in (list (quoted <desugared>)).
         assert_eq!(
             parse_one(&[
-                Token::Backtick,
+                Token::QuasiQuote,
                 Token::LeftParen,
                 Token::symbol("a"),
-                Token::Backtick,
+                Token::QuasiQuote,
                 Token::LeftParen,
                 Token::symbol("b"),
                 Token::Unquote, Token::symbol("c"),
                 Token::RightParen,
                 Token::RightParen
             ]),
-            SExpr::quasiquoted(SExpr::list_of(&[
-                SExpr::symbol("a"),
-                SExpr::quasiquoted(SExpr::list_of(&[
-                    SExpr::symbol("b"),
-                    SExpr::unquote(SExpr::symbol("c")),
-                ])),
-            ]))
+            qq_concat(&[
+                qq_list("a"),
+                SExpr::list_of(&[
+                    SExpr::symbol("list"),
+                    SExpr::quoted(qq_concat(&[qq_list("b"), qq_unquote(SExpr::symbol("c"))])),
+                ]),
+            ])
         );
     }
 
     #[test]
     fn parse_unquote_expression() {
-        // ~(+ 1 2)
+        // ~(+ 1 2) => (list (+ 1 2))  (bare unquote wraps in list)
         assert_eq!(
             parse_one(&[
                 Token::Unquote,
@@ -598,13 +653,13 @@ mod parser_tests {
                 Token::symbol("+"), Token::Int(1), Token::Int(2),
                 Token::RightParen
             ]),
-            SExpr::unquote(SExpr::list_of(&[SExpr::symbol("+"), SExpr::Int(1), SExpr::Int(2)]))
+            SExpr::list_of(&[SExpr::list_of(&[SExpr::symbol("+"), SExpr::Int(1), SExpr::Int(2)])])
         );
     }
 
     #[test]
     fn parse_splice_expression() {
-        // ~@(rest args)
+        // ~@(rest args) => (rest args)  (bare splice passes through)
         assert_eq!(
             parse_one(&[
                 Token::UnquoteSplice,
@@ -612,13 +667,15 @@ mod parser_tests {
                 Token::symbol("rest"), Token::symbol("args"),
                 Token::RightParen
             ]),
-            SExpr::unquote_splice(SExpr::list_of(&[SExpr::symbol("rest"), SExpr::symbol("args")]))
+            SExpr::list_of(&[SExpr::symbol("rest"), SExpr::symbol("args")])
         );
     }
 
     #[test]
     fn parse_macro_defn_style() {
         // (defmacro when [test body] `(if ~test ~body nil))
+        // The quasiquote body desugars to:
+        // (concat (list 'if) (list test) (list body) (list 'nil))
         assert_eq!(
             parse_one(&[
                 Token::LeftParen,
@@ -626,7 +683,7 @@ mod parser_tests {
                 Token::LeftBracket,
                 Token::symbol("test"), Token::symbol("body"),
                 Token::RightBracket,
-                Token::Backtick,
+                Token::QuasiQuote,
                 Token::LeftParen,
                 Token::symbol("if"),
                 Token::Unquote, Token::symbol("test"),
@@ -639,12 +696,12 @@ mod parser_tests {
                 SExpr::symbol("defmacro"),
                 SExpr::symbol("when"),
                 SExpr::vector_of(&[SExpr::symbol("test"), SExpr::symbol("body")]),
-                SExpr::quasiquoted(SExpr::list_of(&[
-                    SExpr::symbol("if"),
-                    SExpr::unquote(SExpr::symbol("test")),
-                    SExpr::unquote(SExpr::symbol("body")),
-                    SExpr::symbol("nil"),
-                ])),
+                qq_concat(&[
+                    qq_list("if"),
+                    qq_unquote(SExpr::symbol("test")),
+                    qq_unquote(SExpr::symbol("body")),
+                    qq_list("nil"),
+                ]),
             ])
         );
     }
