@@ -236,9 +236,15 @@ impl<'n> IrLoweringContext<'n> {
             SExpr::List(args) => self.lower_list(args),
             SExpr::Quoted(sexpr) => match sexpr.as_ref() {
                 SExpr::List(xs) if xs.is_empty() => self.emit_nil(), 
-                SExpr::List(xs) =>  emit_collection!(self, Type::List, MakeList, xs),
+                SExpr::List(xs) => {
+                    // lower each element as if it were quoted
+                    let quoted_xs: Vec<SExpr> = xs.iter()
+                        .map(|x| SExpr::Quoted(Box::new(x.clone())))
+                        .collect();
+                    emit_collection!(self, Type::List, MakeList, &quoted_xs)
+                },
                 SExpr::Symbol(s) => self.emit_constant(Type::BoxedLispVal, Constant::Symbol(s.clone())),
-                _ => bail!("Quoted expressions Not Implemented YET")            
+                _ => self.lower_expr(sexpr)           
             },
             SExpr::Vector(sexprs) => emit_collection!(self, Type::Vector, MakeVector, &sexprs),
             SExpr::Map(pairs) => {
