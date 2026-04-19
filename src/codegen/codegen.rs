@@ -957,18 +957,8 @@ impl<'ctx> CodeGen<'ctx> {
                 Ok(())
             },
             Instruction::MakeList { dest, elements } => {
-                let mut elem_ptrs = Vec::with_capacity(elements.len());
-                for elem_ssa in elements.iter() {
-                    let (_, elem_val) = self.lookup_ssa_id_with_type(elem_ssa)?;
-                    let elem_ptr = if elem_val.is_pointer_value() {
-                        elem_val.into_pointer_value()
-                    } else {
-                        self.box_int(elem_val.into_int_value())?
-                    };
-                    elem_ptrs.push(elem_ptr);
-                }
-                let list = self.box_list(&elem_ptrs)?;
-                self.ssa_values.insert(dest.id, (dest.ty.clone(), list.into()));
+                let list_val = self.emit_prim_op(&Operator::ListNew, &elements, dest)?;
+                self.ssa_values.insert(dest.id, (dest.ty.clone(), list_val));
                 Ok(())
             },
             Instruction::Retain { value } => self.emit_retain(value),
