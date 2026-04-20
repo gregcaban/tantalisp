@@ -5,7 +5,7 @@ use std::{
 
 use crate::{
     MacroEvaluator, codegen::runtime::{
-        self, DispatchCache, JitCompilerHandle, TAG_LIST, TAG_SYMBOL, alloc_closure, alloc_cons_cell, alloc_lisp_val, alloc_string, lisp_val_decref, lisp_val_incref, lisp_val_print_refcount, runtime_get_var, runtime_lookup_fn, runtime_map_assoc, runtime_map_contains, runtime_map_dissoc, runtime_map_get, runtime_map_keys, runtime_map_len, runtime_map_merge, runtime_map_new, runtime_map_vals, runtime_poly_assoc, runtime_poly_conj, runtime_poly_contains, runtime_poly_count, runtime_poly_empty_q, runtime_poly_first, runtime_poly_get, runtime_poly_nth, runtime_poly_rest, runtime_poly_seq, runtime_register_fn, runtime_set_add, runtime_set_contains, runtime_set_difference, runtime_set_intersection, runtime_set_len, runtime_set_new, runtime_set_remove, runtime_set_union, runtime_set_var, runtime_specialize_and_call, runtime_list_concat, runtime_vector_get, runtime_vector_len, runtime_vector_new, runtime_vector_push, runtime_vector_set
+        self, DispatchCache, JitCompilerHandle, TAG_LIST, TAG_SYMBOL, alloc_closure, alloc_cons_cell, alloc_lisp_val, alloc_string, lisp_val_decref, lisp_val_incref, lisp_val_print_refcount, runtime_get_var, runtime_lookup_fn, runtime_map_assoc, runtime_map_contains, runtime_map_dissoc, runtime_map_get, runtime_map_keys, runtime_map_len, runtime_map_merge, runtime_map_new, runtime_map_vals, runtime_poly_assoc, runtime_poly_conj, runtime_poly_contains, runtime_poly_count, runtime_poly_empty_q, runtime_poly_first, runtime_poly_get, runtime_poly_nth, runtime_poly_rest, runtime_poly_seq, runtime_register_fn, runtime_set_add, runtime_set_contains, runtime_set_difference, runtime_set_intersection, runtime_set_len, runtime_set_new, runtime_set_remove, runtime_set_union, runtime_set_var, runtime_specialize_and_call, runtime_list_concat, runtime_println, runtime_vector_get, runtime_vector_len, runtime_vector_new, runtime_vector_push, runtime_vector_set
     }, ir::{
         abstract_interpreter::AbstractInterpreter, instructions::{self, Function, Instruction, Namespace, Terminator}, ir_types::{BlockId, Constant, FunctionId, FunctionSpecializationInterner, Operator, SpecializationKey, SsaId, SymbolId, Type, TypedValue}, lower_to_ir, type_applicator::TypeApplicator
     }, macro_expander::MacroExpander, parser::SExpr
@@ -65,6 +65,8 @@ pub struct CodeGen<'ctx> {
     runtime_lookup_function_fn: FunctionValue<'ctx>,
     runtime_specialize_and_call_fn: FunctionValue<'ctx>,
 
+    // I/O runtime FFI
+    runtime_println_fn: FunctionValue<'ctx>,
     // Collection runtime FFI
     runtime_list_concat_fn: FunctionValue<'ctx>,
     runtime_vector_new_fn: FunctionValue<'ctx>,
@@ -492,6 +494,10 @@ impl<'ctx> CodeGen<'ctx> {
         let runtime_specialize_and_call_fn = module.add_function(
             "runtime_specialize_and_call", runtime_specialize_and_call_type, None);
 
+        // I/O FFI declarations
+        let runtime_println_fn = module.add_function("runtime_println",
+            ptr_type.fn_type(&[ptr_type.into()], false), None);
+
         // Collection FFI declarations
         // List: runtime_list_concat(lists_ptr, count) -> ptr
         let runtime_list_concat_fn = module.add_function("runtime_list_concat",
@@ -584,6 +590,7 @@ impl<'ctx> CodeGen<'ctx> {
             runtime_register_function_fn,
             runtime_lookup_function_fn,
             runtime_specialize_and_call_fn,
+            runtime_println_fn,
             runtime_list_concat_fn,
             runtime_vector_new_fn,
             runtime_vector_get_fn,
@@ -676,6 +683,8 @@ impl<'ctx> CodeGen<'ctx> {
 
         engine.add_global_mapping(&self.runtime_specialize_and_call_fn, runtime_specialize_and_call as usize);
 
+        // I/O FFI
+        engine.add_global_mapping(&self.runtime_println_fn, runtime_println as usize);
         // Collection FFI
         engine.add_global_mapping(&self.runtime_list_concat_fn, runtime_list_concat as usize);
         engine.add_global_mapping(&self.runtime_vector_new_fn, runtime_vector_new as usize);
@@ -1479,6 +1488,22 @@ impl<'ctx> CodeGen<'ctx> {
                 let result = self.builder.build_call(self.runtime_list_concat_fn, &[arr_alloca.into(), count_val.into()], "list_concat")?
                     .try_as_basic_value().left().ok_or(anyhow!("runtime_list_concat returned void"))?;
                 Ok(result)
+            },
+            Operator::Println => {
+                match args {
+                    [val_ssa] => {
+                        let (_, val) = self.lookup_ssa_id_with_type(val_ssa)?;
+                        let val_ptr = if val.is_pointer_value() {
+                            val.into_pointer_value()
+                        } else {
+                            self.box_int(val.into_int_value())?
+                        };
+                        let result = self.builder.build_call(self.runtime_println_fn, &[val_ptr.into()], "println")?
+                            .try_as_basic_value().left().ok_or(anyhow!("runtime_println returned void"))?;
+                        Ok(result)
+                    }
+                    _ => bail!("println expects 1 argument"),
+                }
             },
             Operator::ListHead => {
                 match args {

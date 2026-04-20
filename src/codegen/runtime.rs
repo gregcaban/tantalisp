@@ -1369,6 +1369,15 @@ fn build_list_from_elements(elements: &[*mut LispValLayout]) -> *mut LispValLayo
     tail
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn runtime_println(val: *mut LispValLayout) -> *mut LispValLayout {
+    let s = lisp_val_to_display_string(val);
+    println!("{}", s);
+    let nil = alloc_lisp_val();
+    unsafe { (*nil).tag = TAG_NIL; }
+    nil
+}
+
 pub fn lisp_val_to_display_string(val: *mut LispValLayout) -> String {
     if val.is_null() { return "nil".to_string(); }
     unsafe {

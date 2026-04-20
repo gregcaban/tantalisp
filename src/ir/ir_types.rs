@@ -453,6 +453,8 @@ pub enum Operator {
         EmptyQ,      // empty?: is collection empty → Bool
         Seq,         // seq: collection → list (or nil if empty)
         Nth,         // nth: by index (list + vector only)
+        // I/O
+        Println,
 }
 
 impl Operator {
@@ -498,6 +500,7 @@ impl Operator {
             Conj => vec![Type::BoxedLispVal, Type::BoxedLispVal],
             Get | ContainsQ | Nth => vec![Type::BoxedLispVal, Type::BoxedLispVal],
             Assoc => vec![Type::BoxedLispVal, Type::BoxedLispVal, Type::BoxedLispVal],
+            Println => vec![Type::BoxedLispVal],
         }
     }
 
@@ -564,6 +567,7 @@ impl Operator {
                 Some(Type::Map) => Type::Map,
                 _ => Type::BoxedLispVal,
             },
+            Println => Type::BoxedLispVal, // returns nil
         }
     }
 }

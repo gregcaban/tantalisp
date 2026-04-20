@@ -223,6 +223,7 @@ impl<'n> IrLoweringContext<'n> {
             [SExpr::Symbol(if_sym), pred, truthy_exprs, falsy_exprs] if if_sym == "if" => self.emit_if(pred, truthy_exprs, falsy_exprs),
             [SExpr::Symbol(fn_sym), SExpr::Vector(params), body @ ..] if fn_sym == "fn" => self.emit_lambda(params, body),
             [SExpr::Symbol(def_sym), SExpr::Symbol(var_sym), val] if def_sym == "def" => self.lower_def(var_sym, val),
+            [SExpr::Symbol(let_sym), SExpr::Vector(bindings), body@..] if let_sym == "let" => self.emit_let(bindings, body),
             [SExpr::Symbol(sym), exprs @ ..] if sym == "do" => self.lower_block(exprs),            
             _ => self.emit_call(items)
          }
@@ -233,7 +234,8 @@ impl<'n> IrLoweringContext<'n> {
             SExpr::Int(i)  =>  self.emit_constant(Type::Int, Constant::Int(*i)),
             SExpr::Bool(b) => self.emit_constant( Type::Bool, Constant::Bool(*b)),
             SExpr::String(s) =>  self.emit_constant( Type::String, Constant::String(s.clone())),
-            SExpr::Symbol(sym   ) => self.lower_get_var(sym),
+            SExpr::Symbol(sym) if sym == "nil" => self.emit_nil(),
+            SExpr::Symbol(sym) => self.lower_get_var(sym),
             SExpr::List(args) => self.lower_list(args),
             SExpr::Quoted(sexpr) => match sexpr.as_ref() {
                 SExpr::List(xs) if xs.is_empty() => self.emit_nil(),
@@ -348,6 +350,24 @@ impl<'n> IrLoweringContext<'n> {
         let bb = self.current_block()?;
         bb.emit(Instruction::Const { dest: dest, value: v });
         Ok(dest_id)
+    }
+
+    fn emit_let(&mut self, bindings: &[SExpr], body: &[SExpr]) -> Result<SsaId> {
+        let old_env = self.env.clone();
+
+        for pair in bindings.chunks(2) {
+            match pair {
+                [SExpr::Symbol(name), val_expr] => {
+                    let val_id = self.lower_expr(val_expr)?;
+                    self.env.insert(name.clone(), val_id);
+                }
+                _ => bail!("let binding must be [symbol expr ...], got: {:?}", pair),
+            }
+        }
+
+        let result = self.lower_block(body)?;
+        self.env = old_env;
+        Ok(result)
     }
 
     fn lower_block(&mut self, exprs:&[SExpr]) -> Result<SsaId> {
@@ -696,6 +716,8 @@ fn parse_primop(name: &str) -> Option<Operator> {
         "assoc" => Some(Operator::Assoc),
         "contains?" => Some(Operator::ContainsQ),
         "empty?" => Some(Operator::EmptyQ),
+        // I/O
+        "println" => Some(Operator::Println),
         // Collection constructors (list/cons already matched above)
         "vec" => Some(Operator::VectorNew),
         "hash-map" => Some(Operator::MapNew),

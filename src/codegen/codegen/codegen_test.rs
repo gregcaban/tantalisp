@@ -48,6 +48,40 @@ mod codegen_test {
         assert_eq!(result.unwrap(), ":true");
     }
 
+    #[test]
+    fn test_nil_literal() {
+        let mut ctx = Context::create();
+        let mut codegen = CodeGen::new(&mut ctx, DEBUG_MODE);
+
+        source_to_ir(&mut codegen, "nil").expect("failed to parse");
+        let result = codegen.repl_compile();
+        assert!(result.is_ok(), "nil failed: {:?}", result.err());
+        assert_eq!(result.unwrap(), "nil");
+    }
+
+    #[test]
+    fn test_nil_in_if() {
+        let mut ctx = Context::create();
+        let mut codegen = CodeGen::new(&mut ctx, DEBUG_MODE);
+
+        // nil is falsy
+        source_to_ir(&mut codegen, "(if nil 1 2)").expect("failed to parse");
+        let result = codegen.repl_compile();
+        assert!(result.is_ok(), "nil in if failed: {:?}", result.err());
+        assert_eq!(result.unwrap(), "2");
+    }
+
+    #[test]
+    fn test_println_returns_nil() {
+        let mut ctx = Context::create();
+        let mut codegen = CodeGen::new(&mut ctx, DEBUG_MODE);
+
+        source_to_ir(&mut codegen, "(println 42)").expect("failed to parse");
+        let result = codegen.repl_compile();
+        assert!(result.is_ok(), "println failed: {:?}", result.err());
+        assert_eq!(result.unwrap(), "nil");
+    }
+
     // ============================================================================
     // Arithmetic Operations
     // ============================================================================

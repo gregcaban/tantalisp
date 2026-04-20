@@ -581,19 +581,22 @@ mod macro_expander_tests {
         ]));
     }
 
+    // ===== Variadic macros (& rest) =====
+
+    // ----- when (variadic) -----
+
     #[test]
     fn test_when_multi_body() {
-        // (when test & body) → (if test (do body...) nil)
         let result = expand_with_macro(
             "(defmacro when [test & body] `(if ~test (do ~@body) nil))",
-            "(when (> x 0) (print x) (+ x 1))"
+            "(when (> x 0) (println x) (+ x 1))"
         );
         assert_eq!(result, SExpr::list_of(&[
             SExpr::symbol("if"),
             SExpr::list_of(&[SExpr::symbol(">"), SExpr::symbol("x"), SExpr::Int(0)]),
             SExpr::list_of(&[
                 SExpr::symbol("do"),
-                SExpr::list_of(&[SExpr::symbol("print"), SExpr::symbol("x")]),
+                SExpr::list_of(&[SExpr::symbol("println"), SExpr::symbol("x")]),
                 SExpr::list_of(&[SExpr::symbol("+"), SExpr::symbol("x"), SExpr::Int(1)]),
             ]),
             SExpr::symbol("nil"),
@@ -601,17 +604,22 @@ mod macro_expander_tests {
     }
 
     #[test]
-    fn test_comment_discards_body() {
+    fn test_when_single_body() {
+        // Single body expression — splice should still work
         let result = expand_with_macro(
-            "(defmacro comment [& body] '())",
-            "(comment (launch-missiles) (delete-everything))"
+            "(defmacro when [test & body] `(if ~test (do ~@body) nil))",
+            "(when :true 42)"
         );
-        assert_eq!(result, SExpr::empty());
+        assert_eq!(result, SExpr::list_of(&[
+            SExpr::symbol("if"),
+            SExpr::Bool(true),
+            SExpr::list_of(&[SExpr::symbol("do"), SExpr::Int(42)]),
+            SExpr::symbol("nil"),
+        ]));
     }
 
     #[test]
-    fn test_variadic_no_rest_args() {
-        // (when test) with no body — rest is empty list
+    fn test_when_no_body() {
         let result = expand_with_macro(
             "(defmacro when [test & body] `(if ~test (do ~@body) nil))",
             "(when :true)"
@@ -621,6 +629,157 @@ mod macro_expander_tests {
             SExpr::Bool(true),
             SExpr::list_of(&[SExpr::symbol("do")]),
             SExpr::symbol("nil"),
+        ]));
+    }
+
+    // ----- unless (variadic) -----
+
+    #[test]
+    fn test_unless_multi_body() {
+        let result = expand_with_macro(
+            "(defmacro unless [test & body] `(if ~test nil (do ~@body)))",
+            "(unless (empty? xs) (println xs) (first xs))"
+        );
+        assert_eq!(result, SExpr::list_of(&[
+            SExpr::symbol("if"),
+            SExpr::list_of(&[SExpr::symbol("empty?"), SExpr::symbol("xs")]),
+            SExpr::symbol("nil"),
+            SExpr::list_of(&[
+                SExpr::symbol("do"),
+                SExpr::list_of(&[SExpr::symbol("println"), SExpr::symbol("xs")]),
+                SExpr::list_of(&[SExpr::symbol("first"), SExpr::symbol("xs")]),
+            ]),
+        ]));
+    }
+
+    // ----- comment -----
+
+    #[test]
+    fn test_comment_discards_body() {
+        let result = expand_with_macro(
+            "(defmacro comment [& body] nil)",
+            "(comment (launch-missiles) (delete-everything))"
+        );
+        // nil evaluates to empty list (our nil representation)
+        assert_eq!(result, SExpr::empty());
+    }
+
+    #[test]
+    fn test_comment_no_args() {
+        let result = expand_with_macro(
+            "(defmacro comment [& body] nil)",
+            "(comment)"
+        );
+        assert_eq!(result, SExpr::empty());
+    }
+
+    // ----- if-not -----
+
+    #[test]
+    fn test_if_not() {
+        let result = expand_with_macro(
+            "(defmacro if-not [test then else] `(if ~test ~else ~then))",
+            "(if-not (empty? xs) (first xs) 0)"
+        );
+        assert_eq!(result, SExpr::list_of(&[
+            SExpr::symbol("if"),
+            SExpr::list_of(&[SExpr::symbol("empty?"), SExpr::symbol("xs")]),
+            SExpr::Int(0),
+            SExpr::list_of(&[SExpr::symbol("first"), SExpr::symbol("xs")]),
+        ]));
+    }
+
+    // ----- defn (variadic body via do) -----
+
+    #[test]
+    fn test_defn_multi_body() {
+        let result = expand_with_macro(
+            "(defmacro defn [name params & body] `(def ~name (fn ~params ~@body)))",
+            "(defn greet [x] (println x) (+ x 1))"
+        );
+        assert_eq!(result, SExpr::list_of(&[
+            SExpr::symbol("def"),
+            SExpr::symbol("greet"),
+            SExpr::list_of(&[
+                SExpr::symbol("fn"),
+                SExpr::vector_of(&[SExpr::symbol("x")]),
+                SExpr::list_of(&[SExpr::symbol("println"), SExpr::symbol("x")]),
+                SExpr::list_of(&[SExpr::symbol("+"), SExpr::symbol("x"), SExpr::Int(1)]),
+            ]),
+        ]));
+    }
+
+    // ----- and / or / cond (recursive variadic) -----
+    // NOTE: Fully recursive variadic macros (and, or, cond) need multi-arity
+    // dispatch — different behavior for 0, 1, and N args. Our macro system
+    // doesn't support this yet (calling a macro with fewer args than positional
+    // params crashes). The 2-arg non-recursive versions work fine (tested above).
+    // These tests document the limitation:
+
+    #[test]
+    #[ignore = "recursive variadic macros need multi-arity dispatch (0-arg base case)"]
+    fn test_and_variadic_recursive() {
+        // (and a b c) should expand to nested ifs
+        // Blocked: (and) with 0 args panics — no base case
+        let _result = expand_with_macro(
+            "(defmacro and [a & rest] `(if ~a (and ~@rest) :false))",
+            "(and p q r)"
+        );
+    }
+
+    #[test]
+    #[ignore = "recursive variadic macros need multi-arity dispatch (0-arg base case)"]
+    fn test_or_variadic_recursive() {
+        let _result = expand_with_macro(
+            "(defmacro or [a & rest] `(if ~a ~a (or ~@rest)))",
+            "(or x y z)"
+        );
+    }
+
+    #[test]
+    #[ignore = "recursive variadic macros need multi-arity dispatch (0-arg base case)"]
+    fn test_cond() {
+        let _result = expand_with_macro(
+            "(defmacro cond [test expr & rest] `(if ~test ~expr (cond ~@rest)))",
+            "(cond (> x 0) 1 (< x 0) -1)"
+        );
+    }
+
+    // ----- splice in various positions -----
+
+    #[test]
+    fn test_splice_at_start() {
+        // ~@ at the start of a quasiquoted list
+        let result = expand_with_macro(
+            "(defmacro wrap [& body] `(do ~@body))",
+            "(wrap 1 2 3)"
+        );
+        assert_eq!(result, SExpr::list_of(&[
+            SExpr::symbol("do"),
+            SExpr::Int(1), SExpr::Int(2), SExpr::Int(3),
+        ]));
+    }
+
+    #[test]
+    fn test_splice_with_empty_rest() {
+        let result = expand_with_macro(
+            "(defmacro wrap [& body] `(do ~@body))",
+            "(wrap)"
+        );
+        assert_eq!(result, SExpr::list_of(&[SExpr::symbol("do")]));
+    }
+
+    #[test]
+    fn test_mixed_positional_and_rest() {
+        // First arg is positional, rest are variadic
+        let result = expand_with_macro(
+            "(defmacro log [level & msgs] `(println ~level ~@msgs))",
+            "(log 1 a b c)"
+        );
+        assert_eq!(result, SExpr::list_of(&[
+            SExpr::symbol("println"),
+            SExpr::Int(1),
+            SExpr::symbol("a"), SExpr::symbol("b"), SExpr::symbol("c"),
         ]));
     }
 
