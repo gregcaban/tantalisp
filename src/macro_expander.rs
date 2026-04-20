@@ -10,6 +10,7 @@ pub struct MacroExpander {
 struct MacroDef {
     pub name: String,
     pub params: Vec<String>,
+    pub rest_param: Option<String>,
     pub body: SExpr
 }
 
@@ -47,12 +48,13 @@ impl MacroExpander {
     }
 
     fn expand_macro(&mut self, evaluator: &mut dyn MacroEvaluator, name: &String, args: &[SExpr]) -> Result<SExpr> {
-        let MacroDef { params, body, .. } = self.macro_table.get(name)
+        let MacroDef { params, rest_param, body, .. } = self.macro_table.get(name)
           .ok_or_else(|| anyhow!("Failed to find macro definition for symbol: {}", name))?;
         let params = params.clone();
+        let rest_param = rest_param.clone();
         let body = body.clone();
 
-        let expanded_macro = substitude(&body, &params, args);
+        let expanded_macro = substitude(&body, &params, &rest_param, args);
         let expr = evaluator.eval(&expanded_macro)?;
         self.expand(evaluator, expr)
     }
@@ -73,20 +75,33 @@ impl MacroExpander {
         }
     }
 
-    fn define_macro(&mut self, name: String, params: Vec<SExpr>, body: SExpr) -> Result<SExpr>  {
+    fn define_macro(&mut self, name: String, param_exprs: Vec<SExpr>, body: SExpr) -> Result<SExpr>  {
         let macro_name = name.clone();
-        let param_names = params.iter().map(|p| match p {
-            SExpr::Symbol(s) => Ok(s.clone()),
-            _ => bail!("Macro parameter must be a symbol, got: {:?}", p)
-        }).collect::<Result<_>>()?;
-        let def = MacroDef { name, params: param_names, body };
+        let mut params = Vec::new();
+        let mut params_iter = param_exprs.iter().peekable(); 
+        let mut rest_param = None;
+
+        while let Some(p) = params_iter.next() {
+            match p {
+                SExpr::Symbol(s) if s == "&" => {
+                    match params_iter.next() {
+                        Some(SExpr::Symbol(rest_name)) => rest_param = Some(rest_name.clone()),
+                        _ => bail!("Invalid defmacro params, & must be followed by single symbol")
+                    }
+                }
+                SExpr::Symbol(s) => params.push(s.clone()),
+                _ => bail!("Macro parameter must be a symbol, got: {:?}", p)
+            }
+        }
+
+        let def = MacroDef { name, params, rest_param, body };
         self.macro_table.insert(macro_name, def); 
 
         Ok(SExpr::Quoted(Box::new(SExpr::empty())))
     }
 }
 
-fn substitude(expr: &SExpr, params: &[String], args: &[SExpr]) -> SExpr {
+fn substitude(expr: &SExpr, params: &[String], rest_param: &Option<String>, args: &[SExpr]) -> SExpr {
     match expr {
         SExpr::Int(_) | 
         SExpr::Bool(_) |
@@ -96,18 +111,23 @@ fn substitude(expr: &SExpr, params: &[String], args: &[SExpr]) -> SExpr {
         SExpr::Symbol(s) => {
             if let Some(i) = params.iter().position(|p| p == s) {
                 SExpr::Quoted(Box::new(args[i].clone()))
+            } else if rest_param.as_deref() == Some(s.as_str()) {
+                // &rest_param - bind rest of args to rest_param 
+                let rest_args = &args[params.len()..];
+                SExpr::Quoted(Box::new(SExpr::list_of(rest_args)))
             } else {
                 expr.clone()
             }
         }
         
-        SExpr::List(sexprs) => SExpr::List(sexprs.iter().map(|e| substitude(e, params, args)).collect()),
-        SExpr::Vector(sexprs) => SExpr::Vector(sexprs.iter().map(|e| substitude(e, params, args)).collect()),
+        SExpr::List(sexprs) => SExpr::List(sexprs.iter().map(|e| substitude(e, params, rest_param, args)).collect()),
+        SExpr::Vector(sexprs) => SExpr::Vector(sexprs.iter().map(|e| substitude(e, params, rest_param, args)).collect()),
         SExpr::Map(items) => SExpr::Map(items.into_iter()
                                                     .map(|(k, v)| 
-                                                        (substitude(k, params, args), substitude(v, params, args)))
+                                                        (substitude(k, params, rest_param, args), 
+                                                            substitude(v, params, rest_param, args)))
                                                     .collect()),
-        SExpr::Set(sexprs) => SExpr::Set(sexprs.iter().map(|e| substitude(e, params, args)).collect()),
+        SExpr::Set(sexprs) => SExpr::Set(sexprs.iter().map(|e| substitude(e, params, rest_param, args)).collect()),
     }
 }
 
@@ -560,4 +580,48 @@ mod macro_expander_tests {
             SExpr::symbol("nil"),
         ]));
     }
+
+    #[test]
+    fn test_when_multi_body() {
+        // (when test & body) → (if test (do body...) nil)
+        let result = expand_with_macro(
+            "(defmacro when [test & body] `(if ~test (do ~@body) nil))",
+            "(when (> x 0) (print x) (+ x 1))"
+        );
+        assert_eq!(result, SExpr::list_of(&[
+            SExpr::symbol("if"),
+            SExpr::list_of(&[SExpr::symbol(">"), SExpr::symbol("x"), SExpr::Int(0)]),
+            SExpr::list_of(&[
+                SExpr::symbol("do"),
+                SExpr::list_of(&[SExpr::symbol("print"), SExpr::symbol("x")]),
+                SExpr::list_of(&[SExpr::symbol("+"), SExpr::symbol("x"), SExpr::Int(1)]),
+            ]),
+            SExpr::symbol("nil"),
+        ]));
+    }
+
+    #[test]
+    fn test_comment_discards_body() {
+        let result = expand_with_macro(
+            "(defmacro comment [& body] '())",
+            "(comment (launch-missiles) (delete-everything))"
+        );
+        assert_eq!(result, SExpr::empty());
+    }
+
+    #[test]
+    fn test_variadic_no_rest_args() {
+        // (when test) with no body — rest is empty list
+        let result = expand_with_macro(
+            "(defmacro when [test & body] `(if ~test (do ~@body) nil))",
+            "(when :true)"
+        );
+        assert_eq!(result, SExpr::list_of(&[
+            SExpr::symbol("if"),
+            SExpr::Bool(true),
+            SExpr::list_of(&[SExpr::symbol("do")]),
+            SExpr::symbol("nil"),
+        ]));
+    }
+
 }
