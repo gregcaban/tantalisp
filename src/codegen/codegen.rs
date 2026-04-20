@@ -2582,6 +2582,14 @@ pub fn lisp_val_to_sexpr(lisp_val_ptr: *mut LispValLayout) -> Result<SExpr> {
         }
         TAG_NIL => Ok(SExpr::List(vec![])),
         TAG_LAMBDA => Ok(SExpr::symbol("#<lambda>")),
+        TAG_VECTOR => {
+            let tl_vec = unsafe { &*(lisp_val.data as *const runtime::TlVector) };
+            let mut items = vec![];
+            for elem in tl_vec.0.iter() {
+                items.push(lisp_val_to_sexpr(*elem)?);
+            }
+            Ok(SExpr::Vector(items))
+        }
         _ => bail!("lisp_val_to_sexpr: unsupported tag {}", lisp_val.tag),
     }
 }

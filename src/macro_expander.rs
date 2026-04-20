@@ -242,7 +242,6 @@ mod macro_expander_tests {
     }
 
     #[test]
-    #[ignore = "needs quasiquote to prevent eager apply during expansion"]
     fn test_macro_with_list_construction() {
         // Macro that builds a def expression
         let mut e = MacroExpander::new();
@@ -288,5 +287,277 @@ mod macro_expander_tests {
         let expr = SExpr::Quoted(Box::new(SExpr::symbol("hello")));
         let result = e.expand(&mut codegen, expr.clone()).unwrap();
         assert_eq!(result, expr);
+    }
+
+    // ===== Quasiquote-based macros =====
+
+    /// Helper: define a macro and expand an expression in one step.
+    fn expand_with_macro(macro_def: &str, expr: &str) -> SExpr {
+        let mut e = MacroExpander::new();
+        let ctx = Context::create();
+        let mut codegen = CodeGen::new(&ctx, false);
+
+        let def = source_to_ast(macro_def).expect("failed to parse macro def");
+        e.expand(&mut codegen, def).expect("macro definition failed");
+
+        let input = source_to_ast(expr).expect("failed to parse expression");
+        e.expand(&mut codegen, input).expect("macro expansion failed")
+    }
+
+    // ----- when -----
+
+    #[test]
+    fn test_when_quasiquote() {
+        // (when test body) → (if test body nil)
+        let result = expand_with_macro(
+            "(defmacro when [test body] `(if ~test ~body nil))",
+            "(when (> x 0) (print x))"
+        );
+        assert_eq!(result, SExpr::list_of(&[
+            SExpr::symbol("if"),
+            SExpr::list_of(&[SExpr::symbol(">"), SExpr::symbol("x"), SExpr::Int(0)]),
+            SExpr::list_of(&[SExpr::symbol("print"), SExpr::symbol("x")]),
+            SExpr::symbol("nil"),
+        ]));
+    }
+
+    #[test]
+    fn test_when_with_literal_body() {
+        let result = expand_with_macro(
+            "(defmacro when [test body] `(if ~test ~body nil))",
+            "(when :true 42)"
+        );
+        assert_eq!(result, SExpr::list_of(&[
+            SExpr::symbol("if"),
+            SExpr::Bool(true),
+            SExpr::Int(42),
+            SExpr::symbol("nil"),
+        ]));
+    }
+
+    // ----- unless -----
+
+    #[test]
+    fn test_unless_quasiquote() {
+        // (unless test body) → (if test nil body)
+        let result = expand_with_macro(
+            "(defmacro unless [test body] `(if ~test nil ~body))",
+            "(unless (empty? xs) (first xs))"
+        );
+        assert_eq!(result, SExpr::list_of(&[
+            SExpr::symbol("if"),
+            SExpr::list_of(&[SExpr::symbol("empty?"), SExpr::symbol("xs")]),
+            SExpr::symbol("nil"),
+            SExpr::list_of(&[SExpr::symbol("first"), SExpr::symbol("xs")]),
+        ]));
+    }
+
+    // ----- and -----
+
+    #[test]
+    fn test_and_both_exprs() {
+        // (and a b) → (if a b :false)
+        let result = expand_with_macro(
+            "(defmacro and [a b] `(if ~a ~b :false))",
+            "(and (> x 0) (< x 100))"
+        );
+        assert_eq!(result, SExpr::list_of(&[
+            SExpr::symbol("if"),
+            SExpr::list_of(&[SExpr::symbol(">"), SExpr::symbol("x"), SExpr::Int(0)]),
+            SExpr::list_of(&[SExpr::symbol("<"), SExpr::symbol("x"), SExpr::Int(100)]),
+            SExpr::Bool(false),
+        ]));
+    }
+
+    #[test]
+    fn test_and_with_literals() {
+        let result = expand_with_macro(
+            "(defmacro and [a b] `(if ~a ~b :false))",
+            "(and :true :false)"
+        );
+        assert_eq!(result, SExpr::list_of(&[
+            SExpr::symbol("if"),
+            SExpr::Bool(true),
+            SExpr::Bool(false),
+            SExpr::Bool(false),
+        ]));
+    }
+
+    // ----- or -----
+
+    #[test]
+    fn test_or_both_exprs() {
+        // (or a b) → (if a a b) — note: evaluates a twice (needs gensym to fix)
+        let result = expand_with_macro(
+            "(defmacro or [a b] `(if ~a ~a ~b))",
+            "(or (> x 0) (< x 100))"
+        );
+        assert_eq!(result, SExpr::list_of(&[
+            SExpr::symbol("if"),
+            SExpr::list_of(&[SExpr::symbol(">"), SExpr::symbol("x"), SExpr::Int(0)]),
+            SExpr::list_of(&[SExpr::symbol(">"), SExpr::symbol("x"), SExpr::Int(0)]),
+            SExpr::list_of(&[SExpr::symbol("<"), SExpr::symbol("x"), SExpr::Int(100)]),
+        ]));
+    }
+
+    #[test]
+    fn test_or_with_literals() {
+        let result = expand_with_macro(
+            "(defmacro or [a b] `(if ~a ~a ~b))",
+            "(or :false 42)"
+        );
+        assert_eq!(result, SExpr::list_of(&[
+            SExpr::symbol("if"),
+            SExpr::Bool(false),
+            SExpr::Bool(false),
+            SExpr::Int(42),
+        ]));
+    }
+
+    // ----- defn -----
+
+    #[test]
+    fn test_defn_simple() {
+        // (defn name params body) → (def name (fn params body))
+        let result = expand_with_macro(
+            "(defmacro defn [name params body] `(def ~name (fn ~params ~body)))",
+            "(defn inc [x] (+ x 1))"
+        );
+        assert_eq!(result, SExpr::list_of(&[
+            SExpr::symbol("def"),
+            SExpr::symbol("inc"),
+            SExpr::list_of(&[
+                SExpr::symbol("fn"),
+                SExpr::vector_of(&[SExpr::symbol("x")]),
+                SExpr::list_of(&[SExpr::symbol("+"), SExpr::symbol("x"), SExpr::Int(1)]),
+            ]),
+        ]));
+    }
+
+    #[test]
+    fn test_defn_multiple_params() {
+        let result = expand_with_macro(
+            "(defmacro defn [name params body] `(def ~name (fn ~params ~body)))",
+            "(defn add [a b] (+ a b))"
+        );
+        assert_eq!(result, SExpr::list_of(&[
+            SExpr::symbol("def"),
+            SExpr::symbol("add"),
+            SExpr::list_of(&[
+                SExpr::symbol("fn"),
+                SExpr::vector_of(&[SExpr::symbol("a"), SExpr::symbol("b")]),
+                SExpr::list_of(&[SExpr::symbol("+"), SExpr::symbol("a"), SExpr::symbol("b")]),
+            ]),
+        ]));
+    }
+
+    #[test]
+    fn test_defn_recursive() {
+        // defn should work for recursive functions
+        let result = expand_with_macro(
+            "(defmacro defn [name params body] `(def ~name (fn ~params ~body)))",
+            "(defn fact [n] (if (<= n 1) 1 (* n (fact (- n 1)))))"
+        );
+        assert_eq!(result, SExpr::list_of(&[
+            SExpr::symbol("def"),
+            SExpr::symbol("fact"),
+            SExpr::list_of(&[
+                SExpr::symbol("fn"),
+                SExpr::vector_of(&[SExpr::symbol("n")]),
+                SExpr::list_of(&[
+                    SExpr::symbol("if"),
+                    SExpr::list_of(&[SExpr::symbol("<="), SExpr::symbol("n"), SExpr::Int(1)]),
+                    SExpr::Int(1),
+                    SExpr::list_of(&[
+                        SExpr::symbol("*"),
+                        SExpr::symbol("n"),
+                        SExpr::list_of(&[
+                            SExpr::symbol("fact"),
+                            SExpr::list_of(&[SExpr::symbol("-"), SExpr::symbol("n"), SExpr::Int(1)]),
+                        ]),
+                    ]),
+                ]),
+            ]),
+        ]));
+    }
+
+    // ----- defconst (list-based, no quasiquote) -----
+
+    #[test]
+    fn test_defconst_with_auto_quoting() {
+        // This previously required quasiquote but now works with auto-quoting
+        let result = expand_with_macro(
+            "(defmacro defconst [name val] (list 'def name val))",
+            "(defconst x 42)"
+        );
+        assert_eq!(result, SExpr::list_of(&[
+            SExpr::symbol("def"),
+            SExpr::symbol("x"),
+            SExpr::Int(42),
+        ]));
+    }
+
+    // ----- nested macro expansion -----
+
+    #[test]
+    fn test_nested_when_in_defn() {
+        // Define both macros, then use one inside the other
+        let mut e = MacroExpander::new();
+        let ctx = Context::create();
+        let mut codegen = CodeGen::new(&ctx, false);
+
+        let def1 = source_to_ast("(defmacro when [test body] `(if ~test ~body nil))").unwrap();
+        e.expand(&mut codegen, def1).unwrap();
+
+        let def2 = source_to_ast("(defmacro defn [name params body] `(def ~name (fn ~params ~body)))").unwrap();
+        e.expand(&mut codegen, def2).unwrap();
+
+        // (defn abs [x] (when (> x 0) x)) should expand both macros
+        let input = source_to_ast("(defn abs [x] (when (> x 0) x))").unwrap();
+        let result = e.expand(&mut codegen, input).unwrap();
+
+        assert_eq!(result, SExpr::list_of(&[
+            SExpr::symbol("def"),
+            SExpr::symbol("abs"),
+            SExpr::list_of(&[
+                SExpr::symbol("fn"),
+                SExpr::vector_of(&[SExpr::symbol("x")]),
+                SExpr::list_of(&[
+                    SExpr::symbol("if"),
+                    SExpr::list_of(&[SExpr::symbol(">"), SExpr::symbol("x"), SExpr::Int(0)]),
+                    SExpr::symbol("x"),
+                    SExpr::symbol("nil"),
+                ]),
+            ]),
+        ]));
+    }
+
+    #[test]
+    fn test_and_in_when() {
+        let mut e = MacroExpander::new();
+        let ctx = Context::create();
+        let mut codegen = CodeGen::new(&ctx, false);
+
+        let def1 = source_to_ast("(defmacro and [a b] `(if ~a ~b :false))").unwrap();
+        e.expand(&mut codegen, def1).unwrap();
+
+        let def2 = source_to_ast("(defmacro when [test body] `(if ~test ~body nil))").unwrap();
+        e.expand(&mut codegen, def2).unwrap();
+
+        // (when (and a b) x) → (if (if a b false) x nil)
+        let input = source_to_ast("(when (and p q) 42)").unwrap();
+        let result = e.expand(&mut codegen, input).unwrap();
+
+        assert_eq!(result, SExpr::list_of(&[
+            SExpr::symbol("if"),
+            SExpr::list_of(&[
+                SExpr::symbol("if"),
+                SExpr::symbol("p"),
+                SExpr::symbol("q"),
+                SExpr::Bool(false),
+            ]),
+            SExpr::Int(42),
+            SExpr::symbol("nil"),
+        ]));
     }
 }

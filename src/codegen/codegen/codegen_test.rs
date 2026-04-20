@@ -565,6 +565,157 @@ mod codegen_test {
     }
 
     // ============================================================================
+    // Do (multi-expression sequencing)
+    // ============================================================================
+
+    #[test]
+    fn test_do_returns_last() {
+        let mut ctx = Context::create();
+        let mut codegen = CodeGen::new(&mut ctx, DEBUG_MODE);
+
+        source_to_ir(&mut codegen, "(do 1 2 3)").expect("failed to parse");
+        let result = codegen.repl_compile();
+        assert!(result.is_ok(), "do failed: {:?}", result.err());
+        assert_eq!(result.unwrap(), "3");
+    }
+
+    #[test]
+    fn test_do_single_expr() {
+        let mut ctx = Context::create();
+        let mut codegen = CodeGen::new(&mut ctx, DEBUG_MODE);
+
+        source_to_ir(&mut codegen, "(do 42)").expect("failed to parse");
+        let result = codegen.repl_compile();
+        assert!(result.is_ok(), "do single failed: {:?}", result.err());
+        assert_eq!(result.unwrap(), "42");
+    }
+
+    #[test]
+    fn test_do_with_expressions() {
+        let mut ctx = Context::create();
+        let mut codegen = CodeGen::new(&mut ctx, DEBUG_MODE);
+
+        source_to_ir(&mut codegen, "(do (+ 1 2) (+ 3 4) (+ 5 6))").expect("failed to parse");
+        let result = codegen.repl_compile();
+        assert!(result.is_ok(), "do exprs failed: {:?}", result.err());
+        assert_eq!(result.unwrap(), "11");
+    }
+
+    #[test]
+    fn test_do_empty() {
+        let mut ctx = Context::create();
+        let mut codegen = CodeGen::new(&mut ctx, DEBUG_MODE);
+
+        source_to_ir(&mut codegen, "(do)").expect("failed to parse");
+        let result = codegen.repl_compile();
+        assert!(result.is_ok(), "do empty failed: {:?}", result.err());
+        assert_eq!(result.unwrap(), "nil");
+    }
+
+    #[test]
+    fn test_do_in_if_branch() {
+        let mut ctx = Context::create();
+        let mut codegen = CodeGen::new(&mut ctx, DEBUG_MODE);
+
+        source_to_ir(&mut codegen, "(if :true (do 1 2 42) 0)").expect("failed to parse");
+        let result = codegen.repl_compile();
+        assert!(result.is_ok(), "do in if failed: {:?}", result.err());
+        assert_eq!(result.unwrap(), "42");
+    }
+
+    #[test]
+    fn test_do_in_if_else() {
+        let mut ctx = Context::create();
+        let mut codegen = CodeGen::new(&mut ctx, DEBUG_MODE);
+
+        source_to_ir(&mut codegen, "(if :false (do 1 2) (do 3 4 99))").expect("failed to parse");
+        let result = codegen.repl_compile();
+        assert!(result.is_ok(), "do in if else failed: {:?}", result.err());
+        assert_eq!(result.unwrap(), "99");
+    }
+
+    #[test]
+    fn test_do_with_def() {
+        let mut ctx = Context::create();
+        let mut codegen = CodeGen::new(&mut ctx, DEBUG_MODE);
+
+        source_to_ir(&mut codegen, "(do (def x 10) (def y 20) (+ x y))").expect("failed to parse");
+        let result = codegen.repl_compile();
+        assert!(result.is_ok(), "do with def failed: {:?}", result.err());
+        assert_eq!(result.unwrap(), "30");
+    }
+
+    #[test]
+    fn test_do_nested() {
+        let mut ctx = Context::create();
+        let mut codegen = CodeGen::new(&mut ctx, DEBUG_MODE);
+
+        source_to_ir(&mut codegen, "(do (do 1 2) (do 3 4))").expect("failed to parse");
+        let result = codegen.repl_compile();
+        assert!(result.is_ok(), "nested do failed: {:?}", result.err());
+        assert_eq!(result.unwrap(), "4");
+    }
+
+    // ============================================================================
+    // Multi-body fn
+    // ============================================================================
+
+    #[test]
+    fn test_fn_multi_body_returns_last() {
+        let mut ctx = Context::create();
+        let mut codegen = CodeGen::new(&mut ctx, DEBUG_MODE);
+
+        source_to_ir(&mut codegen, "(def f (fn [x] (+ x 1) (+ x 2)))").expect("failed to parse");
+        codegen.repl_compile().expect("def failed");
+
+        source_to_ir(&mut codegen, "(f 10)").expect("failed to parse");
+        let result = codegen.repl_compile();
+        assert!(result.is_ok(), "multi-body fn failed: {:?}", result.err());
+        assert_eq!(result.unwrap(), "12");
+    }
+
+    #[test]
+    fn test_fn_multi_body_with_def() {
+        let mut ctx = Context::create();
+        let mut codegen = CodeGen::new(&mut ctx, DEBUG_MODE);
+
+        source_to_ir(&mut codegen, "(def f (fn [] (def a 10) (def b 20) (+ a b)))").expect("failed to parse");
+        codegen.repl_compile().expect("def failed");
+
+        source_to_ir(&mut codegen, "(f)").expect("failed to parse");
+        let result = codegen.repl_compile();
+        assert!(result.is_ok(), "multi-body fn with def failed: {:?}", result.err());
+        assert_eq!(result.unwrap(), "30");
+    }
+
+    #[test]
+    fn test_fn_single_body_still_works() {
+        // Regression: single-body fn must still work
+        let mut ctx = Context::create();
+        let mut codegen = CodeGen::new(&mut ctx, DEBUG_MODE);
+
+        source_to_ir(&mut codegen, "(def inc (fn [x] (+ x 1)))").expect("failed to parse");
+        codegen.repl_compile().expect("def failed");
+
+        source_to_ir(&mut codegen, "(inc 41)").expect("failed to parse");
+        let result = codegen.repl_compile();
+        assert!(result.is_ok(), "single-body fn failed: {:?}", result.err());
+        assert_eq!(result.unwrap(), "42");
+    }
+
+    #[test]
+    fn test_fn_multi_body_inline_call() {
+        // Call multi-body lambda directly without def
+        let mut ctx = Context::create();
+        let mut codegen = CodeGen::new(&mut ctx, DEBUG_MODE);
+
+        source_to_ir(&mut codegen, "((fn [x] (+ x 1) (+ x 2) (+ x 3)) 10)").expect("failed to parse");
+        let result = codegen.repl_compile();
+        assert!(result.is_ok(), "inline multi-body fn failed: {:?}", result.err());
+        assert_eq!(result.unwrap(), "13");
+    }
+
+    // ============================================================================
     // List Operations
     // ============================================================================
 

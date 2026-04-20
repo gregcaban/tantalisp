@@ -221,8 +221,9 @@ impl<'n> IrLoweringContext<'n> {
         match items {
             [] => self.emit_nil(),
             [SExpr::Symbol(if_sym), pred, truthy_exprs, falsy_exprs] if if_sym == "if" => self.emit_if(pred, truthy_exprs, falsy_exprs),
-            [SExpr::Symbol(fn_sym), SExpr::Vector(params), body] if fn_sym == "fn" => self.emit_lambda(params, body),
+            [SExpr::Symbol(fn_sym), SExpr::Vector(params), body @ ..] if fn_sym == "fn" => self.emit_lambda(params, body),
             [SExpr::Symbol(def_sym), SExpr::Symbol(var_sym), val] if def_sym == "def" => self.lower_def(var_sym, val),
+            [SExpr::Symbol(sym), exprs @ ..] if sym == "do" => self.lower_block(exprs),            
             _ => self.emit_call(items)
          }
     }
@@ -235,16 +236,21 @@ impl<'n> IrLoweringContext<'n> {
             SExpr::Symbol(sym   ) => self.lower_get_var(sym),
             SExpr::List(args) => self.lower_list(args),
             SExpr::Quoted(sexpr) => match sexpr.as_ref() {
-                SExpr::List(xs) if xs.is_empty() => self.emit_nil(), 
+                SExpr::List(xs) if xs.is_empty() => self.emit_nil(),
                 SExpr::List(xs) => {
-                    // lower each element as if it were quoted
                     let quoted_xs: Vec<SExpr> = xs.iter()
                         .map(|x| SExpr::Quoted(Box::new(x.clone())))
                         .collect();
                     emit_collection!(self, Type::List, MakeList, &quoted_xs)
                 },
+                SExpr::Vector(xs) => {
+                    let quoted_xs: Vec<SExpr> = xs.iter()
+                        .map(|x| SExpr::Quoted(Box::new(x.clone())))
+                        .collect();
+                    emit_collection!(self, Type::Vector, MakeVector, &quoted_xs)
+                },
                 SExpr::Symbol(s) => self.emit_constant(Type::BoxedLispVal, Constant::Symbol(s.clone())),
-                _ => self.lower_expr(sexpr)           
+                _ => self.lower_expr(sexpr)
             },
             SExpr::Vector(sexprs) => emit_collection!(self, Type::Vector, MakeVector, &sexprs),
             SExpr::Map(pairs) => {
@@ -406,7 +412,7 @@ impl<'n> IrLoweringContext<'n> {
         Ok(result_id)
     }
 
-    fn collect_free_vars(&self, body: &SExpr, bound_params: &HashSet<String>) -> HashSet<String> {
+    fn collect_free_vars(&self, body: &[SExpr], bound_params: &HashSet<String>) -> HashSet<String> {
         let mut free_vars = HashSet::new();
   
         fn visit(expr: &SExpr, bound: &HashSet<String>, free: &mut HashSet<String>) {
@@ -442,13 +448,14 @@ impl<'n> IrLoweringContext<'n> {
             }
         }
   
-
-        visit(body, bound_params, &mut free_vars);
+        for body_expr in body {
+            visit(body_expr, bound_params, &mut free_vars);
+        }
   
         free_vars
     }
     
-    fn emit_lambda(&mut self, params: &[SExpr], body: &SExpr) -> Result<SsaId> {
+    fn emit_lambda(&mut self, params: &[SExpr], body: &[SExpr]) -> Result<SsaId> {
         // need to store current state, as new function needs fresh env and builder
         let old_builder = std::mem::replace(&mut self.builder, FunctionIrBuilder::new());
         let old_env = std::mem::replace(&mut self.env, HashMap::new());
@@ -492,7 +499,7 @@ impl<'n> IrLoweringContext<'n> {
          }).collect::<Result<_>>()?;
          self.current_params = typed_params.clone();
 
-         let mut result = self.lower_expr(body)?;
+         let mut result = self.lower_block(body)?;
          let result_type = self.get_ssa_type(result)?;
 
          // Originals always return BoxedLispVal (ptr ABI) so they can be called
