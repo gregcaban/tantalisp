@@ -217,17 +217,43 @@ impl<'n> IrLoweringContext<'n> {
     }
 
 
+
     fn lower_list(&mut self, items:&[SExpr]) -> Result<SsaId> {
         match items {
             [] => self.emit_nil(),
             [SExpr::Symbol(if_sym), pred, truthy_exprs, falsy_exprs] if if_sym == "if" => self.emit_if(pred, truthy_exprs, falsy_exprs),
             [SExpr::Symbol(fn_sym), SExpr::Vector(params), body @ ..] if fn_sym == "fn" => self.emit_lambda(params, body),
             [SExpr::Symbol(def_sym), SExpr::Symbol(var_sym), val] if def_sym == "def" => self.lower_def(var_sym, val),
-            [SExpr::Symbol(let_sym), SExpr::Vector(bindings), body@..] if let_sym == "let" => self.emit_let(bindings, body),
+            [SExpr::Symbol(let_sym), SExpr::Vector(bindings), body@..] 
+                if let_sym == "let" => self.emit_let(bindings, body),
             [SExpr::Symbol(sym), exprs @ ..] if sym == "do" => self.lower_block(exprs),            
             _ => self.emit_call(items)
          }
     }
+    
+    fn emit_let(&mut self, bindings: &[SExpr], body: &[SExpr]) -> Result<SsaId> {
+        if bindings.len() % 2 != 0 {
+            bail!("let form requires even number of binding forms, got: {}", bindings.len())
+        }
+        let current_env = self.env.clone();
+
+        // expand local env with provided bindings
+        for pair in bindings.chunks(2) {
+            match pair {
+                [SExpr::Symbol(name), val] => {
+                    let val_id = self.lower_expr(val)?;
+                    self.env.insert(name.clone(), val_id);
+                }
+                _ => bail!("let binding must be [symbol expr], got: {:?}", pair),
+            }
+        }
+        // lower body using expanded local env
+        let result = self.lower_block(body)?;
+
+        self.env = current_env;
+        Ok(result)
+    }
+
 
     pub fn lower_expr(&mut self, expr: &SExpr) -> Result<SsaId> {
         match expr {
@@ -352,24 +378,6 @@ impl<'n> IrLoweringContext<'n> {
         Ok(dest_id)
     }
 
-    fn emit_let(&mut self, bindings: &[SExpr], body: &[SExpr]) -> Result<SsaId> {
-        let old_env = self.env.clone();
-
-        for pair in bindings.chunks(2) {
-            match pair {
-                [SExpr::Symbol(name), val_expr] => {
-                    let val_id = self.lower_expr(val_expr)?;
-                    self.env.insert(name.clone(), val_id);
-                }
-                _ => bail!("let binding must be [symbol expr ...], got: {:?}", pair),
-            }
-        }
-
-        let result = self.lower_block(body)?;
-        self.env = old_env;
-        Ok(result)
-    }
-
     fn lower_block(&mut self, exprs:&[SExpr]) -> Result<SsaId> {
         let body_exprs = self.lower_sequence(exprs)?;
         Ok(body_exprs.last().copied().expect("lower_sequence guarantees non-empty"))
@@ -442,15 +450,33 @@ impl<'n> IrLoweringContext<'n> {
                 }
                 SExpr::List(exprs)  => {
                     match &exprs[..] {
-                        [SExpr::Symbol(fn_sym), SExpr::Vector(params), body] if fn_sym == "fn" => {
+                        [SExpr::Symbol(fn_sym), 
+                            SExpr::Vector(params), 
+                            body @ ..] if fn_sym == "fn" => {
                             let mut new_bound = bound.clone();
                             for param in params {
                                 if let SExpr::Symbol(p) = param {
                                     new_bound.insert(p.clone());
                                 }
                             }
-                            visit(&body, &new_bound, free);
+                            for body_expr in body {
+                                visit(body_expr, &new_bound, free);
+                            }
                         },
+                        [SExpr::Symbol(let_sym), 
+                            SExpr::Vector(bindings), 
+                            body @ ..] if let_sym == "let" => {
+                                let mut new_bound = bound.clone();
+                                for pair in bindings.chunks(2) {
+                                    if let [SExpr::Symbol(name), val_expr] = pair {
+                                        visit(val_expr, &new_bound, free); // value expr sees outer bound + bindings defined before itself
+                                        new_bound.insert(name.clone()); // `name` is visible for further val_expr in further bindings
+                                    }
+                                }
+                                for body_expr in body {
+                                    visit(body_expr, &new_bound, free);
+                                }
+                            },
                         _ => {
                             for e in exprs {
                                 visit(e, bound, free);
@@ -458,9 +484,15 @@ impl<'n> IrLoweringContext<'n> {
                         }
                     }
                 },
-                SExpr::Vector(exprs) => {
+                SExpr::Vector(exprs) | SExpr::Set(exprs) => {
                     for e in exprs {
                         visit(e, bound, free);
+                    }
+                }
+                SExpr::Map(pairs) => {
+                    for (k, v) in pairs {
+                        visit(k, bound, free);
+                        visit(v, bound, free);
                     }
                 }
                 SExpr::Quoted(e) => visit(e, bound, free),

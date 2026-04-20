@@ -17,6 +17,16 @@ mod codegen_test {
         Ok(())
     }
 
+    /// Compile and evaluate a single expression, assert the display output.
+    fn assert_result(source: &str, expected: &str) {
+        let mut ctx = Context::create();
+        let mut codegen = CodeGen::new(&mut ctx, DEBUG_MODE);
+        source_to_ir(&mut codegen, source).unwrap_or_else(|e| panic!("failed to lower: {}\n  source: {}", e, source));
+        let result = codegen.repl_compile();
+        assert!(result.is_ok(), "compile failed: {:?}\n  source: {}", result.err(), source);
+        assert_eq!(result.unwrap(), expected, "\n  source: {}", source);
+    }
+
     // ============================================================================
     // Basic Scalar Tests
     // ============================================================================
@@ -747,6 +757,51 @@ mod codegen_test {
         let result = codegen.repl_compile();
         assert!(result.is_ok(), "inline multi-body fn failed: {:?}", result.err());
         assert_eq!(result.unwrap(), "13");
+    }
+
+    // ============================================================================
+    // Let (local bindings)
+    // ============================================================================
+
+    #[test]
+    fn test_let_single_binding() {
+        assert_result("(let [x 42] x)", "42");
+    }
+
+    #[test]
+    fn test_let_multi_binding() {
+        assert_result("(let [x 1 y 2] (+ x y))", "3");
+    }
+
+    #[test]
+    fn test_let_sequential_binding() {
+        // y sees x
+        assert_result("(let [x 10 y (+ x 1)] y)", "11");
+    }
+
+    #[test]
+    fn test_let_body_multi_expr() {
+        assert_result("(let [x 1] (+ x 1) (+ x 2))", "3");
+    }
+
+    #[test]
+    fn test_let_nested() {
+        assert_result("(let [x 1] (let [y 2] (+ x y)))", "3");
+    }
+
+    #[test]
+    fn test_let_shadows_outer() {
+        assert_result("(let [x 1] (let [x 2] x))", "2");
+    }
+
+    #[test]
+    fn test_let_with_fn() {
+        assert_result("(let [inc (fn [x] (+ x 1))] (inc 41))", "42");
+    }
+
+    #[test]
+    fn test_let_in_fn() {
+        assert_result("(def f (fn [a b] (let [sum (+ a b)] (* sum 2)))) (f 3 4)", "14");
     }
 
     // ============================================================================
