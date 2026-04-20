@@ -814,7 +814,7 @@ mod codegen_test {
         let mut codegen = CodeGen::new(&mut ctx, DEBUG_MODE);
         load_prelude(&mut codegen);
 
-        source_to_ir(&mut codegen, "(concat (list (list 1 2) (list 3 4) (list 5)))").expect("failed to parse");
+        source_to_ir(&mut codegen, "(concat (list 1 2) (list 3 4) (list 5))").expect("failed to parse");
         let result = codegen.repl_compile();
         assert!(result.is_ok(), "concat failed: {:?}", result.err());
         assert_eq!(result.unwrap(), "(1 2 3 4 5)");

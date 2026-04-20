@@ -676,6 +676,7 @@ fn parse_primop(name: &str) -> Option<Operator> {
         ">=" => Some(Operator::Ge),
         "!=" => Some(Operator::Ne),
         "list" => Some(Operator::ListNew),
+        "concat" => Some(Operator::ListConcat),
         "cons" => Some(Operator::ListCons),
         // Polymorphic collection operations
         "count" => Some(Operator::Count),

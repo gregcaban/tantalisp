@@ -394,6 +394,46 @@ pub extern "C" fn runtime_vector_new(elements: *const *mut LispValLayout, count:
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn runtime_list_concat(lists: *const *mut LispValLayout, count: u64) -> *mut LispValLayout {
+    // Collect all elements from all lists into a flat vec, then build a single list
+    let mut elements: Vec<*mut LispValLayout> = Vec::new();
+    for i in 0..count as usize {
+        let mut current = unsafe { *lists.add(i) };
+        loop {
+            let tag = unsafe { (*current).tag };
+            if tag == TAG_NIL {
+                break;
+            }
+            if tag != TAG_LIST {
+                break;
+            }
+            let cons = unsafe { (*current).data as *mut ConsCellLayout };
+            let head = unsafe { (*cons).head };
+            lisp_val_incref(head);
+            elements.push(head);
+            current = unsafe { (*cons).tail };
+        }
+    }
+    // Build list right-to-left
+    let mut tail = alloc_lisp_val();
+    unsafe { (*tail).tag = TAG_NIL; }
+    for elem in elements.into_iter().rev() {
+        let cons = alloc_cons_cell();
+        unsafe {
+            (*cons).head = elem;
+            (*cons).tail = tail;
+        }
+        let node = alloc_lisp_val();
+        unsafe {
+            (*node).tag = TAG_LIST;
+            (*node).data = cons as i64;
+        }
+        tail = node;
+    }
+    tail
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn runtime_vector_get(vec_ptr: *mut LispValLayout, index: i64) -> *mut LispValLayout {
     unsafe {
         let tl_vec = &*((*vec_ptr).data as *const TlVector);
