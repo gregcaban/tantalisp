@@ -5,6 +5,8 @@ use anyhow::{Result, bail, anyhow};
 
 pub struct MacroExpander {
     pub macro_table: HashMap<String, MacroDef>,
+    pub gensyms: HashMap<String, String>,
+    pub gensym_counter: u64,
 }
 
 struct MacroDef {
@@ -16,7 +18,7 @@ struct MacroDef {
 
 impl MacroExpander {
     pub fn new() -> MacroExpander {
-        MacroExpander { macro_table: HashMap::new() }
+        MacroExpander { macro_table: HashMap::new(), gensyms: HashMap::new(), gensym_counter: 0 }
     }
 
     pub fn expand(&mut self, evaluator: &mut dyn MacroEvaluator, expr: SExpr) -> Result<SExpr> {
@@ -54,7 +56,9 @@ impl MacroExpander {
         let rest_param = rest_param.clone();
         let body = body.clone();
 
-        let expanded_macro = substitude(&body, &params, &rest_param, args);
+        self.gensyms.clear(); // clear gensyms map, so that sym# map consistently within single expansion, NOT across expansions
+        let gensymed_body = self.replace_gensyms(&body);
+        let expanded_macro = self.substitude(&gensymed_body, &params, &rest_param, args);
         let expr = evaluator.eval(&expanded_macro)?;
         self.expand(evaluator, expr)
     }
@@ -99,37 +103,59 @@ impl MacroExpander {
 
         Ok(SExpr::Quoted(Box::new(SExpr::empty())))
     }
-}
 
-fn substitude(expr: &SExpr, params: &[String], rest_param: &Option<String>, args: &[SExpr]) -> SExpr {
-    match expr {
-        SExpr::Int(_) | 
-        SExpr::Bool(_) |
-        SExpr::String(_) | 
-        SExpr::Quoted(_) | 
-        SExpr::BuiltinFn(_, _) => expr.clone(),
-        SExpr::Symbol(s) => {
-            if let Some(i) = params.iter().position(|p| p == s) {
-                SExpr::Quoted(Box::new(args[i].clone()))
-            } else if rest_param.as_deref() == Some(s.as_str()) {
-                // &rest_param - bind rest of args to rest_param 
-                let rest_args = &args[params.len()..];
-                SExpr::Quoted(Box::new(SExpr::list_of(rest_args)))
-            } else {
-                expr.clone()
+    fn substitude(&mut self, expr: &SExpr, params: &[String], rest_param: &Option<String>, args: &[SExpr]) -> SExpr {
+        match expr {
+            SExpr::Int(_) | 
+            SExpr::Bool(_) |
+            SExpr::String(_) | 
+            SExpr::Quoted(_) | 
+            SExpr::BuiltinFn(_, _) => expr.clone(),
+            SExpr::Symbol(s) => {
+                if let Some(i) = params.iter().position(|p| p == s) {
+                    SExpr::Quoted(Box::new(args[i].clone()))
+                } else if rest_param.as_deref() == Some(s.as_str()) {
+                    // &rest_param - bind rest of args to rest_param 
+                    let rest_args = &args[params.len()..];
+                    SExpr::Quoted(Box::new(SExpr::list_of(rest_args)))
+                } else {
+                    expr.clone()
+                }
             }
+            
+            SExpr::List(sexprs) => SExpr::List(sexprs.iter().map(|e| self.substitude(e, params, rest_param, args)).collect()),
+            SExpr::Vector(sexprs) => SExpr::Vector(sexprs.iter().map(|e| self.substitude(e, params, rest_param, args)).collect()),
+            SExpr::Map(items) => SExpr::Map(items.into_iter()
+                                                        .map(|(k, v)| 
+                                                            (self.substitude(k, params, rest_param, args), 
+                                                                self.substitude(v, params, rest_param, args)))
+                                                        .collect()),
+            SExpr::Set(sexprs) => SExpr::Set(sexprs.iter().map(|e| self.substitude(e, params, rest_param, args)).collect()),
         }
-        
-        SExpr::List(sexprs) => SExpr::List(sexprs.iter().map(|e| substitude(e, params, rest_param, args)).collect()),
-        SExpr::Vector(sexprs) => SExpr::Vector(sexprs.iter().map(|e| substitude(e, params, rest_param, args)).collect()),
-        SExpr::Map(items) => SExpr::Map(items.into_iter()
-                                                    .map(|(k, v)| 
-                                                        (substitude(k, params, rest_param, args), 
-                                                            substitude(v, params, rest_param, args)))
-                                                    .collect()),
-        SExpr::Set(sexprs) => SExpr::Set(sexprs.iter().map(|e| substitude(e, params, rest_param, args)).collect()),
+    }
+
+    fn replace_gensyms(&mut self, expr: &SExpr) -> SExpr {
+        match expr {
+            SExpr::Symbol(s) if s.ends_with('#') => {
+                let unique = self.gensyms.entry(s.clone()).or_insert_with(|| {
+                    self.gensym_counter += 1;
+                    format!("{}__{}", &s[..s.len()-1], self.gensym_counter)
+                });
+                SExpr::Symbol(unique.clone())
+            }
+            SExpr::List(xs) => SExpr::List(xs.iter().map(|e| self.replace_gensyms(e)).collect()),
+            SExpr::Vector(xs) => SExpr::Vector(xs.iter().map(|e| self.replace_gensyms(e)).collect()),
+            SExpr::Quoted(inner) => SExpr::Quoted(Box::new(self.replace_gensyms(inner))),
+            SExpr::Map(pairs) => SExpr::Map(pairs.iter()
+                .map(|(k, v)| (self.replace_gensyms(k), self.replace_gensyms(v))).collect()),
+            SExpr::Set(xs) => SExpr::Set(xs.iter().map(|e| self.replace_gensyms(e)).collect()),
+            _ => expr.clone(),
+        }
     }
 }
+
+
+
 
 
 #[cfg(test)]
@@ -318,9 +344,11 @@ mod macro_expander_tests {
         let mut codegen = CodeGen::new(&ctx, false);
 
         let def = source_to_ast(macro_def).expect("failed to parse macro def");
+        println!("def: {}", def);
         e.expand(&mut codegen, def).expect("macro definition failed");
 
         let input = source_to_ast(expr).expect("failed to parse expression");
+        println!("input: {}", input);
         e.expand(&mut codegen, input).expect("macro expansion failed")
     }
 
@@ -353,6 +381,86 @@ mod macro_expander_tests {
             SExpr::Int(42),
             SExpr::symbol("nil"),
         ]));
+    }
+
+    // ----- gensy ----- 
+
+    #[test]
+    fn test_gensym_or_no_double_eval() {
+        // or with gensym — a is evaluated once
+        let result = expand_with_macro(
+            "(defmacro or [a b] `(let [t# ~a] (if t# t# ~b)))",
+            "(or (expensive) fallback)"
+        );
+        // t# should become a unique symbol like t__1
+        // Result: (let [t__1 (expensive)] (if t__1 t__1 fallback))
+        match &result {
+            SExpr::List(items) => {
+                assert_eq!(items[0], SExpr::symbol("let"));
+                // The binding vector should have a gensym'd name
+                if let SExpr::Vector(bindings) = &items[1] {
+                    if let SExpr::Symbol(name) = &bindings[0] {
+                        assert!(name.starts_with("t__"), "expected gensym, got: {}", name);
+                    }
+                }
+            }
+            _ => panic!("expected list"),
+        }
+    }
+
+    #[test]
+    fn test_gensym_consistent_within_expansion() {
+        // All occurrences of t# within one expansion get the same generated name
+        let result = expand_with_macro(
+            "(defmacro or [a b] `(let [t# ~a] (if t# t# ~b)))",
+            "(or x y)"
+        );
+        // (let [t__N x] (if t__N t__N y)) — extract the gensym and check consistency
+        if let SExpr::List(items) = &result {
+            let bindings = match &items[1] { SExpr::Vector(v) => v, _ => panic!("expected vector") };
+            let gensym_name = match &bindings[0] { SExpr::Symbol(s) => s.clone(), _ => panic!("expected symbol") };
+            assert!(gensym_name.starts_with("t__"), "expected gensym, got: {}", gensym_name);
+
+            // The if branch should use the same gensym
+            if let SExpr::List(if_items) = &items[2] {
+                assert_eq!(if_items[0], SExpr::symbol("if"));
+                assert_eq!(if_items[1], SExpr::symbol(&gensym_name), "condition should match binding");
+                assert_eq!(if_items[2], SExpr::symbol(&gensym_name), "then branch should match binding");
+                assert_eq!(if_items[3], SExpr::symbol("y"));
+            } else { panic!("expected if list"); }
+        } else { panic!("expected let list"); }
+    }
+
+    #[test]
+    fn test_gensym_different_across_expansions() {
+        // Each expansion gets a different gensym — no collisions
+        let mut e = MacroExpander::new();
+        let ctx = Context::create();
+        let mut codegen = CodeGen::new(&ctx, false);
+
+        let def = source_to_ast("(defmacro or [a b] `(let [t# ~a] (if t# t# ~b)))").unwrap();
+        e.expand(&mut codegen, def).unwrap();
+
+        let r1 = e.expand(&mut codegen, source_to_ast("(or a b)").unwrap()).unwrap();
+        let r2 = e.expand(&mut codegen, source_to_ast("(or c d)").unwrap()).unwrap();
+
+        // Extract gensym name from each expansion's let binding
+        let get_gensym = |result: &SExpr| -> String {
+            if let SExpr::List(items) = result {
+                if let SExpr::Vector(bindings) = &items[1] {
+                    if let SExpr::Symbol(s) = &bindings[0] {
+                        return s.clone();
+                    }
+                }
+            }
+            panic!("unexpected expansion shape");
+        };
+
+        let g1 = get_gensym(&r1);
+        let g2 = get_gensym(&r2);
+        assert!(g1.starts_with("t__"), "expected gensym, got: {}", g1);
+        assert!(g2.starts_with("t__"), "expected gensym, got: {}", g2);
+        assert_ne!(g1, g2, "different expansions must produce different gensyms");
     }
 
     // ----- unless -----
@@ -780,6 +888,64 @@ mod macro_expander_tests {
             SExpr::symbol("println"),
             SExpr::Int(1),
             SExpr::symbol("a"), SExpr::symbol("b"), SExpr::symbol("c"),
+        ]));
+    }
+
+    // ===== Macros that use let =====
+
+    #[test]
+    fn test_when_let() {
+        // (when-let [x expr] & body) → (let [x expr] (when x body...))
+        // Uses list-based construction because quasiquote can't do nested ~(nth ~bindings 0)
+        let mut e = MacroExpander::new();
+        let ctx = Context::create();
+        let mut codegen = CodeGen::new(&ctx, false);
+
+        let def1 = source_to_ast("(defmacro when [test & body] `(if ~test (do ~@body) nil))").unwrap();
+        e.expand(&mut codegen, def1).unwrap();
+
+        let def2 = source_to_ast(
+            "(defmacro when-let [bindings & body] (list 'let bindings (cons 'when (cons (nth bindings 0) body))))"
+        ).unwrap();
+        e.expand(&mut codegen, def2).unwrap();
+
+        let input = source_to_ast("(when-let [x (find item)] (println x) x)").unwrap();
+        let result = e.expand(&mut codegen, input).unwrap();
+
+        // Expands to: (let [x (find item)] (if x (do (println x) x) nil))
+        assert_eq!(result, SExpr::list_of(&[
+            SExpr::symbol("let"),
+            SExpr::vector_of(&[SExpr::symbol("x"), SExpr::list_of(&[SExpr::symbol("find"), SExpr::symbol("item")])]),
+            SExpr::list_of(&[
+                SExpr::symbol("if"),
+                SExpr::symbol("x"),
+                SExpr::list_of(&[
+                    SExpr::symbol("do"),
+                    SExpr::list_of(&[SExpr::symbol("println"), SExpr::symbol("x")]),
+                    SExpr::symbol("x"),
+                ]),
+                SExpr::symbol("nil"),
+            ]),
+        ]));
+    }
+
+    #[test]
+    fn test_if_let() {
+        // (if-let [x expr] then else) → (let [x expr] (if x then else))
+        let result = expand_with_macro(
+            "(defmacro if-let [bindings then else] (list 'let bindings (list 'if (nth bindings 0) then else)))",
+            "(if-let [x (find item)] (use x) default)"
+        );
+
+        assert_eq!(result, SExpr::list_of(&[
+            SExpr::symbol("let"),
+            SExpr::vector_of(&[SExpr::symbol("x"), SExpr::list_of(&[SExpr::symbol("find"), SExpr::symbol("item")])]),
+            SExpr::list_of(&[
+                SExpr::symbol("if"),
+                SExpr::symbol("x"),
+                SExpr::list_of(&[SExpr::symbol("use"), SExpr::symbol("x")]),
+                SExpr::symbol("default"),
+            ]),
         ]));
     }
 

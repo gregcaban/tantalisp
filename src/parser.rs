@@ -1,7 +1,7 @@
 
 use anyhow::{bail, anyhow, Result};
 
-use crate::lexer::Token;
+use crate::{MacroEvaluator, lexer::Token, macro_expander::{self, MacroExpander}};
 
 pub fn parse(tokens: &[Token]) -> Result<Vec<SExpr>> {
     Parser::new(tokens).collect()
@@ -51,7 +51,7 @@ impl SExpr {
 
 pub struct Parser<'a> {
     tokens: &'a [Token],
-    pos: usize
+    pos: usize,
 }
 
 impl<'a> Iterator for Parser<'a> {
@@ -82,7 +82,7 @@ impl<'a> Parser<'a> {
     pub fn new(tokens: &'a [Token]) -> Self {
         Parser {
             tokens: tokens, 
-            pos: 0
+            pos: 0,
         }
     }
 
