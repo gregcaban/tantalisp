@@ -12,7 +12,6 @@ use rustyline::error::ReadlineError;
 use rustyline::DefaultEditor;
 use lexer::tokenize;
 use parser::parse;
-use evaluator::{eval};
 use codegen::CodeGen;
 
 // Re-export Environment for REPL
@@ -37,9 +36,18 @@ pub trait MacroEvaluator {
 }
 
 impl<'l> Tantalisp<'l> {
-    pub fn new(debug_mode: bool, interpreted_mode: bool, print_ir: bool) -> Self {
-        if interpreted_mode {
+    pub fn new(debug_mode: bool, interpreted_mode: bool, print_ir: bool) -> Result<Self> {
+        let mut lisp = Self::new_without_prelude(debug_mode, interpreted_mode, print_ir);
+        lisp.load_prelude()?;
+        Ok(lisp)
+    }
 
+    /// Construct without loading the prelude. Intended for tests that don't need
+    /// prelude functions (arithmetic, basic if/fn/let, etc.) — skipping the 15-form
+    /// prelude compile per-test was ~8x faster in practice. Normal users should
+    /// use `new()`.
+    pub fn new_without_prelude(debug_mode: bool, interpreted_mode: bool, print_ir: bool) -> Self {
+        if interpreted_mode {
             Self {
                 debug_mode,
                 interpreted_mode,
@@ -52,7 +60,6 @@ impl<'l> Tantalisp<'l> {
             // allocate Ctx and don't store it, it will outlive codegen
             // TODO - find a more correct solution, but it's late
             let ctx = Box::leak(Box::new(Context::create()));
-
             Self {
                 debug_mode,
                 interpreted_mode,
@@ -70,10 +77,6 @@ impl<'l> Tantalisp<'l> {
 
         println!("Tantalisp REPL");
         println!("Mode: {} | Debug: {}", mode, debug);
-
-        // Load prelude (standard library)
-        self.load_prelude()?;
-
         println!("Type expressions to evaluate.");
         println!("Exit: Ctrl+C, Ctrl+D, or type :quit");
         println!();
@@ -104,9 +107,8 @@ impl<'l> Tantalisp<'l> {
                         break;
                     }
 
-                    // Evaluate the expression with persistent environment
-                    match self.rep_with_env(input) {
-                        Ok(_) => {},
+                    match self.eval(input) {
+                        Ok(result) => println!("{}", result),
                         Err(e) => eprintln!("Error: {}", e),
                     }
                     println!(); // Blank line between evaluations
@@ -134,10 +136,9 @@ impl<'l> Tantalisp<'l> {
         Ok(())
     }
 
-    pub fn rep(&mut self, input: &str) -> Result<()> {
-        // Load prelude first (if not already loaded)
-        self.load_prelude()?;
-
+    /// Evaluate every form in `input`, returning per-form result strings.
+    /// The single source-evaluation path — used by rep, rep_with_env, and load_prelude.
+    pub fn eval_source(&mut self, input: &str) -> Result<Vec<String>> {
         let tokens = tokenize(input)?;
         if self.debug_mode {
             println!("Tokens:\n{}", tokens.iter().map(|t| format!("{:?}", t)).collect::<Vec<_>>().join("\n"));
@@ -147,138 +148,64 @@ impl<'l> Tantalisp<'l> {
             println!("AST:\n{}", ast.iter().map(|t| format!("{:?}", t)).collect::<Vec<_>>().join("\n"));
         }
 
-        // Print IR if --print-ir flag is set (for JIT mode only)
+        // Optional --print-ir pre-pass (JIT mode only): dry-run IR lowering for inspection.
         if self.print_ir && !self.interpreted_mode {
             use ir::ir_builder::IrLoweringContext;
             let codegen = self.codegen.as_mut().ok_or(anyhow!("compiled_mode but empty codegen"))?;
-         
             let mut ns = std::mem::take(&mut codegen.namespace).ok_or(anyhow!("codegen with empty namespace!"))?;
-            
             let ctx = IrLoweringContext::new(&mut ns);
             match ctx.lower_program(&ast) {
-                Ok(()) => {
-                    println!("\nIR:\n{}", ns);
-                }
-                Err(e) => {
-                    eprintln!("IR lowering error: {}", e);
-                }
+                Ok(()) => println!("\nIR:\n{}", ns),
+                Err(e) => eprintln!("IR lowering error: {}", e),
             }
             codegen.namespace = Some(ns);
-
         }
 
-        if self.interpreted_mode {
-            let result = eval(ast)?;
-            println!("Result:\n{}", result);
-        } else {
-            let codegen = self.codegen.as_mut().ok_or(anyhow!("compiled_mode but empty codegen"))?;
-         
-            let mut ns = std::mem::take(&mut codegen.namespace).ok_or(anyhow!("codegen with empty namespace!"))?;
-            
-            lower_to_ir(
-                &mut ns,
-                &ast,
-                self.debug_mode
-            )?;
-
-            codegen.namespace = Some(ns);
-
-            let result = codegen.repl_compile()?;
-            println!("Result:\n{}", result);
-
-        }
-
-        Ok(())
+        ast.into_iter().map(|expr| self.eval_form(expr)).collect()
     }
 
-    // REPL-friendly version that takes a mutable environment
-    pub fn rep_with_env(&mut self, input: &str) -> Result<()> {
-
-        let mut result = None;
-        let tokens = tokenize(input)?;
-        let ast = parse(&tokens[..])?;
+    /// Evaluate one form: macro-expand, lower to IR, JIT-compile (or interpret), return result string.
+    fn eval_form(&mut self, expr: SExpr) -> Result<String> {
         if self.interpreted_mode {
-            let interpreter = self.interpreter
-                .as_mut()
+            let interpreter = self.interpreter.as_mut()
                 .ok_or(anyhow!("interpreter_mode: ON but missing interpreter_env!"))?;
-            
-            
-            for expr in ast {
-                let expr = self.macro_expander.expand(interpreter, expr)?;
-                let expr_val = interpreter.eval_expr(expr)?;
-                result = Some(expr_val.to_string())
-            }
-
+            let expanded = self.macro_expander.expand(interpreter, expr)?;
+            Ok(interpreter.eval_expr(expanded)?.to_string())
         } else {
-            let codegen = self.codegen.as_mut().ok_or(anyhow!("compiled_mode but empty codegen"))?;
-
-            for expr in ast {
-                let expr = self.macro_expander.expand(codegen, expr)?;
-                let mut ns = std::mem::take(&mut codegen.namespace).ok_or(anyhow!("codegen with empty namespace!"))?;                
-                lower_to_ir(
-                    &mut ns,
-                    &[expr],
-                    self.debug_mode
-                )?;      
-                codegen.namespace = Some(ns);
-
-                result = Some(codegen.repl_compile()?);
-            }
+            let codegen = self.codegen.as_mut()
+                .ok_or(anyhow!("compiled_mode but empty codegen"))?;
+            let expanded = self.macro_expander.expand(codegen, expr)?;
+            let mut ns = std::mem::take(&mut codegen.namespace)
+                .ok_or(anyhow!("codegen with empty namespace!"))?;
+            lower_to_ir(&mut ns, &[expanded], self.debug_mode)?;
+            codegen.namespace = Some(ns);
+            codegen.repl_compile()
         }
-
-        println!("{}", result.unwrap_or(":ok".to_string())); // TODO better handling of empty results
-        Ok(())
     }
 
-    // Load standard library (prelude) on REPL startup
+    /// Evaluate every form in `input`, returning the last form's result string.
+    /// Returns `":ok"` for empty input.
+    pub fn eval(&mut self, input: &str) -> Result<String> {
+        let results = self.eval_source(input)?;
+        Ok(results.into_iter().last().unwrap_or_else(|| ":ok".to_string()))
+    }
+
     fn load_prelude(&mut self) -> Result<()> {
         use std::fs;
         use std::path::Path;
 
-        // Try to find prelude.tlsp in current directory or parent directory
         let prelude_paths = ["prelude.tlsp", "../prelude.tlsp", "../../prelude.tlsp"];
 
         for prelude_path in &prelude_paths {
             if Path::new(prelude_path).exists() {
                 let prelude_source = fs::read_to_string(prelude_path)
                     .map_err(|e| anyhow!("Failed to read prelude: {}", e))?;
-
-                // Parse and evaluate each expression in the prelude
-                let tokens = tokenize(&prelude_source)?;
-                let ast = parse(&tokens[..])?;
-
-                if self.interpreted_mode {
-                    let interpreter = self.interpreter.as_mut()
-                        .ok_or(anyhow!("interpreter_mode: ON but missing interpreter_env!"))?;
-                    for expr in ast {
-                        let expr = self.macro_expander.expand( interpreter, expr)?;                        
-                        let _ = interpreter.eval_expr(expr)?;
-                    }
-                } else {
-                    let codegen = self.codegen.as_mut()
-                        .ok_or(anyhow!("compiled_mode but empty codegen"))?;            
-                    for expr in ast {
-                        let expr = self.macro_expander.expand( codegen, expr)?;
-
-                        let mut ns = std::mem::take(&mut codegen.namespace).ok_or(anyhow!("codegen with empty namespace!"))?;                        
-                        lower_to_ir(
-                            &mut ns,
-                            &[expr],
-                            self.debug_mode
-                        )?;      
-                        codegen.namespace = Some(ns);
-
-                        codegen.repl_compile()?;
-                    }
-                          
-                }
-
+                self.eval_source(&prelude_source)?;
                 println!("Loaded standard library from {}", prelude_path);
                 return Ok(());
             }
         }
 
-        // Prelude not found - continue without it
         println!("Note: prelude.tlsp not found, starting without standard library");
         Ok(())
     }

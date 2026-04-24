@@ -1,76 +1,85 @@
-(def map (fn [f lst]
+(defmacro defn [name params & body]
+  `(def ~name (fn ~params ~@body)))
+
+(defmacro when [test & body]
+  `(if ~test (do ~@body) nil))
+
+(defmacro unless [test & body]
+  `(if ~test nil (do ~@body)))
+
+(defn map [f lst]
   (if lst
     (cons (f (first lst)) (map f (rest lst)))
-    '())))
+    '()))
 
-(def filter (fn [pred lst]
+(defn filter [pred lst]
   (if lst
     (if (pred (first lst))
       (cons (first lst) (filter pred (rest lst)))
       (filter pred (rest lst)))
-    '())))
+    '()))
 
-(def reduce (fn [f acc lst]
+(defn reduce [f acc lst]
   (if lst
     (reduce f (f acc (first lst)) (rest lst))
-    acc)))
+    acc))
 
-(def length (fn [coll]
-  (count coll)))
+(defn length [coll]
+  (count coll))
 
-(def sum (fn [lst]
-  (reduce + 0 lst)))
+(defn sum [lst]
+  (reduce + 0 lst))
 
-(def reverse-helper (fn [lst acc]
+(defn reverse-helper [lst acc]
   (if lst
     (reverse-helper (rest lst) (cons (first lst) acc))
-    acc)))
+    acc))
 
-(def reverse (fn [lst]
-  (reverse-helper lst '())))
+(defn reverse [lst]
+  (reverse-helper lst '()))
 
-(def append (fn [xs ys]
+(defn append [xs ys]
   (if xs
     (cons (first xs) (append (rest xs) ys))
-    ys)))
+    ys))
 
-(def concat (fn [lists]
+(defn concat [lists]
   (if lists
     (append (first lists) (concat (rest lists)))
-    '())))
+    '()))
 
-(def take (fn [n lst]
+(defn take [n lst]
   (if (= n 0)
     '()
     (if lst
       (cons (first lst) (take (- n 1) (rest lst)))
-      '()))))
+      '())))
 
-(def drop (fn [n lst]
+(defn drop [n lst]
   (if (= n 0)
     lst
     (if lst
       (drop (- n 1) (rest lst))
-      '()))))
+      '())))
 
-(def any (fn [pred lst]
+(defn any [pred lst]
   (if lst
     (if (pred (first lst))
       :true
       (any pred (rest lst)))
-    :false)))
+    :false))
 
-(def all (fn [pred lst]
+(defn all [pred lst]
   (if lst
     (if (pred (first lst))
       (all pred (rest lst))
       :false)
-    :true)))
+    :true))
 
-(def range-helper (fn [current end]
+(defn range-helper [current end]
   (if (>= current end)
     '()
-    (cons current (range-helper (+ current 1) end)))))
+    (cons current (range-helper (+ current 1) end))))
 
-(def range (fn [n]
-  (range-helper 0 n)))
+(defn range [n]
+  (range-helper 0 n))
