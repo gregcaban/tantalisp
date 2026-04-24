@@ -499,9 +499,42 @@ mod codegen_test {
     }
 
     #[test]
-    #[ignore] // sum passes builtin `+` as first-class value to reduce, not yet supported
     fn test_prelude_reduce_sum() {
+        // `sum` passes `+` as a first-class value to `reduce`. Works via primop
+        // eta-expansion in lower_get_var.
         assert_eq!(new_lisp().eval("(sum (list 1 2 3 4 5))").unwrap(), "15");
+    }
+
+    #[test]
+    fn test_primop_eta_reduce_plus() {
+        // Direct test: `+` flowing as a value to reduce.
+        assert_eq!(new_lisp().eval("(reduce + 0 (list 1 2 3))").unwrap(), "6");
+    }
+
+    #[test]
+    fn test_primop_eta_reduce_mul() {
+        // Same for `*` — ensures wrapper-per-op is cached correctly.
+        assert_eq!(new_lisp().eval("(reduce * 1 (list 1 2 3 4))").unwrap(), "24");
+    }
+
+    #[test]
+    fn test_primop_eta_sum_of_range() {
+        // End-to-end: sum uses reduce+, range produces the list. The canonical
+        // smoke test for the primop-as-value fix.
+        assert_eq!(new_lisp().eval("(sum (range 11))").unwrap(), "55");
+    }
+
+    #[test]
+    fn test_primop_eta_in_lambda_predicate() {
+        // Wrap a primop in a lambda when the HOF's callback arity differs from
+        // the primop's canonical arity. Clojure's `>` is variadic-from-1 so
+        // `(filter > xs)` works there, but tantalisp's primop wrapper is fixed
+        // binary — passing `>` bare to `filter` fails LLVM arity check.
+        // Workaround: lambda. Future work: variadic or arity-adaptive wrappers.
+        assert_eq!(
+            new_lisp().eval("(filter (fn [x] (> x 2)) (list 3 5 1 7))").unwrap(),
+            "(3 5 7)",
+        );
     }
 
     #[test]

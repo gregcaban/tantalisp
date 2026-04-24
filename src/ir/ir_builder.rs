@@ -302,6 +302,15 @@ impl<'n> IrLoweringContext<'n> {
         if let Some(local_val) =  self.env.get(sym) {
             return Ok(*local_val);
         }
+        // Eta-expand binary primops referenced as values: `(reduce + 0 xs)` is
+        // conceptually `(reduce (fn [a b] (+ a b)) 0 xs)`. The wrapper gets a real
+        // FunctionId so monomorphization threads it through HOF params and DirectCalls
+        // it; type inference specializes it to unboxed arithmetic at call sites.
+        if let Some(op) = parse_primop(sym) {
+            if is_binary_primop(op) {
+                return self.emit_primop_wrapper_closure(op);
+            }
+        }
         // Not local - it's a global
         let sym_id = self.namespace.intern_symbol(sym);
 
@@ -324,6 +333,23 @@ impl<'n> IrLoweringContext<'n> {
         };
 
 
+        Ok(dest_id)
+    }
+
+    /// Emit a MakeClosure that wraps a binary primop. Lazily constructs (and
+    /// caches) the wrapper function. Result SSA carries a proper Function type
+    /// plus fn_id, so monomorphization can thread it through HOF params.
+    fn emit_primop_wrapper_closure(&mut self, op: Operator) -> Result<SsaId> {
+        let fn_id = get_or_create_primop_wrapper(&mut self.namespace, op);
+        let func_ty = Type::Function {
+            params: vec![Type::Any, Type::Any],
+            return_type: Box::new(Type::BoxedLispVal),
+        };
+        let dest = self.builder.fresh_ssa(&mut self.namespace.next_ssa_id, func_ty.clone());
+        let dest_id = dest.id;
+        let bb = self.current_block()?;
+        bb.emit(Instruction::MakeClosure { dest, func: fn_id, captures: vec![] });
+        self.namespace.add_ssa_info(dest_id, func_ty, Some(fn_id));
         Ok(dest_id)
     }
 
@@ -766,4 +792,80 @@ fn parse_primop(name: &str) -> Option<Operator> {
         "difference" => Some(Operator::SetDifference),
         _ => None,
     }
+}
+
+/// Which primops get eta-expanded when referenced as first-class values.
+/// Binary arithmetic and comparison only — unary (`not`, `count`, `println`) and
+/// variadic/collection primops (`list`, `concat`, `vec`, map/set ops) are excluded
+/// because their "canonical arity" isn't obvious; extend this list as needed.
+fn is_binary_primop(op: Operator) -> bool {
+    use Operator::*;
+    matches!(op,
+        Add | Sub | Mul | Div | Mod
+      | Lt  | Gt  | Eq  | Le  | Ge | Ne
+    )
+}
+
+/// Lazily build a binary wrapper function for `op` and cache it on the namespace.
+/// Wrapper shape:
+///   fn primop_<op>(x: Any, y: Any) -> BoxedLispVal {
+///     bb0:
+///       %r = PrimOp(op, [%x, %y])
+///       %b = box %r                   ; only if %r's type needs boxing
+///       return %b
+///   }
+/// Stays as an ORIGINAL (generic). When a monomorphizing caller resolves
+/// `param_fn_ids` to this wrapper, the specialization machinery clones it
+/// with concrete param types, and the PrimOp lowers to an inlinable instruction.
+fn get_or_create_primop_wrapper(namespace: &mut Namespace, op: Operator) -> FunctionId {
+    if let Some(&id) = namespace.primop_wrappers.get(&op) {
+        return id;
+    }
+
+    let fn_id = FunctionId(namespace.next_function_id);
+    namespace.next_function_id += 1;
+
+    let p0_id = SsaId(namespace.next_ssa_id); namespace.next_ssa_id += 1;
+    let p1_id = SsaId(namespace.next_ssa_id); namespace.next_ssa_id += 1;
+    let p0 = TypedValue { id: p0_id, ty: Type::Any };
+    let p1 = TypedValue { id: p1_id, ty: Type::Any };
+
+    let primop_result_ty = op.result_type(&[Type::Any, Type::Any]);
+    let primop_dest_id = SsaId(namespace.next_ssa_id); namespace.next_ssa_id += 1;
+    let primop_dest = TypedValue { id: primop_dest_id, ty: primop_result_ty.clone() };
+
+    let mut instructions = vec![
+        Instruction::PrimOp { dest: primop_dest, op, args: vec![p0_id, p1_id] },
+    ];
+
+    // Originals return BoxedLispVal (uniform ptr ABI) — box scalar results before return.
+    let return_val = if primop_result_ty.needs_boxing() {
+        let box_id = SsaId(namespace.next_ssa_id); namespace.next_ssa_id += 1;
+        let box_dest = TypedValue { id: box_id, ty: Type::BoxedLispVal };
+        instructions.push(Instruction::Box { dest: box_dest, value: primop_dest_id });
+        box_id
+    } else {
+        primop_dest_id
+    };
+
+    let bb = BasicBlock {
+        id: BlockId(0),
+        instructions,
+        terminator: Terminator::Return { value: return_val },
+        predecessors: Vec::new(),
+    };
+
+    let func = Function {
+        id: fn_id,
+        name: format!("primop_{:?}", op).to_lowercase(),
+        params: vec![p0, p1],
+        return_type: Type::BoxedLispVal,
+        blocks: vec![bb],
+        entry_block: BlockId(0),
+        entry_point: false,
+        lowered_ir: None,
+    };
+    namespace.add_function(func);
+    namespace.primop_wrappers.insert(op, fn_id);
+    fn_id
 }

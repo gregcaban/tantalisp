@@ -586,7 +586,12 @@ pub struct Namespace {
     /// Type specialization cache: (original_fn_id, refined_param_types, param_fn_ids) → clone_id
     pub specialization_cache: HashMap<(FunctionId, Vec<Type>, Vec<Option<FunctionId>>), FunctionId>,
 
-    pub next_function_id: u32,  
+    /// Eta-expansion cache for primops referenced in value position:
+    /// `Operator::Add` → a `(fn [a b] (+ a b))` wrapper's FunctionId.
+    /// Lazily populated by the IR builder the first time a primop flows as a value.
+    pub primop_wrappers: HashMap<Operator, FunctionId>,
+
+    pub next_function_id: u32,
     pub next_ssa_id: u32,  // Global SSA ID counter (unique across all functions)
     next_symbol_id: u32,
 
@@ -605,6 +610,7 @@ impl Namespace {
             closure_targets: HashSet::new(),
             clone_origins: HashMap::new(),
             specialization_cache: HashMap::new(),
+            primop_wrappers: HashMap::new(),
             next_function_id: 0,
             next_ssa_id: 0,
             next_symbol_id: 0,

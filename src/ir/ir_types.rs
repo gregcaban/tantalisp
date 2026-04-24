@@ -399,7 +399,7 @@ impl Ord for Type {
 }
 
 /// Primitive Operations
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Operator {
         // Arithmetic
         Add, Sub, Mul, Div, Mod,
