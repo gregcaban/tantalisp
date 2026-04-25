@@ -652,6 +652,12 @@ impl Namespaces {
         self.namespaces.get_mut(&self.current_ns)
     }
     
+    pub fn define_symbol(&mut self, name: &str, id: SymbolId) {
+        if let Some(ns) = self.current_mut() {
+            ns.define(name, id);
+        }
+    }
+
 
     pub fn resolve(&self, name: &str) -> Option<SymbolId> { 
         let current_ns = self.current()?;

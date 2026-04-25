@@ -360,9 +360,7 @@ impl<'n> IrLoweringContext<'n> {
         // intern symbol
         let sym_id = self.compilation_state.intern_symbol(sym);
         // register symbol in current namespace
-        if let Some(ns) = self.namespaces.current_mut() {
-            ns.define(sym, sym_id);
-        }
+        self.namespaces.define_symbol(sym, sym_id);
 
         let val_id = self.lower_expr(val_expr)?;
 
