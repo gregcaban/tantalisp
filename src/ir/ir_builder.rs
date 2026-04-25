@@ -4,7 +4,7 @@ use anyhow::{anyhow, bail, Result};
 use crate::{ir::{instructions::Terminator, ir_types::{Constant, SsaId}}, parser::SExpr};
 
 use super::{
-    instructions::{BasicBlock, Function, Instruction, Namespace},
+    instructions::{BasicBlock, Function, Instruction, CompilationState},
     ir_types::{BlockId, FunctionId, Operator, Type, TypedValue},
 };
 
@@ -128,7 +128,7 @@ pub struct IrLoweringContext<'n> {
     builder: FunctionIrBuilder,
     env: HashMap<String, SsaId>,
     current_function_id: FunctionId,
-    pub namespace: &'n mut Namespace,
+    pub namespace: &'n mut CompilationState,
     current_params: Vec<TypedValue>
 }
 
@@ -149,7 +149,7 @@ macro_rules! emit_collection {
 
 
 impl<'n> IrLoweringContext<'n> {
-    pub fn new(namespace: &'n mut Namespace) -> Self {
+    pub fn new(namespace: &'n mut CompilationState) -> Self {
         Self {
             builder: FunctionIrBuilder::new(),
             env: HashMap::new(),
@@ -817,7 +817,7 @@ fn is_binary_primop(op: Operator) -> bool {
 /// Stays as an ORIGINAL (generic). When a monomorphizing caller resolves
 /// `param_fn_ids` to this wrapper, the specialization machinery clones it
 /// with concrete param types, and the PrimOp lowers to an inlinable instruction.
-fn get_or_create_primop_wrapper(namespace: &mut Namespace, op: Operator) -> FunctionId {
+fn get_or_create_primop_wrapper(namespace: &mut CompilationState, op: Operator) -> FunctionId {
     if let Some(&id) = namespace.primop_wrappers.get(&op) {
         return id;
     }

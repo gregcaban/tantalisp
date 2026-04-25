@@ -1,7 +1,7 @@
 use anyhow::{anyhow, Result};
 use super::abstract_interpreter::AbstractInterpreter;
 use super::constraint_solver::ConstraintSolver;
-use super::instructions::{Instruction, Namespace};
+use super::instructions::{Instruction, CompilationState};
 use super::ir_types::{FunctionId, Type};
 use super::type_applicator::TypeApplicator;
 
@@ -10,7 +10,7 @@ use super::type_applicator::TypeApplicator;
 /// Pass 1: Forward analysis — recursive from entry function (via AbstractInterpreter)
 /// Pass 2: Backward constraint solving — refine uncalled functions from operator usage
 /// Pass 3: Apply types to IR — rewrite calls, insert Box/Unbox, remove redundant boxes
-pub fn infer_namespace(namespace: &mut Namespace) -> Result<()> {
+pub fn infer_namespace(namespace: &mut CompilationState) -> Result<()> {
     // Pre-pass: track MakeClosure instructions for function identity propagation
     track_closures(namespace)?;
 
@@ -41,7 +41,7 @@ pub fn infer_namespace(namespace: &mut Namespace) -> Result<()> {
     Ok(())
 }
 
-fn track_closures(namespace: &mut Namespace) -> Result<()> {
+fn track_closures(namespace: &mut CompilationState) -> Result<()> {
     let func_ids: Vec<_> = namespace.functions.keys().copied().collect();
 
     for func_id in &func_ids {
@@ -116,8 +116,8 @@ mod type_inference_tests {
 
     use super::*;
 
-    fn source_to_ir(source: &str) -> Result<Namespace> {
-        let mut ns = Namespace::new();
+    fn source_to_ir(source: &str) -> Result<CompilationState> {
+        let mut ns = CompilationState::new();
         let tokens = tokenize(source)?;
         let ast = parse(&tokens[..])?;
         let ir_ctx = IrLoweringContext::new(&mut ns);
@@ -126,13 +126,13 @@ mod type_inference_tests {
     }
 
     // Helper to find a function by parameter count (to identify lambdas)
-    fn find_function_with_params(ns: &Namespace, param_count: usize) -> Option<&super::super::instructions::Function> {
+    fn find_function_with_params(ns: &CompilationState, param_count: usize) -> Option<&super::super::instructions::Function> {
         ns.functions.values()
             .find(|f| f.params.len() == param_count && !f.blocks.is_empty() && !f.is_entry_point())
     }
 
     // Helper to find the specialized clone with given param count and specific param types
-    fn find_specialized_function<'a>(ns: &'a Namespace, param_count: usize, param_types: &[Type]) -> Option<&'a super::super::instructions::Function> {
+    fn find_specialized_function<'a>(ns: &'a CompilationState, param_count: usize, param_types: &[Type]) -> Option<&'a super::super::instructions::Function> {
         ns.functions.values()
             .find(|f| {
                 f.params.len() == param_count

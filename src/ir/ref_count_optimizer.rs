@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use super::{instructions::{Function, Instruction, Namespace}, ir_types::{BlockId, SsaId, Type, TypedValue}};
+use super::{instructions::{Function, Instruction, CompilationState}, ir_types::{BlockId, SsaId, Type, TypedValue}};
 use anyhow::Result;
 
 pub struct RefCountOptimizer {
@@ -17,7 +17,7 @@ impl RefCountOptimizer {
         }
     }
 
-    pub fn process(&mut self, ns: &mut Namespace) -> Result<()> {
+    pub fn process(&mut self, ns: &mut CompilationState) -> Result<()> {
         for (_, f) in &mut ns.functions { 
             self.process_function(f)?;
         }
@@ -233,15 +233,15 @@ mod ref_count_optimizer_tests {
     /// Set to true to print IR before and after optimization
     const DEBUG_IR: bool = false;
 
-    fn source_to_ir(source: &str) -> Result<Namespace> {
-        let mut ns = Namespace::new();
+    fn source_to_ir(source: &str) -> Result<CompilationState> {
+        let mut ns = CompilationState::new();
         let tokens = tokenize(source)?;
         let ast = parse(&tokens)?;
         lower_to_ir(&mut ns, &ast, DEBUG_IR)?;
         Ok(ns)
     }
 
-    fn count_releases(ir: &Namespace) -> usize {
+    fn count_releases(ir: &CompilationState) -> usize {
         ir.functions.values()
             .flat_map(|f| &f.blocks)
             .flat_map(|bb| &bb.instructions)
@@ -249,7 +249,7 @@ mod ref_count_optimizer_tests {
             .count()
     }
 
-    fn count_retains(ir: &Namespace) -> usize {
+    fn count_retains(ir: &CompilationState) -> usize {
         ir.functions.values()
             .flat_map(|f| &f.blocks)
             .flat_map(|bb| &bb.instructions)

@@ -1,6 +1,8 @@
 use std::collections::{HashMap, HashSet};
 
 
+use crate::macro_expander::MacroDef;
+
 use super::ir_types::{BlockId, Constant, FunctionId, Operator, SsaId, SymbolId, Type, TypedValue};
 
 
@@ -562,9 +564,67 @@ pub struct SsaInfo {
     pub function_id: Option<FunctionId>
 }
 
+pub const DEFAULT_NAMESPACE_NAME: &str = "user";
+
+pub struct Namespace {
+    pub name: String,
+    pub defs: HashMap<String, SymbolId>,
+    pub aliases: HashMap<String, String>,
+    pub refers: HashMap<String, String>,
+    pub macros: HashMap<String, MacroDef>
+}
+
+impl Namespace {
+    pub fn new(name: &str) -> Namespace {
+        Self {
+            name: name.to_string(),
+            defs: HashMap::new(),
+            aliases: HashMap::new(),
+            refers: HashMap::new(),
+            macros: HashMap::new()
+        }
+    }
+
+    pub fn resolve(&self, name: &str, namespaces: &HashMap<String, Namespace>) -> Option<SymbolId> { 
+        self.defs
+            .get(name)
+            .copied()
+            .or_else(|| {
+                let source_ns_name = self.refers.get(name)?;
+                namespaces.get(source_ns_name)?.defs.get(name).copied()
+            })
+    }
+
+    pub fn resolve_macro<'a>(&'a self, name: &str, namespaces: &'a HashMap<String, Namespace>) -> Option<&'a MacroDef> {
+        if let Some(m) = self.macros.get(name) {
+            return Some(m);
+        }
+        let source_ns_name = self.refers.get(name)?;
+        namespaces.get(source_ns_name)?.macros.get(name)
+    }
+
+    pub fn define(&mut self, name: &str, sym_id: SymbolId) {
+        self.defs.insert(name.to_string(), sym_id);
+    }
+
+    pub fn refer_all(&mut self, source: &Namespace) {
+        source
+            .defs
+            .keys()
+            .for_each(|s| {
+                self.refers.insert(s.clone(), source.name.clone());
+            });
+    }
+
+    pub fn resolve_alias(&self, alias: &str) -> Option<&str> {
+        self.aliases
+            .get(alias)
+            .map(|s| s.as_str())
+    }
+}
 
 /// Namespace (module) containing all functions in current compilation unit
-pub struct Namespace {
+pub struct CompilationState {
     pub functions: HashMap<FunctionId, Function>,
     // Ssa -> Type (and other metadata)
     pub ssa_types: HashMap<SsaId, SsaInfo>,
@@ -598,7 +658,7 @@ pub struct Namespace {
     pub entry_fn_id: Option<FunctionId>,
 }
 
-impl Namespace {
+impl CompilationState {
 
     pub(crate) fn new() -> Self {
         Self {
@@ -1055,7 +1115,7 @@ impl fmt::Display for Function {
     }
 }
 
-impl fmt::Display for Namespace {
+impl fmt::Display for CompilationState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(f, "; Namespace IR")?;
         writeln!(f, "; {} functions, {} symbols, {} globals\n",

@@ -9,7 +9,7 @@ pub struct MacroExpander {
     pub gensym_counter: u64,
 }
 
-struct MacroDef {
+pub struct MacroDef {
     pub name: String,
     pub params: Vec<String>,
     pub rest_param: Option<String>,

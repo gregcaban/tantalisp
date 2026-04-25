@@ -152,13 +152,13 @@ impl<'l> Tantalisp<'l> {
         if self.print_ir && !self.interpreted_mode {
             use ir::ir_builder::IrLoweringContext;
             let codegen = self.codegen.as_mut().ok_or(anyhow!("compiled_mode but empty codegen"))?;
-            let mut ns = std::mem::take(&mut codegen.namespace).ok_or(anyhow!("codegen with empty namespace!"))?;
+            let mut ns = std::mem::take(&mut codegen.compilation_state).ok_or(anyhow!("codegen with empty namespace!"))?;
             let ctx = IrLoweringContext::new(&mut ns);
             match ctx.lower_program(&ast) {
                 Ok(()) => println!("\nIR:\n{}", ns),
                 Err(e) => eprintln!("IR lowering error: {}", e),
             }
-            codegen.namespace = Some(ns);
+            codegen.compilation_state = Some(ns);
         }
 
         ast.into_iter().map(|expr| self.eval_form(expr)).collect()
@@ -175,10 +175,10 @@ impl<'l> Tantalisp<'l> {
             let codegen = self.codegen.as_mut()
                 .ok_or(anyhow!("compiled_mode but empty codegen"))?;
             let expanded = self.macro_expander.expand(codegen, expr)?;
-            let mut ns = std::mem::take(&mut codegen.namespace)
+            let mut ns = std::mem::take(&mut codegen.compilation_state)
                 .ok_or(anyhow!("codegen with empty namespace!"))?;
             lower_to_ir(&mut ns, &[expanded], self.debug_mode)?;
-            codegen.namespace = Some(ns);
+            codegen.compilation_state = Some(ns);
             codegen.repl_compile()
         }
     }

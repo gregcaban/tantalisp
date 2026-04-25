@@ -31,10 +31,10 @@ mod codegen_test {
     fn source_to_ir(codegen: &mut CodeGen, source: &str) -> Result<()> {
         let tokens = tokenize(source)?;
         let ast = parse(&tokens)?;
-        let mut ns = std::mem::take(&mut codegen.namespace)
+        let mut ns = std::mem::take(&mut codegen.compilation_state)
             .ok_or(anyhow!("codegen with empty namespace!"))?;
         lower_to_ir(&mut ns, &ast, DEBUG_MODE)?;
-        codegen.namespace = Some(ns);
+        codegen.compilation_state = Some(ns);
         Ok(())
     }
 

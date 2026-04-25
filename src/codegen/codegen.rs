@@ -5,10 +5,10 @@ use std::{
 
 use crate::{
     MacroEvaluator, codegen::runtime::{
-        self, DispatchCache, JitCompilerHandle, TAG_LIST, TAG_SYMBOL, alloc_closure, alloc_cons_cell, alloc_lisp_val, alloc_string, lisp_val_decref, lisp_val_incref, lisp_val_print_refcount, runtime_get_var, runtime_lookup_fn, runtime_map_assoc, runtime_map_contains, runtime_map_dissoc, runtime_map_get, runtime_map_keys, runtime_map_len, runtime_map_merge, runtime_map_new, runtime_map_vals, runtime_poly_assoc, runtime_poly_conj, runtime_poly_contains, runtime_poly_count, runtime_poly_empty_q, runtime_poly_first, runtime_poly_get, runtime_poly_nth, runtime_poly_rest, runtime_poly_seq, runtime_register_fn, runtime_set_add, runtime_set_contains, runtime_set_difference, runtime_set_intersection, runtime_set_len, runtime_set_new, runtime_set_remove, runtime_set_union, runtime_set_var, runtime_specialize_and_call, runtime_list_concat, runtime_println, runtime_vector_get, runtime_vector_len, runtime_vector_new, runtime_vector_push, runtime_vector_set
+        self, DispatchCache, JitCompilerHandle, TAG_LIST, TAG_SYMBOL, alloc_closure, alloc_cons_cell, alloc_lisp_val, alloc_string, lisp_val_decref, lisp_val_incref, lisp_val_print_refcount, runtime_get_var, runtime_list_concat, runtime_lookup_fn, runtime_map_assoc, runtime_map_contains, runtime_map_dissoc, runtime_map_get, runtime_map_keys, runtime_map_len, runtime_map_merge, runtime_map_new, runtime_map_vals, runtime_poly_assoc, runtime_poly_conj, runtime_poly_contains, runtime_poly_count, runtime_poly_empty_q, runtime_poly_first, runtime_poly_get, runtime_poly_nth, runtime_poly_rest, runtime_poly_seq, runtime_println, runtime_register_fn, runtime_set_add, runtime_set_contains, runtime_set_difference, runtime_set_intersection, runtime_set_len, runtime_set_new, runtime_set_remove, runtime_set_union, runtime_set_var, runtime_specialize_and_call, runtime_vector_get, runtime_vector_len, runtime_vector_new, runtime_vector_push, runtime_vector_set
     }, ir::{
-        abstract_interpreter::AbstractInterpreter, instructions::{self, Function, Instruction, Namespace, Terminator}, ir_types::{BlockId, Constant, FunctionId, FunctionSpecializationInterner, Operator, SpecializationKey, SsaId, SymbolId, Type, TypedValue}, lower_to_ir, type_applicator::TypeApplicator
-    }, macro_expander::MacroExpander, parser::SExpr
+        abstract_interpreter::AbstractInterpreter, instructions::{self, CompilationState, DEFAULT_NAMESPACE_NAME, Function, Instruction, Namespace, Terminator}, ir_types::{BlockId, Constant, FunctionId, FunctionSpecializationInterner, Operator, SpecializationKey, SsaId, SymbolId, Type, TypedValue}, lower_to_ir, type_applicator::TypeApplicator
+    }, parser::SExpr
 };
 use anyhow::{Result, anyhow, bail};
 use inkwell::{
@@ -109,7 +109,9 @@ pub struct CodeGen<'ctx> {
     // print debug info like LLVM IR
     debug: bool,
 
-    pub(crate) namespace: Option<Namespace>,
+    pub(crate) compilation_state: Option<CompilationState>,
+    pub(crate) namespaces: HashMap<String, Namespace>,
+    pub(crate) current_ns: String,
     // Runtime symbol table - use raw pointer for stable address
     runtime_env: *mut Vec<*mut LispValLayout>,
     // Runtime Function table (FunctionId -> FunctionPointer) lookup
@@ -163,7 +165,7 @@ impl<'ctx> CodeGen<'ctx> {
     pub fn repl_compile(&mut self) -> Result<String> {
 
         // Delete old entry function from LLVM module and our tracking maps
-        if let Some(ns) = self.namespace.as_ref() {
+        if let Some(ns) = self.compilation_state.as_ref() {
             if let Some(entry_fn) = ns.get_entry_fn() {
                 if let Some(llvm_fn) = self.module.get_function(&entry_fn.name) {
                     unsafe { llvm_fn.delete(); }
@@ -174,7 +176,7 @@ impl<'ctx> CodeGen<'ctx> {
 
         if self.debug {
             println!("-------- SSA IR ----------");
-            println!("{}", self.namespace.as_ref()
+            println!("{}", self.compilation_state.as_ref()
                 .map(|ns| ns.to_string())
                 .unwrap_or("repl_compile got EMPTY Namespace".to_string()));
             println!("--------------------------\n");
@@ -218,16 +220,16 @@ impl<'ctx> CodeGen<'ctx> {
 
     pub fn eval_to_sexpr(&mut self, expr: &SExpr) -> Result<SExpr> {
 
-        let mut ns = std::mem::take(&mut self.namespace).ok_or(anyhow!("codegen with empty namespace!"))?;
+        let mut ns = std::mem::take(&mut self.compilation_state).ok_or(anyhow!("codegen with empty namespace!"))?;
         lower_to_ir(
             &mut ns,
             &[expr.clone()],
             self.debug
         )?;      
-        self.namespace = Some(ns);
+        self.compilation_state = Some(ns);
 
         // Delete old entry function from LLVM module and our tracking maps
-        if let Some(ns) = self.namespace.as_ref() {
+        if let Some(ns) = self.compilation_state.as_ref() {
             if let Some(entry_fn) = ns.get_entry_fn() {
                 if let Some(llvm_fn) = self.module.get_function(&entry_fn.name) {
                     unsafe { llvm_fn.delete(); }
@@ -238,7 +240,7 @@ impl<'ctx> CodeGen<'ctx> {
 
         if self.debug {
             println!("-------- SSA IR ----------");
-            println!("{}", self.namespace.as_ref()
+            println!("{}", self.compilation_state.as_ref()
                 .map(|ns| ns.to_string())
                 .unwrap_or("repl_compile got EMPTY Namespace".to_string()));
             println!("--------------------------\n");
@@ -291,7 +293,7 @@ impl<'ctx> CodeGen<'ctx> {
         let no_fn_ids: Vec<Option<FunctionId>> = vec![None; param_count];
 
         // Take namespace for mutable access (same pattern as emit_ns)
-        let mut ns = match std::mem::take(&mut self.namespace) {
+        let mut ns = match std::mem::take(&mut self.compilation_state) {
             Some(ns) => ns,
             None => return std::ptr::null(),
         };
@@ -300,7 +302,7 @@ impl<'ctx> CodeGen<'ctx> {
         let mut ai = AbstractInterpreter::new(&mut ns);
         let _ret_type = match ai.analyze_function(func_id, &param_types, &no_fn_ids) {
             Ok(t) => t,
-            Err(_) => { self.namespace = Some(ns); return std::ptr::null(); }
+            Err(_) => { self.compilation_state = Some(ns); return std::ptr::null(); }
         };
         let spec_cache = ai.take_spec_cache();
 
@@ -308,14 +310,14 @@ impl<'ctx> CodeGen<'ctx> {
         let cache_key = (func_id, param_types.clone(), no_fn_ids);
         let clone_id = match spec_cache.get(&cache_key) {
             Some(&(cid, _)) => cid,
-            None => { self.namespace = Some(ns); return std::ptr::null(); }
+            None => { self.compilation_state = Some(ns); return std::ptr::null(); }
         };
 
         // Apply types to the clone
         {
             let mut clone_fn = match ns.functions.get(&clone_id) {
                 Some(f) => f.clone(),
-                None => { self.namespace = Some(ns); return std::ptr::null(); }
+                None => { self.compilation_state = Some(ns); return std::ptr::null(); }
             };
             TypeApplicator::rewrite_calls(&mut ns, &mut clone_fn, &spec_cache);
             TypeApplicator::apply_types(&mut ns, &mut clone_fn);
@@ -343,7 +345,7 @@ impl<'ctx> CodeGen<'ctx> {
 
             let fn_type = match self.compute_fn_signature(&llvm_param_types, &f.return_type) {
                 Ok(t) => t,
-                Err(_) => { self.namespace = Some(ns); return std::ptr::null(); }
+                Err(_) => { self.compilation_state = Some(ns); return std::ptr::null(); }
             };
             let fn_val = self.module.add_function(&f.name, fn_type, None);
             self.add_function(clone_id, &clone_param_types, fn_val);
@@ -354,13 +356,13 @@ impl<'ctx> CodeGen<'ctx> {
         {
             let f = &ns.functions[&clone_id];
             if let Err(_) = self.emit_fn_body(f, &ns) {
-                self.namespace = Some(ns);
+                self.compilation_state = Some(ns);
                 return std::ptr::null();
             }
         }
 
         // Put namespace back
-        self.namespace = Some(ns);
+        self.compilation_state = Some(ns);
 
         // Create a new execution engine from the updated module
         match self.create_execution_engine_for_repl() {
@@ -632,7 +634,9 @@ impl<'ctx> CodeGen<'ctx> {
                 specialize_fn: None,
                 compiler_ptr: std::ptr::null_mut(),
             })),
-            namespace: Some(Namespace::new()),
+            compilation_state: Some(CompilationState::new()),
+            namespaces: HashMap::new(),
+            current_ns: DEFAULT_NAMESPACE_NAME.to_string(),
             debug: debug_mode,
             ssa_values: HashMap::new(),
             basic_blocks: HashMap::new(),
@@ -730,7 +734,7 @@ impl<'ctx> CodeGen<'ctx> {
 
 
     fn emit_ns(&mut self) -> Result<String> {
-        let ns = std::mem::take(&mut self.namespace)
+        let ns = std::mem::take(&mut self.compilation_state)
             .ok_or(anyhow!("emit_ns called with namespace: None"))?;
 
         // Incremental compilation: only compile functions not already emitted
@@ -791,11 +795,11 @@ impl<'ctx> CodeGen<'ctx> {
             .ok_or(anyhow!("Ns without entry_fn set"))?;
 
         let entry_fn_name = entry_fn.name.clone();
-        self.namespace = Some(ns);
+        self.compilation_state = Some(ns);
         Ok(entry_fn_name)
     }
 
-    fn emit_fn_body(&mut self, f: &Function, ns: &Namespace) -> Result<()> {
+    fn emit_fn_body(&mut self, f: &Function, ns: &CompilationState) -> Result<()> {
         // Function already declared and registered in pass 1, just get it
         let arg_types: Vec<Type> = f.params.iter().map(|p| p.ty.clone()).collect();
         let fn_val = self.lookup_function(f.id, &arg_types)?;
@@ -864,7 +868,7 @@ impl<'ctx> CodeGen<'ctx> {
         })
     }
 
-    fn emit_basic_block(&mut self, f: &Function, bb: &instructions::BasicBlock, ns: &Namespace) -> Result<()> {
+    fn emit_basic_block(&mut self, f: &Function, bb: &instructions::BasicBlock, ns: &CompilationState) -> Result<()> {
         let llvm_bb = self.lookup_block_id(&bb.id)?;
 
         self.builder.position_at_end(*llvm_bb);
@@ -877,7 +881,7 @@ impl<'ctx> CodeGen<'ctx> {
         Ok(())
     }
       
-    fn emit_instruction(&mut self, _bb: &instructions::BasicBlock, i: &instructions::Instruction, ns: &Namespace) -> Result<()> {
+    fn emit_instruction(&mut self, _bb: &instructions::BasicBlock, i: &instructions::Instruction, ns: &CompilationState) -> Result<()> {
         match i {
             Instruction::Const { dest, value } => {
                         let val = self.emit_constant(value)?;
@@ -1091,7 +1095,7 @@ impl<'ctx> CodeGen<'ctx> {
         )?)
     }
 
-    fn emit_call(&mut self, ns: &Namespace, dest: &TypedValue, func: &SsaId, args: &Vec<SsaId>) -> Result<()> {
+    fn emit_call(&mut self, ns: &CompilationState, dest: &TypedValue, func: &SsaId, args: &Vec<SsaId>) -> Result<()> {
         let (lambda_type, _) = self.lookup_ssa_id_with_type(func)?;
         let lambda_type = lambda_type.clone();
 
@@ -1200,7 +1204,7 @@ impl<'ctx> CodeGen<'ctx> {
         }
     }
     
-    fn emit_direct_call(&mut self, ns: &Namespace, dest: &TypedValue, func: FunctionId, args: &Vec<SsaId>) -> Result<()> {
+    fn emit_direct_call(&mut self, ns: &CompilationState, dest: &TypedValue, func: FunctionId, args: &Vec<SsaId>) -> Result<()> {
         let f = ns.lookup_function(func).ok_or(anyhow!("emit_direct_call: FunctionId {:?} not in namespace", func))?;
         let param_types: Vec<Type> = f.params.iter().map(|p| p.ty.clone()).collect();
 
@@ -1253,7 +1257,7 @@ impl<'ctx> CodeGen<'ctx> {
         Ok(capture_val_ptr)
     }
     
-    fn emit_lambda(&mut self, _ns: &Namespace, dest: &TypedValue, f_id: FunctionId, captures: &Vec<SsaId>) -> Result<()> {
+    fn emit_lambda(&mut self, _ns: &CompilationState, dest: &TypedValue, f_id: FunctionId, captures: &Vec<SsaId>) -> Result<()> {
         // need to box it so it can be returned as value
         let boxed_lambda = self.box_lambda(f_id.0, captures.len())?;
         let closure_obj = self.lisp_val_data_as_ptr(boxed_lambda)?;

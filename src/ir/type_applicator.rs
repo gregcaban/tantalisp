@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use super::instructions::{Function, Instruction, Namespace, SsaInfo, Terminator};
+use super::instructions::{Function, Instruction, CompilationState, SsaInfo, Terminator};
 use super::ir_types::{BlockId, FunctionId, SsaId, SpecKey, Type, TypedValue};
 
 // TODO: MakeClosure captures may be unboxed (e.g. refined Int params).
@@ -12,7 +12,7 @@ impl TypeApplicator {
     /// Rewrite Call → DirectCall using spec_cache, eliminate dead LoadGlobal SSAs,
     /// and normalize call args. Runs after analysis completes.
     pub fn rewrite_calls(
-        ns: &mut Namespace,
+        ns: &mut CompilationState,
         f: &mut Function,
         spec_cache: &HashMap<SpecKey, (FunctionId, Type)>,
     ) {
@@ -109,7 +109,7 @@ impl TypeApplicator {
 
     /// Insert Box/Unbox instructions before DirectCall/Call sites where arg SSA types
     /// don't match the callee's param types.
-    pub fn normalize_call_args(ns: &mut Namespace, f: &mut Function) {
+    pub fn normalize_call_args(ns: &mut CompilationState, f: &mut Function) {
         struct CallFixup {
             block_idx: usize,
             instr_idx: usize,
@@ -197,7 +197,7 @@ impl TypeApplicator {
     }
 
     /// Insert Box instructions for phi incoming values that need boxing.
-    pub fn normalize_phi_inputs(ns: &mut Namespace, f: &mut Function) {
+    pub fn normalize_phi_inputs(ns: &mut CompilationState, f: &mut Function) {
         let mut fixups: Vec<(BlockId, usize, usize, SsaId, BlockId)> = Vec::new();
 
         for bb in &f.blocks {
@@ -246,7 +246,7 @@ impl TypeApplicator {
 
     /// Apply inferred types to IR: update dest types, remove redundant boxes,
     /// compute return types, fix up self-recursive call return types.
-    pub fn apply_types(ns: &mut Namespace, f: &mut Function) {
+    pub fn apply_types(ns: &mut CompilationState, f: &mut Function) {
         // First: normalize phi inputs (insert Box for unboxed incoming values)
         Self::normalize_phi_inputs(ns, f);
 
@@ -326,7 +326,7 @@ impl TypeApplicator {
     /// Register all SSA types from a function's instruction dest types and
     /// normalize phi inputs. Used for originals that skip full type inference
     /// but still need consistent SSA types for codegen.
-    pub fn register_and_normalize(ns: &mut Namespace, func_id: &FunctionId) {
+    pub fn register_and_normalize(ns: &mut CompilationState, func_id: &FunctionId) {
         let f = match ns.functions.get(func_id) {
             Some(f) => f,
             None => return,
@@ -349,7 +349,7 @@ impl TypeApplicator {
     /// Apply types to all functions that need it. Originals get register_and_normalize,
     /// entry functions and clones get full rewrite_calls + apply_types.
     pub fn apply_all(
-        ns: &mut Namespace,
+        ns: &mut CompilationState,
         spec_cache: &HashMap<SpecKey, (FunctionId, Type)>,
     ) {
         let func_ids: Vec<FunctionId> = ns.functions.keys().copied().collect();

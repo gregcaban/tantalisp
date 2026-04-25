@@ -1,5 +1,5 @@
 
-use instructions::Namespace;
+use instructions::CompilationState;
 use ir_builder::IrLoweringContext;
 use ref_count_optimizer::RefCountOptimizer;
 
@@ -18,7 +18,7 @@ mod ref_count_optimizer;
 #[cfg(test)]
 mod ir_builder_tests;
 
-pub fn lower_to_ir(ns: &mut Namespace, ast: &[SExpr], debug_mode: bool) -> Result<()> {
+pub fn lower_to_ir(ns: &mut CompilationState, ast: &[SExpr], debug_mode: bool) -> Result<()> {
     let ctx = IrLoweringContext::new(ns);
 
     if debug_mode {
