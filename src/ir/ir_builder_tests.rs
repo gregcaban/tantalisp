@@ -1,23 +1,25 @@
 use crate::parser::SExpr;
 use crate::ir::ir_builder::IrLoweringContext;
-use crate::ir::instructions::{CompilationState, Function, Instruction, Terminator};
+use crate::ir::instructions::{CompilationState, Function, Instruction, Namespaces, Terminator};
 use crate::ir::ir_types::{FunctionId, Type, Operator, Constant};
 use anyhow::Result;
 
 /// Helper to lower a single expression and get the resulting namespace
 fn lower_expr_to_namespace(expr: &SExpr) -> Result<CompilationState> {
-    let mut ns = CompilationState::new();
-    let ctx = IrLoweringContext::new(&mut ns);
+    let mut cs = CompilationState::new();
+    let mut ns = Namespaces::new_default();
+    let ctx = IrLoweringContext::new(&mut cs, &mut ns);
     ctx.lower_program(&[expr.clone()])?;
-    Ok(ns)
+    Ok(cs)
 }
 
 /// Helper to lower multiple expressions and get the resulting namespace
 fn lower_exprs_to_namespace(exprs: &[SExpr]) -> Result<CompilationState> {
-    let mut ns = CompilationState::new();
-    let ctx = IrLoweringContext::new(&mut ns);
+    let mut cs = CompilationState::new();
+    let mut ns = Namespaces::new_default();
+    let ctx = IrLoweringContext::new(&mut cs, &mut ns);
     ctx.lower_program(exprs)?;
-    Ok(ns)
+    Ok(cs)
 }
 
 /// Helper to find the toplevel function in a namespace

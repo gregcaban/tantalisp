@@ -1,5 +1,6 @@
 #[cfg(test)]
 mod codegen_test {
+    use crate::ir::instructions::Namespaces;
     use crate::{lexer::tokenize, parser::parse, codegen::CodeGen, Tantalisp};
     use crate::{ir::lower_to_ir};
     use anyhow::{anyhow, Result};
@@ -31,10 +32,11 @@ mod codegen_test {
     fn source_to_ir(codegen: &mut CodeGen, source: &str) -> Result<()> {
         let tokens = tokenize(source)?;
         let ast = parse(&tokens)?;
-        let mut ns = std::mem::take(&mut codegen.compilation_state)
+        let mut cs = std::mem::take(&mut codegen.compilation_state)
             .ok_or(anyhow!("codegen with empty namespace!"))?;
-        lower_to_ir(&mut ns, &ast, DEBUG_MODE)?;
-        codegen.compilation_state = Some(ns);
+        let mut ns = Namespaces::new_default();
+        lower_to_ir(&mut cs, &mut ns, &ast, DEBUG_MODE)?;
+        codegen.compilation_state = Some(cs);
         Ok(())
     }
 

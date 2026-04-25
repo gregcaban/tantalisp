@@ -228,17 +228,18 @@ impl RefCountOptimizer {
 #[cfg(test)]
 mod ref_count_optimizer_tests {
     use super::*;
-    use crate::{ir::lower_to_ir, lexer::tokenize, parser::parse};
+    use crate::{ir::{instructions::{DEFAULT_NAMESPACE_NAME, Namespaces}, lower_to_ir}, lexer::tokenize, parser::parse};
 
     /// Set to true to print IR before and after optimization
     const DEBUG_IR: bool = false;
 
     fn source_to_ir(source: &str) -> Result<CompilationState> {
-        let mut ns = CompilationState::new();
+        let mut cs = CompilationState::new();
         let tokens = tokenize(source)?;
         let ast = parse(&tokens)?;
-        lower_to_ir(&mut ns, &ast, DEBUG_IR)?;
-        Ok(ns)
+        let mut ns = Namespaces::new_default();
+        lower_to_ir(&mut cs, &mut ns, &ast, DEBUG_IR)?;
+        Ok(cs)
     }
 
     fn count_releases(ir: &CompilationState) -> usize {

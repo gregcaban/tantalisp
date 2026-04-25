@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use anyhow::{anyhow, bail, Result};
-use crate::{ir::{instructions::Terminator, ir_types::{Constant, SsaId}}, parser::SExpr};
+use crate::{ir::{instructions::{Namespace, Namespaces, Terminator}, ir_types::{Constant, SsaId}}, parser::SExpr};
 
 use super::{
     instructions::{BasicBlock, Function, Instruction, CompilationState},
@@ -128,8 +128,9 @@ pub struct IrLoweringContext<'n> {
     builder: FunctionIrBuilder,
     env: HashMap<String, SsaId>,
     current_function_id: FunctionId,
-    pub namespace: &'n mut CompilationState,
-    current_params: Vec<TypedValue>
+    pub compilation_state: &'n mut CompilationState,
+    current_params: Vec<TypedValue>,
+    pub namespaces: &'n mut Namespaces
 }
 
 macro_rules! emit_collection {
@@ -138,7 +139,7 @@ macro_rules! emit_collection {
                 .iter()
                 .map(|e| $self.lower_expr(e))
                 .collect::<Result<Vec<_>>>()?;
-            let dest = $self.builder.fresh_ssa(&mut $self.namespace.next_ssa_id, $collection_type);
+            let dest = $self.builder.fresh_ssa(&mut $self.compilation_state.next_ssa_id, $collection_type);
             let dest_id = dest.id;
             let bb = $self.current_block()?;
             bb.emit(Instruction::$instruction_type { dest: dest, elements: elements });
@@ -149,12 +150,14 @@ macro_rules! emit_collection {
 
 
 impl<'n> IrLoweringContext<'n> {
-    pub fn new(namespace: &'n mut CompilationState) -> Self {
+    pub fn new(compilation_state: &'n mut CompilationState, 
+                namespaces: &'n mut Namespaces) -> Self {
         Self {
             builder: FunctionIrBuilder::new(),
             env: HashMap::new(),
-            current_function_id: FunctionId(namespace.next_function_id),
-            namespace,
+            current_function_id: FunctionId(compilation_state.next_function_id),
+            compilation_state: compilation_state,
+            namespaces,
             current_params: Vec::new()
         }
     }
@@ -162,9 +165,9 @@ impl<'n> IrLoweringContext<'n> {
     pub fn lower_program(mut self, exprs: &[SExpr]) -> Result<()> {
         // Create a <toplevel> entry point function
         let toplevel_id = FunctionId(0); // entry point fn is always FunctionId(0)
-        if self.namespace.next_function_id == 0 {
+        if self.compilation_state.next_function_id == 0 {
             // if it's the first time this Namespace is used, we need to bump next_function_id
-            self.namespace.next_function_id += 1;
+            self.compilation_state.next_function_id += 1;
         }
 
         self.current_function_id = toplevel_id;
@@ -209,8 +212,8 @@ impl<'n> IrLoweringContext<'n> {
             Type::BoxedLispVal,  
             true,  
         );
-        self.namespace.add_function(func);
-        self.namespace.set_entry_fn(toplevel_id);
+        self.compilation_state.add_function(func);
+        self.compilation_state.set_entry_fn(toplevel_id);
         
       Ok(())
 
@@ -287,7 +290,7 @@ impl<'n> IrLoweringContext<'n> {
                     .flat_map(|(k, v)| [k.clone(), v.clone()])
                     .collect();
                 let elements = self.lower_sequence(&flat)?;
-                let dest = self.builder.fresh_ssa(&mut self.namespace.next_ssa_id, Type::Map);
+                let dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, Type::Map);
                 let dest_id = dest.id;
                 let bb = self.current_block()?;
                 bb.emit(Instruction::MakeMap { dest, elements });
@@ -312,15 +315,15 @@ impl<'n> IrLoweringContext<'n> {
             }
         }
         // Not local - it's a global
-        let sym_id = self.namespace.intern_symbol(sym);
+        let sym_id = self.compilation_state.intern_symbol(sym);
 
         // try to to find type of this global in the global_env
-        let dest_type = self.namespace
+        let dest_type = self.compilation_state
             .lookup_global(&sym_id)
             .map(|ty| ty.clone())
             .unwrap_or(Type::Any);
 
-        let dest = self.builder.fresh_ssa(&mut self.namespace.next_ssa_id, dest_type.clone());
+        let dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, dest_type.clone());
         let dest_id = dest.id;
 
         let bb = self.current_block()?;
@@ -340,21 +343,26 @@ impl<'n> IrLoweringContext<'n> {
     /// caches) the wrapper function. Result SSA carries a proper Function type
     /// plus fn_id, so monomorphization can thread it through HOF params.
     fn emit_primop_wrapper_closure(&mut self, op: Operator) -> Result<SsaId> {
-        let fn_id = get_or_create_primop_wrapper(&mut self.namespace, op);
+        let fn_id = get_or_create_primop_wrapper(&mut self.compilation_state, op);
         let func_ty = Type::Function {
             params: vec![Type::Any, Type::Any],
             return_type: Box::new(Type::BoxedLispVal),
         };
-        let dest = self.builder.fresh_ssa(&mut self.namespace.next_ssa_id, func_ty.clone());
+        let dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, func_ty.clone());
         let dest_id = dest.id;
         let bb = self.current_block()?;
         bb.emit(Instruction::MakeClosure { dest, func: fn_id, captures: vec![] });
-        self.namespace.add_ssa_info(dest_id, func_ty, Some(fn_id));
+        self.compilation_state.add_ssa_info(dest_id, func_ty, Some(fn_id));
         Ok(dest_id)
     }
 
     fn lower_def(&mut self, sym: &str,  val_expr: &SExpr) -> Result<SsaId> {
-        let sym_id = self.namespace.intern_symbol(sym);
+        // intern symbol
+        let sym_id = self.compilation_state.intern_symbol(sym);
+        // register symbol in current namespace
+        if let Some(ns) = self.namespaces.current_mut() {
+            ns.define(sym, sym_id);
+        }
 
         let val_id = self.lower_expr(val_expr)?;
 
@@ -363,7 +371,7 @@ impl<'n> IrLoweringContext<'n> {
 
         // Track function_id if this is a function definition
         let fn_id = if let Type::Function { .. } = val_type {
-            self.namespace.lookup_ssa_info(&val_id)
+            self.compilation_state.lookup_ssa_info(&val_id)
                 .and_then(|info| info.function_id)
         } else {
             None
@@ -376,14 +384,14 @@ impl<'n> IrLoweringContext<'n> {
             val_id
         };
 
-        let dest = self.builder.fresh_ssa(&mut self.namespace.next_ssa_id, Type::BoxedLispVal);
+        let dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, Type::BoxedLispVal);
         let dest_id = dest.id;
 
         // Register the global binding with function_id if available
         if let Some(fn_id) = fn_id {
-            self.namespace.add_fn_def(sym_id, sym, &val_type, fn_id);
+            self.compilation_state.add_fn_def(sym_id, sym, &val_type, fn_id);
         } else {
-            self.namespace.add_def(sym_id, sym, dest.id, val_type.clone());
+            self.compilation_state.add_def(sym_id, sym, dest.id, val_type.clone());
         }
 
         let bb = self.current_block()?;
@@ -397,7 +405,7 @@ impl<'n> IrLoweringContext<'n> {
     }
 
     fn emit_constant(&mut self, ty: Type, v: Constant) -> Result<SsaId> {
-        let dest = self.builder.fresh_ssa(&mut self.namespace.next_ssa_id, ty);
+        let dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, ty);
         let dest_id = dest.id;
         let bb = self.current_block()?;
         bb.emit(Instruction::Const { dest: dest, value: v });
@@ -455,7 +463,7 @@ impl<'n> IrLoweringContext<'n> {
         let t_type = self.get_ssa_type(t_val)?;
         let f_type = self.get_ssa_type(f_val)?;
         let phi_type = t_type.join(&f_type);
-        let result = self.builder.fresh_ssa(&mut self.namespace.next_ssa_id, phi_type);
+        let result = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, phi_type);
         let result_id = result.id;
         let merge_block = self.current_block()?;
         merge_block.emit(Instruction::Phi { dest: result, incoming: vec![
@@ -539,8 +547,8 @@ impl<'n> IrLoweringContext<'n> {
         let old_env = std::mem::replace(&mut self.env, HashMap::new());
         let old_params = std::mem::replace(&mut self.current_params, vec![]);
 
-        let fun_id = FunctionId(self.namespace.next_function_id);
-        self.namespace.next_function_id += 1;
+        let fun_id = FunctionId(self.compilation_state.next_function_id);
+        self.compilation_state.next_function_id += 1;
         self.current_function_id = fun_id;
 
         let param_names: HashSet<String> = params.iter().filter_map(|p| match p {
@@ -561,7 +569,7 @@ impl<'n> IrLoweringContext<'n> {
 
         // Populate env with LoadCapture SSAs for captured vars
         for (i, var_name) in captured_free_variables.iter().enumerate() {
-            let dest = self.builder.fresh_ssa(&mut self.namespace.next_ssa_id, Type::BoxedLispVal);
+            let dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, Type::BoxedLispVal);
             let dest_id = dest.id;
             let bb = self.current_block()?;
             bb.emit(Instruction::LoadCapture { dest, index: i as u32 });
@@ -569,7 +577,7 @@ impl<'n> IrLoweringContext<'n> {
         }
         let typed_params: Vec<TypedValue> = params.iter().map(|p| match p {
             SExpr::Symbol(sym) => {
-                let id = self.builder.fresh_ssa(&mut self.namespace.next_ssa_id, Type::Any);
+                let id = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, Type::Any);
                 self.env.insert(sym.clone(), id.id);
                 Ok(id)
             },
@@ -612,7 +620,7 @@ impl<'n> IrLoweringContext<'n> {
              false,  
          );
          let func_id = func.id;
-         self.namespace.add_function(func);
+         self.compilation_state.add_function(func);
 
          // we only want to capture those free_vars that are present in current env
          let captured_env = captured_free_variables
@@ -626,12 +634,12 @@ impl<'n> IrLoweringContext<'n> {
              return_type: Box::new(return_type)
          };
 
-         let dest = self.builder.fresh_ssa(&mut self.namespace.next_ssa_id, func_type.clone());
+         let dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, func_type.clone());
          let dest_id = dest.id;
          let bb = self.current_block()?;
          bb.emit(Instruction::MakeClosure { dest, func: fun_id, captures: captured_env });
 
-         self.namespace.add_ssa_info(dest_id, func_type, Some(func_id));
+         self.compilation_state.add_ssa_info(dest_id, func_type, Some(func_id));
          Ok(dest_id)
 
     }
@@ -673,7 +681,7 @@ impl<'n> IrLoweringContext<'n> {
                 .map(|a| self.lower_expr(a))
                 .collect();
         let arg_vals = arg_vals?;
-        let dest = self.builder.fresh_ssa(&mut self.namespace.next_ssa_id, return_type);
+        let dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, return_type);
         let dest_id = dest.id;
         let bb = self.current_block()?;
         bb.emit(Instruction::Call { dest, func: func_val, args: arg_vals });
@@ -694,7 +702,7 @@ impl<'n> IrLoweringContext<'n> {
             .collect();
 
         let result_type = prim_op.result_type(&arg_types);
-        let dest = self.builder.fresh_ssa(&mut self.namespace.next_ssa_id, result_type);
+        let dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, result_type);
         let dest_id = dest.id;
         let bb = self.current_block()?;
         bb.emit(Instruction::PrimOp { dest: dest, op: prim_op, args: arg_vals });
@@ -727,7 +735,7 @@ impl<'n> IrLoweringContext<'n> {
     }
     
     fn emit_box(&mut self, value: SsaId) -> Result<SsaId> {
-        let dest = self.builder.fresh_ssa(&mut self.namespace.next_ssa_id, Type::BoxedLispVal);
+        let dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, Type::BoxedLispVal);
         let dest_id = dest.id;
         let bb = self.current_block()?;
         bb.emit(Instruction::Box{dest, value});
@@ -736,7 +744,7 @@ impl<'n> IrLoweringContext<'n> {
     
 
     fn emit_unbox(&mut self, value: SsaId, expected_type: Type) -> Result<SsaId> {
-        let dest = self.builder.fresh_ssa(&mut self.namespace.next_ssa_id, expected_type.clone());
+        let dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, expected_type.clone());
         let dest_id = dest.id;
         let bb = self.current_block()?;
         bb.emit(Instruction::Unbox {dest, value, expected_type});

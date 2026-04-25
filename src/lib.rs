@@ -153,7 +153,7 @@ impl<'l> Tantalisp<'l> {
             use ir::ir_builder::IrLoweringContext;
             let codegen = self.codegen.as_mut().ok_or(anyhow!("compiled_mode but empty codegen"))?;
             let mut ns = std::mem::take(&mut codegen.compilation_state).ok_or(anyhow!("codegen with empty namespace!"))?;
-            let ctx = IrLoweringContext::new(&mut ns);
+            let ctx = IrLoweringContext::new(&mut ns, &mut codegen.namespaces);
             match ctx.lower_program(&ast) {
                 Ok(()) => println!("\nIR:\n{}", ns),
                 Err(e) => eprintln!("IR lowering error: {}", e),
@@ -177,7 +177,7 @@ impl<'l> Tantalisp<'l> {
             let expanded = self.macro_expander.expand(codegen, expr)?;
             let mut ns = std::mem::take(&mut codegen.compilation_state)
                 .ok_or(anyhow!("codegen with empty namespace!"))?;
-            lower_to_ir(&mut ns, &[expanded], self.debug_mode)?;
+            lower_to_ir(&mut ns, &mut codegen.namespaces, &[expanded], self.debug_mode)?;
             codegen.compilation_state = Some(ns);
             codegen.repl_compile()
         }

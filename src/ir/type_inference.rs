@@ -112,17 +112,18 @@ fn backward_refine(ai: &mut AbstractInterpreter) -> Result<()> {
 
 #[cfg(test)]
 mod type_inference_tests {
-    use crate::{ir::ir_builder::IrLoweringContext, lexer::tokenize, parser::parse};
+    use crate::{ir::{instructions::Namespaces, ir_builder::IrLoweringContext}, lexer::tokenize, parser::parse};
 
     use super::*;
 
     fn source_to_ir(source: &str) -> Result<CompilationState> {
-        let mut ns = CompilationState::new();
+        let mut cs = CompilationState::new();
         let tokens = tokenize(source)?;
         let ast = parse(&tokens[..])?;
-        let ir_ctx = IrLoweringContext::new(&mut ns);
+        let mut ns = Namespaces::new_default();
+        let ir_ctx = IrLoweringContext::new(&mut cs, &mut ns);
         ir_ctx.lower_program(&ast)?;
-        Ok(ns)
+        Ok(cs)
     }
 
     // Helper to find a function by parameter count (to identify lambdas)

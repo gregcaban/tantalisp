@@ -623,6 +623,47 @@ impl Namespace {
     }
 }
 
+pub struct Namespaces {
+    namespaces: HashMap<String, Namespace>,
+    current_ns: String
+}
+
+impl Namespaces {
+    pub fn new(current: &str) -> Namespaces {
+        Self {
+            namespaces: HashMap::new(),
+            current_ns: current.to_string()
+        }
+    }
+
+    pub fn new_default() -> Namespaces {
+        Self::new(DEFAULT_NAMESPACE_NAME)
+    }
+
+    pub fn set_current(&mut self, ns: &str) {
+        self.current_ns = ns.to_string();
+    }
+
+    pub fn current(&self) -> Option<&Namespace> {
+        self.namespaces.get(&self.current_ns)
+    }
+
+    pub fn current_mut(&mut self) -> Option<&mut Namespace> {
+        self.namespaces.get_mut(&self.current_ns)
+    }
+    
+
+    pub fn resolve(&self, name: &str) -> Option<SymbolId> { 
+        let current_ns = self.current()?;
+        current_ns.resolve(name, &self.namespaces)
+    }
+
+    pub fn resolve_macro<'a>(&'a self, name: &str) -> Option<&'a MacroDef> {
+        let current_ns = self.current()?;
+        current_ns.resolve_macro(name, &self.namespaces)
+    }
+}
+
 /// Namespace (module) containing all functions in current compilation unit
 pub struct CompilationState {
     pub functions: HashMap<FunctionId, Function>,
