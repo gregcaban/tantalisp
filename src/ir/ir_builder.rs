@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use anyhow::{anyhow, bail, Result};
-use crate::{ir::{instructions::{Namespace, Namespaces, Terminator}, ir_types::{Constant, SsaId}}, parser::SExpr};
+use crate::{ir::{instructions::{CORE_NAMESPACE_NAME, Namespaces, Terminator}, ir_types::{Constant, SsaId, SymbolId}}, parser::SExpr};
 
 use super::{
     instructions::{BasicBlock, Function, Instruction, CompilationState},
@@ -224,12 +224,12 @@ impl<'n> IrLoweringContext<'n> {
     fn lower_list(&mut self, items:&[SExpr]) -> Result<SsaId> {
         match items {
             [] => self.emit_nil(),
-            [SExpr::Symbol(if_sym), pred, truthy_exprs, falsy_exprs] if if_sym == "if" => self.emit_if(pred, truthy_exprs, falsy_exprs),
-            [SExpr::Symbol(fn_sym), SExpr::Vector(params), body @ ..] if fn_sym == "fn" => self.emit_lambda(params, body),
-            [SExpr::Symbol(def_sym), SExpr::Symbol(var_sym), val] if def_sym == "def" => self.lower_def(var_sym, val),
-            [SExpr::Symbol(let_sym), SExpr::Vector(bindings), body@..] 
+            [SExpr::Symbol(_, if_sym), pred, truthy_exprs, falsy_exprs] if if_sym == "if" => self.emit_if(pred, truthy_exprs, falsy_exprs),
+            [SExpr::Symbol(_, fn_sym), SExpr::Vector(params), body @ ..] if fn_sym == "fn" => self.emit_lambda(params, body),
+            [SExpr::Symbol(_, def_sym), SExpr::Symbol(_, var_sym), val] if def_sym == "def" => self.lower_def(var_sym, val), // igoring ns in  SExpr::Symbol(_, var_sym) - you can only define symbols in current ns
+            [SExpr::Symbol(_, let_sym), SExpr::Vector(bindings), body@..] 
                 if let_sym == "let" => self.emit_let(bindings, body),
-            [SExpr::Symbol(sym), exprs @ ..] if sym == "do" => self.lower_block(exprs),            
+            [SExpr::Symbol(_, sym), exprs @ ..] if sym == "do" => self.lower_block(exprs),            
             _ => self.emit_call(items)
          }
     }
@@ -243,7 +243,10 @@ impl<'n> IrLoweringContext<'n> {
         // expand local env with provided bindings
         for pair in bindings.chunks(2) {
             match pair {
-                [SExpr::Symbol(name), val] => {
+                [SExpr::Symbol(ns, name), val] => {
+                    if !ns.is_empty() {
+                        bail!("let binding name must be unqualified, got: {}/{}", ns, name);
+                    }
                     let val_id = self.lower_expr(val)?;
                     self.env.insert(name.clone(), val_id);
                 }
@@ -257,14 +260,24 @@ impl<'n> IrLoweringContext<'n> {
         Ok(result)
     }
 
+    /// Format a symbol value for storage as a runtime string.
+    /// Preserves the user's intent: bare symbols (empty ns) stay bare, qualified
+    /// symbols stay qualified. Special forms and primops always stay bare.
+    /// `lisp_val_to_sexpr` round-trips this format by splitting on "/".
+    fn symbol_fqn(&self, ns: &str, name: &str) -> String {
+        if ns.is_empty() || Namespaces::is_special_form(name) || Namespaces::is_prim_op(name) {
+            return name.to_string();
+        }
+        format!("{}/{}", ns, name)
+    }
 
     pub fn lower_expr(&mut self, expr: &SExpr) -> Result<SsaId> {
         match expr {
             SExpr::Int(i)  =>  self.emit_constant(Type::Int, Constant::Int(*i)),
             SExpr::Bool(b) => self.emit_constant( Type::Bool, Constant::Bool(*b)),
             SExpr::String(s) =>  self.emit_constant( Type::String, Constant::String(s.clone())),
-            SExpr::Symbol(sym) if sym == "nil" => self.emit_nil(),
-            SExpr::Symbol(sym) => self.lower_get_var(sym),
+            SExpr::Symbol(_, sym) if sym == "nil" => self.emit_nil(),
+            SExpr::Symbol(ns, sym) => self.lower_get_var(ns,  sym),
             SExpr::List(args) => self.lower_list(args),
             SExpr::Quoted(sexpr) => match sexpr.as_ref() {
                 SExpr::List(xs) if xs.is_empty() => self.emit_nil(),
@@ -280,7 +293,8 @@ impl<'n> IrLoweringContext<'n> {
                         .collect();
                     emit_collection!(self, Type::Vector, MakeVector, &quoted_xs)
                 },
-                SExpr::Symbol(s) => self.emit_constant(Type::BoxedLispVal, Constant::Symbol(s.clone())),
+                SExpr::Symbol(ns, s) => self.emit_constant(Type::BoxedLispVal, 
+                        Constant::Symbol(self.symbol_fqn(ns, s))),
                 _ => self.lower_expr(sexpr)
             },
             SExpr::Vector(sexprs) => emit_collection!(self, Type::Vector, MakeVector, &sexprs),
@@ -301,21 +315,27 @@ impl<'n> IrLoweringContext<'n> {
         }
     }
 
-    fn lower_get_var(&mut self, sym: &String) -> Result<SsaId> {
-        if let Some(local_val) =  self.env.get(sym) {
-            return Ok(*local_val);
+    fn lower_get_var(&mut self, ns: &str, sym: &str) -> Result<SsaId> {
+        // first check local env (fn params, let bindings)
+        if self.namespaces.is_current(ns) {
+            if let Some(local_val) =  self.env.get(sym) {
+                return Ok(*local_val);
+            }
         }
+
         // Eta-expand binary primops referenced as values: `(reduce + 0 xs)` is
         // conceptually `(reduce (fn [a b] (+ a b)) 0 xs)`. The wrapper gets a real
         // FunctionId so monomorphization threads it through HOF params and DirectCalls
         // it; type inference specializes it to unboxed arithmetic at call sites.
-        if let Some(op) = parse_primop(sym) {
+        // Local shadowing was already handled above (line 321), so by here we know
+        // `sym` isn't bound as a local — safe to dispatch the primop.
+        if let Some(op) = parse_primop(ns, sym) {
             if is_binary_primop(op) {
                 return self.emit_primop_wrapper_closure(op);
             }
         }
-        // Not local - it's a global
-        let sym_id = self.compilation_state.intern_symbol(sym);
+        
+        let sym_id = self.resolve_symbol(ns, sym)?;
 
         // try to to find type of this global in the global_env
         let dest_type = self.compilation_state
@@ -339,6 +359,31 @@ impl<'n> IrLoweringContext<'n> {
         Ok(dest_id)
     }
 
+    fn resolve_symbol(&mut self, ns: &str, sym: &str) -> Result<SymbolId> {
+        let sym_id = 
+        if self.namespaces.is_current(ns) {
+            self.namespaces
+                .resolve(sym)
+                .or_else(|| self.namespaces
+                        .resolve_fqs(CORE_NAMESPACE_NAME,
+                             sym))
+                .unwrap_or_else(|| {
+                    // intern new symbol, assume it's forward reference
+                    let ns = if ns.is_empty() { &self.namespaces.current_name.clone() } else { ns.clone() };
+                    let sym_id = self.compilation_state
+                                            .intern_symbol(ns, sym);
+                    self.namespaces.define_qualified_symbol(&ns, sym, sym_id);
+                    sym_id
+                })
+        } else {
+            // 
+            self.namespaces
+                .resolve_fqs(ns, sym)
+                .ok_or_else(|| anyhow!("Undefined symbol: {}/{}", ns, sym))?
+        };
+        Ok(sym_id)
+    }
+    
     /// Emit a MakeClosure that wraps a binary primop. Lazily constructs (and
     /// caches) the wrapper function. Result SSA carries a proper Function type
     /// plus fn_id, so monomorphization can thread it through HOF params.
@@ -356,9 +401,9 @@ impl<'n> IrLoweringContext<'n> {
         Ok(dest_id)
     }
 
-    fn lower_def(&mut self, sym: &str,  val_expr: &SExpr) -> Result<SsaId> {
+    fn lower_def(&mut self,  sym: &str,  val_expr: &SExpr) -> Result<SsaId> {
         // intern symbol
-        let sym_id = self.compilation_state.intern_symbol(sym);
+        let sym_id = self.compilation_state.intern_symbol(&self.namespaces.current_name, sym);
         // register symbol in current namespace
         self.namespaces.define_symbol(sym, sym_id);
 
@@ -376,8 +421,8 @@ impl<'n> IrLoweringContext<'n> {
         };
 
         let val_id = if val_type.needs_boxing() {
-              let unboxed_val_id = self.emit_box(val_id)?;
-              unboxed_val_id
+              let boxed_val_id = self.emit_box(val_id)?;
+              boxed_val_id
         } else {
             val_id
         };
@@ -472,68 +517,88 @@ impl<'n> IrLoweringContext<'n> {
         Ok(result_id)
     }
 
-    fn collect_free_vars(&self, body: &[SExpr], bound_params: &HashSet<String>) -> HashSet<String> {
-        let mut free_vars = HashSet::new();
-  
-        fn visit(expr: &SExpr, bound: &HashSet<String>, free: &mut HashSet<String>) {
-            match expr {
-                SExpr::Symbol(name) if !bound.contains(name) => {
-                    free.insert(name.clone());
-                }
-                SExpr::List(exprs)  => {
-                    match &exprs[..] {
-                        [SExpr::Symbol(fn_sym), 
-                            SExpr::Vector(params), 
-                            body @ ..] if fn_sym == "fn" => {
+    fn free_var_collector(&self, expr: &SExpr, bound: &HashSet<String>, free: &mut HashSet<String>) {
+        match expr {
+            SExpr::Symbol(ns, name) if self.namespaces.is_current(ns)
+                    &&  !bound.contains(name) => {
+                // it's a free variable if either the namespace is current (or empty)
+                // and the symbol name is not already bound 
+                free.insert(name.to_string());               
+            }
+            SExpr::List(exprs)  => {
+                match &exprs[..] {
+                    [SExpr::Symbol(_, fn_sym), 
+                        SExpr::Vector(params), 
+                        body @ ..] if fn_sym == "fn" => {
+                        let mut new_bound = bound.clone();
+                        for param in params {
+                            if let SExpr::Symbol(_, p) = param {
+                                new_bound.insert(p.clone());
+                            }
+                        }
+                        for body_expr in body {
+                            self.free_var_collector(body_expr, &new_bound, free);
+                        }
+                    },
+                    [SExpr::Symbol(_, let_sym), 
+                        SExpr::Vector(bindings), 
+                        body @ ..] if let_sym == "let" => {
                             let mut new_bound = bound.clone();
-                            for param in params {
-                                if let SExpr::Symbol(p) = param {
-                                    new_bound.insert(p.clone());
+                            for pair in bindings.chunks(2) {
+                                if let [SExpr::Symbol(_, name), val_expr] = pair {
+                                    self.free_var_collector(val_expr, &new_bound, free); // value expr sees outer bound + bindings defined before itself
+                                    new_bound.insert(name.clone()); // `name` is visible for further val_expr in further bindings
                                 }
                             }
                             for body_expr in body {
-                                visit(body_expr, &new_bound, free);
+                                self.free_var_collector(body_expr, &new_bound, free);
                             }
                         },
-                        [SExpr::Symbol(let_sym), 
-                            SExpr::Vector(bindings), 
-                            body @ ..] if let_sym == "let" => {
-                                let mut new_bound = bound.clone();
-                                for pair in bindings.chunks(2) {
-                                    if let [SExpr::Symbol(name), val_expr] = pair {
-                                        visit(val_expr, &new_bound, free); // value expr sees outer bound + bindings defined before itself
-                                        new_bound.insert(name.clone()); // `name` is visible for further val_expr in further bindings
-                                    }
-                                }
-                                for body_expr in body {
-                                    visit(body_expr, &new_bound, free);
-                                }
-                            },
-                        _ => {
-                            for e in exprs {
-                                visit(e, bound, free);
-                            }
+                    [SExpr::Symbol(_, def_sym), SExpr::Symbol(_, _name), val] if def_sym == "def" => {
+                        // skip the binding name; only walk the value
+                        self.free_var_collector(val, bound, free);
+                    }
+                    [SExpr::Symbol(_, sym), SExpr::Vector(_), _] if sym == "defmacro" => {
+                        // macro body is data at this stage — skip entirely (or walk if needed)
+                    }
+                    [SExpr::Symbol(_, if_sym), pred, then_, else_] if if_sym == "if" => {
+                        self.free_var_collector(pred, bound, free);
+                        self.free_var_collector(then_, bound, free);
+                        self.free_var_collector(else_, bound, free);
+                    }
+
+                    [SExpr::Symbol(_, do_sym), exprs @ ..] if do_sym == "do" => {
+                        for e in exprs { self.free_var_collector(e, bound, free); }
+                    }
+                    _ => {
+                        for e in exprs {
+                            self.free_var_collector(e, bound, free);
                         }
                     }
-                },
-                SExpr::Vector(exprs) | SExpr::Set(exprs) => {
-                    for e in exprs {
-                        visit(e, bound, free);
-                    }
                 }
-                SExpr::Map(pairs) => {
-                    for (k, v) in pairs {
-                        visit(k, bound, free);
-                        visit(v, bound, free);
-                    }
+            },
+            SExpr::Vector(exprs) | SExpr::Set(exprs) => {
+                for e in exprs {
+                    self.free_var_collector(e, bound, free);
                 }
-                SExpr::Quoted(e) => visit(e, bound, free),
-                _ => {}
             }
+            SExpr::Map(pairs) => {
+                for (k, v) in pairs {
+                    self.free_var_collector(k, bound, free);
+                    self.free_var_collector(v, bound, free);
+                }
+            }
+            SExpr::Quoted(_) => {}, // quoted exprs are data, shouldn't be searched for references at this stage
+            _ => {}
         }
+    }
+  
+
+    fn collect_free_vars(&self, body: &[SExpr], bound_params: &HashSet<String>) -> HashSet<String> {
+        let mut free_vars = HashSet::new();
   
         for body_expr in body {
-            visit(body_expr, bound_params, &mut free_vars);
+            self.free_var_collector(body_expr, bound_params, &mut free_vars);
         }
   
         free_vars
@@ -550,7 +615,7 @@ impl<'n> IrLoweringContext<'n> {
         self.current_function_id = fun_id;
 
         let param_names: HashSet<String> = params.iter().filter_map(|p| match p {
-             SExpr::Symbol(sym) => Some(sym.clone()),
+             SExpr::Symbol(_, sym) => Some(sym.clone()),
              _ => None
          })
          .collect();
@@ -574,7 +639,8 @@ impl<'n> IrLoweringContext<'n> {
             self.env.insert(var_name.clone(), dest_id);
         }
         let typed_params: Vec<TypedValue> = params.iter().map(|p| match p {
-            SExpr::Symbol(sym) => {
+            SExpr::Symbol(ns, sym) if !ns.is_empty() => bail!("Parameter expressions cannot be qualified symbols, got: {}/{}", ns, sym),
+            SExpr::Symbol(_, sym) => {
                 let id = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, Type::Any);
                 self.env.insert(sym.clone(), id.id);
                 Ok(id)
@@ -650,9 +716,11 @@ impl<'n> IrLoweringContext<'n> {
         let fun = &args[0];
         let args = &args[1..];
 
-        if let SExpr::Symbol(sym) = fun {
-            if let Some(prim_op) = parse_primop(sym) {
-                return self.lower_primop(prim_op, args);
+        if let SExpr::Symbol(ns, sym) = fun {
+            if !self.env.contains_key(sym) {
+                if let Some(prim_op) = parse_primop(ns, sym) {
+                    return self.lower_primop(prim_op, args);
+                }
             }
         }
 
@@ -660,14 +728,6 @@ impl<'n> IrLoweringContext<'n> {
         let func_val = self.lower_expr(fun)?;
         let func_type = self.get_ssa_type(func_val)?;
 
-        // println!("func_val SsaId: {}", func_val);
-        // println!("instr:\n {}", self.builder
-        //     .blocks.iter()
-        //     .flat_map(|bb| &bb.instructions)
-        //     .map(ToString::to_string)
-        //     .collect::<Vec<_>>()
-        //     .join("\n")
-        // );
         // Extract return type from function signature
         let return_type = match &func_type {
             Type::Function { return_type, .. } => return_type.as_ref().clone(),
@@ -753,7 +813,10 @@ impl<'n> IrLoweringContext<'n> {
 
 
   
-fn parse_primop(name: &str) -> Option<Operator> {
+fn parse_primop(ns: &str, name: &str) -> Option<Operator> {
+    if !ns.is_empty() && ns != CORE_NAMESPACE_NAME {
+        return None;
+    }
     match name {
         "+" => Some(Operator::Add),
         "-" => Some(Operator::Sub),

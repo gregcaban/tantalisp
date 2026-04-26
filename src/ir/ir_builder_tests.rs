@@ -104,7 +104,7 @@ mod ir_lowering_tests {
     fn test_lower_addition() {
         // (+ 40 2)
         let expr = SExpr::List(vec![
-            SExpr::Symbol("+".to_string()),
+            SExpr::symbol("+"),
             SExpr::Int(40),
             SExpr::Int(2),
         ]);
@@ -136,7 +136,7 @@ mod ir_lowering_tests {
 
         for (op_str, expected_op) in ops {
             let expr = SExpr::List(vec![
-                SExpr::Symbol(op_str.to_string()),
+                SExpr::symbol(op_str),
                 SExpr::Int(10),
                 SExpr::Int(5),
             ]);
@@ -165,7 +165,7 @@ mod ir_lowering_tests {
 
         for (op_str, expected_op) in ops {
             let expr = SExpr::List(vec![
-                SExpr::Symbol(op_str.to_string()),
+                SExpr::symbol(op_str),
                 SExpr::Int(1),
                 SExpr::Int(2),
             ]);
@@ -223,10 +223,10 @@ mod ir_lowering_tests {
 
         let ns = lower_expr_to_namespace(&expr).expect("Failed to lower");
 
-        // Check that symbol was interned
-        assert!(ns.symbol_names.contains_key("x"), "Symbol 'x' should be interned");
+        // Check that symbol was interned (qualified to current ns "user")
+        assert!(ns.symbol_names.contains_key("user/x"), "Symbol 'user/x' should be interned");
 
-        let x_sym_id = ns.symbol_names.get("x").unwrap();
+        let x_sym_id = ns.symbol_names.get("user/x").unwrap();
 
         // Check that global_env has the entry
         assert!(ns.lookup_global(x_sym_id).is_some(), "global_env should have entry for 'x'");
@@ -336,14 +336,14 @@ mod ir_lowering_tests {
     fn test_lower_nested_expressions() {
         // (+ (* 2 3) (- 10 4))
         let expr = SExpr::List(vec![
-            SExpr::Symbol("+".to_string()),
+            SExpr::symbol("+"),
             SExpr::List(vec![
-                SExpr::Symbol("*".to_string()),
+                SExpr::symbol("*"),
                 SExpr::Int(2),
                 SExpr::Int(3),
             ]),
             SExpr::List(vec![
-                SExpr::Symbol("-".to_string()),
+                SExpr::symbol("-"),
                 SExpr::Int(10),
                 SExpr::Int(4),
             ]),
@@ -572,7 +572,7 @@ mod ir_lowering_tests {
     fn test_types_arithmetic_inference() {
         // (+ 1 2) should infer Type::Int
         let expr = SExpr::List(vec![
-            SExpr::Symbol("+".to_string()),
+            SExpr::symbol("+"),
             SExpr::Int(1),
             SExpr::Int(2),
         ]);
@@ -594,7 +594,7 @@ mod ir_lowering_tests {
     fn test_types_comparison_inference() {
         // (= 42 99) should infer Type::Bool
         let expr = SExpr::List(vec![
-            SExpr::Symbol("=".to_string()),
+            SExpr::symbol("="),
             SExpr::Int(42),
             SExpr::Int(99),
         ]);
@@ -617,14 +617,14 @@ mod ir_lowering_tests {
         // (+ (* 2 3) (- 10 4))
         // All operations should infer Int
         let expr = SExpr::List(vec![
-            SExpr::Symbol("+".to_string()),
+            SExpr::symbol("+"),
             SExpr::List(vec![
-                SExpr::Symbol("*".to_string()),
+                SExpr::symbol("*"),
                 SExpr::Int(2),
                 SExpr::Int(3),
             ]),
             SExpr::List(vec![
-                SExpr::Symbol("-".to_string()),
+                SExpr::symbol("-"),
                 SExpr::Int(10),
                 SExpr::Int(4),
             ]),
@@ -661,7 +661,7 @@ mod ir_lowering_tests {
 
         for (op_str, expected_op) in ops {
             let expr = SExpr::List(vec![
-                SExpr::Symbol(op_str.to_string()),
+                SExpr::symbol(op_str),
                 SExpr::Int(1),
                 SExpr::Int(2),
             ]);
@@ -699,7 +699,7 @@ mod ir_lowering_tests {
 
         for (op_str, expected_op) in ops {
             let expr = SExpr::List(vec![
-                SExpr::Symbol(op_str.to_string()),
+                SExpr::symbol(op_str),
                 SExpr::Int(10),
                 SExpr::Int(5),
             ]);
@@ -735,9 +735,9 @@ mod ir_lowering_tests {
 
         let ns = lower_exprs_to_namespace(&exprs).expect("Failed to lower");
 
-        // Check global_env has correct types
-        let x_sym = ns.symbol_names.get("x").expect("x should be interned");
-        let y_sym = ns.symbol_names.get("y").expect("y should be interned");
+        // Check global_env has correct types (symbols qualified to current ns "user")
+        let x_sym = ns.symbol_names.get("user/x").expect("user/x should be interned");
+        let y_sym = ns.symbol_names.get("user/y").expect("user/y should be interned");
 
         let x_type = &ns.lookup_global(x_sym).expect("x should be in global_env");
         let y_type = &ns.lookup_global(y_sym).expect("y should be in global_env");
@@ -754,9 +754,9 @@ mod ir_lowering_tests {
     fn test_ssa_single_assignment() {
         // Each SSA ID should be assigned exactly once
         let expr = SExpr::List(vec![
-            SExpr::Symbol("+".to_string()),
+            SExpr::symbol("+"),
             SExpr::List(vec![
-                SExpr::Symbol("*".to_string()),
+                SExpr::symbol("*"),
                 SExpr::Int(2),
                 SExpr::Int(3),
             ]),
@@ -848,17 +848,17 @@ mod ir_lowering_tests {
     fn test_deeply_nested_arithmetic() {
         // ((+ 1 2) + (3 + (4 + 5)))
         let expr = SExpr::List(vec![
-            SExpr::Symbol("+".to_string()),
+            SExpr::symbol("+"),
             SExpr::List(vec![
-                SExpr::Symbol("+".to_string()),
+                SExpr::symbol("+"),
                 SExpr::Int(1),
                 SExpr::Int(2),
             ]),
             SExpr::List(vec![
-                SExpr::Symbol("+".to_string()),
+                SExpr::symbol("+"),
                 SExpr::Int(3),
                 SExpr::List(vec![
-                    SExpr::Symbol("+".to_string()),
+                    SExpr::symbol("+"),
                     SExpr::Int(4),
                     SExpr::Int(5),
                 ]),
@@ -882,23 +882,23 @@ mod ir_lowering_tests {
             SExpr::list_of(&[SExpr::symbol("def"), SExpr::symbol("b"), SExpr::Int(2)]),
             SExpr::list_of(&[SExpr::symbol("def"), SExpr::symbol("c"), SExpr::Int(3)]),
             SExpr::List(vec![
-                SExpr::Symbol("+".to_string()),
-                SExpr::Symbol("a".to_string()),
+                SExpr::symbol("+"),
+                SExpr::symbol("a"),
                 SExpr::List(vec![
-                    SExpr::Symbol("+".to_string()),
-                    SExpr::Symbol("b".to_string()),
-                    SExpr::Symbol("c".to_string()),
+                    SExpr::symbol("+"),
+                    SExpr::symbol("b"),
+                    SExpr::symbol("c"),
                 ]),
             ]),
         ];
 
         let ns = lower_exprs_to_namespace(&exprs).expect("Failed to lower");
 
-        // All three variables should be in global_env
+        // All three variables should be in global_env (qualified to current ns "user")
         assert_eq!(ns.symbol_names.len(), 3, "Should have 3 interned symbols");
-        assert!(ns.symbol_names.contains_key("a"));
-        assert!(ns.symbol_names.contains_key("b"));
-        assert!(ns.symbol_names.contains_key("c"));
+        assert!(ns.symbol_names.contains_key("user/a"));
+        assert!(ns.symbol_names.contains_key("user/b"));
+        assert!(ns.symbol_names.contains_key("user/c"));
 
         let toplevel = get_toplevel_function(&ns).expect("No toplevel function");
 

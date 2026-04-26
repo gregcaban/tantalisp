@@ -20,19 +20,21 @@ pub use evaluator::Interpreter;
 // Re-export GC debug functions
 pub use codegen::{set_gc_debug_mode, start_gc_monitor};
 
-use crate::{macro_expander::MacroExpander, parser::SExpr};
+use crate::{ir::instructions::{DEFAULT_NAMESPACE_NAME, Namespaces}, macro_expander::MacroExpander, parser::SExpr};
 
 pub struct Tantalisp<'l> {
     debug_mode: bool,
     interpreted_mode: bool,
     print_ir: bool,
     macro_expander: MacroExpander,
+    namespaces: Namespaces,
     interpreter: Option<Interpreter<'l>>,
+    current_ns: String,
     codegen: Option<CodeGen<'l>>
 }
 
 pub trait MacroEvaluator { 
-    fn eval(&mut self, expr: &SExpr) -> Result<SExpr>;
+    fn eval(&mut self, ns: &mut Namespaces,  expr: &SExpr) -> Result<SExpr>;
 }
 
 impl<'l> Tantalisp<'l> {
@@ -54,6 +56,8 @@ impl<'l> Tantalisp<'l> {
                 print_ir,
                 interpreter: Some(Interpreter::new()),
                 macro_expander: MacroExpander::new(),
+                namespaces: Namespaces::new(DEFAULT_NAMESPACE_NAME),
+                current_ns: DEFAULT_NAMESPACE_NAME.to_string(),
                 codegen: None,
             }
         } else {
@@ -66,6 +70,8 @@ impl<'l> Tantalisp<'l> {
                 print_ir,
                 interpreter: None,
                 macro_expander: MacroExpander::new(),
+                namespaces: Namespaces::new(DEFAULT_NAMESPACE_NAME),
+                current_ns: DEFAULT_NAMESPACE_NAME.to_string(),
                 codegen: Some(CodeGen::new(ctx, debug_mode))
             }
         }
@@ -143,7 +149,7 @@ impl<'l> Tantalisp<'l> {
         if self.debug_mode {
             println!("Tokens:\n{}", tokens.iter().map(|t| format!("{:?}", t)).collect::<Vec<_>>().join("\n"));
         }
-        let ast = parse(&tokens[..])?;
+        let ast = parse(&tokens[..], &self.namespaces)?;
         if self.debug_mode {
             println!("AST:\n{}", ast.iter().map(|t| format!("{:?}", t)).collect::<Vec<_>>().join("\n"));
         }
@@ -152,13 +158,13 @@ impl<'l> Tantalisp<'l> {
         if self.print_ir && !self.interpreted_mode {
             use ir::ir_builder::IrLoweringContext;
             let codegen = self.codegen.as_mut().ok_or(anyhow!("compiled_mode but empty codegen"))?;
-            let mut ns = std::mem::take(&mut codegen.compilation_state).ok_or(anyhow!("codegen with empty namespace!"))?;
-            let ctx = IrLoweringContext::new(&mut ns, &mut codegen.namespaces);
+            let mut cs = std::mem::take(&mut codegen.compilation_state).ok_or(anyhow!("codegen with empty namespace!"))?;
+            let ctx = IrLoweringContext::new(&mut cs, &mut self.namespaces);
             match ctx.lower_program(&ast) {
-                Ok(()) => println!("\nIR:\n{}", ns),
+                Ok(()) => println!("\nIR:\n{}", cs),
                 Err(e) => eprintln!("IR lowering error: {}", e),
             }
-            codegen.compilation_state = Some(ns);
+            codegen.compilation_state = Some(cs);
         }
 
         ast.into_iter().map(|expr| self.eval_form(expr)).collect()
@@ -169,15 +175,15 @@ impl<'l> Tantalisp<'l> {
         if self.interpreted_mode {
             let interpreter = self.interpreter.as_mut()
                 .ok_or(anyhow!("interpreter_mode: ON but missing interpreter_env!"))?;
-            let expanded = self.macro_expander.expand(interpreter, expr)?;
+            let expanded = self.macro_expander.expand(&mut self.namespaces, interpreter, expr)?;
             Ok(interpreter.eval_expr(expanded)?.to_string())
         } else {
             let codegen = self.codegen.as_mut()
                 .ok_or(anyhow!("compiled_mode but empty codegen"))?;
-            let expanded = self.macro_expander.expand(codegen, expr)?;
+            let expanded = self.macro_expander.expand(&mut self.namespaces, codegen, expr)?;
             let mut ns = std::mem::take(&mut codegen.compilation_state)
                 .ok_or(anyhow!("codegen with empty namespace!"))?;
-            lower_to_ir(&mut ns, &mut codegen.namespaces, &[expanded], self.debug_mode)?;
+            lower_to_ir(&mut ns, &mut self.namespaces, &[expanded], self.debug_mode)?;
             codegen.compilation_state = Some(ns);
             codegen.repl_compile()
         }

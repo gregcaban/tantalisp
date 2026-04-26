@@ -1,10 +1,9 @@
 
-use std::collections::HashMap;
 use instructions::CompilationState;
 use ir_builder::IrLoweringContext;
 use ref_count_optimizer::RefCountOptimizer;
 
-use crate::{ir::instructions::{Namespace, Namespaces}, parser::SExpr};
+use crate::{ir::instructions::Namespaces, parser::SExpr};
 use anyhow::Result;
 
 pub mod ir_types;

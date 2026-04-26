@@ -1,11 +1,52 @@
 
 use anyhow::{bail, anyhow, Result};
 
-use crate::{MacroEvaluator, lexer::Token, macro_expander::{self, MacroExpander}};
+use crate::ir::instructions::Namespaces;
+use crate::lexer::Token;
 
-pub fn parse(tokens: &[Token]) -> Result<Vec<SExpr>> {
-    Parser::new(tokens).collect()
+pub fn parse<'a>(tokens: &'a [Token], namespaces: &'a Namespaces) -> Result<Vec<SExpr>> {
+    Parser::new(tokens, namespaces).collect()
 
+}
+
+/// Walk an SExpr and qualify bare symbols to the given namespace.
+/// Used by quasiquote (`syntax-quote`) to bake current_ns into template
+/// symbols at parse time, achieving Clojure-style hygiene without any
+/// post-eval qualification of user code. Args passed via `~unquote` are
+/// parsed via the regular path and stay bare; only template symbols
+/// (the bare arm of `next_quoted`) flow through here.
+///
+/// Skipped (stay bare):
+/// - Special forms (`if`, `fn`, `def`, `let`, `do`, `defmacro`, `nil`)
+/// - Primops (`+`, `-`, `*`, `list`, `concat`, `count`, etc.)
+/// - Symbols already qualified (non-empty ns)
+/// - Quoted contents — `'foo` is an explicit symbol-as-data literal.
+fn qualify_template_sexpr(expr: SExpr, current_ns: &str) -> SExpr {
+    match expr {
+        SExpr::Symbol(ns, name)
+            if ns.is_empty()
+                && !Namespaces::is_special_form(&name)
+                && !Namespaces::is_prim_op(&name) =>
+        {
+            SExpr::Symbol(current_ns.to_string(), name)
+        }
+        SExpr::List(items) => SExpr::List(
+            items.into_iter().map(|e| qualify_template_sexpr(e, current_ns)).collect()
+        ),
+        SExpr::Vector(items) => SExpr::Vector(
+            items.into_iter().map(|e| qualify_template_sexpr(e, current_ns)).collect()
+        ),
+        SExpr::Set(items) => SExpr::Set(
+            items.into_iter().map(|e| qualify_template_sexpr(e, current_ns)).collect()
+        ),
+        SExpr::Map(pairs) => SExpr::Map(
+            pairs.into_iter()
+                .map(|(k, v)| (qualify_template_sexpr(k, current_ns), qualify_template_sexpr(v, current_ns)))
+                .collect()
+        ),
+        // Symbol with non-empty ns, special form, primop, or other variant: leave alone.
+        other => other,
+    }
 }
 
 
@@ -13,8 +54,8 @@ pub fn parse(tokens: &[Token]) -> Result<Vec<SExpr>> {
 pub enum SExpr {
     Int(i64),
     Bool(bool),
-    String(String),
-    Symbol(String),
+    String(String), 
+    Symbol(String, String),
     List(Vec<SExpr>),
     Quoted(Box<SExpr>),
     Vector(Vec<SExpr>),
@@ -24,37 +65,46 @@ pub enum SExpr {
 }
 
 impl SExpr {
-    pub fn symbol(s: &str) -> SExpr {
-        SExpr::Symbol(s.to_string())
+    pub fn symbol(s: &str) -> Self {
+        Self::Symbol(String::new(), s.to_string())
     }
 
-    pub fn string(s: &str) -> SExpr {
-        SExpr::String(s.to_string())
+    pub fn qualified_symbol(ns: &str, s: &str) -> Self {
+        Self::Symbol(ns.to_string(), s.to_string())
     }
 
-    pub fn list_of(elems: &[SExpr]) -> SExpr {
-        SExpr::List(elems.to_vec())
+    pub fn string(s: &str) -> Self {
+        Self::String(s.to_string())
     }
 
-    pub fn empty() -> SExpr {
-        SExpr::list_of(&[])
+    pub fn list_of(elems: &[SExpr]) -> Self {
+        Self::List(elems.to_vec())
     }
 
-    pub fn vector_of(elems: &[SExpr]) -> SExpr {
-        SExpr::Vector(elems.to_vec())
+    pub fn empty() -> Self {
+        Self::list_of(&[])
     }
 
-    pub fn quoted(expr: SExpr) -> SExpr {
-        SExpr::Quoted(Box::new(expr))
+    pub fn vector_of(elems: &[SExpr]) -> Self {
+        Self::Vector(elems.to_vec())
+    }
+
+    pub fn quoted(expr: SExpr) -> Self {
+        Self::Quoted(Box::new(expr))
     }
 }
 
 pub struct Parser<'a> {
     tokens: &'a [Token],
     pos: usize,
+    /// Read-only reference for resolving the current namespace name when
+    /// qualifying quasiquote template symbols. Read on demand so that if
+    /// callers ever switch ns mid-program (e.g., via `(ns ...)` between
+    /// parse calls), the next parse picks up the new value.
+    namespaces: &'a Namespaces,
 }
 
-impl<'a> Iterator for Parser<'a> {
+impl<'a, 'b> Iterator for Parser<'a> {
     type Item = Result<SExpr>;
 
     fn next(&mut self) -> Option<Self::Item> {
@@ -79,11 +129,16 @@ impl<'a> Iterator for Parser<'a> {
 
 
 impl<'a> Parser<'a> {
-    pub fn new(tokens: &'a [Token]) -> Self {
+    pub fn new(tokens: &'a [Token], namespaces: &'a Namespaces) -> Self {
         Parser {
-            tokens: tokens, 
+            tokens,
             pos: 0,
+            namespaces,
         }
+    }
+
+    fn current_ns(&self) -> &str {
+        &self.namespaces.current_name
     }
 
     /// Parse a quasiquoted list body: elements between ( and ), desugared to (concat ...).
@@ -103,10 +158,12 @@ impl<'a> Parser<'a> {
 
     /// Parse the next element inside a quasiquoted list.
     /// Wraps result for use as an arg to (concat ...):
-    ///   bare expr => (list 'expr)
-    ///   ~expr     => (list expr)
-    ///   ~@expr    => expr
-    ///   (...)     => (list (concat ...))
+    ///   bare expr => (list 'expr)   — template symbol; qualified to current_ns
+    ///                                 here to bake in macro hygiene at parse time.
+    ///   ~expr     => (list expr)    — unquoted; embedded as-is, no qualification.
+    ///   ~@expr    => expr           — unquote-splice; same.
+    ///   (...)     => (list (concat ...))   — recursive qq; symbols inside its
+    ///                                        bare arms get qualified by recursion.
     fn next_quoted(&mut self) -> Option<Result<SExpr>> {
         Some(match self.peek()? {
             Token::Unquote => {
@@ -123,16 +180,29 @@ impl<'a> Parser<'a> {
                 self.consume_qq_list()
                     .map(|concat| SExpr::list_of(&[SExpr::symbol("list"), concat]))
             }
-            _ => self.next()?
-                .map(|e| SExpr::list_of(&[SExpr::symbol("list"), SExpr::quoted(e)]))
+            Token::QuasiQuote => {
+                // Nested quasiquote — the inner `\`` already applied its own
+                // hygiene (qualified its template symbols). Don't re-qualify
+                // the result here, just embed it as a literal.
+                self.next()?.map(|inner|
+                    SExpr::list_of(&[SExpr::symbol("list"), SExpr::quoted(inner)])
+                )
+            }
+            _ => {
+                let current_ns = self.current_ns().to_string();
+                self.next()?.map(|e| {
+                    let qualified = qualify_template_sexpr(e, &current_ns);
+                    SExpr::list_of(&[SExpr::symbol("list"), SExpr::quoted(qualified)])
+                })
+            }
         })
     }
 
-    fn peek(&self) -> Option<&Token> {
+    fn peek(&self) -> Option<&'a Token> {
         self.tokens.get(self.pos)
     }
     
-    fn consume(&mut self) -> Option<&Token> {
+    fn consume(&mut self) -> Option<&'a Token> {
         let tok = self.tokens.get(self.pos);
         self.pos += 1;
         tok
@@ -243,8 +313,15 @@ impl<'a> Parser<'a> {
     }
     
     fn consume_symbol(&mut self) -> Result<SExpr> {
-        if let Some(Token::Symbol(s)) =  self.consume() {
-            Ok(SExpr::Symbol(s.clone()))
+        if let Some(Token::Symbol(s)) = self.consume() {
+            // Only treat `/` as a namespace separator when both sides are non-empty.
+            // The bare `/` symbol is the division operator, not a qualifier; and
+            // `foo/` / `/foo` aren't valid qualified names.
+            match s.split_once('/') {
+                Some((ns, sym)) if !ns.is_empty() && !sym.is_empty() =>
+                    Ok(SExpr::qualified_symbol(ns, sym)),
+                _ => Ok(SExpr::symbol(s)),
+            }
         } else {
             bail!("Failed to parse String, expected int.")
         }
@@ -302,7 +379,7 @@ impl std::fmt::Debug for SExpr {
             SExpr::Int(n) => write!(f, "Int({})", n),
             SExpr::Bool(b) => write!(f, "Bool({})", b),
             SExpr::String(s) => write!(f, "String({:?})", s),
-            SExpr::Symbol(s) => write!(f, "Symbol({})", s),
+            SExpr::Symbol(ns, s) => if ns.is_empty() { write!(f, "Symbol({})", s) } else { write!(f, "Symbol({}/{})", ns, s)} ,
             SExpr::List(l) => write!(f, "List({:?})", l),
             SExpr::Vector(v) => write!(f, "Vector({:?})", v),
             SExpr::Map(pairs) => write!(f, "Map({:?})", pairs),
@@ -319,7 +396,7 @@ impl PartialEq for SExpr {
             (SExpr::Int(a), SExpr::Int(b)) => a == b,
             (SExpr::Bool(a), SExpr::Bool(b)) => a == b,
             (SExpr::String(a), SExpr::String(b)) => a == b,
-            (SExpr::Symbol(a), SExpr::Symbol(b)) => a == b,
+            (SExpr::Symbol(ns_a, a), SExpr::Symbol(ns_b, b)) => ns_a == ns_b && a == b,
             (SExpr::List(a), SExpr::List(b)) => a == b,
             (SExpr::Vector(a), SExpr::Vector(b)) => a == b,
             (SExpr::BuiltinFn(n1, _), SExpr::BuiltinFn(n2, _)) => n1 == n2,
@@ -335,7 +412,7 @@ impl std::fmt::Display for SExpr {
             SExpr::Int(n) => write!(f, "{}", n),
             SExpr::Bool(b) => write!(f, "{}", if *b { "true" } else { "false" }),
             SExpr::String(s) => write!(f, "\"{}\"", s),
-            SExpr::Symbol(s) => write!(f, "{}", s),
+            SExpr::Symbol(ns, s) => if ns.is_empty() { write!(f, "{}", s) } else {  write!(f, "{}/{}", ns, s) },
             SExpr::List(exprs) => {
                         write!(f, "(")?;
                         for (i, expr) in exprs.iter().enumerate() {
@@ -381,14 +458,21 @@ impl std::fmt::Display for SExpr {
 mod parser_tests {
     use super::*;
 
+    // Helper that calls parse() with the default namespace.
+    // Use everywhere in tests so we don't repeat the Namespaces setup.
+    fn parse_default(tokens: &[Token]) -> Result<Vec<SExpr>> {
+        let ns = Namespaces::new_default();
+        parse(tokens, &ns)
+    }
+
     // Helper to parse and get first result
     fn parse_one(tokens: &[Token]) -> SExpr {
-        parse(tokens).unwrap().into_iter().next().unwrap()
+        parse_default(tokens).unwrap().into_iter().next().unwrap()
     }
 
     // Helper to parse and get all results
     fn parse_ok(tokens: &[Token]) -> Vec<SExpr> {
-        parse(tokens).unwrap()
+        parse_default(tokens).unwrap()
     }
 
     // ===== Scalar Values =====
@@ -486,7 +570,17 @@ mod parser_tests {
     // `(a ~@xs b)   => (concat (list 'a) xs (list 'b))
     // `(a (b c))    => (concat (list 'a) (list (concat (list 'b) (list 'c))))
 
+    /// `qq_list("x")` for a regular template symbol — qualified to "user" by
+    /// parse-time hygiene. Use `qq_list_bare` for special forms / primops
+    /// (e.g., `if`, `+`) which stay bare.
     fn qq_list(sym: &str) -> SExpr {
+        SExpr::list_of(&[
+            SExpr::symbol("list"),
+            SExpr::quoted(SExpr::Symbol("user".to_string(), sym.to_string())),
+        ])
+    }
+
+    fn qq_list_bare(sym: &str) -> SExpr {
         SExpr::list_of(&[SExpr::symbol("list"), SExpr::quoted(SExpr::symbol(sym))])
     }
 
@@ -562,7 +656,7 @@ mod parser_tests {
                 Token::RightParen
             ]),
             qq_concat(&[
-                qq_list("+"),
+                qq_list_bare("+"),  // primop, stays bare
                 qq_unquote(SExpr::list_of(&[SExpr::symbol("*"), SExpr::Int(2), SExpr::Int(3)])),
                 qq_int(4),
             ])
@@ -580,7 +674,7 @@ mod parser_tests {
                 Token::UnquoteSplice, Token::symbol("body"),
                 Token::RightParen
             ]),
-            qq_concat(&[qq_list("do"), SExpr::symbol("body")])
+            qq_concat(&[qq_list_bare("do"), SExpr::symbol("body")])  // do is special form, stays bare
         );
     }
 
@@ -602,10 +696,10 @@ mod parser_tests {
                 Token::RightParen
             ]),
             qq_concat(&[
-                qq_list("if"),
+                qq_list_bare("if"),     // special form
                 qq_unquote(SExpr::symbol("test")),
-                SExpr::list_of(&[SExpr::symbol("list"), qq_concat(&[qq_list("do"), SExpr::symbol("body")])]),
-                qq_list("nil"),
+                SExpr::list_of(&[SExpr::symbol("list"), qq_concat(&[qq_list_bare("do"), SExpr::symbol("body")])]),  // do is special form
+                qq_list_bare("nil"),    // special form
             ])
         );
     }
@@ -697,10 +791,10 @@ mod parser_tests {
                 SExpr::symbol("when"),
                 SExpr::vector_of(&[SExpr::symbol("test"), SExpr::symbol("body")]),
                 qq_concat(&[
-                    qq_list("if"),
+                    qq_list_bare("if"),    // special form
                     qq_unquote(SExpr::symbol("test")),
                     qq_unquote(SExpr::symbol("body")),
-                    qq_list("nil"),
+                    qq_list_bare("nil"),   // special form
                 ]),
             ])
         );
@@ -800,26 +894,22 @@ mod parser_tests {
 
     #[test]
     fn unclosed_list() {
-        let result = parse(&[Token::LeftParen, Token::Int(1)]);
-        assert!(result.is_err());
+        assert!(parse_default(&[Token::LeftParen, Token::Int(1)]).is_err());
     }
 
     #[test]
     fn unclosed_vector() {
-        let result = parse(&[Token::LeftBracket, Token::Int(1)]);
-        assert!(result.is_err());
+        assert!(parse_default(&[Token::LeftBracket, Token::Int(1)]).is_err());
     }
 
     #[test]
     fn unexpected_closing_paren() {
-        let result = parse(&[Token::RightParen]);
-        assert!(result.is_err());
+        assert!(parse_default(&[Token::RightParen]).is_err());
     }
 
     #[test]
     fn unexpected_closing_bracket() {
-        let result = parse(&[Token::RightBracket]);
-        assert!(result.is_err());
+        assert!(parse_default(&[Token::RightBracket]).is_err());
     }
 
     #[test]

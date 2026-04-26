@@ -7,7 +7,7 @@ use crate::{
     MacroEvaluator, codegen::runtime::{
         self, DispatchCache, JitCompilerHandle, TAG_LIST, TAG_SYMBOL, alloc_closure, alloc_cons_cell, alloc_lisp_val, alloc_string, lisp_val_decref, lisp_val_incref, lisp_val_print_refcount, runtime_get_var, runtime_list_concat, runtime_lookup_fn, runtime_map_assoc, runtime_map_contains, runtime_map_dissoc, runtime_map_get, runtime_map_keys, runtime_map_len, runtime_map_merge, runtime_map_new, runtime_map_vals, runtime_poly_assoc, runtime_poly_conj, runtime_poly_contains, runtime_poly_count, runtime_poly_empty_q, runtime_poly_first, runtime_poly_get, runtime_poly_nth, runtime_poly_rest, runtime_poly_seq, runtime_println, runtime_register_fn, runtime_set_add, runtime_set_contains, runtime_set_difference, runtime_set_intersection, runtime_set_len, runtime_set_new, runtime_set_remove, runtime_set_union, runtime_set_var, runtime_specialize_and_call, runtime_vector_get, runtime_vector_len, runtime_vector_new, runtime_vector_push, runtime_vector_set
     }, ir::{
-        abstract_interpreter::AbstractInterpreter, instructions::{self, CompilationState, DEFAULT_NAMESPACE_NAME, Function, Instruction, Namespace, Namespaces, Terminator}, ir_types::{BlockId, Constant, FunctionId, FunctionSpecializationInterner, Operator, SpecializationKey, SsaId, SymbolId, Type, TypedValue}, lower_to_ir, type_applicator::TypeApplicator
+        abstract_interpreter::AbstractInterpreter, instructions::{self, CompilationState, Function, Instruction, Namespaces, Terminator}, ir_types::{BlockId, Constant, FunctionId, FunctionSpecializationInterner, Operator, SpecializationKey, SsaId, SymbolId, Type, TypedValue}, lower_to_ir, type_applicator::TypeApplicator
     }, parser::SExpr
 };
 use anyhow::{Result, anyhow, bail};
@@ -110,7 +110,6 @@ pub struct CodeGen<'ctx> {
     debug: bool,
 
     pub(crate) compilation_state: Option<CompilationState>,
-    pub(crate) namespaces: Namespaces,
     // Runtime symbol table - use raw pointer for stable address
     runtime_env: *mut Vec<*mut LispValLayout>,
     // Runtime Function table (FunctionId -> FunctionPointer) lookup
@@ -155,8 +154,8 @@ macro_rules! emit_int_cmp_binop {
 }
 
 impl<'ctx> MacroEvaluator for CodeGen<'ctx> {
-    fn eval(&mut self, expr: &SExpr) -> Result<SExpr> {
-        self.eval_to_sexpr(expr)
+    fn eval(&mut self, ns: &mut Namespaces,  expr: &SExpr) -> Result<SExpr> {
+        self.eval_to_sexpr(ns, expr)
     }
 }
 
@@ -217,12 +216,12 @@ impl<'ctx> CodeGen<'ctx> {
         }
     }
 
-    pub fn eval_to_sexpr(&mut self, expr: &SExpr) -> Result<SExpr> {
+    pub fn eval_to_sexpr(&mut self, ns: &mut Namespaces, expr: &SExpr) -> Result<SExpr> {
 
         let mut cs = std::mem::take(&mut self.compilation_state).ok_or(anyhow!("codegen with empty namespace!"))?;
         lower_to_ir(
             &mut cs,
-               &mut  self.namespaces,
+               ns,
             &[expr.clone()],
             self.debug
         )?;      
@@ -635,7 +634,6 @@ impl<'ctx> CodeGen<'ctx> {
                 compiler_ptr: std::ptr::null_mut(),
             })),
             compilation_state: Some(CompilationState::new()),
-            namespaces: Namespaces::new(DEFAULT_NAMESPACE_NAME),
             debug: debug_mode,
             ssa_values: HashMap::new(),
             basic_blocks: HashMap::new(),
@@ -2586,7 +2584,11 @@ pub fn lisp_val_to_sexpr(lisp_val_ptr: *mut LispValLayout) -> Result<SExpr> {
         TAG_SYMBOL => {
             let str_val = list_val_data_to_str(lisp_val.data)
                 .ok_or(anyhow!("Failed to read String out of lisp_val"))?;
-            Ok(SExpr::Symbol(str_val.to_string()))
+            if let Some((ns, sym)) = str_val.split_once('/') {
+                Ok(SExpr::qualified_symbol(ns, sym))
+            } else {
+                Ok(SExpr::symbol(str_val))
+            }
         }
         TAG_LIST => {
             let cons_cell = cons_cell_ptr_from_data_ptr(lisp_val.data);

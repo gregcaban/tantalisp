@@ -119,8 +119,9 @@ mod type_inference_tests {
     fn source_to_ir(source: &str) -> Result<CompilationState> {
         let mut cs = CompilationState::new();
         let tokens = tokenize(source)?;
-        let ast = parse(&tokens[..])?;
+
         let mut ns = Namespaces::new_default();
+        let ast = parse(&tokens[..], &ns)?;
         let ir_ctx = IrLoweringContext::new(&mut cs, &mut ns);
         ir_ctx.lower_program(&ast)?;
         Ok(cs)

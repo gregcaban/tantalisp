@@ -1,10 +1,9 @@
 use std::collections::HashMap;
 
-use crate::{MacroEvaluator, parser::SExpr};
+use crate::{MacroEvaluator, ir::instructions::Namespaces, parser::SExpr};
 use anyhow::{Result, bail, anyhow};
 
 pub struct MacroExpander {
-    pub macro_table: HashMap<String, MacroDef>,
     pub gensyms: HashMap<String, String>,
     pub gensym_counter: u64,
 }
@@ -13,73 +12,79 @@ pub struct MacroDef {
     pub name: String,
     pub params: Vec<String>,
     pub rest_param: Option<String>,
+    pub ns: String,
     pub body: SExpr
 }
 
 impl MacroExpander {
     pub fn new() -> MacroExpander {
-        MacroExpander { macro_table: HashMap::new(), gensyms: HashMap::new(), gensym_counter: 0 }
+        MacroExpander { gensyms: HashMap::new(), gensym_counter: 0 }
     }
 
-    pub fn expand(&mut self, evaluator: &mut dyn MacroEvaluator, expr: SExpr) -> Result<SExpr> {
+    pub fn expand(&mut self, ns: &mut Namespaces,  evaluator: &mut dyn MacroEvaluator, expr: SExpr) -> Result<SExpr> {
         match expr {
             SExpr::Int(_) | 
             SExpr::Bool(_)|
             SExpr::String(_) => Ok(expr),
-            SExpr::Symbol(s) => Ok(SExpr::Symbol(s)),
+            SExpr::Symbol(ns, s) => Ok(SExpr::Symbol(ns, s)),
             SExpr::Vector(sexprs) =>  {
-              let elems: Result<Vec<SExpr>> = sexprs.into_iter().map(|e| self.expand( evaluator, e)).collect();
+              let elems: Result<Vec<SExpr>> = sexprs.into_iter().map(|e| self.expand(ns,  evaluator, e)).collect();
               Ok(SExpr::Vector(elems?))
             },
             SExpr::Map(pairs) => {
                 let elems: Result<Vec<(SExpr, SExpr)>> = pairs.into_iter()
-                    .map(|(k, v)| Ok((self.expand(evaluator,  k)?, self.expand(evaluator,  v)?)))
+                    .map(|(k, v)| Ok((self.expand(ns, evaluator,  k)?, 
+                        self.expand(ns, evaluator,  v)?)))
                     .collect();
                 Ok(SExpr::Map(elems?))
             },
             SExpr::Set(elems) => {
-                let elems: Result<Vec<SExpr>> = elems.into_iter().map(|e| self.expand( evaluator, e)).collect();
+                let elems: Result<Vec<SExpr>> = elems.into_iter().map(|e| self.expand(ns, evaluator, e)).collect();
                 Ok(SExpr::Set(elems?))
             },
             SExpr::Quoted(_) => Ok(expr.clone()),
             SExpr::List(sexprs) => {
-                self.expand_list(evaluator, sexprs)
+                self.expand_list(ns, evaluator, sexprs)
             },
             SExpr::BuiltinFn(_, _) => Ok(expr.clone()),
         }
     }
 
-    fn expand_macro(&mut self, evaluator: &mut dyn MacroEvaluator, name: &String, args: &[SExpr]) -> Result<SExpr> {
-        let MacroDef { params, rest_param, body, .. } = self.macro_table.get(name)
+    fn expand_macro(&mut self, n: &mut Namespaces, evaluator: &mut dyn MacroEvaluator, macro_ns: &str, name: &str, args: &[SExpr]) -> Result<SExpr> {
+        let macro_ns = if macro_ns.is_empty() { n.current_name.clone() } else { macro_ns.to_string() };
+
+        let MacroDef { params, rest_param, body, .. } = n.resolve_macro_fqs(&macro_ns, name)
           .ok_or_else(|| anyhow!("Failed to find macro definition for symbol: {}", name))?;
         let params = params.clone();
         let rest_param = rest_param.clone();
         let body = body.clone();
 
-        self.gensyms.clear(); // clear gensyms map, so that sym# map consistently within single expansion, NOT across expansions
+        // Hygiene is handled at parse time by the parser's quasiquote desugaring,
+        // which qualifies bare template symbols to the macro's defining ns.
+        // Args come in bare and are embedded as-is by `substitude` — no tagging
+        // or post-eval qualification needed.
+        self.gensyms.clear();
         let gensymed_body = self.replace_gensyms(&body);
         let expanded_macro = self.substitude(&gensymed_body, &params, &rest_param, args);
-        let expr = evaluator.eval(&expanded_macro)?;
-        self.expand(evaluator, expr)
+        let expr = evaluator.eval(n, &expanded_macro)?;
+        self.expand(n, evaluator, expr)
     }
 
-
-
-    fn expand_list(&mut self, evaluator: &mut dyn MacroEvaluator, exprs: Vec<SExpr>) -> Result<SExpr> {
+    fn expand_list(&mut self, ns: &mut Namespaces, evaluator: &mut dyn MacroEvaluator, exprs: Vec<SExpr>) -> Result<SExpr> {
         match &exprs[..] {
-            [SExpr::Symbol(fn_sym), SExpr::Symbol(macro_name), SExpr::Vector(params), body] 
-                if fn_sym == "defmacro" => self.define_macro(
+            [SExpr::Symbol(_, fn_sym), SExpr::Symbol(macro_ns, macro_name), SExpr::Vector(params), body] 
+                if fn_sym == "defmacro" => self.define_macro(ns, macro_ns,
                         macro_name.to_string(), params.to_owned(), body.to_owned() ),
-            [SExpr::Symbol(macro_sym), args @ ..] if self.macro_table.get(macro_sym).is_some() => 
-                self.expand_macro(evaluator, macro_sym, args), 
+            [SExpr::Symbol(macro_ns, macro_sym), args @ ..] if if macro_ns.is_empty()  { ns.resolve_macro(macro_sym).is_some() } else {   ns.resolve_macro_fqs(macro_ns, macro_sym).is_some() } => 
+                self.expand_macro(ns, evaluator, macro_ns, macro_sym, args), 
             _ => {
-                let elems: Result<Vec<SExpr>> = exprs.into_iter().map(|e| self.expand(evaluator,  e)).collect();
+                let elems: Result<Vec<SExpr>> = exprs.into_iter().map(|e| self.expand(ns, evaluator,  e)).collect();
                 Ok(SExpr::List(elems?))
             }  
         }
     }
 
-    fn define_macro(&mut self, name: String, param_exprs: Vec<SExpr>, body: SExpr) -> Result<SExpr>  {
+    fn define_macro(&mut self, ns: &mut Namespaces, macro_ns:&str,  name: String, param_exprs: Vec<SExpr>, body: SExpr) -> Result<SExpr>  {
         let macro_name = name.clone();
         let mut params = Vec::new();
         let mut params_iter = param_exprs.iter().peekable(); 
@@ -87,61 +92,62 @@ impl MacroExpander {
 
         while let Some(p) = params_iter.next() {
             match p {
-                SExpr::Symbol(s) if s == "&" => {
+                SExpr::Symbol(ns, s) if ns.is_empty() && s == "&" => {
                     match params_iter.next() {
-                        Some(SExpr::Symbol(rest_name)) => rest_param = Some(rest_name.clone()),
+                        Some(SExpr::Symbol(ns, sym )) if !ns.is_empty() => bail!("Invalid macro parameter, only unqualified symbols are allowed. Got: {}/{}", ns, sym),
+                        Some(SExpr::Symbol(_, rest_name)) => rest_param = Some(rest_name.clone()),
                         _ => bail!("Invalid defmacro params, & must be followed by single symbol")
                     }
                 }
-                SExpr::Symbol(s) => params.push(s.clone()),
+                SExpr::Symbol(ns, sym ) if !ns.is_empty() => bail!("Invalid macro parameter, only unqualified symbols are allowed. Got: {}/{}", ns, sym),                        
+                SExpr::Symbol(_, s) => params.push(s.clone()),
                 _ => bail!("Macro parameter must be a symbol, got: {:?}", p)
             }
         }
 
-        let def = MacroDef { name, params, rest_param, body };
-        self.macro_table.insert(macro_name, def); 
-
+        let def = MacroDef { name, params, rest_param, body, ns: macro_ns.to_string() };
+        println!("macro_ns: {}, current_ns:{}", macro_ns, ns.current_name);
+        let macro_ns = if macro_ns.is_empty() { ns.current_name.clone() } else { macro_ns.to_string() };
+        ns.define_qualified_macro(&macro_ns, &macro_name, def);
+       
         Ok(SExpr::Quoted(Box::new(SExpr::empty())))
     }
 
     fn substitude(&mut self, expr: &SExpr, params: &[String], rest_param: &Option<String>, args: &[SExpr]) -> SExpr {
         match expr {
-            SExpr::Int(_) | 
+            SExpr::Int(_) |
             SExpr::Bool(_) |
-            SExpr::String(_) | 
-            SExpr::Quoted(_) | 
+            SExpr::String(_) |
+            SExpr::Quoted(_) |
             SExpr::BuiltinFn(_, _) => expr.clone(),
-            SExpr::Symbol(s) => {
-                if let Some(i) = params.iter().position(|p| p == s) {
+            SExpr::Symbol(ns, s) => {
+                if let Some(i) = params.iter().position(|p| ns.is_empty() && p == s) {
                     SExpr::Quoted(Box::new(args[i].clone()))
-                } else if rest_param.as_deref() == Some(s.as_str()) {
-                    // &rest_param - bind rest of args to rest_param 
+                } else if rest_param.as_deref() == Some(s.as_str()) && ns.is_empty() {
+                    // &rest_param — bind rest of args to rest_param
                     let rest_args = &args[params.len()..];
                     SExpr::Quoted(Box::new(SExpr::list_of(rest_args)))
                 } else {
                     expr.clone()
                 }
             }
-            
             SExpr::List(sexprs) => SExpr::List(sexprs.iter().map(|e| self.substitude(e, params, rest_param, args)).collect()),
             SExpr::Vector(sexprs) => SExpr::Vector(sexprs.iter().map(|e| self.substitude(e, params, rest_param, args)).collect()),
             SExpr::Map(items) => SExpr::Map(items.into_iter()
-                                                        .map(|(k, v)| 
-                                                            (self.substitude(k, params, rest_param, args), 
-                                                                self.substitude(v, params, rest_param, args)))
-                                                        .collect()),
+                .map(|(k, v)| (self.substitude(k, params, rest_param, args), self.substitude(v, params, rest_param, args)))
+                .collect()),
             SExpr::Set(sexprs) => SExpr::Set(sexprs.iter().map(|e| self.substitude(e, params, rest_param, args)).collect()),
         }
     }
 
     fn replace_gensyms(&mut self, expr: &SExpr) -> SExpr {
         match expr {
-            SExpr::Symbol(s) if s.ends_with('#') => {
+            SExpr::Symbol(ns, s) if s.ends_with('#') => {
                 let unique = self.gensyms.entry(s.clone()).or_insert_with(|| {
                     self.gensym_counter += 1;
                     format!("{}__{}", &s[..s.len()-1], self.gensym_counter)
                 });
-                SExpr::Symbol(unique.clone())
+                SExpr::Symbol(ns.to_string(), unique.clone())
             }
             SExpr::List(xs) => SExpr::List(xs.iter().map(|e| self.replace_gensyms(e)).collect()),
             SExpr::Vector(xs) => SExpr::Vector(xs.iter().map(|e| self.replace_gensyms(e)).collect()),
@@ -156,8 +162,6 @@ impl MacroExpander {
 
 
 
-
-
 #[cfg(test)]
 mod macro_expander_tests {
     use inkwell::context::Context;
@@ -166,10 +170,10 @@ mod macro_expander_tests {
 
     use super::*;
 
-    fn source_to_ast(input: &str ) -> Result<SExpr> {
+    fn source_to_ast(input: &str) -> Result<SExpr> {
         let tokens = tokenize(input)?;
-        let mut ast = parse(&tokens[..])?;
-
+        let ns = Namespaces::new_default();
+        let mut ast = parse(&tokens[..], &ns)?;
         Ok(ast.remove(0))
     }
 
@@ -178,12 +182,13 @@ mod macro_expander_tests {
         let mut e = MacroExpander::new();
         let ctx = Context::create();
         let mut codegen = CodeGen::new(&ctx, false);
+        let mut ns = Namespaces::new_default();
 
         let expr = source_to_ast("(defmacro when [p x] (list 'if p x '()))").expect("failed to parse");
-        e.expand(&mut codegen, expr).expect("macro definition");
+        e.expand(&mut ns, &mut codegen, expr).expect("macro definition");
 
         let expr = source_to_ast("(when (> 2 1) 42)").expect("failed to parse");
-        let result = e.expand(&mut codegen, expr).expect("failed to expand");
+        let result = e.expand(&mut ns, &mut codegen, expr).expect("failed to expand");
 
         // Auto-quoting: args stay as syntax trees
         // (list 'if '(> 2 1) '42 '()) => (if (> 2 1) 42 ())
@@ -200,13 +205,14 @@ mod macro_expander_tests {
         let mut e = MacroExpander::new();
         let ctx = Context::create();
         let mut codegen = CodeGen::new(&ctx, false);
+        let mut ns = Namespaces::new_default();
 
         let expr = source_to_ast("(defmacro nop [x] x)").expect("failed to parse");
-        let result = e.expand(&mut codegen, expr).expect("macro definition");
+        let result = e.expand(&mut ns, &mut codegen, expr).expect("macro definition");
 
         // defmacro returns quoted empty list (nil)
         assert_eq!(result, SExpr::Quoted(Box::new(SExpr::empty())));
-        assert!(e.macro_table.contains_key("nop"));
+        assert!(ns.resolve_macro("nop").is_some());
     }
 
     #[test]
@@ -215,14 +221,15 @@ mod macro_expander_tests {
         let mut e = MacroExpander::new();
         let ctx = Context::create();
         let mut codegen = CodeGen::new(&ctx, false);
+        let mut ns = Namespaces::new_default();
 
         let expr = source_to_ast("(defmacro identity [x] x)").expect("failed to parse");
-        e.expand(&mut codegen, expr).expect("macro definition");
+        e.expand(&mut ns, &mut codegen, expr).expect("macro definition");
 
         // (identity 42) — body is just `x`, substitution produces '42,
         // JIT evaluates '42 → 42
         let expr = source_to_ast("(identity 42)").expect("failed to parse");
-        let result = e.expand(&mut codegen, expr).expect("failed to expand");
+        let result = e.expand(&mut ns, &mut codegen, expr).expect("failed to expand");
         assert_eq!(result, SExpr::Int(42));
     }
 
@@ -232,12 +239,13 @@ mod macro_expander_tests {
         let mut e = MacroExpander::new();
         let ctx = Context::create();
         let mut codegen = CodeGen::new(&ctx, false);
+        let mut ns = Namespaces::new_default();
 
         let expr = source_to_ast("(defmacro unless [p x] (list 'if p '() x))").expect("failed to parse");
-        e.expand(&mut codegen, expr).expect("macro definition");
+        e.expand(&mut ns, &mut codegen, expr).expect("macro definition");
 
         let expr = source_to_ast("(unless (> 1 2) 99)").expect("failed to parse");
-        let result = e.expand(&mut codegen, expr).expect("failed to expand");
+        let result = e.expand(&mut ns, &mut codegen, expr).expect("failed to expand");
 
         // Auto-quoting: args stay as syntax trees
         // (list 'if '(> 1 2) '() '99) => (if (> 1 2) () 99)
@@ -254,10 +262,11 @@ mod macro_expander_tests {
         let mut e = MacroExpander::new();
         let ctx = Context::create();
         let mut codegen = CodeGen::new(&ctx, false);
+        let mut ns = Namespaces::new_default();
 
         // (+ 1 2) is not a macro — should pass through unchanged
         let expr = source_to_ast("(+ 1 2)").expect("failed to parse");
-        let result = e.expand(&mut codegen, expr).expect("failed to expand");
+        let result = e.expand(&mut ns, &mut codegen, expr).expect("failed to expand");
 
         assert_eq!(result, SExpr::list_of(&[
             SExpr::symbol("+"),
@@ -272,13 +281,14 @@ mod macro_expander_tests {
         let mut e = MacroExpander::new();
         let ctx = Context::create();
         let mut codegen = CodeGen::new(&ctx, false);
+        let mut ns = Namespaces::new_default();
 
         let expr = source_to_ast("(defmacro const42 [] (list '+ 40 2))").expect("failed to parse");
-        e.expand(&mut codegen, expr).expect("macro definition");
+        e.expand(&mut ns, &mut codegen, expr).expect("macro definition");
 
         // (def x (const42)) — macro in value position
         let expr = source_to_ast("(def x (const42))").expect("failed to parse");
-        let result = e.expand(&mut codegen, expr).expect("failed to expand");
+        let result = e.expand(&mut ns, &mut codegen, expr).expect("failed to expand");
 
         assert_eq!(result, SExpr::list_of(&[
             SExpr::symbol("def"),
@@ -293,12 +303,13 @@ mod macro_expander_tests {
         let mut e = MacroExpander::new();
         let ctx = Context::create();
         let mut codegen = CodeGen::new(&ctx, false);
+        let mut ns = Namespaces::new_default();
 
         let expr = source_to_ast("(defmacro defconst [name val] (list 'def name val))").expect("failed to parse");
-        e.expand(&mut codegen, expr).expect("macro definition");
+        e.expand(&mut ns, &mut codegen, expr).expect("macro definition");
 
         let expr = source_to_ast("(defconst x 42)").expect("failed to parse");
-        let result = e.expand(&mut codegen, expr).expect("failed to expand");
+        let result = e.expand(&mut ns, &mut codegen, expr).expect("failed to expand");
 
         // name and val are evaluated by JIT: Symbol("x") → error (undefined)
         // Actually 'x' needs to be quoted in the macro call for this to work.
@@ -317,11 +328,12 @@ mod macro_expander_tests {
         let mut e = MacroExpander::new();
         let ctx = Context::create();
         let mut codegen = CodeGen::new(&ctx, false);
+        let mut ns = Namespaces::new_default();
 
-        assert_eq!(e.expand(&mut codegen, SExpr::Int(42)).unwrap(), SExpr::Int(42));
-        assert_eq!(e.expand(&mut codegen, SExpr::Bool(true)).unwrap(), SExpr::Bool(true));
-        assert_eq!(e.expand(&mut codegen, SExpr::String("hi".to_string())).unwrap(), SExpr::String("hi".to_string()));
-        assert_eq!(e.expand(&mut codegen, SExpr::symbol("foo")).unwrap(), SExpr::symbol("foo"));
+        assert_eq!(e.expand(&mut ns, &mut codegen, SExpr::Int(42)).unwrap(), SExpr::Int(42));
+        assert_eq!(e.expand(&mut ns, &mut codegen, SExpr::Bool(true)).unwrap(), SExpr::Bool(true));
+        assert_eq!(e.expand(&mut ns, &mut codegen, SExpr::String("hi".to_string())).unwrap(), SExpr::String("hi".to_string()));
+        assert_eq!(e.expand(&mut ns, &mut codegen, SExpr::symbol("foo")).unwrap(), SExpr::symbol("foo"));
     }
 
     #[test]
@@ -329,9 +341,10 @@ mod macro_expander_tests {
         let mut e = MacroExpander::new();
         let ctx = Context::create();
         let mut codegen = CodeGen::new(&ctx, false);
+        let mut ns = Namespaces::new_default();
 
         let expr = SExpr::Quoted(Box::new(SExpr::symbol("hello")));
-        let result = e.expand(&mut codegen, expr.clone()).unwrap();
+        let result = e.expand(&mut ns, &mut codegen, expr.clone()).unwrap();
         assert_eq!(result, expr);
     }
 
@@ -342,14 +355,15 @@ mod macro_expander_tests {
         let mut e = MacroExpander::new();
         let ctx = Context::create();
         let mut codegen = CodeGen::new(&ctx, false);
+        let mut ns = Namespaces::new_default();
 
         let def = source_to_ast(macro_def).expect("failed to parse macro def");
         println!("def: {}", def);
-        e.expand(&mut codegen, def).expect("macro definition failed");
+        e.expand(&mut ns, &mut codegen, def).expect("macro definition failed");
 
         let input = source_to_ast(expr).expect("failed to parse expression");
         println!("input: {}", input);
-        e.expand(&mut codegen, input).expect("macro expansion failed")
+        e.expand(&mut ns, &mut codegen, input).expect("macro expansion failed")
     }
 
     // ----- when -----
@@ -392,14 +406,15 @@ mod macro_expander_tests {
             "(defmacro or [a b] `(let [t# ~a] (if t# t# ~b)))",
             "(or (expensive) fallback)"
         );
-        // t# should become a unique symbol like t__1
-        // Result: (let [t__1 (expensive)] (if t__1 t__1 fallback))
+        // t# should become a unique symbol like t__1, qualified to the macro's
+        // defining ns ("user" in tests) by parse-time hygiene on the template.
         match &result {
             SExpr::List(items) => {
                 assert_eq!(items[0], SExpr::symbol("let"));
                 // The binding vector should have a gensym'd name
                 if let SExpr::Vector(bindings) = &items[1] {
-                    if let SExpr::Symbol(name) = &bindings[0] {
+                    if let SExpr::Symbol(ns, name) = &bindings[0] {
+                        assert_eq!(ns, "user", "gensym should carry macro's defining ns");
                         assert!(name.starts_with("t__"), "expected gensym, got: {}", name);
                     }
                 }
@@ -415,17 +430,23 @@ mod macro_expander_tests {
             "(defmacro or [a b] `(let [t# ~a] (if t# t# ~b)))",
             "(or x y)"
         );
-        // (let [t__N x] (if t__N t__N y)) — extract the gensym and check consistency
+        // (let [t__N x] (if t__N t__N y)) — extract the gensym and check consistency.
+        // Gensym is qualified to "user" (macro's defining ns) by parse-time hygiene.
         if let SExpr::List(items) = &result {
             let bindings = match &items[1] { SExpr::Vector(v) => v, _ => panic!("expected vector") };
-            let gensym_name = match &bindings[0] { SExpr::Symbol(s) => s.clone(), _ => panic!("expected symbol") };
+            let gensym_name = match &bindings[0] {
+                SExpr::Symbol(ns, s) if ns == "user" => s.clone(),
+                _ => panic!("expected user-qualified symbol"),
+            };
             assert!(gensym_name.starts_with("t__"), "expected gensym, got: {}", gensym_name);
 
-            // The if branch should use the same gensym
+            // The if branch should use the same gensym (also user-qualified)
+            let qualified = SExpr::Symbol("user".to_string(), gensym_name.clone());
             if let SExpr::List(if_items) = &items[2] {
                 assert_eq!(if_items[0], SExpr::symbol("if"));
-                assert_eq!(if_items[1], SExpr::symbol(&gensym_name), "condition should match binding");
-                assert_eq!(if_items[2], SExpr::symbol(&gensym_name), "then branch should match binding");
+                assert_eq!(if_items[1], qualified, "condition should match binding");
+                assert_eq!(if_items[2], qualified, "then branch should match binding");
+                // `y` came from a ~unquote arg — stays bare.
                 assert_eq!(if_items[3], SExpr::symbol("y"));
             } else { panic!("expected if list"); }
         } else { panic!("expected let list"); }
@@ -437,18 +458,21 @@ mod macro_expander_tests {
         let mut e = MacroExpander::new();
         let ctx = Context::create();
         let mut codegen = CodeGen::new(&ctx, false);
+        let mut ns = Namespaces::new_default();
 
         let def = source_to_ast("(defmacro or [a b] `(let [t# ~a] (if t# t# ~b)))").unwrap();
-        e.expand(&mut codegen, def).unwrap();
+        e.expand(&mut ns, &mut codegen, def).unwrap();
 
-        let r1 = e.expand(&mut codegen, source_to_ast("(or a b)").unwrap()).unwrap();
-        let r2 = e.expand(&mut codegen, source_to_ast("(or c d)").unwrap()).unwrap();
+        let r1 = e.expand(&mut ns, &mut codegen, source_to_ast("(or a b)").unwrap()).unwrap();
+        let r2 = e.expand(&mut ns, &mut codegen, source_to_ast("(or c d)").unwrap()).unwrap();
 
-        // Extract gensym name from each expansion's let binding
+        // Extract gensym name from each expansion's let binding.
+        // Gensyms are qualified to macro's defining ns ("user") by parse-time hygiene.
         let get_gensym = |result: &SExpr| -> String {
             if let SExpr::List(items) = result {
                 if let SExpr::Vector(bindings) = &items[1] {
-                    if let SExpr::Symbol(s) = &bindings[0] {
+                    if let SExpr::Symbol(ns, s) = &bindings[0] {
+                        assert_eq!(ns, "user", "gensym should carry macro's defining ns");
                         return s.clone();
                     }
                 }
@@ -633,16 +657,17 @@ mod macro_expander_tests {
         let mut e = MacroExpander::new();
         let ctx = Context::create();
         let mut codegen = CodeGen::new(&ctx, false);
+        let mut ns = Namespaces::new_default();
 
         let def1 = source_to_ast("(defmacro when [test body] `(if ~test ~body nil))").unwrap();
-        e.expand(&mut codegen, def1).unwrap();
+        e.expand(&mut ns, &mut codegen, def1).unwrap();
 
         let def2 = source_to_ast("(defmacro defn [name params body] `(def ~name (fn ~params ~body)))").unwrap();
-        e.expand(&mut codegen, def2).unwrap();
+        e.expand(&mut ns, &mut codegen, def2).unwrap();
 
         // (defn abs [x] (when (> x 0) x)) should expand both macros
         let input = source_to_ast("(defn abs [x] (when (> x 0) x))").unwrap();
-        let result = e.expand(&mut codegen, input).unwrap();
+        let result = e.expand(&mut ns, &mut codegen, input).unwrap();
 
         assert_eq!(result, SExpr::list_of(&[
             SExpr::symbol("def"),
@@ -665,16 +690,18 @@ mod macro_expander_tests {
         let mut e = MacroExpander::new();
         let ctx = Context::create();
         let mut codegen = CodeGen::new(&ctx, false);
+        let mut ns = Namespaces::new_default();
+
 
         let def1 = source_to_ast("(defmacro and [a b] `(if ~a ~b :false))").unwrap();
-        e.expand(&mut codegen, def1).unwrap();
+        e.expand(&mut ns, &mut codegen, def1).unwrap();
 
         let def2 = source_to_ast("(defmacro when [test body] `(if ~test ~body nil))").unwrap();
-        e.expand(&mut codegen, def2).unwrap();
+        e.expand(&mut ns, &mut codegen, def2).unwrap();
 
         // (when (and a b) x) → (if (if a b false) x nil)
         let input = source_to_ast("(when (and p q) 42)").unwrap();
-        let result = e.expand(&mut codegen, input).unwrap();
+        let result = e.expand(&mut ns, &mut codegen, input).unwrap();
 
         assert_eq!(result, SExpr::list_of(&[
             SExpr::symbol("if"),
@@ -900,17 +927,18 @@ mod macro_expander_tests {
         let mut e = MacroExpander::new();
         let ctx = Context::create();
         let mut codegen = CodeGen::new(&ctx, false);
+        let mut ns = Namespaces::new_default();
 
         let def1 = source_to_ast("(defmacro when [test & body] `(if ~test (do ~@body) nil))").unwrap();
-        e.expand(&mut codegen, def1).unwrap();
+        e.expand(&mut ns, &mut codegen, def1).unwrap();
 
         let def2 = source_to_ast(
             "(defmacro when-let [bindings & body] (list 'let bindings (cons 'when (cons (nth bindings 0) body))))"
         ).unwrap();
-        e.expand(&mut codegen, def2).unwrap();
+        e.expand(&mut ns, &mut codegen, def2).unwrap();
 
         let input = source_to_ast("(when-let [x (find item)] (println x) x)").unwrap();
-        let result = e.expand(&mut codegen, input).unwrap();
+        let result = e.expand(&mut ns, &mut codegen, input).unwrap();
 
         // Expands to: (let [x (find item)] (if x (do (println x) x) nil))
         assert_eq!(result, SExpr::list_of(&[

@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use crate::{MacroEvaluator, parser::SExpr};
+use crate::{MacroEvaluator, ir::instructions::Namespaces, parser::SExpr};
 use anyhow::{bail, Result};
 
 // ===== Builtin Functions =====
@@ -215,8 +215,8 @@ impl<'a> Interpreter<'a> {
         Self { env: Environment::global() }
     }
 
-    pub fn eval(&mut self, exprs: Vec<SExpr>) -> Result<SExpr> {
-        eval_with_env(&mut self.env, exprs)
+    pub fn eval(&mut self, ns: &mut Namespaces, exprs: Vec<SExpr>) -> Result<SExpr> {
+        eval_with_env(&mut self.env, ns, exprs)
     }
 
     pub fn eval_expr(&mut self, expr: SExpr) -> Result<SExpr> {
@@ -225,17 +225,17 @@ impl<'a> Interpreter<'a> {
 }
 
 impl<'a> MacroEvaluator for Interpreter<'a> {
-    fn eval(&mut self, expr: &SExpr) -> Result<SExpr> {
-        self.eval(vec![expr.clone()])
+    fn eval(&mut self, ns: &mut Namespaces, expr: &SExpr) -> Result<SExpr> {
+        self.eval(ns, vec![expr.clone()])
     }
 }
 
-pub fn eval(exprs: Vec<SExpr>) -> Result<SExpr> {
+pub fn eval(ns: &mut Namespaces, exprs: Vec<SExpr>) -> Result<SExpr> {
     let mut env = Environment::global();
-    eval_with_env(&mut env, exprs)
+    eval_with_env(&mut env, ns,  exprs)
 }
 
-pub fn eval_with_env(env: &mut Environment, exprs: Vec<SExpr>) -> Result<SExpr> {
+pub fn eval_with_env(env: &mut Environment, ns: &mut Namespaces, exprs: Vec<SExpr>) -> Result<SExpr> {
     exprs
         .into_iter()
         .map(|e| eval_expr(env, e))
@@ -254,15 +254,15 @@ fn eval_if(env: &mut Environment, pred: SExpr, truthy_expr: SExpr, falsy_exprs: 
 
 fn eval_list(env: &mut Environment, items:Vec<SExpr>) -> Result<SExpr> {
     match &items[..] {
-        [SExpr::Symbol(if_sym), pred, truthy_expr, falsy_expr] 
+        [SExpr::Symbol(_, if_sym), pred, truthy_expr, falsy_expr] 
             if if_sym == "if" => eval_if(env, pred.clone(), truthy_expr.clone(), falsy_expr.clone()),
-        [SExpr::Symbol(fn_sym), SExpr::Vector(params), body] 
+        [SExpr::Symbol(_, fn_sym), SExpr::Vector(params), body] 
             if fn_sym == "fn" => Ok(SExpr::List(vec![SExpr::Vector(params.clone()), body.clone()])),
-        [SExpr::Symbol(fn_sym), SExpr::Symbol(macro_name), SExpr::Vector(params), body] 
+        [SExpr::Symbol(_, fn_sym), SExpr::Symbol(ns, macro_name), SExpr::Vector(params), body] 
             if fn_sym == "defmacro" => eval_defmacro(env, 
                     macro_name, 
                         SExpr::List(vec![SExpr::Vector(params.clone()), body.clone(), SExpr::Bool(true)])),
-        [SExpr::Symbol(def_sym), SExpr::Symbol(var_sym), val] 
+        [SExpr::Symbol(_, def_sym), SExpr::Symbol(ns, var_sym), val] 
             if def_sym == "def" =>  eval_def(env,var_sym,  val.clone()),
         _ => eval_apply(env, items)      
     }
@@ -286,7 +286,7 @@ fn eval_expr(env: &mut Environment, expr: SExpr) -> Result<SExpr> {
         SExpr::Int(n) => Ok(SExpr::Int(n)),
         SExpr::Bool(b) => Ok(SExpr::Bool(b)),
         SExpr::String(s) => Ok(SExpr::String(s)),
-        SExpr::Symbol(sym) => env.get(&sym)
+        SExpr::Symbol(ns, sym) => env.get_qualified(&ns,&sym)
                                                 .map(|e| e.clone()),
         SExpr::Vector(sexprs) =>  {
               let vec_of_results: Result<Vec<SExpr>> = sexprs.into_iter().map(|e| eval_expr(env, e)).collect();
@@ -335,7 +335,7 @@ fn eval_apply(env: &mut Environment, sexprs: Vec<SExpr>) -> Result<SExpr> {
                     let mut new_env = Environment::with_parent(env);
 
                     for (i, p) in params.iter().enumerate() {
-                        if let SExpr::Symbol(param_sym) = p {
+                        if let SExpr::Symbol(ns, param_sym) = p {
                             new_env.define(param_sym.to_string(), sexprs[i+1].clone());
                         } else {
                             bail!("Function parameter must be a symbol, got: {:?}", p);
@@ -366,7 +366,7 @@ fn eval_apply(env: &mut Environment, sexprs: Vec<SExpr>) -> Result<SExpr> {
                     let mut new_env = Environment::with_parent(env);
 
                     for (i, p) in params.iter().enumerate() {
-                        if let SExpr::Symbol(param_sym) = p {
+                        if let SExpr::Symbol(_, param_sym) = p {
                             new_env.define(param_sym.to_string(), args[i].clone());
                         } else {
                             bail!("Function parameter must be a symbol, got: {:?}", p);
@@ -455,11 +455,26 @@ impl<'a> Environment<'a> {
         self.bindings.insert(name, value);
     }
 
+    pub fn define_qualified(&mut self, ns: &str, name: &str, value: SExpr) {
+        self.bindings.insert(format!("{}/{}", ns, name), value);
+    }
+
     // Look up a variable (searches parent scopes)
     pub fn get(&self, name: &str) -> Result<&SExpr> {
         self.bindings.get(name)
             .or_else(|| self.parent.as_ref().and_then(|p| p.get(name).ok()))
             .ok_or_else(|| anyhow::anyhow!("Undefined variable: {}", name))
+    }
+
+    pub fn get_qualified(&self, ns: &str, name: &str) -> Result<&SExpr> {
+        // Bare symbol (empty ns) → look up by bare name. Built-ins like `+`
+        // and user-defined names live under their bare key. Only fully-qualified
+        // refs (`ns/name`) use the slash-joined form.
+        if ns.is_empty() {
+            self.get(name)
+        } else {
+            self.get(&format!("{}/{}", ns, name))
+        }
     }
 
     // Update an existing variable
@@ -484,8 +499,9 @@ mod evaluator_tests {
     // Helper to tokenize, parse, and eval in one go
     fn eval_str(input: &str) -> Result<SExpr> {
         let tokens = tokenize(input)?;
-        let ast = parse(&tokens)?;
-        eval(ast)
+        let mut ns = Namespaces::new_default();
+        let ast = parse(&tokens, &ns)?;
+        eval(&mut ns, ast)
     }
 
     // Helper to get Display string

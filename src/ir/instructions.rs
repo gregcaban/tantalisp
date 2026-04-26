@@ -565,6 +565,7 @@ pub struct SsaInfo {
 }
 
 pub const DEFAULT_NAMESPACE_NAME: &str = "user";
+pub const CORE_NAMESPACE_NAME: &str = "core"; 
 
 pub struct Namespace {
     pub name: String,
@@ -607,6 +608,10 @@ impl Namespace {
         self.defs.insert(name.to_string(), sym_id);
     }
 
+    pub fn define_macro(&mut self, name: &str, macro_def: MacroDef) {
+        self.macros.insert(name.to_string(), macro_def);
+    }
+
     pub fn refer_all(&mut self, source: &Namespace) {
         source
             .defs
@@ -625,14 +630,29 @@ impl Namespace {
 
 pub struct Namespaces {
     namespaces: HashMap<String, Namespace>,
-    current_ns: String
+    pub current_name: String
 }
 
 impl Namespaces {
     pub fn new(current: &str) -> Namespaces {
+        let mut namespaces = HashMap::new();
+        // Auto-create the core namespace (special forms + primops registered as
+        // sentinels) so resolve fallthroughs to core succeed.
+        namespaces.insert(CORE_NAMESPACE_NAME.to_string(), Self::init_core_namespace());
+
+        // Create the requested current namespace (unless it IS core).
+        if current != CORE_NAMESPACE_NAME {
+            let mut ns = Namespace::new(current);
+            // Auto-refer all of core into it, mirroring Clojure's auto-`(refer-clojure)`.
+            if let Some(core) = namespaces.get(CORE_NAMESPACE_NAME) {
+                ns.refer_all(core);
+            }
+            namespaces.insert(current.to_string(), ns);
+        }
+
         Self {
-            namespaces: HashMap::new(),
-            current_ns: current.to_string()
+            namespaces,
+            current_name: current.to_string()
         }
     }
 
@@ -640,16 +660,20 @@ impl Namespaces {
         Self::new(DEFAULT_NAMESPACE_NAME)
     }
 
+    pub fn is_current(&self, ns: &str) -> bool {
+        ns.is_empty() || ns == &self.current_name
+    }
+
     pub fn set_current(&mut self, ns: &str) {
-        self.current_ns = ns.to_string();
+        self.current_name = ns.to_string();
     }
 
     pub fn current(&self) -> Option<&Namespace> {
-        self.namespaces.get(&self.current_ns)
+        self.namespaces.get(&self.current_name)
     }
 
     pub fn current_mut(&mut self) -> Option<&mut Namespace> {
-        self.namespaces.get_mut(&self.current_ns)
+        self.namespaces.get_mut(&self.current_name)
     }
     
     pub fn define_symbol(&mut self, name: &str, id: SymbolId) {
@@ -658,16 +682,95 @@ impl Namespaces {
         }
     }
 
+    pub fn define_qualified_symbol(&mut self, ns: &str, name: &str, id: SymbolId) {
+        if let Some(ns) = self.namespaces.get_mut(ns) {
+            ns.define(name, id);
+        }
+    }
+
+    pub fn define_macro(&mut self, name: &str, id: MacroDef) {
+        if let Some(ns) = self.current_mut() {
+            ns.define_macro(name, id);
+        }
+    }
+
+    pub fn define_qualified_macro(&mut self, ns: &str, name: &str, def: MacroDef) {
+        if let Some(ns) = self.namespaces.get_mut(ns) {
+            ns.define_macro(name, def);
+        }
+    }
+
+    pub fn resolve_alias(&self, alias: &str) -> Option<&str> {
+        self.current()?
+            .aliases
+            .get(alias)
+            .map(|s| s.as_str())
+    }
 
     pub fn resolve(&self, name: &str) -> Option<SymbolId> { 
-        let current_ns = self.current()?;
-        current_ns.resolve(name, &self.namespaces)
+        self.resolve_fqs(&self.current_name, name)
+    }
+
+    pub fn resolve_fqs(&self, ns: &str, name:&str) -> Option<SymbolId> {
+        let n = self.namespaces.get(ns)?;
+        n.resolve(name, &self.namespaces)
     }
 
     pub fn resolve_macro<'a>(&'a self, name: &str) -> Option<&'a MacroDef> {
         let current_ns = self.current()?;
         current_ns.resolve_macro(name, &self.namespaces)
     }
+
+    pub fn is_macro_sym(&self, ns: &str, name: &str) -> bool {
+        if ns.is_empty()  { 
+            self.resolve_macro(name).is_some()
+        } else {   
+            self.resolve_macro_fqs(ns, name).is_some() 
+        }
+    }
+
+
+    pub fn resolve_macro_fqs<'a>(&'a self, ns: &str, name: &str) -> Option<&'a MacroDef> {
+        let n = self.namespaces.get(ns)?;
+        n.resolve_macro(name, &self.namespaces)
+    }
+
+    fn init_core_namespace() -> Namespace {
+        let mut core = Namespace::new("core");
+        // Special forms — recognized structurally, but registered for resolution
+        for name in ["if", "fn", "def", "let", "do", "defmacro", "ns"] {
+            // These don't need real SymbolIds — they're matched by name in lower_list.
+            // But registering them prevents "undefined" errors during resolution.
+            core.defs.insert(name.to_string(), SymbolId(u32::MAX)); // sentinel
+        }
+        // Operators — recognized by parse_primop
+        for name in ["+", "-", "*", "/", "=", "!=", "<", ">", "<=", ">=",
+                    "list", "cons", "concat", "first", "rest", "count",
+                    "println", "vec", "hash-map", "hash-set", "get", "nth",
+                    "conj", "assoc", "contains?", "empty?", "seq", "mod",
+                    "and", "or", "not"] {
+            core.defs.insert(name.to_string(), SymbolId(u32::MAX));
+        }
+        core
+    }
+
+    pub fn is_special_form(name: &str) -> bool {
+        matches!(name,
+            "if" | "fn" | "def" | "let" | "do" | "defmacro" | "nil" 
+            // future: "loop" | "recur" | "quote"
+        )
+    }
+
+    pub fn is_prim_op(name: &str) -> bool {
+        matches!(name,
+            "+"| "-"| "*"| "/"| "="| "!="| "<"| ">"| "<="| ">="|
+                 "list"| "cons"| "concat"| "first"| "rest"| "count"|
+                 "println"| "vec"| "hash-map"| "hash-set"| "get"| "nth"|
+                 "conj"| "assoc"| "contains?"| "empty?"| "seq"| "mod"|
+                 "and"| "or"| "not"
+        )
+    }
+
 }
 
 /// Namespace (module) containing all functions in current compilation unit
@@ -731,13 +834,14 @@ impl CompilationState {
         id
     }
 
-    pub(crate) fn intern_symbol(&mut self, var_id: &str) -> SymbolId {
-        if let Some(&id) = self.symbol_names.get(var_id) {
+    pub(crate) fn intern_symbol(&mut self, ns: &str, var_id: &str) -> SymbolId {
+        let fqs = format!("{}/{}", ns, var_id); // fully qualified symbol
+        if let Some(&id) = self.symbol_names.get(&fqs) {
             return id;
         }
         let id = SymbolId(self.next_symbol_id);
         self.next_symbol_id += 1;
-        self.symbol_names.insert(var_id.to_string(), id);
+        self.symbol_names.insert(fqs, id);
         id
     }
 

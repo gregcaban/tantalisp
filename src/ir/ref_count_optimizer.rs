@@ -236,8 +236,8 @@ mod ref_count_optimizer_tests {
     fn source_to_ir(source: &str) -> Result<CompilationState> {
         let mut cs = CompilationState::new();
         let tokens = tokenize(source)?;
-        let ast = parse(&tokens)?;
         let mut ns = Namespaces::new_default();
+        let ast = parse(&tokens, &ns)?;
         lower_to_ir(&mut cs, &mut ns, &ast, DEBUG_IR)?;
         Ok(cs)
     }
