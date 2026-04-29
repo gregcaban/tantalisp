@@ -659,67 +659,67 @@ impl<'ctx> CodeGen<'ctx> {
         // This tells the JIT where to find these symbols at runtime
 
         // Map them to the actual Rust function addresses
-        engine.add_global_mapping(&self.runtime_get_var_fn, runtime_get_var as usize);
+        engine.add_global_mapping(&self.runtime_get_var_fn, runtime_get_var as *const () as usize);
 
-        engine.add_global_mapping(&self.runtime_set_var_fn, runtime_set_var as usize);
+        engine.add_global_mapping(&self.runtime_set_var_fn, runtime_set_var as *const () as usize);
 
-        engine.add_global_mapping(&self.retain_fn, lisp_val_incref as usize);
+        engine.add_global_mapping(&self.retain_fn, lisp_val_incref as *const () as usize);
 
-        engine.add_global_mapping(&self.release_fn, lisp_val_decref as usize);
+        engine.add_global_mapping(&self.release_fn, lisp_val_decref as *const () as usize);
 
         // Map allocation functions
-        engine.add_global_mapping(&self.alloc_lisp_val_fn, alloc_lisp_val as usize);
+        engine.add_global_mapping(&self.alloc_lisp_val_fn, alloc_lisp_val as *const () as usize);
 
-        engine.add_global_mapping(&self.alloc_cons_cell_fn, alloc_cons_cell as usize);
+        engine.add_global_mapping(&self.alloc_cons_cell_fn, alloc_cons_cell as *const () as usize);
 
-        engine.add_global_mapping(&self.alloc_string_fn, alloc_string as usize);
+        engine.add_global_mapping(&self.alloc_string_fn, alloc_string as *const () as usize);
 
-        engine.add_global_mapping(&self.alloc_closure_val_fn, alloc_closure as usize);
+        engine.add_global_mapping(&self.alloc_closure_val_fn, alloc_closure as *const () as usize);
 
-        engine.add_global_mapping(&self.print_refcount_fn, lisp_val_print_refcount as usize);
+        engine.add_global_mapping(&self.print_refcount_fn, lisp_val_print_refcount as *const () as usize);
 
-        engine.add_global_mapping(&self.runtime_lookup_function_fn, runtime_lookup_fn as usize);
+        engine.add_global_mapping(&self.runtime_lookup_function_fn, runtime_lookup_fn as *const () as usize);
 
-        engine.add_global_mapping(&self.runtime_register_function_fn, runtime_register_fn as usize);
+        engine.add_global_mapping(&self.runtime_register_function_fn, runtime_register_fn as *const () as usize);
 
-        engine.add_global_mapping(&self.runtime_specialize_and_call_fn, runtime_specialize_and_call as usize);
+        engine.add_global_mapping(&self.runtime_specialize_and_call_fn, runtime_specialize_and_call as *const () as usize);
 
         // I/O FFI
-        engine.add_global_mapping(&self.runtime_println_fn, runtime_println as usize);
+        engine.add_global_mapping(&self.runtime_println_fn, runtime_println as *const () as usize);
         // Collection FFI
-        engine.add_global_mapping(&self.runtime_list_concat_fn, runtime_list_concat as usize);
-        engine.add_global_mapping(&self.runtime_vector_new_fn, runtime_vector_new as usize);
-        engine.add_global_mapping(&self.runtime_vector_get_fn, runtime_vector_get as usize);
-        engine.add_global_mapping(&self.runtime_vector_set_fn, runtime_vector_set as usize);
-        engine.add_global_mapping(&self.runtime_vector_len_fn, runtime_vector_len as usize);
-        engine.add_global_mapping(&self.runtime_vector_push_fn, runtime_vector_push as usize);
-        engine.add_global_mapping(&self.runtime_map_new_fn, runtime_map_new as usize);
-        engine.add_global_mapping(&self.runtime_map_get_fn, runtime_map_get as usize);
-        engine.add_global_mapping(&self.runtime_map_assoc_fn, runtime_map_assoc as usize);
-        engine.add_global_mapping(&self.runtime_map_dissoc_fn, runtime_map_dissoc as usize);
-        engine.add_global_mapping(&self.runtime_map_contains_fn, runtime_map_contains as usize);
-        engine.add_global_mapping(&self.runtime_map_len_fn, runtime_map_len as usize);
-        engine.add_global_mapping(&self.runtime_map_keys_fn, runtime_map_keys as usize);
-        engine.add_global_mapping(&self.runtime_map_vals_fn, runtime_map_vals as usize);
-        engine.add_global_mapping(&self.runtime_map_merge_fn, runtime_map_merge as usize);
-        engine.add_global_mapping(&self.runtime_set_new_fn, runtime_set_new as usize);
-        engine.add_global_mapping(&self.runtime_set_contains_fn, runtime_set_contains as usize);
-        engine.add_global_mapping(&self.runtime_set_add_fn, runtime_set_add as usize);
-        engine.add_global_mapping(&self.runtime_set_remove_fn, runtime_set_remove as usize);
-        engine.add_global_mapping(&self.runtime_set_union_fn, runtime_set_union as usize);
-        engine.add_global_mapping(&self.runtime_set_intersection_fn, runtime_set_intersection as usize);
-        engine.add_global_mapping(&self.runtime_set_difference_fn, runtime_set_difference as usize);
-        engine.add_global_mapping(&self.runtime_set_len_fn, runtime_set_len as usize);
-        engine.add_global_mapping(&self.runtime_poly_count_fn, runtime_poly_count as usize);
-        engine.add_global_mapping(&self.runtime_poly_first_fn, runtime_poly_first as usize);
-        engine.add_global_mapping(&self.runtime_poly_rest_fn, runtime_poly_rest as usize);
-        engine.add_global_mapping(&self.runtime_poly_seq_fn, runtime_poly_seq as usize);
-        engine.add_global_mapping(&self.runtime_poly_get_fn, runtime_poly_get as usize);
-        engine.add_global_mapping(&self.runtime_poly_nth_fn, runtime_poly_nth as usize);
-        engine.add_global_mapping(&self.runtime_poly_conj_fn, runtime_poly_conj as usize);
-        engine.add_global_mapping(&self.runtime_poly_assoc_fn, runtime_poly_assoc as usize);
-        engine.add_global_mapping(&self.runtime_poly_contains_fn, runtime_poly_contains as usize);
-        engine.add_global_mapping(&self.runtime_poly_empty_q_fn, runtime_poly_empty_q as usize);
+        engine.add_global_mapping(&self.runtime_list_concat_fn, runtime_list_concat as *const () as usize);
+        engine.add_global_mapping(&self.runtime_vector_new_fn, runtime_vector_new as *const () as usize);
+        engine.add_global_mapping(&self.runtime_vector_get_fn, runtime_vector_get as *const () as usize);
+        engine.add_global_mapping(&self.runtime_vector_set_fn, runtime_vector_set as *const () as usize);
+        engine.add_global_mapping(&self.runtime_vector_len_fn, runtime_vector_len as *const () as usize);
+        engine.add_global_mapping(&self.runtime_vector_push_fn, runtime_vector_push as *const () as usize);
+        engine.add_global_mapping(&self.runtime_map_new_fn, runtime_map_new as *const () as usize);
+        engine.add_global_mapping(&self.runtime_map_get_fn, runtime_map_get as *const () as usize);
+        engine.add_global_mapping(&self.runtime_map_assoc_fn, runtime_map_assoc as *const () as usize);
+        engine.add_global_mapping(&self.runtime_map_dissoc_fn, runtime_map_dissoc as *const () as usize);
+        engine.add_global_mapping(&self.runtime_map_contains_fn, runtime_map_contains as *const () as usize);
+        engine.add_global_mapping(&self.runtime_map_len_fn, runtime_map_len as *const () as usize);
+        engine.add_global_mapping(&self.runtime_map_keys_fn, runtime_map_keys as *const () as usize);
+        engine.add_global_mapping(&self.runtime_map_vals_fn, runtime_map_vals as *const () as usize);
+        engine.add_global_mapping(&self.runtime_map_merge_fn, runtime_map_merge as *const () as usize);
+        engine.add_global_mapping(&self.runtime_set_new_fn, runtime_set_new as *const () as usize);
+        engine.add_global_mapping(&self.runtime_set_contains_fn, runtime_set_contains as *const () as usize);
+        engine.add_global_mapping(&self.runtime_set_add_fn, runtime_set_add as *const () as usize);
+        engine.add_global_mapping(&self.runtime_set_remove_fn, runtime_set_remove as *const () as usize);
+        engine.add_global_mapping(&self.runtime_set_union_fn, runtime_set_union as *const () as usize);
+        engine.add_global_mapping(&self.runtime_set_intersection_fn, runtime_set_intersection as *const () as usize);
+        engine.add_global_mapping(&self.runtime_set_difference_fn, runtime_set_difference as *const () as usize);
+        engine.add_global_mapping(&self.runtime_set_len_fn, runtime_set_len as *const () as usize);
+        engine.add_global_mapping(&self.runtime_poly_count_fn, runtime_poly_count as *const () as usize);
+        engine.add_global_mapping(&self.runtime_poly_first_fn, runtime_poly_first as *const () as usize);
+        engine.add_global_mapping(&self.runtime_poly_rest_fn, runtime_poly_rest as *const () as usize);
+        engine.add_global_mapping(&self.runtime_poly_seq_fn, runtime_poly_seq as *const () as usize);
+        engine.add_global_mapping(&self.runtime_poly_get_fn, runtime_poly_get as *const () as usize);
+        engine.add_global_mapping(&self.runtime_poly_nth_fn, runtime_poly_nth as *const () as usize);
+        engine.add_global_mapping(&self.runtime_poly_conj_fn, runtime_poly_conj as *const () as usize);
+        engine.add_global_mapping(&self.runtime_poly_assoc_fn, runtime_poly_assoc as *const () as usize);
+        engine.add_global_mapping(&self.runtime_poly_contains_fn, runtime_poly_contains as *const () as usize);
+        engine.add_global_mapping(&self.runtime_poly_empty_q_fn, runtime_poly_empty_q as *const () as usize);
 
         // Store the engine to keep JIT-compiled code alive
         // Function pointers stored in runtime_env point to code in these engines
@@ -2274,9 +2274,6 @@ impl<'ctx> CodeGen<'ctx> {
         self.ssa_values.get(ssa_id).ok_or(anyhow!("Expected SsaId: {} not found!", ssa_id))
     }
 
-    fn lookup_ssa_id_with_type_mut(&mut self, ssa_id: &SsaId) -> Result<&mut(Type, BasicValueEnum<'ctx>)> {
-        self.ssa_values.get_mut(ssa_id).ok_or(anyhow!("Expected SsaId: {} not found!", ssa_id))
-    }
 
     fn lookup_block_id(&self, block_id: &BlockId) -> Result<&BasicBlock<'ctx>> {
         self.basic_blocks.get(block_id).ok_or(anyhow!("Expected BlockId: {} not found!", block_id))

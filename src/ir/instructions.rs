@@ -845,10 +845,6 @@ impl CompilationState {
         id
     }
 
-    /// Look up an existing symbol ID (doesn't intern)
-    pub(crate) fn lookup_symbol_id(&self, name: &str) -> Option<SymbolId> {
-        self.symbol_names.get(name).copied()
-    }
     
     pub(crate) fn lookup_function(&self, f_id: FunctionId) -> Option<&Function> {
         self.functions.get(&f_id)
@@ -884,10 +880,6 @@ impl CompilationState {
         self.lambda_creator_lookup.insert(lambda_id, creator_id);
     }
 
-    pub(crate) fn lookup_lambda_creator(&self, id: &FunctionId) -> Option<&FunctionId> {
-        self.lambda_creator_lookup.get(id)
-    }
-
     /// Look up a global variable's type info
     pub(crate) fn lookup_global(&self, sym_id: &SymbolId) -> Option<&Type> {
         self.globals.get(sym_id).map(|b| &b.ty)
@@ -897,10 +889,6 @@ impl CompilationState {
         self.globals.get(sym_id)
     }
 
-    /// Look up a global variable's type info
-    pub(crate) fn lookup_global_fn(&self, sym_id: SymbolId) -> Option<FunctionId> {
-        self.globals.get(&sym_id).and_then(|b| b.function_id)
-    }
 
     pub(crate) fn lookup_global_fn_id(&self, f_id: FunctionId) -> Option<&GlobalBinding> {
         self.globals.iter().find_map(|(_, b)| if let Some(fun_id) = b.function_id {
@@ -910,40 +898,6 @@ impl CompilationState {
                 None
             }
         } else { None})
-    }
-
-    pub(crate) fn lookup_global_binding_by_fn_id(&self, f_id: FunctionId) -> Option<(&SymbolId, &GlobalBinding)> {
-        self.globals.iter().find_map(|(sym_id, b)| if let Some(fun_id) = b.function_id {
-            if fun_id == f_id {
-                Some((sym_id, b))
-            } else {
-                None
-            }
-        } else { None})
-    }
-
-    pub(crate) fn lookup_global_binding_by_fn_id_mut(&mut self, f_id: FunctionId) -> Option<(&SymbolId, &mut GlobalBinding)> {
-        self.globals.iter_mut().find_map(|(sym_id, b)| if let Some(fun_id) = b.function_id {
-            if fun_id == f_id {
-                Some((sym_id, b))
-            } else {
-                None
-            }
-        } else { None})
-    }
-
-    pub(crate) fn update_global_fn_type(&mut self, f_id: FunctionId, new_type: Type) {
-        self.globals.iter_mut().find_map(|(sym_id, b)| 
-            if let Some(fun_id) = b.function_id {
-            if fun_id == f_id {
-                b.ty = new_type.clone();
-                Some((sym_id, b))
-            } else {
-                None
-            }
-        } else {
-            None
-        });
     }
 
     pub(crate) fn lookup_ssa_info(&self, id: &SsaId) -> Option<&SsaInfo> {
@@ -969,26 +923,6 @@ impl CompilationState {
         self.entry_fn_id.map(|id| self.functions.get(&id)).flatten()
     }
     
-    pub(crate) fn update_ssa_info(&mut self, f_id: FunctionId, new_type: Type)  {
-        // Update all SSA entries that reference this function to have the new type
-        self.ssa_types.iter_mut()
-            .filter(|(_, info)| info.function_id == Some(f_id))
-            .for_each(|(_, info)| {
-                info.ty = new_type.clone()
-            });
-    }
-
-    pub(crate) fn update_function_type(&mut self, f_id: FunctionId, new_type: &Type) {
-        if let Some(fn_def) = self.functions.get_mut(&f_id) {
-            if let Type::Function { params, .. } = new_type {
-                for (i, param_ty) in params.iter().enumerate() {
-                    if i < fn_def.params.len() {
-                        fn_def.params[i].ty = param_ty.clone();
-                    }
-                }
-            }
-        } 
-    }
     
     /// Clone a function with fresh SSA IDs but same Block IDs.
     /// Returns the clone (not yet inserted into self.functions)
@@ -1056,22 +990,6 @@ impl CompilationState {
         };
 
         Some((cloned, ssa_remap))
-    }
-
-    pub(crate) fn all_fns_using_symbol(&self, sym_id: &SymbolId) -> impl Iterator<Item = FunctionId> {
-        self.functions
-            .iter()
-            .filter(|(_, f)| {
-                f.blocks
-                .iter()
-                .any(|bb| {
-                    bb.instructions
-                    .iter()
-                    .any(|instr| matches!(instr, Instruction::LoadGlobal { sym_id:s,  .. } if *sym_id == *s ))
-                })
-            })
-            .map(|(id, _)| *id)
-
     }
 
 }

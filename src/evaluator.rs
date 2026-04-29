@@ -477,12 +477,6 @@ impl MacroEvaluator for Interpreter {
     }
 }
 
-/// Standalone entry point used by the existing test helper.
-/// Runs a fresh Interpreter (with built-ins registered against `ns`) over the given forms.
-pub fn eval(ns: &mut Namespaces, exprs: Vec<SExpr>) -> Result<SExpr> {
-    let mut interp = Interpreter::new(ns);
-    interp.eval(ns, exprs)
-}
 
 //TODO - this needs some actual design and thinking
 fn is_expr_true(pred_value: SExpr) -> bool {

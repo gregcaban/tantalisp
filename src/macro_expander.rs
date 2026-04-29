@@ -106,7 +106,6 @@ impl MacroExpander {
         }
 
         let def = MacroDef { name, params, rest_param, body, ns: macro_ns.to_string() };
-        println!("macro_ns: {}, current_ns:{}", macro_ns, ns.current_name);
         let macro_ns = if macro_ns.is_empty() { ns.current_name.clone() } else { macro_ns.to_string() };
         ns.define_qualified_macro(&macro_ns, &macro_name, def);
        
@@ -358,11 +357,9 @@ mod macro_expander_tests {
         let mut ns = Namespaces::new_default();
 
         let def = source_to_ast(macro_def).expect("failed to parse macro def");
-        println!("def: {}", def);
         e.expand(&mut ns, &mut codegen, def).expect("macro definition failed");
 
         let input = source_to_ast(expr).expect("failed to parse expression");
-        println!("input: {}", input);
         e.expand(&mut ns, &mut codegen, input).expect("macro expansion failed")
     }
 

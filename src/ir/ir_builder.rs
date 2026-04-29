@@ -369,7 +369,7 @@ impl<'n> IrLoweringContext<'n> {
                              sym))
                 .unwrap_or_else(|| {
                     // intern new symbol, assume it's forward reference
-                    let ns = if ns.is_empty() { &self.namespaces.current_name.clone() } else { ns.clone() };
+                    let ns = if ns.is_empty() { &self.namespaces.current_name.clone() } else { ns };
                     let sym_id = self.compilation_state
                                             .intern_symbol(ns, sym);
                     self.namespaces.define_qualified_symbol(&ns, sym, sym_id);

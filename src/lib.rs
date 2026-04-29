@@ -29,7 +29,6 @@ pub struct Tantalisp<'l> {
     macro_expander: MacroExpander,
     namespaces: Namespaces,
     interpreter: Option<Interpreter>,
-    current_ns: String,
     codegen: Option<CodeGen<'l>>
 }
 
@@ -59,7 +58,6 @@ impl<'l> Tantalisp<'l> {
                 interpreter: Some(interpreter),
                 macro_expander: MacroExpander::new(),
                 namespaces,
-                current_ns: DEFAULT_NAMESPACE_NAME.to_string(),
                 codegen: None,
             }
         } else {
@@ -73,7 +71,6 @@ impl<'l> Tantalisp<'l> {
                 interpreter: None,
                 macro_expander: MacroExpander::new(),
                 namespaces: Namespaces::new(DEFAULT_NAMESPACE_NAME),
-                current_ns: DEFAULT_NAMESPACE_NAME.to_string(),
                 codegen: Some(CodeGen::new(ctx, debug_mode))
             }
         }
