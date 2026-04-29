@@ -28,7 +28,7 @@ pub struct Tantalisp<'l> {
     print_ir: bool,
     macro_expander: MacroExpander,
     namespaces: Namespaces,
-    interpreter: Option<Interpreter<'l>>,
+    interpreter: Option<Interpreter>,
     current_ns: String,
     codegen: Option<CodeGen<'l>>
 }
@@ -50,13 +50,15 @@ impl<'l> Tantalisp<'l> {
     /// use `new()`.
     pub fn new_without_prelude(debug_mode: bool, interpreted_mode: bool, print_ir: bool) -> Self {
         if interpreted_mode {
+            let mut namespaces = Namespaces::new(DEFAULT_NAMESPACE_NAME);
+            let interpreter = Interpreter::new(&mut namespaces);
             Self {
                 debug_mode,
                 interpreted_mode,
                 print_ir,
-                interpreter: Some(Interpreter::new()),
+                interpreter: Some(interpreter),
                 macro_expander: MacroExpander::new(),
-                namespaces: Namespaces::new(DEFAULT_NAMESPACE_NAME),
+                namespaces,
                 current_ns: DEFAULT_NAMESPACE_NAME.to_string(),
                 codegen: None,
             }
@@ -173,10 +175,12 @@ impl<'l> Tantalisp<'l> {
     /// Evaluate one form: macro-expand, lower to IR, JIT-compile (or interpret), return result string.
     fn eval_form(&mut self, expr: SExpr) -> Result<String> {
         if self.interpreted_mode {
-            let interpreter = self.interpreter.as_mut()
+            // Split-borrow self so we can pass &mut namespaces alongside &mut interpreter.
+            let Self { interpreter, namespaces, macro_expander, .. } = self;
+            let interpreter = interpreter.as_mut()
                 .ok_or(anyhow!("interpreter_mode: ON but missing interpreter_env!"))?;
-            let expanded = self.macro_expander.expand(&mut self.namespaces, interpreter, expr)?;
-            Ok(interpreter.eval_expr(expanded)?.to_string())
+            let expanded = macro_expander.expand(namespaces, interpreter, expr)?;
+            Ok(interpreter.eval(namespaces, vec![expanded])?.to_string())
         } else {
             let codegen = self.codegen.as_mut()
                 .ok_or(anyhow!("compiled_mode but empty codegen"))?;
