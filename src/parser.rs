@@ -1,7 +1,7 @@
 
 use anyhow::{bail, anyhow, Result};
 
-use crate::ir::instructions::Namespaces;
+use crate::ir::instructions::{Namespaces, is_prim_op, is_special_form};
 use crate::lexer::Token;
 
 pub fn parse<'a>(tokens: &'a [Token], namespaces: &'a Namespaces) -> Result<Vec<SExpr>> {
@@ -25,8 +25,8 @@ fn qualify_template_sexpr(expr: SExpr, current_ns: &str) -> SExpr {
     match expr {
         SExpr::Symbol(ns, name)
             if ns.is_empty()
-                && !Namespaces::is_special_form(&name)
-                && !Namespaces::is_prim_op(&name) =>
+                && !is_special_form(&name)
+                && !is_prim_op("", &name) =>
         {
             SExpr::Symbol(current_ns.to_string(), name)
         }

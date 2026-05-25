@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use anyhow::{anyhow, bail, Result};
-use crate::{ir::{instructions::{CORE_NAMESPACE_NAME, Namespaces, Terminator}, ir_types::{Constant, SsaId, SymbolId}}, parser::SExpr};
+use crate::{ir::{instructions::{CORE_NAMESPACE_NAME, Namespaces, Terminator, is_prim_op, is_special_form}, ir_types::{Constant, SsaId, SymbolId}}, parser::SExpr};
 
 use super::{
     instructions::{BasicBlock, Function, Instruction, CompilationState},
@@ -265,7 +265,7 @@ impl<'n> IrLoweringContext<'n> {
     /// symbols stay qualified. Special forms and primops always stay bare.
     /// `lisp_val_to_sexpr` round-trips this format by splitting on "/".
     fn symbol_fqn(&self, ns: &str, name: &str) -> String {
-        if ns.is_empty() || Namespaces::is_special_form(name) || Namespaces::is_prim_op(name) {
+        if ns.is_empty() || is_special_form(name) || is_prim_op(ns, name) {
             return name.to_string();
         }
         format!("{}/{}", ns, name)
@@ -329,7 +329,7 @@ impl<'n> IrLoweringContext<'n> {
         // it; type inference specializes it to unboxed arithmetic at call sites.
         // Local shadowing was already handled above (line 321), so by here we know
         // `sym` isn't bound as a local — safe to dispatch the primop.
-        if let Some(op) = parse_primop(ns, sym) {
+        if let Some(op) = Operator::parse_primop(ns, sym) {
             if is_binary_primop(op) {
                 return self.emit_primop_wrapper_closure(op);
             }
@@ -360,6 +360,9 @@ impl<'n> IrLoweringContext<'n> {
     }
 
     fn resolve_symbol(&mut self, ns: &str, sym: &str) -> Result<SymbolId> {
+        if is_special_form(sym){
+            bail!("Special form: '{}' cannot be used as value",  sym);
+        }
         let sym_id = 
         if self.namespaces.is_current(ns) {
             self.namespaces
@@ -718,7 +721,7 @@ impl<'n> IrLoweringContext<'n> {
 
         if let SExpr::Symbol(ns, sym) = fun {
             if !self.env.contains_key(sym) {
-                if let Some(prim_op) = parse_primop(ns, sym) {
+                if let Some(prim_op) = Operator::parse_primop(ns, sym) {
                     return self.lower_primop(prim_op, args);
                 }
             }
@@ -813,55 +816,6 @@ impl<'n> IrLoweringContext<'n> {
 
 
   
-fn parse_primop(ns: &str, name: &str) -> Option<Operator> {
-    if !ns.is_empty() && ns != CORE_NAMESPACE_NAME {
-        return None;
-    }
-    match name {
-        "+" => Some(Operator::Add),
-        "-" => Some(Operator::Sub),
-        "*" => Some(Operator::Mul),
-        "/" => Some(Operator::Div),
-        "mod" => Some(Operator::Mod),
-        "<" => Some(Operator::Lt),
-        ">" => Some(Operator::Gt),
-        "=" => Some(Operator::Eq),
-        "<=" => Some(Operator::Le),
-        ">=" => Some(Operator::Ge),
-        "!=" => Some(Operator::Ne),
-        "list" => Some(Operator::ListNew),
-        "concat" => Some(Operator::ListConcat),
-        "cons" => Some(Operator::ListCons),
-        // Polymorphic collection operations
-        "count" => Some(Operator::Count),
-        "first" | "head" | "car" => Some(Operator::First),
-        "rest" | "tail" | "cdr" => Some(Operator::Rest),
-        "seq" => Some(Operator::Seq),
-        "get" => Some(Operator::Get),
-        "nth" => Some(Operator::Nth),
-        "conj" => Some(Operator::Conj),
-        "assoc" => Some(Operator::Assoc),
-        "contains?" => Some(Operator::ContainsQ),
-        "empty?" => Some(Operator::EmptyQ),
-        // I/O
-        "println" => Some(Operator::Println),
-        // Collection constructors (list/cons already matched above)
-        "vec" => Some(Operator::VectorNew),
-        "hash-map" => Some(Operator::MapNew),
-        "hash-set" => Some(Operator::SetNew),
-        // Map-only operations
-        "dissoc" => Some(Operator::MapDissoc),
-        "keys" => Some(Operator::MapKeys),
-        "vals" => Some(Operator::MapVals),
-        "merge" => Some(Operator::MapMerge),
-        // Set-only operations
-        "disj" => Some(Operator::SetRemove),
-        "union" => Some(Operator::SetUnion),
-        "intersection" => Some(Operator::SetIntersection),
-        "difference" => Some(Operator::SetDifference),
-        _ => None,
-    }
-}
 
 /// Which primops get eta-expanded when referenced as first-class values.
 /// Binary arithmetic and comparison only — unary (`not`, `count`, `println`) and

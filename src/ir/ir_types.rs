@@ -1,5 +1,7 @@
 use std::{cmp::Ordering, collections::HashMap, fmt::{self, Display}};
 
+use crate::ir::instructions::CORE_NAMESPACE_NAME;
+
 /// Key for specialization cache: (original FunctionId, param types, param fn_ids)
 pub type SpecKey = (FunctionId, Vec<Type>, Vec<Option<FunctionId>>);
 
@@ -503,6 +505,57 @@ impl Operator {
             Println => vec![Type::BoxedLispVal],
         }
     }
+
+    pub fn parse_primop(ns: &str, name: &str) -> Option<Operator> {
+        if !ns.is_empty() && ns != CORE_NAMESPACE_NAME {
+            return None;
+        }
+        match name {
+            "+" => Some(Operator::Add),
+            "-" => Some(Operator::Sub),
+            "*" => Some(Operator::Mul),
+            "/" => Some(Operator::Div),
+            "mod" => Some(Operator::Mod),
+            "<" => Some(Operator::Lt),
+            ">" => Some(Operator::Gt),
+            "=" => Some(Operator::Eq),
+            "<=" => Some(Operator::Le),
+            ">=" => Some(Operator::Ge),
+            "!=" => Some(Operator::Ne),
+            "list" => Some(Operator::ListNew),
+            "concat" => Some(Operator::ListConcat),
+            "cons" => Some(Operator::ListCons),
+            // Polymorphic collection operations
+            "count" => Some(Operator::Count),
+            "first" | "head" | "car" => Some(Operator::First),
+            "rest" | "tail" | "cdr" => Some(Operator::Rest),
+            "seq" => Some(Operator::Seq),
+            "get" => Some(Operator::Get),
+            "nth" => Some(Operator::Nth),
+            "conj" => Some(Operator::Conj),
+            "assoc" => Some(Operator::Assoc),
+            "contains?" => Some(Operator::ContainsQ),
+            "empty?" => Some(Operator::EmptyQ),
+            // I/O
+            "println" => Some(Operator::Println),
+            // Collection constructors (list/cons already matched above)
+            "vec" => Some(Operator::VectorNew),
+            "hash-map" => Some(Operator::MapNew),
+            "hash-set" => Some(Operator::SetNew),
+            // Map-only operations
+            "dissoc" => Some(Operator::MapDissoc),
+            "keys" => Some(Operator::MapKeys),
+            "vals" => Some(Operator::MapVals),
+            "merge" => Some(Operator::MapMerge),
+            // Set-only operations
+            "disj" => Some(Operator::SetRemove),
+            "union" => Some(Operator::SetUnion),
+            "intersection" => Some(Operator::SetIntersection),
+            "difference" => Some(Operator::SetDifference),
+            _ => None,
+        }
+    }
+
 
     //compute result type of primitive operation
     pub fn result_type(&self, arg_types: &[Type]) -> Type {

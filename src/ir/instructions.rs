@@ -628,6 +628,10 @@ impl Namespace {
     }
 }
 
+pub const SPECIAL_FORMS: &[&str] = &["if", "fn", "def", "let", "do", "defmacro", "ns", "nil"];
+pub fn is_special_form(s: &str) -> bool {SPECIAL_FORMS.contains(&s)}
+pub fn is_prim_op(ns: &str, op: &str) -> bool { Operator::parse_primop(ns, op).is_some()}                 
+
 pub struct Namespaces {
     namespaces: HashMap<String, Namespace>,
     pub current_name: String
@@ -736,39 +740,7 @@ impl Namespaces {
     }
 
     fn init_core_namespace() -> Namespace {
-        let mut core = Namespace::new("core");
-        // Special forms — recognized structurally, but registered for resolution
-        for name in ["if", "fn", "def", "let", "do", "defmacro", "ns"] {
-            // These don't need real SymbolIds — they're matched by name in lower_list.
-            // But registering them prevents "undefined" errors during resolution.
-            core.defs.insert(name.to_string(), SymbolId(u32::MAX)); // sentinel
-        }
-        // Operators — recognized by parse_primop
-        for name in ["+", "-", "*", "/", "=", "!=", "<", ">", "<=", ">=",
-                    "list", "cons", "concat", "first", "rest", "count",
-                    "println", "vec", "hash-map", "hash-set", "get", "nth",
-                    "conj", "assoc", "contains?", "empty?", "seq", "mod",
-                    "and", "or", "not"] {
-            core.defs.insert(name.to_string(), SymbolId(u32::MAX));
-        }
-        core
-    }
-
-    pub fn is_special_form(name: &str) -> bool {
-        matches!(name,
-            "if" | "fn" | "def" | "let" | "do" | "defmacro" | "nil" 
-            // future: "loop" | "recur" | "quote"
-        )
-    }
-
-    pub fn is_prim_op(name: &str) -> bool {
-        matches!(name,
-            "+"| "-"| "*"| "/"| "="| "!="| "<"| ">"| "<="| ">="|
-                 "list"| "cons"| "concat"| "first"| "rest"| "count"|
-                 "println"| "vec"| "hash-map"| "hash-set"| "get"| "nth"|
-                 "conj"| "assoc"| "contains?"| "empty?"| "seq"| "mod"|
-                 "and"| "or"| "not"
-        )
+        Namespace::new("core")
     }
 
 }
