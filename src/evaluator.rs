@@ -499,7 +499,8 @@ mod evaluator_tests {
         let tokens = tokenize(input)?;
         let mut ns = Namespaces::new_default();
         let ast = parse(&tokens, &ns)?;
-        eval(&mut ns, ast)
+        let mut i = Interpreter::new(&mut ns);
+        i.eval(&mut ns, ast)
     }
 
     // Helper to get Display string
