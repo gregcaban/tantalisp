@@ -639,25 +639,34 @@ pub struct Namespaces {
 
 impl Namespaces {
     pub fn new(current: &str) -> Namespaces {
-        let mut namespaces = HashMap::new();
+        let mut nss = Self {
+            namespaces: HashMap::new(),
+            current_name: current.to_string()
+        };
         // Auto-create the core namespace (special forms + primops registered as
         // sentinels) so resolve fallthroughs to core succeed.
-        namespaces.insert(CORE_NAMESPACE_NAME.to_string(), Self::init_core_namespace());
+        nss.namespaces.insert(CORE_NAMESPACE_NAME.to_string(), Self::init_core_namespace());
 
         // Create the requested current namespace (unless it IS core).
         if current != CORE_NAMESPACE_NAME {
-            let mut ns = Namespace::new(current);
-            // Auto-refer all of core into it, mirroring Clojure's auto-`(refer-clojure)`.
-            if let Some(core) = namespaces.get(CORE_NAMESPACE_NAME) {
-                ns.refer_all(core);
-            }
-            namespaces.insert(current.to_string(), ns);
+            nss.create_namespace(current);
         }
 
-        Self {
-            namespaces,
-            current_name: current.to_string()
+        nss
+    }
+
+    pub fn create_namespace(&mut self, name: &str) -> &mut Namespace {
+        if !self.namespaces.contains_key(name) {
+            // create new ns if it doesn't exist
+            let mut ns = Namespace::new(name);
+            if name != CORE_NAMESPACE_NAME {
+                //CORE always exists, check Namespaces::new 
+                let core_ns = self.namespaces.get(CORE_NAMESPACE_NAME).unwrap();
+                ns.refer_all(core_ns);
+            }
+            self.namespaces.insert(name.to_string(), ns);
         }
+        self.namespaces.get_mut(name).unwrap() //we checked if it exists and inserted above
     }
 
     pub fn new_default() -> Namespaces {
