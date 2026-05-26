@@ -571,8 +571,9 @@ pub struct Namespace {
     pub name: String,
     pub defs: HashMap<String, SymbolId>,
     pub aliases: HashMap<String, String>,
-    pub refers: HashMap<String, String>,
-    pub macros: HashMap<String, MacroDef>
+    pub referred_syms: HashMap<String, String>,
+    pub macros: HashMap<String, MacroDef>,
+    pub referred_nss: Vec<String>
 }
 
 impl Namespace {
@@ -581,27 +582,54 @@ impl Namespace {
             name: name.to_string(),
             defs: HashMap::new(),
             aliases: HashMap::new(),
-            refers: HashMap::new(),
-            macros: HashMap::new()
+            referred_syms: HashMap::new(),
+            macros: HashMap::new(),
+            referred_nss: Vec::new()
         }
     }
 
     pub fn resolve(&self, name: &str, namespaces: &HashMap<String, Namespace>) -> Option<SymbolId> { 
-        self.defs
-            .get(name)
-            .copied()
-            .or_else(|| {
-                let source_ns_name = self.refers.get(name)?;
-                namespaces.get(source_ns_name)?.defs.get(name).copied()
-            })
+        // Symbol resolution order
+        // 1. Namespace's own symbols
+        if let Some(&id) = self.defs.get(name) { return Some(id); }
+
+        // 2. explicit symbol referrs 
+        if let Some(source_ns) = self.referred_syms.get(name) {
+            if let Some(&id) = namespaces.get(source_ns)?.defs.get(name) { 
+                return Some(id);
+            }
+        }
+
+        // 3. all referred namespaces, iterate in reverse to give last referred namespace wins 
+        for ns_name in self.referred_nss.iter().rev() {
+            if let Some(&id) = namespaces.get(ns_name)?.defs.get(name) {
+                return Some(id);
+            }
+        }
+
+        None
     }
 
     pub fn resolve_macro<'a>(&'a self, name: &str, namespaces: &'a HashMap<String, Namespace>) -> Option<&'a MacroDef> {
         if let Some(m) = self.macros.get(name) {
             return Some(m);
         }
-        let source_ns_name = self.refers.get(name)?;
-        namespaces.get(source_ns_name)?.macros.get(name)
+        // 2. explicit symbol referrs 
+        if let Some(source_ns_name) = self.referred_syms.get(name) {
+            if let Some(def) = namespaces.get(source_ns_name)?.macros.get(name) {
+                return Some(def);
+            }
+        }
+
+        // 3. all referred namespaces, iterate in reverse to give last referred namespace wins 
+        for ns_name in self.referred_nss.iter().rev() {
+            if let Some(def) = namespaces.get(ns_name)?.macros.get(name) {
+                return Some(def);
+            }
+        }
+
+
+        None
     }
 
     pub fn define(&mut self, name: &str, sym_id: SymbolId) {
@@ -612,13 +640,39 @@ impl Namespace {
         self.macros.insert(name.to_string(), macro_def);
     }
 
-    pub fn refer_all(&mut self, source: &Namespace) {
-        source
-            .defs
-            .keys()
-            .for_each(|s| {
-                self.refers.insert(s.clone(), source.name.clone());
-            });
+    pub fn refer_all_silent(&mut self, source_ns: &str) {
+      if !self.referred_nss.iter().any(|n| n == source_ns) {
+          self.referred_nss.push(source_ns.to_string());
+      }
+  }
+
+    pub fn refer_all(&mut self, source_ns: &str, namespaces: &HashMap<String, Namespace>) {
+        // check for symbol collisions and print a warning if found any
+        if let Some(source) = namespaces.get(source_ns) {
+            for name in source.defs.keys() {
+                let existing_source = if self.defs.contains_key(name) {
+                    Some(format!("local def in #{}/{}", self.name, name))
+                } else if let Some(s) = self.referred_syms.get(name) {
+                    Some(format!("#{}/{}", s, name))
+                } else {
+                    // walk referred_nss in reverse (current resolution order)
+                    self.referred_nss.iter().rev()
+                        .find(|n| namespaces.get(*n).and_then(|n| n.defs.get(name)).is_some())
+                        .map(|n| format!("#{}/{}", n, name))
+                };
+                if let Some(src) = existing_source {
+                    eprintln!(
+                        "WARNING: {} already refers to {} in namespace {}, \
+                        being replaced by #{}/{}",
+                        name, src, self.name, source_ns, name
+                    );
+                }
+            }
+        }
+
+
+        self.refer_all_silent(source_ns)
+        
     }
 
     pub fn resolve_alias(&self, alias: &str) -> Option<&str> {
@@ -659,14 +713,18 @@ impl Namespaces {
         if !self.namespaces.contains_key(name) {
             // create new ns if it doesn't exist
             let mut ns = Namespace::new(name);
-            if name != CORE_NAMESPACE_NAME {
-                //CORE always exists, check Namespaces::new 
-                let core_ns = self.namespaces.get(CORE_NAMESPACE_NAME).unwrap();
-                ns.refer_all(core_ns);
-            }
+            ns.refer_all(CORE_NAMESPACE_NAME, &self.namespaces);
             self.namespaces.insert(name.to_string(), ns);
         }
         self.namespaces.get_mut(name).unwrap() //we checked if it exists and inserted above
+    }
+
+    /// Wholesale-refer `source` into `target`. Handles the split borrow internally
+    /// by temporarily removing `target` from the map while `refer_all` reads from it.
+    pub fn refer_into(&mut self, target: &str, source: &str) {
+        let Some(mut target_ns) = self.namespaces.remove(target) else { return };
+        target_ns.refer_all(source, &self.namespaces);
+        self.namespaces.insert(target.to_string(), target_ns);
     }
 
     pub fn new_default() -> Namespaces {
@@ -1316,9 +1374,120 @@ mod instructions_tests {
         assert_eq!(vec![entry_block_id], falsy_bb.predecessors);
 
         let merge_bb = f1.find_bloc(merge_block_id).unwrap();
-        assert!(merge_bb.terminator.successors().is_empty()); // function returns here 
+        assert!(merge_bb.terminator.successors().is_empty()); // function returns here
         assert_eq!(vec![truthy_block_id, falsy_block_id], merge_bb.predecessors);
 
 
+    }
+
+    // --- Namespace resolution tests (lazy refer) ---------------------------
+
+    fn make_macro(name: &str, ns: &str) -> crate::macro_expander::MacroDef {
+        crate::macro_expander::MacroDef {
+            name: name.to_string(),
+            params: vec![],
+            rest_param: None,
+            ns: ns.to_string(),
+            body: crate::parser::SExpr::Int(0),
+        }
+    }
+
+    #[test]
+    fn late_bound_def_via_core_resolves_from_user() {
+        // Headline test: this is the whole point of lazy refer.
+        // Create user (which inherits core), THEN add `inc` to core,
+        // THEN resolve `inc` from user — should succeed.
+        let mut nss = Namespaces::new("user");
+        nss.define_qualified_symbol("core", "inc", SymbolId(42));
+        assert_eq!(nss.resolve_fqs("user", "inc"), Some(SymbolId(42)));
+    }
+
+    #[test]
+    fn local_def_wins_over_core_refer() {
+        let mut nss = Namespaces::new("user");
+        nss.define_qualified_symbol("core", "+", SymbolId(1));
+        nss.define_qualified_symbol("user", "+", SymbolId(99));
+        assert_eq!(nss.resolve_fqs("user", "+"), Some(SymbolId(99)));
+    }
+
+    #[test]
+    fn selective_refer_beats_inherits() {
+        // user has referred_syms["map"] = "lib_a" AND inherits "lib_b".
+        // Both lib_a and lib_b define `map`. The explicit :refer wins.
+        let mut nss = Namespaces::new("user");
+        nss.create_namespace("lib_a");
+        nss.create_namespace("lib_b");
+        nss.define_qualified_symbol("lib_a", "map", SymbolId(10));
+        nss.define_qualified_symbol("lib_b", "map", SymbolId(20));
+
+        nss.refer_into("user", "lib_b");
+        nss.namespaces.get_mut("user").unwrap()
+            .referred_syms.insert("map".to_string(), "lib_a".to_string());
+
+        assert_eq!(nss.resolve_fqs("user", "map"), Some(SymbolId(10)));
+    }
+
+    #[test]
+    fn last_refer_wins_among_inherits() {
+        let mut nss = Namespaces::new("user");
+        nss.create_namespace("lib_a");
+        nss.create_namespace("lib_b");
+        nss.define_qualified_symbol("lib_a", "foo", SymbolId(1));
+        nss.define_qualified_symbol("lib_b", "foo", SymbolId(2));
+
+        nss.refer_into("user", "lib_a");
+        nss.refer_into("user", "lib_b"); // pushed last → wins
+
+        assert_eq!(nss.resolve_fqs("user", "foo"), Some(SymbolId(2)));
+    }
+
+    #[test]
+    fn no_collision_resolves_through_chain() {
+        let mut nss = Namespaces::new("user");
+        nss.create_namespace("lib_a");
+        nss.create_namespace("lib_b");
+        nss.define_qualified_symbol("lib_a", "foo", SymbolId(1));
+        nss.define_qualified_symbol("lib_b", "bar", SymbolId(2));
+
+        nss.refer_into("user", "lib_a");
+        nss.refer_into("user", "lib_b");
+
+        assert_eq!(nss.resolve_fqs("user", "foo"), Some(SymbolId(1)));
+        assert_eq!(nss.resolve_fqs("user", "bar"), Some(SymbolId(2)));
+        assert_eq!(nss.resolve_fqs("user", "baz"), None);
+    }
+
+    #[test]
+    fn refer_into_dedups() {
+        let mut nss = Namespaces::new("user");
+        nss.create_namespace("lib_a");
+        nss.refer_into("user", "lib_a");
+        nss.refer_into("user", "lib_a"); // second call should be a no-op
+
+        let count = nss.namespaces.get("user").unwrap()
+            .referred_nss.iter().filter(|n| *n == "lib_a").count();
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn late_bound_macro_via_core_resolves_from_user() {
+        let mut nss = Namespaces::new("user");
+        nss.define_qualified_macro("core", "when", make_macro("when", "core"));
+        assert!(nss.resolve_macro_fqs("user", "when").is_some());
+    }
+
+    #[test]
+    fn last_refer_wins_for_macros() {
+        let mut nss = Namespaces::new("user");
+        nss.create_namespace("lib_a");
+        nss.create_namespace("lib_b");
+        nss.define_qualified_macro("lib_a", "m", make_macro("m", "lib_a"));
+        nss.define_qualified_macro("lib_b", "m", make_macro("m", "lib_b"));
+
+        nss.refer_into("user", "lib_a");
+        nss.refer_into("user", "lib_b");
+
+        let m = nss.resolve_macro_fqs("user", "m").unwrap();
+        assert_eq!(m.ns, "lib_b");
     }
 }

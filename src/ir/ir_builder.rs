@@ -367,9 +367,6 @@ impl<'n> IrLoweringContext<'n> {
         if self.namespaces.is_current(ns) {
             self.namespaces
                 .resolve(sym)
-                .or_else(|| self.namespaces
-                        .resolve_fqs(CORE_NAMESPACE_NAME,
-                             sym))
                 .unwrap_or_else(|| {
                     // intern new symbol, assume it's forward reference
                     let ns = if ns.is_empty() { &self.namespaces.current_name.clone() } else { ns };

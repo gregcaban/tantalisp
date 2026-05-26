@@ -361,7 +361,6 @@ impl Interpreter {
         }
         let sym_id = if ns.is_current(sym_ns) {
             ns.resolve(name)
-                .or_else(|| ns.resolve_fqs(CORE_NAMESPACE_NAME, name))
         } else {
             ns.resolve_fqs(sym_ns, name)
         };
