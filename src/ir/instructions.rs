@@ -719,6 +719,10 @@ impl Namespaces {
         self.namespaces.get_mut(name).unwrap() //we checked if it exists and inserted above
     }
 
+    pub fn exists(&self, name: &str) -> bool {
+        self.namespaces.contains_key(name)
+    }
+
     /// Wholesale-refer `source` into `target`. Handles the split borrow internally
     /// by temporarily removing `target` from the map while `refer_all` reads from it.
     pub fn refer_into(&mut self, target: &str, source: &str) {

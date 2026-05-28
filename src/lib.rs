@@ -5,7 +5,9 @@ pub mod ir;
 pub mod codegen;
 pub mod macro_expander;
 
-use anyhow::{anyhow, Result};
+use std::{fs, path::Path};
+
+use anyhow::{Result, anyhow, bail};
 use inkwell::context::Context;
 use ir::lower_to_ir;
 use rustyline::error::ReadlineError;
@@ -171,6 +173,10 @@ impl<'l> Tantalisp<'l> {
 
     /// Evaluate one form: macro-expand, lower to IR, JIT-compile (or interpret), return result string.
     fn eval_form(&mut self, expr: SExpr) -> Result<String> {
+        let tantalisp_ptr = self as *mut Self as *mut std::ffi::c_void;
+        if let Some(cg) = self.codegen.as_mut() {
+             cg.tantalisp_ptr = tantalisp_ptr;
+        }
         if self.interpreted_mode {
             // Split-borrow self so we can pass &mut namespaces alongside &mut interpreter.
             let Self { interpreter, namespaces, macro_expander, .. } = self;
@@ -186,8 +192,11 @@ impl<'l> Tantalisp<'l> {
                 .ok_or(anyhow!("codegen with empty namespace!"))?;
             lower_to_ir(&mut ns, &mut self.namespaces, &[expanded], self.debug_mode)?;
             codegen.compilation_state = Some(ns);
-            codegen.repl_compile()
+            codegen.tantalisp_ptr = std::ptr::null_mut();
+            codegen.repl_compile(tantalisp_ptr)
+            
         }
+
     }
 
     /// Evaluate every form in `input`, returning the last form's result string.
@@ -215,6 +224,44 @@ impl<'l> Tantalisp<'l> {
 
         println!("Note: prelude.tlsp not found, starting without standard library");
         Ok(())
+    }
+    
+    fn load_ns_source(name: &str) -> Result<String> {
+        let rel = name.replace('.', "/") + ".tlsp";
+        let candidates = [rel.clone(), format!("std/{rel}"), format!("../{rel}")];
+
+        let ns_path = candidates.iter()
+            .find(|p| Path::new(p).exists())
+            .ok_or_else(|| anyhow!("cannot find namespace `{}`", name))?;
+        fs::read_to_string(&ns_path)
+                .map_err(|e| anyhow!("Failed to load ns_path: {}", e))
+    }
+
+    fn process_require_inner(&mut self, specs: &[SExpr]) -> Result<()> {
+        match specs {
+            [SExpr::Symbol(_, name)] => {     
+                self.ensure_namespace_loaded(name)?;
+                // self.namespaces.refer_into(&current, name);
+                Ok(())
+            }
+            _ => bail!("Unsupported require specs")
+        }
+    }
+
+    fn ensure_namespace_loaded(&mut self, name: &str) -> Result<()> {
+        if self.namespaces.exists(name) { return Ok(())};
+        let source = Tantalisp::load_ns_source(name)?;
+        let current_ns = self.namespaces.current_name.clone();
+        let res = self.eval_source(&source);
+        self.namespaces.set_current(&current_ns);
+        res.map(|_| ())
+    }
+
+    fn process_require(&mut self, specs_expr: SExpr) -> Result<()> {
+        match specs_expr {
+            SExpr::List(specs) => self.process_require_inner(&specs),
+            _ => bail!("Invalid require specs, expected a list")
+        }
     }
 
 }

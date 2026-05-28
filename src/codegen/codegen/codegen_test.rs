@@ -648,7 +648,8 @@ mod codegen_test {
              (def pick (fn [flag] (if flag inc dec))) \
              ((pick :true) 41)"
         ).expect("failed to parse");
-        let result = codegen.repl_compile();
+        let tantalisp_ptr = std::ptr::null_mut();
+        let result = codegen.repl_compile(tantalisp_ptr);
         assert!(result.is_ok(), "dispatch cache test failed: {:?}", result.err());
         assert_eq!(result.unwrap(), "42");
 

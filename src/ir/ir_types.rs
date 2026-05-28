@@ -457,6 +457,8 @@ pub enum Operator {
         Nth,         // nth: by index (list + vector only)
         // I/O
         Println,
+        // require ns
+        Require,
 }
 
 impl Operator {
@@ -503,6 +505,7 @@ impl Operator {
             Get | ContainsQ | Nth => vec![Type::BoxedLispVal, Type::BoxedLispVal],
             Assoc => vec![Type::BoxedLispVal, Type::BoxedLispVal, Type::BoxedLispVal],
             Println => vec![Type::BoxedLispVal],
+            Require => vec![Type::BoxedLispVal],
         }
     }
 
@@ -538,6 +541,8 @@ impl Operator {
             "empty?" => Some(Operator::EmptyQ),
             // I/O
             "println" => Some(Operator::Println),
+            // require ns
+            "require" => Some(Operator::Require),
             // Collection constructors (list/cons already matched above)
             "vec" => Some(Operator::VectorNew),
             "hash-map" => Some(Operator::MapNew),
@@ -621,6 +626,7 @@ impl Operator {
                 _ => Type::BoxedLispVal,
             },
             Println => Type::BoxedLispVal, // returns nil
+            Require => Type::BoxedLispVal, // returns nil
         }
     }
 }

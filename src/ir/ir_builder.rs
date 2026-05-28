@@ -224,6 +224,7 @@ impl<'n> IrLoweringContext<'n> {
     fn lower_list(&mut self, items:&[SExpr]) -> Result<SsaId> {
         match items {
             [] => self.emit_nil(),
+            [SExpr::Symbol(_, ns_sym), SExpr::Symbol(_, ns_name)] if ns_sym == "in-ns" => self.emit_in_ns(ns_name),
             [SExpr::Symbol(_, if_sym), pred, truthy_exprs, falsy_exprs] if if_sym == "if" => self.emit_if(pred, truthy_exprs, falsy_exprs),
             [SExpr::Symbol(_, fn_sym), SExpr::Vector(params), body @ ..] if fn_sym == "fn" => self.emit_lambda(params, body),
             [SExpr::Symbol(_, def_sym), SExpr::Symbol(_, var_sym), val] if def_sym == "def" => self.lower_def(var_sym, val), // igoring ns in  SExpr::Symbol(_, var_sym) - you can only define symbols in current ns
@@ -232,6 +233,12 @@ impl<'n> IrLoweringContext<'n> {
             [SExpr::Symbol(_, sym), exprs @ ..] if sym == "do" => self.lower_block(exprs),            
             _ => self.emit_call(items)
          }
+    }
+
+    fn emit_in_ns(&mut self, name: &str) -> Result<SsaId> {
+        self.namespaces.create_namespace(name);
+        self.namespaces.set_current(name);
+        self.emit_nil()
     }
     
     fn emit_let(&mut self, bindings: &[SExpr], body: &[SExpr]) -> Result<SsaId> {

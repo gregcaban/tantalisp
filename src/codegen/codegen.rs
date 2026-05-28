@@ -4,8 +4,8 @@ use std::{
 };
 
 use crate::{
-    MacroEvaluator, codegen::runtime::{
-        self, DispatchCache, JitCompilerHandle, TAG_LIST, TAG_SYMBOL, alloc_closure, alloc_cons_cell, alloc_lisp_val, alloc_string, lisp_val_decref, lisp_val_incref, lisp_val_print_refcount, runtime_get_var, runtime_list_concat, runtime_lookup_fn, runtime_map_assoc, runtime_map_contains, runtime_map_dissoc, runtime_map_get, runtime_map_keys, runtime_map_len, runtime_map_merge, runtime_map_new, runtime_map_vals, runtime_poly_assoc, runtime_poly_conj, runtime_poly_contains, runtime_poly_count, runtime_poly_empty_q, runtime_poly_first, runtime_poly_get, runtime_poly_nth, runtime_poly_rest, runtime_poly_seq, runtime_println, runtime_register_fn, runtime_set_add, runtime_set_contains, runtime_set_difference, runtime_set_intersection, runtime_set_len, runtime_set_new, runtime_set_remove, runtime_set_union, runtime_set_var, runtime_specialize_and_call, runtime_vector_get, runtime_vector_len, runtime_vector_new, runtime_vector_push, runtime_vector_set
+    MacroEvaluator, Tantalisp, codegen::runtime::{
+        self, DispatchCache, JitCompilerHandle, TAG_LIST, TAG_SYMBOL, alloc_closure, alloc_cons_cell, alloc_lisp_val, alloc_string, lisp_val_decref, lisp_val_incref, lisp_val_print_refcount, runtime_get_var, runtime_list_concat, runtime_lookup_fn, runtime_map_assoc, runtime_map_contains, runtime_map_dissoc, runtime_map_get, runtime_map_keys, runtime_map_len, runtime_map_merge, runtime_map_new, runtime_map_vals, runtime_poly_assoc, runtime_poly_conj, runtime_poly_contains, runtime_poly_count, runtime_poly_empty_q, runtime_poly_first, runtime_poly_get, runtime_poly_nth, runtime_poly_rest, runtime_poly_seq, runtime_println, runtime_register_fn, runtime_require, runtime_set_add, runtime_set_contains, runtime_set_difference, runtime_set_intersection, runtime_set_len, runtime_set_new, runtime_set_remove, runtime_set_union, runtime_set_var, runtime_specialize_and_call, runtime_vector_get, runtime_vector_len, runtime_vector_new, runtime_vector_push, runtime_vector_set
     }, ir::{
         abstract_interpreter::AbstractInterpreter, instructions::{self, CompilationState, Function, Instruction, Namespaces, Terminator}, ir_types::{BlockId, Constant, FunctionId, FunctionSpecializationInterner, Operator, SpecializationKey, SsaId, SymbolId, Type, TypedValue}, lower_to_ir, type_applicator::TypeApplicator
     }, parser::SExpr
@@ -67,6 +67,9 @@ pub struct CodeGen<'ctx> {
 
     // I/O runtime FFI
     runtime_println_fn: FunctionValue<'ctx>,
+
+    // runtime require 
+    runtime_require_fn: FunctionValue<'ctx>,
     // Collection runtime FFI
     runtime_list_concat_fn: FunctionValue<'ctx>,
     runtime_vector_new_fn: FunctionValue<'ctx>,
@@ -132,7 +135,7 @@ pub struct CodeGen<'ctx> {
     // Keep execution engines alive so JIT-compiled code remains valid
     // Function pointers stored in runtime_env point to code in these engines
     execution_engines: Vec<ExecutionEngine<'ctx>>,
-
+    pub(crate) tantalisp_ptr: *mut std::ffi::c_void,  // transient, null when not in eval_form
 }
 
 macro_rules! emit_int_binop {
@@ -155,12 +158,12 @@ macro_rules! emit_int_cmp_binop {
 
 impl<'ctx> MacroEvaluator for CodeGen<'ctx> {
     fn eval(&mut self, ns: &mut Namespaces,  expr: &SExpr) -> Result<SExpr> {
-        self.eval_to_sexpr(ns, expr)
+        self.eval_to_sexpr(ns, expr, self.tantalisp_ptr)
     }
 }
 
 impl<'ctx> CodeGen<'ctx> {
-    pub fn repl_compile(&mut self) -> Result<String> {
+    pub fn repl_compile(&mut self, tantalisp_ptr: *mut std::ffi::c_void) -> Result<String> {
 
         // Delete old entry function from LLVM module and our tracking maps
         if let Some(ns) = self.compilation_state.as_ref() {
@@ -189,8 +192,7 @@ impl<'ctx> CodeGen<'ctx> {
             println!("--------------------------");
         }
 
-        // Set up compiler handle BEFORE creating engine (avoids borrow conflict)
-        self.setup_compiler_handle();
+        self.setup_compiler_handle(tantalisp_ptr);
 
         let engine = self.create_execution_engine_for_repl()?;
 
@@ -216,7 +218,7 @@ impl<'ctx> CodeGen<'ctx> {
         }
     }
 
-    pub fn eval_to_sexpr(&mut self, ns: &mut Namespaces, expr: &SExpr) -> Result<SExpr> {
+    pub fn eval_to_sexpr(&mut self, ns: &mut Namespaces, expr: &SExpr, tantalisp_ptr: *mut std::ffi::c_void) -> Result<SExpr> {
 
         let mut cs = std::mem::take(&mut self.compilation_state).ok_or(anyhow!("codegen with empty namespace!"))?;
         lower_to_ir(
@@ -255,7 +257,7 @@ impl<'ctx> CodeGen<'ctx> {
         }
 
         // Set up compiler handle BEFORE creating engine (avoids borrow conflict)
-        self.setup_compiler_handle();
+        self.setup_compiler_handle(tantalisp_ptr);
 
         let engine = self.create_execution_engine_for_repl()?;
 
@@ -377,10 +379,11 @@ impl<'ctx> CodeGen<'ctx> {
 
     /// Set up the compiler handle for runtime specialization.
     /// Must be called before JIT execution and cleared after.
-    fn setup_compiler_handle(&mut self) {
+    fn setup_compiler_handle(&mut self, tantalisp_ptr: *mut std::ffi::c_void) {
         unsafe {
             (*self.compiler_handle).specialize_fn = Some(specialize_callback);
             (*self.compiler_handle).compiler_ptr = self as *mut CodeGen<'ctx> as *mut std::ffi::c_void;
+            (*self.compiler_handle).tantalisp_ptr = tantalisp_ptr;
         }
     }
 
@@ -388,6 +391,7 @@ impl<'ctx> CodeGen<'ctx> {
         unsafe {
             (*self.compiler_handle).specialize_fn = None;
             (*self.compiler_handle).compiler_ptr = std::ptr::null_mut();
+            (*self.compiler_handle).tantalisp_ptr = std::ptr::null_mut();
         }
     }
 
@@ -499,6 +503,11 @@ impl<'ctx> CodeGen<'ctx> {
         let runtime_println_fn = module.add_function("runtime_println",
             ptr_type.fn_type(&[ptr_type.into()], false), None);
 
+        // require function declaration
+        let runtime_require_fn = module.add_function("runtime_require",
+            ptr_type.fn_type(&[ptr_type.into(), ptr_type.into()], false), None);
+
+
         // Collection FFI declarations
         // List: runtime_list_concat(lists_ptr, count) -> ptr
         let runtime_list_concat_fn = module.add_function("runtime_list_concat",
@@ -592,6 +601,7 @@ impl<'ctx> CodeGen<'ctx> {
             runtime_lookup_function_fn,
             runtime_specialize_and_call_fn,
             runtime_println_fn,
+            runtime_require_fn,
             runtime_list_concat_fn,
             runtime_vector_new_fn,
             runtime_vector_get_fn,
@@ -632,6 +642,7 @@ impl<'ctx> CodeGen<'ctx> {
             compiler_handle: Box::into_raw(Box::new(JitCompilerHandle {
                 specialize_fn: None,
                 compiler_ptr: std::ptr::null_mut(),
+                tantalisp_ptr: std::ptr::null_mut(),
             })),
             compilation_state: Some(CompilationState::new()),
             debug: debug_mode,
@@ -642,6 +653,7 @@ impl<'ctx> CodeGen<'ctx> {
             execution_engines: Vec::new(),
             function_interner: FunctionSpecializationInterner::new(),
             pending_phis: Vec::new(),
+            tantalisp_ptr: std::ptr::null_mut()
         }
     }
 
@@ -686,6 +698,9 @@ impl<'ctx> CodeGen<'ctx> {
 
         // I/O FFI
         engine.add_global_mapping(&self.runtime_println_fn, runtime_println as *const () as usize);
+
+        // runtime require FFI
+        engine.add_global_mapping(&self.runtime_require_fn, runtime_require as *const () as usize);
         // Collection FFI
         engine.add_global_mapping(&self.runtime_list_concat_fn, runtime_list_concat as *const () as usize);
         engine.add_global_mapping(&self.runtime_vector_new_fn, runtime_vector_new as *const () as usize);
@@ -1506,6 +1521,29 @@ impl<'ctx> CodeGen<'ctx> {
                     _ => bail!("println expects 1 argument"),
                 }
             },
+            Operator::Require => {
+                match args {
+                    [val_ssa] => {
+                        let val = self.lookup_ssa_id(val_ssa)?.clone();
+                        if val.is_pointer_value() {
+                            let tantalisp_handle = self.compiler_handle_as_ptr()?;
+                            let val_ptr =    val.into_pointer_value();
+                            let result = self.builder
+                                .build_call(self.runtime_require_fn, 
+                                    &[ tantalisp_handle.into(),  val_ptr.into()], 
+                                    "require")?
+                            .try_as_basic_value()
+                            .left()
+                            .ok_or(anyhow!("runtime_require returned void"))?;
+
+                            Ok(result)
+                        } else {
+                            bail!("Require on primitive value, ssa_id: {}", val_ssa)
+                        }
+                    }
+                    _ => bail!("require expects 1 argument"),
+                }
+            },
             Operator::ListHead => {
                 match args {
                     [xs_ssa_id] => {
@@ -1870,6 +1908,7 @@ impl<'ctx> CodeGen<'ctx> {
                 Ok(self.builder.build_call(self.runtime_poly_assoc_fn, &[coll.into(), key.into(), val.into()], "assoc")?
                     .try_as_basic_value().left().ok_or(anyhow!("assoc returned void"))?)
             }
+
         }
     }
 

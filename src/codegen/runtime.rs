@@ -1,4 +1,6 @@
 use std::{alloc::{Layout, alloc, dealloc}, collections::HashMap, mem, ptr, sync::Mutex};
+
+use crate::{Tantalisp, codegen::codegen::lisp_val_to_sexpr, parser::SExpr};
 pub mod garbage_collector;
 
 pub const TAG_INT: u8 = 0;
@@ -188,6 +190,8 @@ pub struct JitCompilerHandle {
     pub specialize_fn: Option<fn(*mut std::ffi::c_void, u32, *const u8, u32) -> *const u8>,
     /// Opaque pointer to compiler state (CodeGen)
     pub compiler_ptr: *mut std::ffi::c_void,
+    /// Opaque pointer to Tantalisp, used by runtime_require to access Namespaces
+    pub tantalisp_ptr: *mut std::ffi::c_void,
 }
 
 /// Runtime function called by JIT'd code for indirect calls.
@@ -1373,6 +1377,37 @@ fn build_list_from_elements(elements: &[*mut LispValLayout]) -> *mut LispValLayo
 pub extern "C" fn runtime_println(val: *mut LispValLayout) -> *mut LispValLayout {
     let s = lisp_val_to_display_string(val);
     println!("{}", s);
+    let nil = alloc_lisp_val();
+    unsafe { (*nil).tag = TAG_NIL; }
+    nil
+}
+
+
+pub extern "C" fn runtime_require(handle: *mut JitCompilerHandle, spec: *mut LispValLayout) -> *mut LispValLayout {
+    let tantalisp_ptr = unsafe { (*handle).tantalisp_ptr };
+    if tantalisp_ptr.is_null() {
+        *RUNTIME_ERROR.lock().unwrap() = Some("require called without Tantalisp context".into());
+        return alloc_nil();
+    }
+    let tantalisp = unsafe { &mut *(tantalisp_ptr as *mut Tantalisp<'_>) };
+
+
+    if let Ok(spec)= lisp_val_to_sexpr(spec) {
+        let req_res =  tantalisp.process_require(spec);
+        if req_res.is_err() {
+            *RUNTIME_ERROR.lock().unwrap() = Some(
+                format!("require failed {}", req_res.unwrap_err())); //TODO print the spec
+        }
+
+    } else {
+        *RUNTIME_ERROR.lock().unwrap() = Some(
+                format!("invalid require spec expr")); //TODO print the spec
+    }
+   
+    alloc_nil()
+}
+
+fn alloc_nil() -> *mut LispValLayout {
     let nil = alloc_lisp_val();
     unsafe { (*nil).tag = TAG_NIL; }
     nil
