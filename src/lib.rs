@@ -239,9 +239,25 @@ impl<'l> Tantalisp<'l> {
 
     fn process_require_inner(&mut self, specs: &[SExpr]) -> Result<()> {
         match specs {
-            [SExpr::Symbol(_, name)] => {     
+             [SExpr::Symbol(_, name)] => {
                 self.ensure_namespace_loaded(name)?;
-                // self.namespaces.refer_into(&current, name);
+                Ok(())
+            },
+            [SExpr::Symbol(_, full_ns_name), SExpr::Symbol(_, as_sym), SExpr::Symbol(_, alias)] if as_sym == "as" => {
+                self.ensure_namespace_loaded(full_ns_name)?;
+                self.namespaces.alias_ns(alias, full_ns_name);
+                Ok(())
+            },
+            [SExpr::Symbol(_, name), SExpr::Symbol(_, refer_sym), SExpr::Vector(referred_symbols)] if refer_sym == "refer" => {
+                self.ensure_namespace_loaded(name)?;
+
+                let referred_syms  = referred_symbols.iter().map(|s| match s {
+                    SExpr::Symbol(_, n) => Ok(n.clone()),
+                    _ => Err(anyhow!("refer requires a list of symbols only"))
+                }).collect::<Result<Vec<String>>>()?;
+                
+
+                self.namespaces.refer_symbols(name, referred_syms);
                 Ok(())
             }
             _ => bail!("Unsupported require specs")
@@ -259,6 +275,10 @@ impl<'l> Tantalisp<'l> {
 
     fn process_require(&mut self, specs_expr: SExpr) -> Result<()> {
         match specs_expr {
+            SExpr::Symbol(_, name) => {     
+                self.ensure_namespace_loaded(&name)?;
+                Ok(())
+            },
             SExpr::List(specs) => self.process_require_inner(&specs),
             _ => bail!("Invalid require specs, expected a list")
         }

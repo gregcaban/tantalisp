@@ -571,7 +571,7 @@ pub struct Namespace {
     pub name: String,
     pub defs: HashMap<String, SymbolId>,
     pub aliases: HashMap<String, String>,
-    pub referred_syms: HashMap<String, String>,
+    pub referred_syms: HashMap<String, String>, //symbol -> source_ns lookup
     pub macros: HashMap<String, MacroDef>,
     pub referred_nss: Vec<String>
 }
@@ -731,6 +731,20 @@ impl Namespaces {
         self.namespaces.insert(target.to_string(), target_ns);
     }
 
+    pub fn alias_ns(&mut self, alias_name: &str, alias_target:&str) {
+        if let Some(current) = self.current_mut() {
+            current.aliases.insert(alias_name.to_string(), alias_target.to_string());
+        }
+    }
+
+    pub fn refer_symbols(&mut self, source_ns: &str, referred_syms: Vec<String>)  {
+        if let Some(current) = self.current_mut() {
+            for sym in referred_syms {
+                current.referred_syms.insert(sym, source_ns.to_string());
+            }
+        }
+    }
+
     pub fn new_default() -> Namespaces {
         Self::new(DEFAULT_NAMESPACE_NAME)
     }
@@ -813,6 +827,8 @@ impl Namespaces {
     fn init_core_namespace() -> Namespace {
         Namespace::new("core")
     }
+    
+
 
 }
 
