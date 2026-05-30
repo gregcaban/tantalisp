@@ -370,6 +370,9 @@ impl<'n> IrLoweringContext<'n> {
         if is_special_form(sym){
             bail!("Special form: '{}' cannot be used as value",  sym);
         }
+        let resolved_ns = self.namespaces.resolve_alias(ns).map(|s|s.to_string());
+        let ns =  resolved_ns.as_deref().unwrap_or(ns);
+
         let sym_id = 
         if self.namespaces.is_current(ns) {
             self.namespaces

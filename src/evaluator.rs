@@ -359,6 +359,9 @@ impl Interpreter {
                 return Ok(v.clone());
             }
         }
+
+        let resolved_ns = ns.resolve_alias(sym_ns).map(|s| s.to_string());
+        let sym_ns =  resolved_ns.as_deref().unwrap_or(sym_ns); 
         let sym_id = if ns.is_current(sym_ns) {
             ns.resolve(name)
         } else {

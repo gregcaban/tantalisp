@@ -280,6 +280,7 @@ impl<'l> Tantalisp<'l> {
                 Ok(())
             },
             SExpr::List(specs) => self.process_require_inner(&specs),
+            SExpr::Vector(specs) => self.process_require_inner(&specs),
             _ => bail!("Invalid require specs, expected a list")
         }
     }
