@@ -1,0 +1,2 @@
+(in-ns tests.fixtures.g)
+(def hi 1)

@@ -1,0 +1,2 @@
+(in-ns tests.fixtures.greet)
+(def hello 42)

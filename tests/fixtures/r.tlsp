@@ -1,0 +1,3 @@
+(in-ns tests.fixtures.r)
+(def foo 7)
+(def bar 8)
