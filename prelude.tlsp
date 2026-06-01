@@ -1,3 +1,5 @@
+(in-ns core)
+
 (defmacro defn [name params & body]
   `(def ~name (fn ~params ~@body)))
 
