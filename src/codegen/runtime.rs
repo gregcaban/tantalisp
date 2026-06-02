@@ -1,4 +1,4 @@
-use std::{alloc::{Layout, alloc, dealloc}, collections::HashMap, mem, ptr, sync::Mutex};
+use std::{alloc::{Layout, alloc, dealloc}, cell::RefCell, collections::HashMap, mem, ptr};
 
 use crate::{Tantalisp, codegen::codegen::lisp_val_to_sexpr};
 pub mod garbage_collector;
@@ -77,10 +77,19 @@ unsafe impl Send for TlVector {}
 unsafe impl Send for TlMap {}
 unsafe impl Send for TlSet {}
 
-static RUNTIME_ERROR: Mutex<Option<String>> = Mutex::new(None);
+// Per-thread runtime error slot. Static-global was a race in parallel tests:
+// errors from one JIT instance leaked into another thread's `take_runtime_error`.
+// Production REPL is single-threaded so behavior is unchanged.
+thread_local! {
+    static RUNTIME_ERROR: RefCell<Option<String>> = const { RefCell::new(None) };
+}
 
 pub fn take_runtime_error() -> Option<String> {
-    RUNTIME_ERROR.lock().unwrap().take()
+    RUNTIME_ERROR.with(|slot| slot.borrow_mut().take())
+}
+
+fn set_runtime_error(msg: String) {
+    RUNTIME_ERROR.with(|slot| *slot.borrow_mut() = Some(msg));
 }
 
 #[unsafe(no_mangle)]
@@ -94,7 +103,7 @@ pub extern "C" fn runtime_get_var(
         if let Some(val) = slots.get(symbol_id as usize) {
             let result = *val;
             if result.is_null() {
-                *RUNTIME_ERROR.lock().unwrap() = Some(
+                set_runtime_error(
                     format!("Error: undefined variable, SymbolId: {}!", symbol_id));
                 // return nil (default tag)
                 return alloc_lisp_val();
@@ -104,7 +113,7 @@ pub extern "C" fn runtime_get_var(
           //  eprintln!("  found: {:?}", result);
             result
         } else {
-            *RUNTIME_ERROR.lock().unwrap() = Some(
+            set_runtime_error(
                 format!("Error: undefined variable, SymbolId: {}!", symbol_id));
             // return nil (default tag)
             alloc_lisp_val()
@@ -250,7 +259,7 @@ pub extern "C" fn runtime_specialize_and_call(
         };
 
         if fn_ptr.is_null() {
-            *RUNTIME_ERROR.lock().unwrap() = Some(
+            set_runtime_error(
                 format!("runtime_specialize_and_call: no function found for function_id={}", function_id));
             return alloc_lisp_val();
         }
@@ -294,7 +303,7 @@ pub extern "C" fn runtime_specialize_and_call(
                 f(call_args[0], call_args[1], call_args[2], call_args[3], call_args[4])
             }
             _ => {
-                *RUNTIME_ERROR.lock().unwrap() = Some(
+                set_runtime_error(
                     format!("runtime_specialize_and_call: unsupported arg_count={}", arg_count));
                 alloc_lisp_val()
             }
@@ -1386,7 +1395,7 @@ pub extern "C" fn runtime_println(val: *mut LispValLayout) -> *mut LispValLayout
 pub extern "C" fn runtime_require(handle: *mut JitCompilerHandle, spec: *mut LispValLayout) -> *mut LispValLayout {
     let tantalisp_ptr = unsafe { (*handle).tantalisp_ptr };
     if tantalisp_ptr.is_null() {
-        *RUNTIME_ERROR.lock().unwrap() = Some("require called without Tantalisp context".into());
+        set_runtime_error("require called without Tantalisp context".into());
         return alloc_nil();
     }
     let tantalisp = unsafe { &mut *(tantalisp_ptr as *mut Tantalisp<'_>) };
@@ -1395,12 +1404,12 @@ pub extern "C" fn runtime_require(handle: *mut JitCompilerHandle, spec: *mut Lis
     if let Ok(spec)= lisp_val_to_sexpr(spec) {
         let req_res =  tantalisp.process_require(spec);
         if req_res.is_err() {
-            *RUNTIME_ERROR.lock().unwrap() = Some(
+            set_runtime_error(
                 format!("require failed {}", req_res.unwrap_err())); //TODO print the spec
         }
 
     } else {
-        *RUNTIME_ERROR.lock().unwrap() = Some(
+        set_runtime_error(
                 format!("invalid require spec expr")); //TODO print the spec
     }
    
