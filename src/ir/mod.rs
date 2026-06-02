@@ -3,12 +3,14 @@ use instructions::CompilationState;
 use ir_builder::IrLoweringContext;
 use ref_count_optimizer::RefCountOptimizer;
 
-use crate::{ir::instructions::Namespaces, parser::SExpr};
+use crate::ir::namespaces::Namespaces;
+use crate::parser::SExpr;
 use anyhow::Result;
 
 pub mod ir_types;
 pub mod instructions;
 pub mod special_forms;
+pub mod namespaces;
 pub mod ir_builder;
 pub mod abstract_interpreter;
 mod constraint_solver;

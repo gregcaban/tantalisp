@@ -1,6 +1,6 @@
 use std::{cmp::Ordering, collections::HashMap, fmt::{self, Display}};
 
-use crate::ir::instructions::CORE_NAMESPACE_NAME;
+use crate::ir::namespaces::CORE_NAMESPACE_NAME;
 
 /// Key for specialization cache: (original FunctionId, param types, param fn_ids)
 pub type SpecKey = (FunctionId, Vec<Type>, Vec<Option<FunctionId>>);

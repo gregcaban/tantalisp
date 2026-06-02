@@ -22,7 +22,8 @@ pub use evaluator::Interpreter;
 // Re-export GC debug functions
 pub use codegen::{set_gc_debug_mode, start_gc_monitor};
 
-use crate::{ir::instructions::{DEFAULT_NAMESPACE_NAME, Namespaces}, macro_expander::MacroExpander, parser::SExpr};
+use crate::ir::namespaces::{DEFAULT_NAMESPACE_NAME, Namespaces};
+use crate::{macro_expander::MacroExpander, parser::SExpr};
 
 pub struct Tantalisp<'l> {
     debug_mode: bool,

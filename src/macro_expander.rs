@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use crate::ir::special_forms::{ is_defmacro, is_quote};
-use crate::{MacroEvaluator, ir::instructions::{Namespaces}, parser::SExpr};
+use crate::{MacroEvaluator, ir::namespaces::Namespaces, parser::SExpr};
 use anyhow::{Result, bail, anyhow};
 
 pub struct MacroExpander {

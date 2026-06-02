@@ -2,7 +2,7 @@
 use anyhow::{bail, anyhow, Result};
 
 use crate::ir::special_forms::{ QUOTE, is_prim_op, is_special_form};
-use crate::ir::instructions::Namespaces;
+use crate::ir::namespaces::Namespaces;
 use crate::lexer::Token;
 
 pub fn parse<'a>(tokens: &'a [Token], namespaces: &'a Namespaces) -> Result<Vec<SExpr>> {

@@ -112,7 +112,7 @@ fn backward_refine(ai: &mut AbstractInterpreter) -> Result<()> {
 
 #[cfg(test)]
 mod type_inference_tests {
-    use crate::{ir::{instructions::Namespaces, ir_builder::IrLoweringContext}, lexer::tokenize, parser::parse};
+    use crate::{ir::{namespaces::Namespaces, ir_builder::IrLoweringContext}, lexer::tokenize, parser::parse};
 
     use super::*;
 

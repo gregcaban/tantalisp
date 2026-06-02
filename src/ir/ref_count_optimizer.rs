@@ -228,7 +228,7 @@ impl RefCountOptimizer {
 #[cfg(test)]
 mod ref_count_optimizer_tests {
     use super::*;
-    use crate::{ir::{instructions::Namespaces, lower_to_ir}, lexer::tokenize, parser::parse};
+    use crate::{ir::{namespaces::Namespaces, lower_to_ir}, lexer::tokenize, parser::parse};
 
     /// Set to true to print IR before and after optimization
     const DEBUG_IR: bool = false;

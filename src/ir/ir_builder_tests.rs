@@ -1,6 +1,7 @@
 use crate::parser::SExpr;
 use crate::ir::ir_builder::IrLoweringContext;
-use crate::ir::instructions::{CompilationState, Function, Instruction, Namespaces, Terminator};
+use crate::ir::instructions::{CompilationState, Function, Instruction, Terminator};
+use crate::ir::namespaces::Namespaces;
 use crate::ir::ir_types::{FunctionId, Type, Operator, Constant};
 use anyhow::Result;
 

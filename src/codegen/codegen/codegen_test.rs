@@ -1,6 +1,6 @@
 #[cfg(test)]
 mod codegen_test {
-    use crate::ir::instructions::Namespaces;
+    use crate::ir::namespaces::Namespaces;
     use crate::{lexer::tokenize, parser::parse, codegen::CodeGen, Tantalisp};
     use crate::{ir::lower_to_ir};
     use anyhow::{anyhow, Result};
