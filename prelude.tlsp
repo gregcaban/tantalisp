@@ -9,6 +9,9 @@
 (defmacro unless [test & body]
   `(if ~test nil (do ~@body)))
 
+(defmacro ns [ns-name & clauses]
+  `(do (in-ns ~ns-name) ~@clauses))
+
 (defn map [f lst]
   (if lst
     (cons (f (first lst)) (map f (rest lst)))

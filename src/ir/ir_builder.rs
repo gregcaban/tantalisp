@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use anyhow::{anyhow, bail, Result};
-use crate::{ir::{instructions::{CORE_NAMESPACE_NAME, Namespaces, Terminator, is_prim_op, is_special_form}, ir_types::{Constant, SsaId, SymbolId}}, parser::SExpr};
+use crate::{ir::{instructions::{Namespaces, Terminator, is_prim_op, is_special_form}, ir_types::{Constant, SsaId, SymbolId}}, parser::SExpr};
 
 use super::{
     instructions::{BasicBlock, Function, Instruction, CompilationState},

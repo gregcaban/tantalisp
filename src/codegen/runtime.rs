@@ -1,6 +1,6 @@
 use std::{alloc::{Layout, alloc, dealloc}, collections::HashMap, mem, ptr, sync::Mutex};
 
-use crate::{Tantalisp, codegen::codegen::lisp_val_to_sexpr, parser::SExpr};
+use crate::{Tantalisp, codegen::codegen::lisp_val_to_sexpr};
 pub mod garbage_collector;
 
 pub const TAG_INT: u8 = 0;
@@ -1883,7 +1883,7 @@ mod tests {
         assert!(err.unwrap().contains("undefined variable"), "error message should mention undefined variable");
 
         // Clean up
-        unsafe { lisp_val_decref(result); }
+        lisp_val_decref(result);
     }
 
     #[test]

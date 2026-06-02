@@ -567,11 +567,32 @@ pub struct SsaInfo {
 pub const DEFAULT_NAMESPACE_NAME: &str = "user";
 pub const CORE_NAMESPACE_NAME: &str = "core"; 
 
+/// Per-namespace name-resolution state.
+///
+/// NOTE — divergence from Clojure: we store values (`defs`) and macros
+/// (`macros`) in *two separate maps*. Clojure unifies both into a single
+/// `Var` slot per name. Consequence: in tantalisp, `(def foo 1)` and
+/// `(defmacro foo ...)` in the same ns silently coexist; in Clojure the
+/// second would replace the first (with a warning).
+///
+/// Macros still win at call sites — `macro_expander.rs::expand_list` checks
+/// `is_macro_sym` before falling through to value dispatch. So a same-name
+/// value/macro pair is invisible in practice.
+///
+/// Long-term fix: unify into a single `bindings: HashMap<String, Binding>`
+/// where `Binding` carries a kind tag (Value / Macro / Primop / SpecialForm).
+/// Best landed alongside the Option C primop migration; see
+/// `proposals/namespace-system-implementation.md` §7 and the entry in
+/// `memory/TODO.md`.
 pub struct Namespace {
     pub name: String,
     pub defs: HashMap<String, SymbolId>,
     pub aliases: HashMap<String, String>,
-    pub referred_syms: HashMap<String, String>, //symbol -> source_ns lookup
+    /// Selective `:refer` imports — symbol name -> source ns name.
+    /// Consulted by both `resolve` (against `source.defs`) and
+    /// `resolve_macro` (against `source.macros`), since the same map
+    /// covers both kinds. Diverges from Clojure (see struct doc).
+    pub referred_syms: HashMap<String, String>,
     pub macros: HashMap<String, MacroDef>,
     pub referred_nss: Vec<String>
 }
@@ -713,7 +734,7 @@ impl Namespaces {
         if !self.namespaces.contains_key(name) {
             // create new ns if it doesn't exist
             let mut ns = Namespace::new(name);
-            ns.refer_all(CORE_NAMESPACE_NAME, &self.namespaces);
+            ns.refer_all_silent(CORE_NAMESPACE_NAME);
             self.namespaces.insert(name.to_string(), ns);
         }
         self.namespaces.get_mut(name).unwrap() //we checked if it exists and inserted above
