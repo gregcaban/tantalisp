@@ -130,7 +130,7 @@ pub extern "C" fn runtime_set_var(
                 lisp_val_decref(*old_val);
             } 
             lisp_val_incref(value_ptr);
-            slots.insert(slot_index, value_ptr);
+            slots[slot_index] = value_ptr;
             
             value_ptr
     }

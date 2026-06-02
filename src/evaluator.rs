@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use crate::{MacroEvaluator, ir::{instructions::{CORE_NAMESPACE_NAME, Namespaces, QUOTE}, ir_types::SymbolId}, parser::SExpr};
+use crate::{MacroEvaluator, ir::{instructions::{CORE_NAMESPACE_NAME, DEF, DEFMACRO, FN, IF, Namespaces, QUOTE}, ir_types::SymbolId}, parser::SExpr};
 use anyhow::{anyhow, bail, Result};
 
 // ===== Builtin Functions =====
@@ -381,14 +381,14 @@ impl Interpreter {
     fn eval_list(&mut self, ns: &mut Namespaces, locals: &mut Locals, items: Vec<SExpr>) -> Result<SExpr> {
         match &items[..] {
             [SExpr::Symbol(_, q), inner] if q == QUOTE => Ok(inner.clone()),
-            [SExpr::Symbol(_, if_sym), pred, then_, else_] if if_sym == "if" => {
+            [SExpr::Symbol(_, if_sym), pred, then_, else_] if if_sym == IF => {
                 self.eval_if(ns, locals, pred.clone(), then_.clone(), else_.clone())
             }
-            [SExpr::Symbol(_, fn_sym), SExpr::Vector(params), body] if fn_sym == "fn" => {
+            [SExpr::Symbol(_, fn_sym), SExpr::Vector(params), body] if fn_sym == FN => {
                 Ok(SExpr::List(vec![SExpr::Vector(params.clone()), body.clone()]))
             }
             [SExpr::Symbol(_, fn_sym), SExpr::Symbol(_, macro_name), SExpr::Vector(params), body]
-                if fn_sym == "defmacro" =>
+                if fn_sym == DEFMACRO =>
             {
                 let macro_val = SExpr::List(vec![
                     SExpr::Vector(params.clone()),
@@ -398,7 +398,7 @@ impl Interpreter {
                 self.define_global(ns, "", macro_name, macro_val.clone());
                 Ok(macro_val)
             }
-            [SExpr::Symbol(_, def_sym), SExpr::Symbol(_, var_sym), val] if def_sym == "def" => {
+            [SExpr::Symbol(_, def_sym), SExpr::Symbol(_, var_sym), val] if def_sym == DEF => {
                 self.eval_def(ns, locals, var_sym, val.clone())
             }
             _ => self.eval_apply(ns, locals, items),

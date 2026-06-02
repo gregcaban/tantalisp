@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use crate::{MacroEvaluator, ir::instructions::{Namespaces, QUOTE}, parser::SExpr};
+use crate::{MacroEvaluator, ir::instructions::{Namespaces, DEFMACRO, QUOTE}, parser::SExpr};
 use anyhow::{Result, bail, anyhow};
 
 pub struct MacroExpander {
@@ -73,7 +73,7 @@ impl MacroExpander {
         match &exprs[..] {
             [SExpr::Symbol(_, q)] if q == QUOTE => Ok(SExpr::List(exprs)),
             [SExpr::Symbol(_, fn_sym), SExpr::Symbol(macro_ns, macro_name), SExpr::Vector(params), body] 
-                if fn_sym == "defmacro" => self.define_macro(ns, macro_ns,
+                if fn_sym == DEFMACRO => self.define_macro(ns, macro_ns,
                         macro_name.to_string(), params.to_owned(), body.to_owned() ),
             [SExpr::Symbol(macro_ns, macro_sym), args @ ..] if if macro_ns.is_empty()  { ns.resolve_macro(macro_sym).is_some() } else {   ns.resolve_macro_fqs(macro_ns, macro_sym).is_some() } => 
                 self.expand_macro(ns, evaluator, macro_ns, macro_sym, args), 
@@ -163,7 +163,7 @@ impl MacroExpander {
 mod macro_expander_tests {
     use inkwell::context::Context;
 
-    use crate::{codegen::CodeGen, lexer::tokenize, parser::parse};
+    use crate::{codegen::CodeGen, ir::instructions::IF, lexer::tokenize, parser::parse};
 
     use super::*;
 
@@ -190,7 +190,7 @@ mod macro_expander_tests {
         // Auto-quoting: args stay as syntax trees
         // (list 'if '(> 2 1) '42 '()) => (if (> 2 1) 42 ())
         assert_eq!(result, SExpr::list_of(&[
-            SExpr::symbol("if"),
+            SExpr::symbol(IF),
             SExpr::list_of(&[SExpr::symbol(">"), SExpr::Int(2), SExpr::Int(1)]),
             SExpr::Int(42),
             SExpr::List(vec![]),
@@ -247,7 +247,7 @@ mod macro_expander_tests {
         // Auto-quoting: args stay as syntax trees
         // (list 'if '(> 1 2) '() '99) => (if (> 1 2) () 99)
         assert_eq!(result, SExpr::list_of(&[
-            SExpr::symbol("if"),
+            SExpr::symbol(IF),
             SExpr::list_of(&[SExpr::symbol(">"), SExpr::Int(1), SExpr::Int(2)]),
             SExpr::List(vec![]),
             SExpr::Int(99),
@@ -371,7 +371,7 @@ mod macro_expander_tests {
             "(when (> x 0) (print x))"
         );
         assert_eq!(result, SExpr::list_of(&[
-            SExpr::symbol("if"),
+            SExpr::symbol(IF),
             SExpr::list_of(&[SExpr::symbol(">"), SExpr::symbol("x"), SExpr::Int(0)]),
             SExpr::list_of(&[SExpr::symbol("print"), SExpr::symbol("x")]),
             SExpr::symbol("nil"),
@@ -385,7 +385,7 @@ mod macro_expander_tests {
             "(when :true 42)"
         );
         assert_eq!(result, SExpr::list_of(&[
-            SExpr::symbol("if"),
+            SExpr::symbol(IF),
             SExpr::Bool(true),
             SExpr::Int(42),
             SExpr::symbol("nil"),
@@ -438,7 +438,7 @@ mod macro_expander_tests {
             // The if branch should use the same gensym (also user-qualified)
             let qualified = SExpr::Symbol("user".to_string(), gensym_name.clone());
             if let SExpr::List(if_items) = &items[2] {
-                assert_eq!(if_items[0], SExpr::symbol("if"));
+                assert_eq!(if_items[0], SExpr::symbol(IF));
                 assert_eq!(if_items[1], qualified, "condition should match binding");
                 assert_eq!(if_items[2], qualified, "then branch should match binding");
                 // `y` came from a ~unquote arg — stays bare.
@@ -492,7 +492,7 @@ mod macro_expander_tests {
             "(unless (empty? xs) (first xs))"
         );
         assert_eq!(result, SExpr::list_of(&[
-            SExpr::symbol("if"),
+            SExpr::symbol(IF),
             SExpr::list_of(&[SExpr::symbol("empty?"), SExpr::symbol("xs")]),
             SExpr::symbol("nil"),
             SExpr::list_of(&[SExpr::symbol("first"), SExpr::symbol("xs")]),
@@ -509,7 +509,7 @@ mod macro_expander_tests {
             "(and (> x 0) (< x 100))"
         );
         assert_eq!(result, SExpr::list_of(&[
-            SExpr::symbol("if"),
+            SExpr::symbol(IF),
             SExpr::list_of(&[SExpr::symbol(">"), SExpr::symbol("x"), SExpr::Int(0)]),
             SExpr::list_of(&[SExpr::symbol("<"), SExpr::symbol("x"), SExpr::Int(100)]),
             SExpr::Bool(false),
@@ -523,7 +523,7 @@ mod macro_expander_tests {
             "(and :true :false)"
         );
         assert_eq!(result, SExpr::list_of(&[
-            SExpr::symbol("if"),
+            SExpr::symbol(IF),
             SExpr::Bool(true),
             SExpr::Bool(false),
             SExpr::Bool(false),
@@ -540,7 +540,7 @@ mod macro_expander_tests {
             "(or (> x 0) (< x 100))"
         );
         assert_eq!(result, SExpr::list_of(&[
-            SExpr::symbol("if"),
+            SExpr::symbol(IF),
             SExpr::list_of(&[SExpr::symbol(">"), SExpr::symbol("x"), SExpr::Int(0)]),
             SExpr::list_of(&[SExpr::symbol(">"), SExpr::symbol("x"), SExpr::Int(0)]),
             SExpr::list_of(&[SExpr::symbol("<"), SExpr::symbol("x"), SExpr::Int(100)]),
@@ -554,7 +554,7 @@ mod macro_expander_tests {
             "(or :false 42)"
         );
         assert_eq!(result, SExpr::list_of(&[
-            SExpr::symbol("if"),
+            SExpr::symbol(IF),
             SExpr::Bool(false),
             SExpr::Bool(false),
             SExpr::Int(42),
@@ -612,7 +612,7 @@ mod macro_expander_tests {
                 SExpr::symbol("fn"),
                 SExpr::vector_of(&[SExpr::symbol("n")]),
                 SExpr::list_of(&[
-                    SExpr::symbol("if"),
+                    SExpr::symbol(IF),
                     SExpr::list_of(&[SExpr::symbol("<="), SExpr::symbol("n"), SExpr::Int(1)]),
                     SExpr::Int(1),
                     SExpr::list_of(&[
@@ -671,7 +671,7 @@ mod macro_expander_tests {
                 SExpr::symbol("fn"),
                 SExpr::vector_of(&[SExpr::symbol("x")]),
                 SExpr::list_of(&[
-                    SExpr::symbol("if"),
+                    SExpr::symbol(IF),
                     SExpr::list_of(&[SExpr::symbol(">"), SExpr::symbol("x"), SExpr::Int(0)]),
                     SExpr::symbol("x"),
                     SExpr::symbol("nil"),
@@ -699,9 +699,9 @@ mod macro_expander_tests {
         let result = e.expand(&mut ns, &mut codegen, input).unwrap();
 
         assert_eq!(result, SExpr::list_of(&[
-            SExpr::symbol("if"),
+            SExpr::symbol(IF),
             SExpr::list_of(&[
-                SExpr::symbol("if"),
+                SExpr::symbol(IF),
                 SExpr::symbol("p"),
                 SExpr::symbol("q"),
                 SExpr::Bool(false),
@@ -722,7 +722,7 @@ mod macro_expander_tests {
             "(when (> x 0) (println x) (+ x 1))"
         );
         assert_eq!(result, SExpr::list_of(&[
-            SExpr::symbol("if"),
+            SExpr::symbol(IF),
             SExpr::list_of(&[SExpr::symbol(">"), SExpr::symbol("x"), SExpr::Int(0)]),
             SExpr::list_of(&[
                 SExpr::symbol("do"),
@@ -741,7 +741,7 @@ mod macro_expander_tests {
             "(when :true 42)"
         );
         assert_eq!(result, SExpr::list_of(&[
-            SExpr::symbol("if"),
+            SExpr::symbol(IF),
             SExpr::Bool(true),
             SExpr::list_of(&[SExpr::symbol("do"), SExpr::Int(42)]),
             SExpr::symbol("nil"),
@@ -755,7 +755,7 @@ mod macro_expander_tests {
             "(when :true)"
         );
         assert_eq!(result, SExpr::list_of(&[
-            SExpr::symbol("if"),
+            SExpr::symbol(IF),
             SExpr::Bool(true),
             SExpr::list_of(&[SExpr::symbol("do")]),
             SExpr::symbol("nil"),
@@ -771,7 +771,7 @@ mod macro_expander_tests {
             "(unless (empty? xs) (println xs) (first xs))"
         );
         assert_eq!(result, SExpr::list_of(&[
-            SExpr::symbol("if"),
+            SExpr::symbol(IF),
             SExpr::list_of(&[SExpr::symbol("empty?"), SExpr::symbol("xs")]),
             SExpr::symbol("nil"),
             SExpr::list_of(&[
@@ -812,7 +812,7 @@ mod macro_expander_tests {
             "(if-not (empty? xs) (first xs) 0)"
         );
         assert_eq!(result, SExpr::list_of(&[
-            SExpr::symbol("if"),
+            SExpr::symbol(IF),
             SExpr::list_of(&[SExpr::symbol("empty?"), SExpr::symbol("xs")]),
             SExpr::Int(0),
             SExpr::list_of(&[SExpr::symbol("first"), SExpr::symbol("xs")]),
@@ -940,7 +940,7 @@ mod macro_expander_tests {
             SExpr::symbol("let"),
             SExpr::vector_of(&[SExpr::symbol("x"), SExpr::list_of(&[SExpr::symbol("find"), SExpr::symbol("item")])]),
             SExpr::list_of(&[
-                SExpr::symbol("if"),
+                SExpr::symbol(IF),
                 SExpr::symbol("x"),
                 SExpr::list_of(&[
                     SExpr::symbol("do"),
@@ -964,7 +964,7 @@ mod macro_expander_tests {
             SExpr::symbol("let"),
             SExpr::vector_of(&[SExpr::symbol("x"), SExpr::list_of(&[SExpr::symbol("find"), SExpr::symbol("item")])]),
             SExpr::list_of(&[
-                SExpr::symbol("if"),
+                SExpr::symbol(IF),
                 SExpr::symbol("x"),
                 SExpr::list_of(&[SExpr::symbol("use"), SExpr::symbol("x")]),
                 SExpr::symbol("default"),

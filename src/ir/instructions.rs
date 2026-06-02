@@ -703,10 +703,18 @@ impl Namespace {
     }
 }
 
-pub const QUOTE:&str = "quote";
-pub const SPECIAL_FORMS: &[&str] = &["if", "fn", "def", "let", "do", "defmacro", "ns", "nil", QUOTE];
-pub fn is_special_form(s: &str) -> bool {SPECIAL_FORMS.contains(&s)}
-pub fn is_prim_op(ns: &str, op: &str) -> bool { Operator::parse_primop(ns, op).is_some()}                 
+pub(crate) const QUOTE:&str = "quote";
+pub(crate) const IF: &str = "if";
+pub(crate) const FN: &str = "fn";
+pub(crate) const DEF: &str = "def";
+pub(crate) const LET: &str = "let";
+pub(crate) const DO: &str = "do";
+pub(crate) const DEFMACRO: &str = "defmacro";
+pub(crate) const NS: &str = "ns";
+pub(crate) const NIL: &str = "nil";
+pub(crate) const SPECIAL_FORMS: &[&str] = &[IF, FN, DEF, LET, DO, DEFMACRO, NS, NIL, QUOTE];
+pub(crate) fn is_special_form(s: &str) -> bool {SPECIAL_FORMS.contains(&s)}
+pub(crate) fn is_prim_op(ns: &str, op: &str) -> bool { Operator::parse_primop(ns, op).is_some()}                 
 
 pub struct Namespaces {
     namespaces: HashMap<String, Namespace>,
