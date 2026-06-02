@@ -703,7 +703,8 @@ impl Namespace {
     }
 }
 
-pub const SPECIAL_FORMS: &[&str] = &["if", "fn", "def", "let", "do", "defmacro", "ns", "nil"];
+pub const QUOTE:&str = "quote";
+pub const SPECIAL_FORMS: &[&str] = &["if", "fn", "def", "let", "do", "defmacro", "ns", "nil", QUOTE];
 pub fn is_special_form(s: &str) -> bool {SPECIAL_FORMS.contains(&s)}
 pub fn is_prim_op(ns: &str, op: &str) -> bool { Operator::parse_primop(ns, op).is_some()}                 
 

@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use crate::{MacroEvaluator, ir::instructions::Namespaces, parser::SExpr};
+use crate::{MacroEvaluator, ir::instructions::{Namespaces, QUOTE}, parser::SExpr};
 use anyhow::{Result, bail, anyhow};
 
 pub struct MacroExpander {
@@ -42,7 +42,6 @@ impl MacroExpander {
                 let elems: Result<Vec<SExpr>> = elems.into_iter().map(|e| self.expand(ns, evaluator, e)).collect();
                 Ok(SExpr::Set(elems?))
             },
-            SExpr::Quoted(_) => Ok(expr.clone()),
             SExpr::List(sexprs) => {
                 self.expand_list(ns, evaluator, sexprs)
             },
@@ -72,6 +71,7 @@ impl MacroExpander {
 
     fn expand_list(&mut self, ns: &mut Namespaces, evaluator: &mut dyn MacroEvaluator, exprs: Vec<SExpr>) -> Result<SExpr> {
         match &exprs[..] {
+            [SExpr::Symbol(_, q)] if q == QUOTE => Ok(SExpr::List(exprs)),
             [SExpr::Symbol(_, fn_sym), SExpr::Symbol(macro_ns, macro_name), SExpr::Vector(params), body] 
                 if fn_sym == "defmacro" => self.define_macro(ns, macro_ns,
                         macro_name.to_string(), params.to_owned(), body.to_owned() ),
@@ -109,7 +109,7 @@ impl MacroExpander {
         let macro_ns = if macro_ns.is_empty() { ns.current_name.clone() } else { macro_ns.to_string() };
         ns.define_qualified_macro(&macro_ns, &macro_name, def);
        
-        Ok(SExpr::Quoted(Box::new(SExpr::empty())))
+        Ok(SExpr::quoted(SExpr::empty()))
     }
 
     fn substitude(&mut self, expr: &SExpr, params: &[String], rest_param: &Option<String>, args: &[SExpr]) -> SExpr {
@@ -117,15 +117,14 @@ impl MacroExpander {
             SExpr::Int(_) |
             SExpr::Bool(_) |
             SExpr::String(_) |
-            SExpr::Quoted(_) |
             SExpr::BuiltinFn(_, _) => expr.clone(),
             SExpr::Symbol(ns, s) => {
                 if let Some(i) = params.iter().position(|p| ns.is_empty() && p == s) {
-                    SExpr::Quoted(Box::new(args[i].clone()))
+                    SExpr::quoted(args[i].clone())
                 } else if rest_param.as_deref() == Some(s.as_str()) && ns.is_empty() {
                     // &rest_param — bind rest of args to rest_param
                     let rest_args = &args[params.len()..];
-                    SExpr::Quoted(Box::new(SExpr::list_of(rest_args)))
+                    SExpr::quoted(SExpr::list_of(rest_args))
                 } else {
                     expr.clone()
                 }
@@ -150,7 +149,6 @@ impl MacroExpander {
             }
             SExpr::List(xs) => SExpr::List(xs.iter().map(|e| self.replace_gensyms(e)).collect()),
             SExpr::Vector(xs) => SExpr::Vector(xs.iter().map(|e| self.replace_gensyms(e)).collect()),
-            SExpr::Quoted(inner) => SExpr::Quoted(Box::new(self.replace_gensyms(inner))),
             SExpr::Map(pairs) => SExpr::Map(pairs.iter()
                 .map(|(k, v)| (self.replace_gensyms(k), self.replace_gensyms(v))).collect()),
             SExpr::Set(xs) => SExpr::Set(xs.iter().map(|e| self.replace_gensyms(e)).collect()),
@@ -210,7 +208,7 @@ mod macro_expander_tests {
         let result = e.expand(&mut ns, &mut codegen, expr).expect("macro definition");
 
         // defmacro returns quoted empty list (nil)
-        assert_eq!(result, SExpr::Quoted(Box::new(SExpr::empty())));
+        assert_eq!(result, SExpr::quoted(SExpr::empty()));
         assert!(ns.resolve_macro("nop").is_some());
     }
 
@@ -342,7 +340,7 @@ mod macro_expander_tests {
         let mut codegen = CodeGen::new(&ctx, false);
         let mut ns = Namespaces::new_default();
 
-        let expr = SExpr::Quoted(Box::new(SExpr::symbol("hello")));
+        let expr = SExpr::quoted(SExpr::symbol("hello"));
         let result = e.expand(&mut ns, &mut codegen, expr.clone()).unwrap();
         assert_eq!(result, expr);
     }

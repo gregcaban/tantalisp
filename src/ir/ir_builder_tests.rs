@@ -468,11 +468,11 @@ mod ir_lowering_tests {
     #[test]
     fn test_lower_quoted_list() {
         // '(1 2 3)
-        let expr = SExpr::Quoted(Box::new(SExpr::List(vec![
+        let expr = SExpr::quoted(SExpr::List(vec![
             SExpr::Int(1),
             SExpr::Int(2),
             SExpr::Int(3),
-        ])));
+        ]));
 
         let ns = lower_expr_to_namespace(&expr).expect("Failed to lower");
         let toplevel = get_toplevel_function(&ns).expect("No toplevel function");
@@ -487,7 +487,7 @@ mod ir_lowering_tests {
     #[test]
     fn test_lower_quoted_empty_list() {
         // '()
-        let expr = SExpr::Quoted(Box::new(SExpr::List(vec![])));
+        let expr = SExpr::quoted(SExpr::List(vec![]));
 
         let ns = lower_expr_to_namespace(&expr).expect("Failed to lower");
         let toplevel = get_toplevel_function(&ns).expect("No toplevel function");

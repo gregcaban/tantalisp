@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use anyhow::{anyhow, bail, Result};
-use crate::{ir::{instructions::{Namespaces, Terminator, is_prim_op, is_special_form}, ir_types::{Constant, SsaId, SymbolId}}, parser::SExpr};
+use crate::{ir::{instructions::{Namespaces, QUOTE, Terminator, is_prim_op, is_special_form}, ir_types::{Constant, SsaId, SymbolId}}, parser::SExpr};
 
 use super::{
     instructions::{BasicBlock, Function, Instruction, CompilationState},
@@ -225,6 +225,7 @@ impl<'n> IrLoweringContext<'n> {
         match items {
             [] => self.emit_nil(),
             [SExpr::Symbol(_, ns_sym), SExpr::Symbol(_, ns_name)] if ns_sym == "in-ns" => self.emit_in_ns(ns_name),
+            [SExpr::Symbol(_, quoted_sym), sexpr] if quoted_sym == QUOTE => self.emit_quoted(sexpr),
             [SExpr::Symbol(_, if_sym), pred, truthy_exprs, falsy_exprs] if if_sym == "if" => self.emit_if(pred, truthy_exprs, falsy_exprs),
             [SExpr::Symbol(_, fn_sym), SExpr::Vector(params), body @ ..] if fn_sym == "fn" => self.emit_lambda(params, body),
             [SExpr::Symbol(_, def_sym), SExpr::Symbol(_, var_sym), val] if def_sym == "def" => self.lower_def(var_sym, val), // igoring ns in  SExpr::Symbol(_, var_sym) - you can only define symbols in current ns
@@ -267,6 +268,27 @@ impl<'n> IrLoweringContext<'n> {
         Ok(result)
     }
 
+    fn emit_quoted(&mut self, e: &SExpr) -> Result<SsaId> {
+         match e {
+                SExpr::List(xs) if xs.is_empty() => self.emit_nil(),
+                SExpr::List(xs) => {
+                    let quoted_xs: Vec<SExpr> = xs.iter()
+                        .map(|x| SExpr::quoted(x.clone()))
+                        .collect();
+                    emit_collection!(self, Type::List, MakeList, &quoted_xs)
+                },
+                SExpr::Vector(xs) => {
+                    let quoted_xs: Vec<SExpr> = xs.iter()
+                        .map(|x| SExpr::quoted(x.clone()))
+                        .collect();
+                    emit_collection!(self, Type::Vector, MakeVector, &quoted_xs)
+                },
+                SExpr::Symbol(ns, s) => self.emit_constant(Type::BoxedLispVal, 
+                        Constant::Symbol(self.symbol_fqn(ns, s))),
+                _ => self.lower_expr(e)
+            }
+    }
+
     /// Format a symbol value for storage as a runtime string.
     /// Preserves the user's intent: bare symbols (empty ns) stay bare, qualified
     /// symbols stay qualified. Special forms and primops always stay bare.
@@ -286,24 +308,6 @@ impl<'n> IrLoweringContext<'n> {
             SExpr::Symbol(_, sym) if sym == "nil" => self.emit_nil(),
             SExpr::Symbol(ns, sym) => self.lower_get_var(ns,  sym),
             SExpr::List(args) => self.lower_list(args),
-            SExpr::Quoted(sexpr) => match sexpr.as_ref() {
-                SExpr::List(xs) if xs.is_empty() => self.emit_nil(),
-                SExpr::List(xs) => {
-                    let quoted_xs: Vec<SExpr> = xs.iter()
-                        .map(|x| SExpr::Quoted(Box::new(x.clone())))
-                        .collect();
-                    emit_collection!(self, Type::List, MakeList, &quoted_xs)
-                },
-                SExpr::Vector(xs) => {
-                    let quoted_xs: Vec<SExpr> = xs.iter()
-                        .map(|x| SExpr::Quoted(Box::new(x.clone())))
-                        .collect();
-                    emit_collection!(self, Type::Vector, MakeVector, &quoted_xs)
-                },
-                SExpr::Symbol(ns, s) => self.emit_constant(Type::BoxedLispVal, 
-                        Constant::Symbol(self.symbol_fqn(ns, s))),
-                _ => self.lower_expr(sexpr)
-            },
             SExpr::Vector(sexprs) => emit_collection!(self, Type::Vector, MakeVector, &sexprs),
             SExpr::Map(pairs) => {
                 // Flatten pairs into [k1, v1, k2, v2, ...]
@@ -598,7 +602,6 @@ impl<'n> IrLoweringContext<'n> {
                     self.free_var_collector(v, bound, free);
                 }
             }
-            SExpr::Quoted(_) => {}, // quoted exprs are data, shouldn't be searched for references at this stage
             _ => {}
         }
     }

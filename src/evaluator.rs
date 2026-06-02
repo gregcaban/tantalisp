@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use crate::{MacroEvaluator, ir::{instructions::{Namespaces, CORE_NAMESPACE_NAME}, ir_types::SymbolId}, parser::SExpr};
+use crate::{MacroEvaluator, ir::{instructions::{CORE_NAMESPACE_NAME, Namespaces, QUOTE}, ir_types::SymbolId}, parser::SExpr};
 use anyhow::{anyhow, bail, Result};
 
 // ===== Builtin Functions =====
@@ -340,7 +340,6 @@ impl Interpreter {
                 Ok(SExpr::Set(evaled?))
             }
             SExpr::BuiltinFn(name, func) => Ok(SExpr::BuiltinFn(name, func)),
-            SExpr::Quoted(sexpr) => Ok(*sexpr),
             SExpr::List(sexprs) => {
                 if sexprs.is_empty() {
                     bail!("Cannot evaluate empty list ()");
@@ -381,6 +380,7 @@ impl Interpreter {
 
     fn eval_list(&mut self, ns: &mut Namespaces, locals: &mut Locals, items: Vec<SExpr>) -> Result<SExpr> {
         match &items[..] {
+            [SExpr::Symbol(_, q), inner] if q == QUOTE => Ok(inner.clone()),
             [SExpr::Symbol(_, if_sym), pred, then_, else_] if if_sym == "if" => {
                 self.eval_if(ns, locals, pred.clone(), then_.clone(), else_.clone())
             }

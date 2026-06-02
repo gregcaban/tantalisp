@@ -1,7 +1,7 @@
 
 use anyhow::{bail, anyhow, Result};
 
-use crate::ir::instructions::{Namespaces, is_prim_op, is_special_form};
+use crate::ir::instructions::{Namespaces, QUOTE, is_prim_op, is_special_form};
 use crate::lexer::Token;
 
 pub fn parse<'a>(tokens: &'a [Token], namespaces: &'a Namespaces) -> Result<Vec<SExpr>> {
@@ -57,7 +57,6 @@ pub enum SExpr {
     String(String), 
     Symbol(String, String),
     List(Vec<SExpr>),
-    Quoted(Box<SExpr>),
     Vector(Vec<SExpr>),
     Map(Vec<(SExpr, SExpr)>),
     Set(Vec<SExpr>),
@@ -90,7 +89,7 @@ impl SExpr {
     }
 
     pub fn quoted(expr: SExpr) -> Self {
-        Self::Quoted(Box::new(expr))
+        Self::list_of(&[Self::symbol(QUOTE), expr])
     }
 }
 
@@ -206,10 +205,6 @@ impl<'a> Parser<'a> {
         let tok = self.tokens.get(self.pos);
         self.pos += 1;
         tok
-    }
-
-    fn peek_ahead(&self, offset: usize) -> Option<&Token> {
-        self.tokens.get(self.pos + offset)
     }
 
     fn consume_while<F>(&mut self, predicate: F) -> Result<Vec<SExpr>> where F: Fn(&Token) -> bool {
@@ -333,7 +328,7 @@ impl<'a> Parser<'a> {
         self.next()
             .ok_or(anyhow!("Invalid Quoted expression, no expr after \'"))
             .flatten()
-            .map(|e| SExpr::Quoted(Box::new(e)))
+            .map(|e| SExpr::quoted(e))
     }
 
     fn consume_quasi_quote(&mut self) -> Result<SExpr> {
@@ -385,7 +380,6 @@ impl std::fmt::Debug for SExpr {
             SExpr::Map(pairs) => write!(f, "Map({:?})", pairs),
             SExpr::Set(elems) => write!(f, "Set({:?})", elems),
             SExpr::BuiltinFn(name, _) => write!(f, "BuiltinFn({})", name),
-            SExpr::Quoted(sexpr) => write!(f, "Quoted({:?})", *sexpr)
         }
     }
 }
@@ -400,7 +394,6 @@ impl PartialEq for SExpr {
             (SExpr::List(a), SExpr::List(b)) => a == b,
             (SExpr::Vector(a), SExpr::Vector(b)) => a == b,
             (SExpr::BuiltinFn(n1, _), SExpr::BuiltinFn(n2, _)) => n1 == n2,
-            (SExpr::Quoted(xs), SExpr::Quoted(ys)) => *xs == *ys,
             _ => false,
         }
     }
@@ -448,7 +441,6 @@ impl std::fmt::Display for SExpr {
                         write!(f, "}}")
                     }
             SExpr::BuiltinFn(name, _) => write!(f, "#<builtin:{}>", name),
-            SExpr::Quoted(expr) => write!(f, "'{}", expr)
         }
     }
 }
