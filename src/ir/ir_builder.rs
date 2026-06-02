@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use anyhow::{anyhow, bail, Result};
-use crate::ir::special_forms::{ DEF, DEFMACRO, DO, FN, IF, LET, NIL, QUOTE,  is_prim_op, is_special_form};
+use crate::ir::special_forms::{is_def, is_defmacro, is_do, is_fn, is_if, is_in_ns, is_let, is_nil, is_prim_op, is_quote, is_special_form};
 use crate::{ir::{instructions::{Namespaces, Terminator}, ir_types::{Constant, SsaId, SymbolId}}, parser::SExpr};
 
 use super::{
@@ -225,14 +225,14 @@ impl<'n> IrLoweringContext<'n> {
     fn lower_list(&mut self, items:&[SExpr]) -> Result<SsaId> {
         match items {
             [] => self.emit_nil(),
-            [SExpr::Symbol(_, ns_sym), SExpr::Symbol(_, ns_name)] if ns_sym == "in-ns" => self.emit_in_ns(ns_name),
-            [SExpr::Symbol(_, quoted_sym), sexpr] if quoted_sym == QUOTE => self.emit_quoted(sexpr),
-            [SExpr::Symbol(_, if_sym), pred, truthy_exprs, falsy_exprs] if if_sym == IF => self.emit_if(pred, truthy_exprs, falsy_exprs),
-            [SExpr::Symbol(_, fn_sym), SExpr::Vector(params), body @ ..] if fn_sym == FN => self.emit_lambda(params, body),
-            [SExpr::Symbol(_, def_sym), SExpr::Symbol(_, var_sym), val] if def_sym == DEF => self.lower_def(var_sym, val), // igoring ns in  SExpr::Symbol(_, var_sym) - you can only define symbols in current ns
-            [SExpr::Symbol(_, let_sym), SExpr::Vector(bindings), body@..]
-                if let_sym == LET => self.emit_let(bindings, body),
-            [SExpr::Symbol(_, sym), exprs @ ..] if sym == DO => self.lower_block(exprs),
+            [e, SExpr::Symbol(_, ns_name)] if is_in_ns(e) => self.emit_in_ns(ns_name),
+            [e, sexpr] if is_quote(e)=> self.emit_quoted(sexpr),
+            [e, pred, truthy_exprs, falsy_exprs] if is_if(e) => self.emit_if(pred, truthy_exprs, falsy_exprs),
+            [e, SExpr::Vector(params), body @ ..] if is_fn(e) => self.emit_lambda(params, body),
+            [e, SExpr::Symbol(_, var_sym), val] if is_def(e) => self.lower_def(var_sym, val), 
+            [e, SExpr::Vector(bindings), body@..]
+                if is_let(e) => self.emit_let(bindings, body),
+            [e, exprs @ ..] if is_do(e) => self.lower_block(exprs),
             _ => self.emit_call(items)
          }
     }
@@ -306,7 +306,7 @@ impl<'n> IrLoweringContext<'n> {
             SExpr::Int(i)  =>  self.emit_constant(Type::Int, Constant::Int(*i)),
             SExpr::Bool(b) => self.emit_constant( Type::Bool, Constant::Bool(*b)),
             SExpr::String(s) =>  self.emit_constant( Type::String, Constant::String(s.clone())),
-            SExpr::Symbol(_, sym) if sym == NIL => self.emit_nil(),
+            e if is_nil(e) => self.emit_nil(),
             SExpr::Symbol(ns, sym) => self.lower_get_var(ns,  sym),
             SExpr::List(args) => self.lower_list(args),
             SExpr::Vector(sexprs) => emit_collection!(self, Type::Vector, MakeVector, &sexprs),
@@ -542,9 +542,7 @@ impl<'n> IrLoweringContext<'n> {
             }
             SExpr::List(exprs)  => {
                 match &exprs[..] {
-                    [SExpr::Symbol(_, fn_sym),
-                        SExpr::Vector(params),
-                        body @ ..] if fn_sym == FN => {
+                    [head, SExpr::Vector(params), body @ ..] if is_fn(head) => {
                         let mut new_bound = bound.clone();
                         for param in params {
                             if let SExpr::Symbol(_, p) = param {
@@ -555,34 +553,32 @@ impl<'n> IrLoweringContext<'n> {
                             self.free_var_collector(body_expr, &new_bound, free);
                         }
                     },
-                    [SExpr::Symbol(_, let_sym),
-                        SExpr::Vector(bindings),
-                        body @ ..] if let_sym == LET => {
-                            let mut new_bound = bound.clone();
-                            for pair in bindings.chunks(2) {
-                                if let [SExpr::Symbol(_, name), val_expr] = pair {
-                                    self.free_var_collector(val_expr, &new_bound, free); // value expr sees outer bound + bindings defined before itself
-                                    new_bound.insert(name.clone()); // `name` is visible for further val_expr in further bindings
-                                }
+                    [head, SExpr::Vector(bindings), body @ ..] if is_let(head) => {
+                        let mut new_bound = bound.clone();
+                        for pair in bindings.chunks(2) {
+                            if let [SExpr::Symbol(_, name), val_expr] = pair {
+                                self.free_var_collector(val_expr, &new_bound, free); // value expr sees outer bound + bindings defined before itself
+                                new_bound.insert(name.clone()); // `name` is visible for further val_expr in further bindings
                             }
-                            for body_expr in body {
-                                self.free_var_collector(body_expr, &new_bound, free);
-                            }
-                        },
-                    [SExpr::Symbol(_, def_sym), SExpr::Symbol(_, _name), val] if def_sym == DEF => {
+                        }
+                        for body_expr in body {
+                            self.free_var_collector(body_expr, &new_bound, free);
+                        }
+                    },
+                    [head, SExpr::Symbol(_, _name), val] if is_def(head) => {
                         // skip the binding name; only walk the value
                         self.free_var_collector(val, bound, free);
                     }
-                    [SExpr::Symbol(_, sym), SExpr::Vector(_), _] if sym == DEFMACRO => {
+                    [head, SExpr::Vector(_), _] if is_defmacro(head) => {
                         // macro body is data at this stage — skip entirely (or walk if needed)
                     }
-                    [SExpr::Symbol(_, if_sym), pred, then_, else_] if if_sym == IF => {
+                    [head, pred, then_, else_] if is_if(head) => {
                         self.free_var_collector(pred, bound, free);
                         self.free_var_collector(then_, bound, free);
                         self.free_var_collector(else_, bound, free);
                     }
 
-                    [SExpr::Symbol(_, do_sym), exprs @ ..] if do_sym == DO => {
+                    [head, exprs @ ..] if is_do(head) => {
                         for e in exprs { self.free_var_collector(e, bound, free); }
                     }
                     _ => {

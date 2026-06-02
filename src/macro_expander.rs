@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use crate::ir::special_forms::{ DEFMACRO, QUOTE};
+use crate::ir::special_forms::{ is_defmacro, is_quote};
 use crate::{MacroEvaluator, ir::instructions::{Namespaces}, parser::SExpr};
 use anyhow::{Result, bail, anyhow};
 
@@ -72,9 +72,9 @@ impl MacroExpander {
 
     fn expand_list(&mut self, ns: &mut Namespaces, evaluator: &mut dyn MacroEvaluator, exprs: Vec<SExpr>) -> Result<SExpr> {
         match &exprs[..] {
-            [SExpr::Symbol(_, q)] if q == QUOTE => Ok(SExpr::List(exprs)),
-            [SExpr::Symbol(_, fn_sym), SExpr::Symbol(macro_ns, macro_name), SExpr::Vector(params), body] 
-                if fn_sym == DEFMACRO => self.define_macro(ns, macro_ns,
+            [e] if is_quote(e) => Ok(SExpr::List(exprs)),
+            [e, SExpr::Symbol(macro_ns, macro_name), SExpr::Vector(params), body] 
+                if is_defmacro(e) => self.define_macro(ns, macro_ns,
                         macro_name.to_string(), params.to_owned(), body.to_owned() ),
             [SExpr::Symbol(macro_ns, macro_sym), args @ ..] if if macro_ns.is_empty()  { ns.resolve_macro(macro_sym).is_some() } else {   ns.resolve_macro_fqs(macro_ns, macro_sym).is_some() } => 
                 self.expand_macro(ns, evaluator, macro_ns, macro_sym, args), 

@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use crate::ir::special_forms::{ DEF, DEFMACRO, FN, IF, QUOTE};
+use crate::ir::special_forms::{ DEF, DEFMACRO, FN, IF, is_quote};
 use crate::{MacroEvaluator, ir::{instructions::{CORE_NAMESPACE_NAME, Namespaces}, ir_types::SymbolId}, parser::SExpr};
 use anyhow::{anyhow, bail, Result};
 
@@ -381,7 +381,7 @@ impl Interpreter {
 
     fn eval_list(&mut self, ns: &mut Namespaces, locals: &mut Locals, items: Vec<SExpr>) -> Result<SExpr> {
         match &items[..] {
-            [SExpr::Symbol(_, q), inner] if q == QUOTE => Ok(inner.clone()),
+            [e, inner] if is_quote(e) => Ok(inner.clone()),
             [SExpr::Symbol(_, if_sym), pred, then_, else_] if if_sym == IF => {
                 self.eval_if(ns, locals, pred.clone(), then_.clone(), else_.clone())
             }
