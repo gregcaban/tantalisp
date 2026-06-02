@@ -1,5 +1,6 @@
 use std::collections::HashMap;
-use crate::{MacroEvaluator, ir::{instructions::{CORE_NAMESPACE_NAME, DEF, DEFMACRO, FN, IF, Namespaces, QUOTE}, ir_types::SymbolId}, parser::SExpr};
+use crate::ir::special_forms::{ DEF, DEFMACRO, FN, IF, QUOTE};
+use crate::{MacroEvaluator, ir::{instructions::{CORE_NAMESPACE_NAME, Namespaces}, ir_types::SymbolId}, parser::SExpr};
 use anyhow::{anyhow, bail, Result};
 
 // ===== Builtin Functions =====

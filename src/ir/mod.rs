@@ -8,6 +8,7 @@ use anyhow::Result;
 
 pub mod ir_types;
 pub mod instructions;
+pub mod special_forms;
 pub mod ir_builder;
 pub mod abstract_interpreter;
 mod constraint_solver;

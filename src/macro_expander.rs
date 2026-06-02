@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 
-use crate::{MacroEvaluator, ir::instructions::{Namespaces, DEFMACRO, QUOTE}, parser::SExpr};
+use crate::ir::special_forms::{ DEFMACRO, QUOTE};
+use crate::{MacroEvaluator, ir::instructions::{Namespaces}, parser::SExpr};
 use anyhow::{Result, bail, anyhow};
 
 pub struct MacroExpander {
@@ -163,7 +164,7 @@ impl MacroExpander {
 mod macro_expander_tests {
     use inkwell::context::Context;
 
-    use crate::{codegen::CodeGen, ir::instructions::IF, lexer::tokenize, parser::parse};
+    use crate::{codegen::CodeGen, ir::special_forms::IF, lexer::tokenize, parser::parse};
 
     use super::*;
 
