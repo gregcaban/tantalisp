@@ -7,8 +7,8 @@
   (if y
     (if x
       (shorterp (cdr x) (cdr y))
-      :true)
-    :false)))
+      true)
+    false)))
 
 (def mas (fn [x y z]
   (if (shorterp y x)

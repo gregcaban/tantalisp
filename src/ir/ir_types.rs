@@ -645,6 +645,7 @@ pub enum Constant {
     Bool(bool),
     String(String),
     Symbol(String),
+    Keyword(String),
     Unit, 
     Nil
 }
@@ -658,6 +659,7 @@ impl Constant {
             Constant::Unit => Type::Any, 
             Constant::Nil => Type::List, // technically '() is a list? but also acts as bool 
             Constant::Symbol(_) => Type::BoxedLispVal,
+            Constant::Keyword(_) => Type::BoxedLispVal,
         }
     }
 }

@@ -52,6 +52,16 @@ impl<'a> Tokenizer<'a> {
 
     fn consume_symbol(&mut self) -> Result<Token> {
         let sym_contents = self.consume_while(|c|is_symbol_char(&c));
+        match sym_contents.as_str() {
+            "true" => Ok(Token::Bool(true)),
+            "false" => Ok(Token::Bool(false)),
+            _ => Ok(Token::Symbol(sym_contents))  
+        }
+    }
+
+    fn consume_keyword(&mut self) -> Result<Token> {
+        self.consume(); // consume first ':'
+        let sym_contents = self.consume_while(|c|is_symbol_char(&c));
         Ok(Token::Symbol(sym_contents))   
     }
 
@@ -111,17 +121,6 @@ impl<'a> Tokenizer<'a> {
             Ok(Token::Unquote)
         }
     }
-    
-    fn consume_bool(&mut self) -> Result<Token> {
-        self.consume();
-        let str_contents = self.consume_while(|ch| !ch.is_whitespace() && ch != ')' && ch != ']' && ch != '}');
-        match str_contents.as_str() {
-            "false" => Ok(Token::Bool(false)),
-            "true" => Ok(Token::Bool(true)),
-            _ => bail!("Expected 'true' or 'false' after ':', found: '{}'", str_contents)
-        }
-        
-    }
 }
 
 #[derive(PartialEq, Debug)]
@@ -130,6 +129,7 @@ pub enum Token {
     Int(i64),
     String(String),
     Symbol(String),
+    Keyword(String),
     LeftParen,
     RightParen,
     LeftBracket,
@@ -180,7 +180,7 @@ impl<'a> Iterator for Tokenizer<'a> {
             '{' | '}' => self.consume_brace(),
             '#' => self.consume_hash(),
             '"' => self.consume_string(), 
-            ':' => self.consume_bool(),
+            ':' => self.consume_keyword(),
             '0'..='9' => self.consume_int(),
             c if is_symbol_char(c) => self.consume_symbol(),
             c => Err(anyhow::anyhow!("Unexpected character: {}", c))
@@ -612,16 +612,14 @@ mod lexer_tests {
 
     #[test]
     fn booleans() {
-        assert_eq!(tokenize(":true").unwrap(),
+        assert_eq!(tokenize("true").unwrap(),
             vec![Bool(true)]);
 
-        assert_eq!(tokenize(":false").unwrap(),
+        assert_eq!(tokenize("false").unwrap(),
             vec![Bool(false)]);
 
-        assert_eq!(tokenize(":true :false").unwrap(),
+        assert_eq!(tokenize("true false").unwrap(),
             vec![Bool(true), Bool(false)]);
-
-        assert!(tokenize(":NotABool").is_err());
     }
 
     // ===== Known Limitations (TODO) =====

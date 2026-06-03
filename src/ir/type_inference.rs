@@ -261,7 +261,7 @@ mod type_inference_tests {
   (if flag
       42
       99)))
-(conditional :true)"#;
+(conditional true)"#;
 
         let mut ir = source_to_ir(source).expect("Failed");
 
