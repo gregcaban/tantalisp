@@ -2578,6 +2578,11 @@ fn lisp_val_to_string(lisp_val_ptr: *mut LispValLayout) -> Result<String> {
                 .ok_or(anyhow!("Failed to read String out of lisp_val"))?;
             Ok(str_ptr.to_string())
         }
+        TAG_KEYWORD => {
+            let str_ptr = list_val_data_to_str(lisp_val.data)
+                .ok_or(anyhow!("Failed to read String out of lisp_val"))?;
+            Ok(format!(":{}", str_ptr))
+        }
         TAG_LIST => {
             // TODO write a Rust Iterator impl for this !!
             let cons_cell = cons_cell_ptr_from_data_ptr(lisp_val.data);
