@@ -248,12 +248,12 @@ impl<'l> Tantalisp<'l> {
                 self.ensure_namespace_loaded(name)?;
                 Ok(())
             },
-            [SExpr::Symbol(_, full_ns_name), SExpr::Symbol(_, as_sym), SExpr::Symbol(_, alias)] if as_sym == "as" => {
+            [SExpr::Symbol(_, full_ns_name), SExpr::Keyword(_, as_sym), SExpr::Symbol(_, alias)] if as_sym == "as" => {
                 self.ensure_namespace_loaded(full_ns_name)?;
                 self.namespaces.alias_ns(alias, full_ns_name);
                 Ok(())
             },
-            [SExpr::Symbol(_, name), SExpr::Symbol(_, refer_sym), SExpr::Vector(referred_symbols)] if refer_sym == "refer" => {
+            [SExpr::Symbol(_, name), SExpr::Keyword(_, refer_sym), SExpr::Vector(referred_symbols)] if refer_sym == "refer" => {
                 self.ensure_namespace_loaded(name)?;
 
                 let referred_syms  = referred_symbols.iter().map(|s| match s {

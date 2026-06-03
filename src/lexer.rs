@@ -62,7 +62,10 @@ impl<'a> Tokenizer<'a> {
     fn consume_keyword(&mut self) -> Result<Token> {
         self.consume(); // consume first ':'
         let sym_contents = self.consume_while(|c|is_symbol_char(&c));
-        Ok(Token::Symbol(sym_contents))   
+        if sym_contents.is_empty() {
+            bail!("Expected a keyword name after ':'");
+        }
+        Ok(Token::Keyword(sym_contents))
     }
 
     fn consume_paren(&mut self) -> Result<Token> {
