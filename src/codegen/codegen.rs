@@ -2657,6 +2657,19 @@ pub fn lisp_val_to_sexpr(lisp_val_ptr: *mut LispValLayout) -> Result<SExpr> {
             }
             Ok(SExpr::Vector(items))
         }
+        TAG_MAP => {
+            let tl_map = unsafe { &*(lisp_val.data as *const runtime::TlMap) };
+            let mut pairs = vec![];
+            for (k, v) in tl_map.0.iter() {
+                pairs.push((runtime::map_key_to_sexpr(k), lisp_val_to_sexpr(*v)?));
+            }
+            Ok(SExpr::Map(pairs))
+        }
+        TAG_SET => {
+            let tl_set = unsafe { &*(lisp_val.data as *const runtime::TlSet) };
+            let elems = tl_set.0.iter().map(runtime::map_key_to_sexpr).collect();
+            Ok(SExpr::Set(elems))
+        }
         _ => bail!("lisp_val_to_sexpr: unsupported tag {}", lisp_val.tag),
     }
 }

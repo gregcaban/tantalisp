@@ -284,7 +284,26 @@ impl<'n> IrLoweringContext<'n> {
                         .collect();
                     emit_collection!(self, Type::Vector, MakeVector, &quoted_xs)
                 },
-                SExpr::Symbol(ns, s) => self.emit_constant(Type::BoxedLispVal, 
+                SExpr::Set(xs) => {
+                    let quoted_xs: Vec<SExpr> = xs.iter()
+                        .map(|x| SExpr::quoted(x.clone()))
+                        .collect();
+                    emit_collection!(self, Type::Set, MakeSet, &quoted_xs)
+                },
+                SExpr::Map(pairs) => {
+                    // Quote keys and values so map literals stay literal under
+                    // quote (otherwise symbol keys/values compile as var lookups).
+                    let flat: Vec<SExpr> = pairs.iter()
+                        .flat_map(|(k, v)| [SExpr::quoted(k.clone()), SExpr::quoted(v.clone())])
+                        .collect();
+                    let elements = self.lower_sequence(&flat)?;
+                    let dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, Type::Map);
+                    let dest_id = dest.id;
+                    let bb = self.current_block()?;
+                    bb.emit(Instruction::MakeMap { dest, elements });
+                    Ok(dest_id)
+                },
+                SExpr::Symbol(ns, s) => self.emit_constant(Type::BoxedLispVal,
                         Constant::Symbol(self.symbol_fqn(ns, s))),
                 _ => self.lower_expr(e)
             }

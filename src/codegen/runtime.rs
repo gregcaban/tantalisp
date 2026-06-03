@@ -1,6 +1,6 @@
 use std::{alloc::{Layout, alloc, dealloc}, cell::RefCell, collections::HashMap, mem, ptr};
 
-use crate::{Tantalisp, codegen::codegen::lisp_val_to_sexpr};
+use crate::{Tantalisp, codegen::codegen::lisp_val_to_sexpr, parser::SExpr};
 pub mod garbage_collector;
 
 pub const TAG_INT: u8 = 0;
@@ -522,6 +522,18 @@ fn lisp_val_to_map_key(val: *mut LispValLayout) -> Option<MapKey> {
             }
             _ => None
         }
+    }
+}
+
+/// Convert a MapKey back to an SExpr (used when reflecting a runtime map/set
+/// back into an AST, e.g. macro expansion). NOTE: symbol keys are stored as
+/// `MapKey::String` (see `lisp_val_to_map_key`), so this round-trips them as
+/// `SExpr::String` — the symbol/string distinction is lost in map keys.
+pub fn map_key_to_sexpr(key: &MapKey) -> SExpr {
+    match key {
+        MapKey::Int(i) => SExpr::Int(*i),
+        MapKey::Bool(b) => SExpr::Bool(*b),
+        MapKey::String(s) => SExpr::String(s.clone()),
     }
 }
 

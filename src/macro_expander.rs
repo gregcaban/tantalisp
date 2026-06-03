@@ -164,7 +164,7 @@ impl MacroExpander {
 mod macro_expander_tests {
     use inkwell::context::Context;
 
-    use crate::{codegen::CodeGen, ir::special_forms::IF, lexer::tokenize, parser::parse};
+    use crate::{codegen::CodeGen, ir::special_forms::{IF, QUOTE, DO}, lexer::tokenize, parser::parse};
 
     use super::*;
 
@@ -363,6 +363,99 @@ mod macro_expander_tests {
     }
 
     // ----- when -----
+
+    // ===== Seam probes for procedural `defn` (Option B) =====
+
+    #[test]
+    fn probe_computed_unquote_first() {
+        // ~(first xs) — a computed expression over a param (NOT a nested unquote).
+        // This is the parser.rs:922 question: does `~(<fn> <param>)` work?
+        let result = expand_with_macro(
+            "(defmacro firstsym [xs] `(quote ~(first xs)))",
+            "(firstsym (a b c))",
+        );
+        // expect (quote a)
+        assert_eq!(result, SExpr::list_of(&[
+            SExpr::symbol(QUOTE),
+            SExpr::symbol("a"),
+        ]));
+    }
+
+    #[test]
+    fn probe_computed_unquote_first_rest() {
+        // ~(first (rest xs)) — nested calls over a param.
+        let result = expand_with_macro(
+            "(defmacro secondsym [xs] `(quote ~(first (rest xs))))",
+            "(secondsym (a b c))",
+        );
+        assert_eq!(result, SExpr::list_of(&[
+            SExpr::symbol(QUOTE),
+            SExpr::symbol("b"),
+        ]));
+    }
+
+    #[test]
+    fn probe_unquote_splice_computed() {
+        // ~@(rest xs) — splice a computed list. This is what a procedural defn
+        // needs for the body forms.
+        let result = expand_with_macro(
+            "(defmacro tailcall [xs] `(do ~@(rest xs)))",
+            "(tailcall (f a b))",
+        );
+        // expect (do a b)
+        assert_eq!(result, SExpr::list_of(&[
+            SExpr::symbol(DO),
+            SExpr::symbol("a"),
+            SExpr::symbol("b"),
+        ]));
+    }
+
+    #[test]
+    fn probe_map_arg_roundtrip() {
+        // A map literal passed to a macro must survive quote + JIT eval +
+        // lisp_val_to_sexpr. Required two fixes: emit_quoted now handles
+        // Map/Set (ir_builder), and lisp_val_to_sexpr handles TAG_MAP/TAG_SET.
+        // NB: symbol map keys are stored as MapKey::String, so the key `a`
+        // round-trips as String("a") (lossy — a pre-existing MapKey limitation).
+        let result = expand_with_macro(
+            "(defmacro idm [m] `(quote ~m))",
+            "(idm {a b})",
+        );
+        assert_eq!(result, SExpr::list_of(&[
+            SExpr::symbol(QUOTE),
+            SExpr::Map(vec![(SExpr::String("a".into()), SExpr::symbol("b"))]),
+        ]));
+    }
+
+    #[test]
+    fn probe_quoted_set_roundtrip() {
+        // Companion to the map fix: quoting a set must also lower + round-trip.
+        let result = expand_with_macro(
+            "(defmacro ids [s] `(quote ~s))",
+            "(ids #{1 2})",
+        );
+        match result {
+            SExpr::List(ref xs) if xs.len() == 2 => match &xs[1] {
+                SExpr::Set(elems) => assert_eq!(elems.len(), 2),
+                other => panic!("expected Set, got {:?}", other),
+            },
+            other => panic!("expected (quote #{{...}}), got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn probe_branching_macro_body() {
+        // A macro body that BRANCHES at expansion time (if over a predicate on a
+        // substituted arg) and returns different forms. Uses existing `=` to
+        // isolate "does branching work" from "does map? exist".
+        let def = "(defmacro pick [n a b] (if (= n 0) `(took-zero ~a) `(took-other ~b)))";
+        // bare template heads are qualified to the macro's ns (hygiene); the
+        // unquoted args (~a/~b) come from the caller and stay bare.
+        let zero = expand_with_macro(def, "(pick 0 x y)");
+        assert_eq!(zero, SExpr::list_of(&[SExpr::qualified_symbol("user", "took-zero"), SExpr::symbol("x")]));
+        let other = expand_with_macro(def, "(pick 1 x y)");
+        assert_eq!(other, SExpr::list_of(&[SExpr::qualified_symbol("user", "took-other"), SExpr::symbol("y")]));
+    }
 
     #[test]
     fn test_when_quasiquote() {
