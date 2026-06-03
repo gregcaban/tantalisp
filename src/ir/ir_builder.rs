@@ -303,6 +303,7 @@ impl<'n> IrLoweringContext<'n> {
                     bb.emit(Instruction::MakeMap { dest, elements });
                     Ok(dest_id)
                 },
+                SExpr::Keyword(ns, k) => self.emit_constant(Type::BoxedLispVal, Constant::Keyword(self.keyword_fqn(ns, k))),
                 SExpr::Symbol(ns, s) => self.emit_constant(Type::BoxedLispVal,
                         Constant::Symbol(self.symbol_fqn(ns, s))),
                 _ => self.lower_expr(e)
@@ -320,11 +321,19 @@ impl<'n> IrLoweringContext<'n> {
         format!("{}/{}", ns, name)
     }
 
+    fn keyword_fqn(&self, ns: &str, name: &str) -> String {
+        if ns.is_empty() {
+            return name.to_string();
+        }
+        format!("{}/{}", ns, name)
+    }
+
     pub fn lower_expr(&mut self, expr: &SExpr) -> Result<SsaId> {
         match expr {
             SExpr::Int(i)  =>  self.emit_constant(Type::Int, Constant::Int(*i)),
             SExpr::Bool(b) => self.emit_constant( Type::Bool, Constant::Bool(*b)),
             SExpr::String(s) =>  self.emit_constant( Type::String, Constant::String(s.clone())),
+            SExpr::Keyword(ns, k) => self.emit_constant(Type::BoxedLispVal, Constant::Keyword(self.keyword_fqn(ns, k))),
             e if is_nil(e) => self.emit_nil(),
             SExpr::Symbol(ns, sym) => self.lower_get_var(ns,  sym),
             SExpr::List(args) => self.lower_list(args),

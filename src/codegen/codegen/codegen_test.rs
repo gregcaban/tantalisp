@@ -59,8 +59,8 @@ mod codegen_test {
     #[test]
     fn test_bool_expr() {
         let mut lisp = new_bare();
-        assert_eq!(lisp.eval(":false").unwrap(), ":false");
-        assert_eq!(lisp.eval(":true").unwrap(), ":true");
+        assert_eq!(lisp.eval("false").unwrap(), "false");
+        assert_eq!(lisp.eval("true").unwrap(), "true");
     }
 
     #[test]
@@ -106,45 +106,45 @@ mod codegen_test {
     #[test]
     fn test_eq_operator() {
         let mut lisp = new_bare();
-        assert_eq!(lisp.eval("(= 1 1)").unwrap(), ":true");
-        assert_eq!(lisp.eval("(= 1 2)").unwrap(), ":false");
+        assert_eq!(lisp.eval("(= 1 1)").unwrap(), "true");
+        assert_eq!(lisp.eval("(= 1 2)").unwrap(), "false");
     }
 
     #[test]
     fn test_ne_operator() {
         let mut lisp = new_bare();
-        assert_eq!(lisp.eval("(!= 1 2)").unwrap(), ":true");
-        assert_eq!(lisp.eval("(!= 1 1)").unwrap(), ":false");
+        assert_eq!(lisp.eval("(!= 1 2)").unwrap(), "true");
+        assert_eq!(lisp.eval("(!= 1 1)").unwrap(), "false");
     }
 
     #[test]
     fn test_lt_operator() {
         let mut lisp = new_bare();
-        assert_eq!(lisp.eval("(< 1 2)").unwrap(), ":true");
-        assert_eq!(lisp.eval("(< 2 1)").unwrap(), ":false");
+        assert_eq!(lisp.eval("(< 1 2)").unwrap(), "true");
+        assert_eq!(lisp.eval("(< 2 1)").unwrap(), "false");
     }
 
     #[test]
     fn test_gt_operator() {
         let mut lisp = new_bare();
-        assert_eq!(lisp.eval("(> 2 1)").unwrap(), ":true");
-        assert_eq!(lisp.eval("(> 1 2)").unwrap(), ":false");
+        assert_eq!(lisp.eval("(> 2 1)").unwrap(), "true");
+        assert_eq!(lisp.eval("(> 1 2)").unwrap(), "false");
     }
 
     #[test]
     fn test_le_operator() {
         let mut lisp = new_bare();
-        assert_eq!(lisp.eval("(<= 1 2)").unwrap(), ":true");
-        assert_eq!(lisp.eval("(<= 1 1)").unwrap(), ":true");
-        assert_eq!(lisp.eval("(<= 2 1)").unwrap(), ":false");
+        assert_eq!(lisp.eval("(<= 1 2)").unwrap(), "true");
+        assert_eq!(lisp.eval("(<= 1 1)").unwrap(), "true");
+        assert_eq!(lisp.eval("(<= 2 1)").unwrap(), "false");
     }
 
     #[test]
     fn test_ge_operator() {
         let mut lisp = new_bare();
-        assert_eq!(lisp.eval("(>= 2 1)").unwrap(), ":true");
-        assert_eq!(lisp.eval("(>= 1 1)").unwrap(), ":true");
-        assert_eq!(lisp.eval("(>= 1 2)").unwrap(), ":false");
+        assert_eq!(lisp.eval("(>= 2 1)").unwrap(), "true");
+        assert_eq!(lisp.eval("(>= 1 1)").unwrap(), "true");
+        assert_eq!(lisp.eval("(>= 1 2)").unwrap(), "false");
     }
 
     // ============================================================================
@@ -261,12 +261,12 @@ mod codegen_test {
 
     #[test]
     fn test_truthy_false_is_falsy() {
-        assert_result("(if :false 1 2)", "2");
+        assert_result("(if false 1 2)", "2");
     }
 
     #[test]
     fn test_truthy_true_is_truthy() {
-        assert_result("(if :true 1 2)", "1");
+        assert_result("(if true 1 2)", "1");
     }
 
     #[test]
@@ -317,12 +317,12 @@ mod codegen_test {
 
     #[test]
     fn test_do_in_if_branch() {
-        assert_result("(if :true (do 1 2 42) 0)", "42");
+        assert_result("(if true (do 1 2 42) 0)", "42");
     }
 
     #[test]
     fn test_do_in_if_else() {
-        assert_result("(if :false (do 1 2) (do 3 4 99))", "99");
+        assert_result("(if false (do 1 2) (do 3 4 99))", "99");
     }
 
     #[test]
@@ -482,12 +482,12 @@ mod codegen_test {
 
     #[test]
     fn test_prelude_any() {
-        assert_eq!(new_lisp().eval("(any (fn [x] (> x 3)) (list 1 2 3 4 5))").unwrap(), ":true");
+        assert_eq!(new_lisp().eval("(any (fn [x] (> x 3)) (list 1 2 3 4 5))").unwrap(), "true");
     }
 
     #[test]
     fn test_prelude_all() {
-        assert_eq!(new_lisp().eval("(all (fn [x] (> x 0)) (list 1 2 3))").unwrap(), ":true");
+        assert_eq!(new_lisp().eval("(all (fn [x] (> x 0)) (list 1 2 3))").unwrap(), "true");
     }
 
     #[test]
@@ -599,7 +599,7 @@ mod codegen_test {
         assert_result(
             "(def inc (fn [x] (+ x 1))) \
              (def dec (fn [x] (- x 1))) \
-             (def f (if :true inc dec)) \
+             (def f (if true inc dec)) \
              (f 10)",
             "11",
         );
@@ -610,7 +610,7 @@ mod codegen_test {
         assert_result(
             "(def inc (fn [x] (+ x 1))) \
              (def dec (fn [x] (- x 1))) \
-             (def f (if :false inc dec)) \
+             (def f (if false inc dec)) \
              (f 10)",
             "9",
         );
@@ -646,7 +646,7 @@ mod codegen_test {
             "(def inc (fn [x] (+ x 1))) \
              (def dec (fn [x] (- x 1))) \
              (def pick (fn [flag] (if flag inc dec))) \
-             ((pick :true) 41)"
+             ((pick true) 41)"
         ).expect("failed to parse");
         let tantalisp_ptr = std::ptr::null_mut();
         let result = codegen.repl_compile(tantalisp_ptr);
@@ -743,12 +743,12 @@ mod codegen_test {
 
     #[test]
     fn test_map_contains() {
-        assert_result("(contains? {1 10 2 20} 1)", ":true");
+        assert_result("(contains? {1 10 2 20} 1)", "true");
     }
 
     #[test]
     fn test_map_contains_missing() {
-        assert_result("(contains? {1 10 2 20} 99)", ":false");
+        assert_result("(contains? {1 10 2 20} 99)", "false");
     }
 
     #[test]
@@ -771,12 +771,12 @@ mod codegen_test {
 
     #[test]
     fn test_set_contains() {
-        assert_result("(contains? #{1 2 3} 2)", ":true");
+        assert_result("(contains? #{1 2 3} 2)", "true");
     }
 
     #[test]
     fn test_set_contains_missing() {
-        assert_result("(contains? #{1 2 3} 99)", ":false");
+        assert_result("(contains? #{1 2 3} 99)", "false");
     }
 
     #[test]
@@ -868,27 +868,27 @@ mod codegen_test {
 
     #[test]
     fn test_poly_contains_vector() {
-        assert_result("(contains? [10 20 30] 1)", ":true");
+        assert_result("(contains? [10 20 30] 1)", "true");
     }
 
     #[test]
     fn test_poly_contains_map() {
-        assert_result("(contains? {1 10 2 20} 2)", ":true");
+        assert_result("(contains? {1 10 2 20} 2)", "true");
     }
 
     #[test]
     fn test_poly_empty_nil() {
-        assert_result("(empty? '())", ":true");
+        assert_result("(empty? '())", "true");
     }
 
     #[test]
     fn test_poly_empty_vector() {
-        assert_result("(empty? [])", ":true");
+        assert_result("(empty? [])", "true");
     }
 
     #[test]
     fn test_poly_empty_nonempty() {
-        assert_result("(empty? [1 2 3])", ":false");
+        assert_result("(empty? [1 2 3])", "false");
     }
 
     #[test]
@@ -1043,7 +1043,7 @@ mod codegen_test {
     #[test]
     fn test_empty_map_is_truthy() {
         // Empty map {} is truthy (it's a map, not nil) but empty? returns true
-        assert_result("(empty? {})", ":true");
+        assert_result("(empty? {})", "true");
     }
 
     #[test]
@@ -1100,27 +1100,27 @@ mod codegen_test {
 
     #[test]
     fn test_poly_empty_string() {
-        assert_result(r#"(empty? "")"#, ":true");
+        assert_result(r#"(empty? "")"#, "true");
     }
 
     #[test]
     fn test_poly_empty_nonempty_string() {
-        assert_result(r#"(empty? "abc")"#, ":false");
+        assert_result(r#"(empty? "abc")"#, "false");
     }
 
     #[test]
     fn test_poly_empty_list() {
-        assert_result("(empty? (list 1))", ":false");
+        assert_result("(empty? (list 1))", "false");
     }
 
     #[test]
     fn test_poly_empty_empty_list() {
-        assert_result("(empty? '())", ":true");
+        assert_result("(empty? '())", "true");
     }
 
     #[test]
     fn test_poly_empty_set() {
-        assert_result("(empty? #{})", ":true");
+        assert_result("(empty? #{})", "true");
     }
 
     #[test]

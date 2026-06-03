@@ -70,16 +70,16 @@
 (defn any [pred lst]
   (if lst
     (if (pred (first lst))
-      :true
+      true
       (any pred (rest lst)))
-    :false))
+    false))
 
 (defn all [pred lst]
   (if lst
     (if (pred (first lst))
       (all pred (rest lst))
-      :false)
-    :true))
+      false)
+    true))
 
 (defn range-helper [current end]
   (if (>= current end)

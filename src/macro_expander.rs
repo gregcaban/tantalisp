@@ -25,7 +25,8 @@ impl MacroExpander {
     pub fn expand(&mut self, ns: &mut Namespaces,  evaluator: &mut dyn MacroEvaluator, expr: SExpr) -> Result<SExpr> {
         match expr {
             SExpr::Int(_) | 
-            SExpr::Bool(_)|
+            SExpr::Bool(_) |
+            SExpr::Keyword(_, _) |
             SExpr::String(_) => Ok(expr),
             SExpr::Symbol(ns, s) => Ok(SExpr::Symbol(ns, s)),
             SExpr::Vector(sexprs) =>  {
@@ -118,6 +119,7 @@ impl MacroExpander {
             SExpr::Int(_) |
             SExpr::Bool(_) |
             SExpr::String(_) |
+            SExpr::Keyword(_, _) |
             SExpr::BuiltinFn(_, _) => expr.clone(),
             SExpr::Symbol(ns, s) => {
                 if let Some(i) = params.iter().position(|p| ns.is_empty() && p == s) {
@@ -476,7 +478,7 @@ mod macro_expander_tests {
     fn test_when_with_literal_body() {
         let result = expand_with_macro(
             "(defmacro when [test body] `(if ~test ~body nil))",
-            "(when :true 42)"
+            "(when true 42)"
         );
         assert_eq!(result, SExpr::list_of(&[
             SExpr::symbol(IF),
@@ -597,9 +599,9 @@ mod macro_expander_tests {
 
     #[test]
     fn test_and_both_exprs() {
-        // (and a b) → (if a b :false)
+        // (and a b) → (if a b false)
         let result = expand_with_macro(
-            "(defmacro and [a b] `(if ~a ~b :false))",
+            "(defmacro and [a b] `(if ~a ~b false))",
             "(and (> x 0) (< x 100))"
         );
         assert_eq!(result, SExpr::list_of(&[
@@ -613,8 +615,8 @@ mod macro_expander_tests {
     #[test]
     fn test_and_with_literals() {
         let result = expand_with_macro(
-            "(defmacro and [a b] `(if ~a ~b :false))",
-            "(and :true :false)"
+            "(defmacro and [a b] `(if ~a ~b false))",
+            "(and true false)"
         );
         assert_eq!(result, SExpr::list_of(&[
             SExpr::symbol(IF),
@@ -645,7 +647,7 @@ mod macro_expander_tests {
     fn test_or_with_literals() {
         let result = expand_with_macro(
             "(defmacro or [a b] `(if ~a ~a ~b))",
-            "(or :false 42)"
+            "(or false 42)"
         );
         assert_eq!(result, SExpr::list_of(&[
             SExpr::symbol(IF),
@@ -782,7 +784,7 @@ mod macro_expander_tests {
         let mut ns = Namespaces::new_default();
 
 
-        let def1 = source_to_ast("(defmacro and [a b] `(if ~a ~b :false))").unwrap();
+        let def1 = source_to_ast("(defmacro and [a b] `(if ~a ~b false))").unwrap();
         e.expand(&mut ns, &mut codegen, def1).unwrap();
 
         let def2 = source_to_ast("(defmacro when [test body] `(if ~test ~body nil))").unwrap();
@@ -832,7 +834,7 @@ mod macro_expander_tests {
         // Single body expression — splice should still work
         let result = expand_with_macro(
             "(defmacro when [test & body] `(if ~test (do ~@body) nil))",
-            "(when :true 42)"
+            "(when true 42)"
         );
         assert_eq!(result, SExpr::list_of(&[
             SExpr::symbol(IF),
@@ -846,7 +848,7 @@ mod macro_expander_tests {
     fn test_when_no_body() {
         let result = expand_with_macro(
             "(defmacro when [test & body] `(if ~test (do ~@body) nil))",
-            "(when :true)"
+            "(when true)"
         );
         assert_eq!(result, SExpr::list_of(&[
             SExpr::symbol(IF),
@@ -946,7 +948,7 @@ mod macro_expander_tests {
         // (and a b c) should expand to nested ifs
         // Blocked: (and) with 0 args panics — no base case
         let _result = expand_with_macro(
-            "(defmacro and [a & rest] `(if ~a (and ~@rest) :false))",
+            "(defmacro and [a & rest] `(if ~a (and ~@rest) false))",
             "(and p q r)"
         );
     }

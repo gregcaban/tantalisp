@@ -5,7 +5,7 @@ use std::{
 
 use crate::{
     MacroEvaluator, codegen::runtime::{
-        self, DispatchCache, JitCompilerHandle, TAG_LIST, TAG_SYMBOL, alloc_closure, alloc_cons_cell, alloc_lisp_val, alloc_string, lisp_val_decref, lisp_val_incref, lisp_val_print_refcount, runtime_get_var, runtime_list_concat, runtime_lookup_fn, runtime_map_assoc, runtime_map_contains, runtime_map_dissoc, runtime_map_get, runtime_map_keys, runtime_map_len, runtime_map_merge, runtime_map_new, runtime_map_vals, runtime_poly_assoc, runtime_poly_conj, runtime_poly_contains, runtime_poly_count, runtime_poly_empty_q, runtime_poly_first, runtime_poly_get, runtime_poly_nth, runtime_poly_rest, runtime_poly_seq, runtime_println, runtime_register_fn, runtime_require, runtime_set_add, runtime_set_contains, runtime_set_difference, runtime_set_intersection, runtime_set_len, runtime_set_new, runtime_set_remove, runtime_set_union, runtime_set_var, runtime_specialize_and_call, runtime_vector_get, runtime_vector_len, runtime_vector_new, runtime_vector_push, runtime_vector_set
+        self, DispatchCache, JitCompilerHandle, TAG_KEYWORD, TAG_LIST, TAG_SYMBOL, alloc_closure, alloc_cons_cell, alloc_lisp_val, alloc_string, lisp_val_decref, lisp_val_incref, lisp_val_print_refcount, runtime_get_var, runtime_list_concat, runtime_lookup_fn, runtime_map_assoc, runtime_map_contains, runtime_map_dissoc, runtime_map_get, runtime_map_keys, runtime_map_len, runtime_map_merge, runtime_map_new, runtime_map_vals, runtime_poly_assoc, runtime_poly_conj, runtime_poly_contains, runtime_poly_count, runtime_poly_empty_q, runtime_poly_first, runtime_poly_get, runtime_poly_nth, runtime_poly_rest, runtime_poly_seq, runtime_println, runtime_register_fn, runtime_require, runtime_set_add, runtime_set_contains, runtime_set_difference, runtime_set_intersection, runtime_set_len, runtime_set_new, runtime_set_remove, runtime_set_union, runtime_set_var, runtime_specialize_and_call, runtime_vector_get, runtime_vector_len, runtime_vector_new, runtime_vector_push, runtime_vector_set
     }, ir::{
         abstract_interpreter::AbstractInterpreter, instructions::{self, CompilationState, Function, Instruction, Terminator}, ir_types::{BlockId, Constant, FunctionId, FunctionSpecializationInterner, Operator, SpecializationKey, SsaId, SymbolId, Type, TypedValue}, lower_to_ir, type_applicator::TypeApplicator
     }, parser::SExpr
@@ -1921,6 +1921,7 @@ impl<'ctx> CodeGen<'ctx> {
             Constant::Unit => self.box_nil().map(|p| p.into()), // Could use a null pointer, but really hate the idea and unsure we really have unit types
             Constant::Nil => self.box_nil().map(|p| p.into()),
             Constant::Symbol(str) => self.box_symbol(str).map(|r| r.into()),
+            Constant::Keyword(str) => self.box_keyword(str).map(|r| r.into()),
         }
     }
 
@@ -2071,6 +2072,40 @@ impl<'ctx> CodeGen<'ctx> {
 
         // write STRING_TAG 
         self.lisp_val_set_tag(new_lisp_val_ptr, TAG_SYMBOL)?;
+
+
+        //allocate space for the string itself (null-terminated )
+        let str_len = value.len() + 1; //+1 for null
+        let str_size = self.ctx.i64_type().const_int(str_len as u64, false);
+
+        let str_ptr = self.alloc_string(str_size)?;
+
+        // Create a global constant for the source string, as it will come from literal values in source code (list "a" )
+        // This creates a read-only string in the data section
+        let src_str = self.builder.build_global_string_ptr(value, "str_literal")?;
+
+        //Copy the string data using memcpy
+        //memcpy(dest, src, size)
+        self.builder.build_call(self.memcpy_fn, 
+            &[
+            str_ptr.into(),
+            src_str.as_pointer_value().into(),
+            str_size.into() 
+        ], "memcpy_call")?;
+        
+
+        // set actual data
+        self.lisp_val_set_ptr_data(new_lisp_val_ptr, str_ptr)?;
+
+        Ok(new_lisp_val_ptr)
+
+    }
+
+    fn box_keyword(&mut self, value: &str) -> Result<PointerValue<'ctx>> {
+        let new_lisp_val_ptr = self.alloc_lisp_val()?;
+
+        // write STRING_TAG 
+        self.lisp_val_set_tag(new_lisp_val_ptr, TAG_KEYWORD)?;
 
 
         //allocate space for the string itself (null-terminated )
@@ -2266,8 +2301,8 @@ impl<'ctx> CodeGen<'ctx> {
 
 
     /// Convert any LispVal to a boolean for use in conditionals
-    /// Falsy values: nil (tag 4) and :false (tag 1 with data=0)
-    /// Truthy values: everything else (ints, non-empty strings, lists, lambdas, :true)
+    /// Falsy values: nil (tag 4) and false (tag 1 with data=0)
+    /// Truthy values: everything else (ints, non-empty strings, lists, lambdas, true)
     fn lisp_val_to_truthy(&mut self, lisp_val_ptr: PointerValue<'ctx>) -> Result<IntValue<'ctx>> {
         let tag = self.lisp_val_tag(lisp_val_ptr)?;
 
@@ -2531,11 +2566,11 @@ fn lisp_val_to_string(lisp_val_ptr: *mut LispValLayout) -> Result<String> {
     match lisp_val.tag {
         TAG_INT => Ok(format!("{}", lisp_val.data)), // Int (i64)
         TAG_BOOL => {
-            // Bool - display as :true or :false
+            // Bool - display as true or false
             if lisp_val.data != 0 {
-                Ok(":true".to_string())
+                Ok("true".to_string())
             } else {
-                Ok(":false".to_string())
+                Ok("false".to_string())
             }
         }
         TAG_STRING | TAG_SYMBOL => {
@@ -2582,8 +2617,9 @@ fn lisp_val_to_string(lisp_val_ptr: *mut LispValLayout) -> Result<String> {
             let pairs: Result<Vec<String>> = map.0.iter().map(|(k, &v)| {
                 let key_str = match k {
                     runtime::MapKey::Int(i) => format!("{}", i),
-                    runtime::MapKey::Bool(b) => if *b { ":true".to_string() } else { ":false".to_string() },
+                    runtime::MapKey::Bool(b) => if *b { "true".to_string() } else { "false".to_string() },
                     runtime::MapKey::String(s) => format!("\"{}\"", s),
+                    runtime::MapKey::Keyword(s) => format!(":{}", s),
                 };
                 let val_str = lisp_val_to_string(v)?;
                 Ok(format!("{} {}", key_str, val_str))
@@ -2594,8 +2630,9 @@ fn lisp_val_to_string(lisp_val_ptr: *mut LispValLayout) -> Result<String> {
             let set = unsafe { &*(lisp_val.data as *const runtime::TlSet) };
             let elems: Vec<String> = set.0.iter().map(|k| match k {
                 runtime::MapKey::Int(i) => format!("{}", i),
-                runtime::MapKey::Bool(b) => if *b { ":true".to_string() } else { ":false".to_string() },
+                runtime::MapKey::Bool(b) => if *b { "true".to_string() } else { "false".to_string() },
                 runtime::MapKey::String(s) => format!("\"{}\"", s),
+                runtime::MapKey::Keyword(s) => format!(":{}", s),
             }).collect();
             Ok(format!("#{{{}}}", elems.join(" ")))
         }
@@ -2625,6 +2662,15 @@ pub fn lisp_val_to_sexpr(lisp_val_ptr: *mut LispValLayout) -> Result<SExpr> {
                 Ok(SExpr::qualified_symbol(ns, sym))
             } else {
                 Ok(SExpr::symbol(str_val))
+            }
+        }
+        TAG_KEYWORD => {
+            let str_val = list_val_data_to_str(lisp_val.data)
+                .ok_or(anyhow!("Failed to read String out of lisp_val"))?;
+            if let Some((ns, sym)) = str_val.split_once('/') {
+                Ok(SExpr::qualified_keyword(ns, sym))
+            } else {
+                Ok(SExpr::keyword(str_val))
             }
         }
         TAG_LIST => {

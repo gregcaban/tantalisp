@@ -57,6 +57,7 @@ pub enum SExpr {
     Bool(bool),
     String(String), 
     Symbol(String, String),
+    Keyword(String, String),
     List(Vec<SExpr>),
     Vector(Vec<SExpr>),
     Map(Vec<(SExpr, SExpr)>),
@@ -71,6 +72,14 @@ impl SExpr {
 
     pub fn qualified_symbol(ns: &str, s: &str) -> Self {
         Self::Symbol(ns.to_string(), s.to_string())
+    }
+
+    pub fn keyword(s: &str) -> Self {
+        Self::Keyword(String::new(), s.to_string())
+    }
+
+    pub fn qualified_keyword(ns: &str, s: &str) -> Self {
+        Self::Keyword(ns.to_string(), s.to_string())
     }
 
     pub fn string(s: &str) -> Self {
@@ -114,6 +123,7 @@ impl<'a, 'b> Iterator for Parser<'a> {
             Token::Bool(_) => self.consume_bool(),
             Token::String(_) => self.consume_string(),
             Token::Symbol(_) => self.consume_symbol(),
+            Token::Keyword(_) => self.consume_keyword(),
             Token::LeftBracket => self.consume_vector(),
             Token::LeftBrace => self.consume_map(),
             Token::HashBrace => self.consume_set(),
@@ -322,6 +332,24 @@ impl<'a> Parser<'a> {
             bail!("Failed to parse String, expected int.")
         }
     }
+
+    fn consume_keyword(&mut self) -> Result<SExpr> {
+        if let Some(Token::Keyword(s)) = self.consume() {
+            // Only treat `/` as a namespace separator when both sides are non-empty.
+            // The bare `/` symbol is the division operator, not a qualifier; and
+            // `foo/` / `/foo` aren't valid qualified names.
+            match s.split_once('/') {
+                Some((ns, sym)) if !ns.is_empty() && !sym.is_empty() =>
+                    Ok(SExpr::qualified_keyword(ns, sym)),
+                Some((s, t)) if t.is_empty() && s.starts_with(":") =>   
+                    Ok(SExpr::qualified_keyword(self.current_ns(), s)),
+                _ => Ok(SExpr::keyword(s)),
+            }
+        } else {
+            bail!("Failed to parse String, expected int.")
+        }
+    }
+    
     
     fn consume_quote(&mut self) -> Result<SExpr> {
         self.consume(); //consume ' 
@@ -381,6 +409,7 @@ impl std::fmt::Debug for SExpr {
             SExpr::Map(pairs) => write!(f, "Map({:?})", pairs),
             SExpr::Set(elems) => write!(f, "Set({:?})", elems),
             SExpr::BuiltinFn(name, _) => write!(f, "BuiltinFn({})", name),
+            SExpr::Keyword(ns, k) => if ns.is_empty() { write!(f, "Keyword({})", k) } else { write!(f, "Keyword({}/{})", ns, k)} 
         }
     }
 }
@@ -392,6 +421,7 @@ impl PartialEq for SExpr {
             (SExpr::Bool(a), SExpr::Bool(b)) => a == b,
             (SExpr::String(a), SExpr::String(b)) => a == b,
             (SExpr::Symbol(ns_a, a), SExpr::Symbol(ns_b, b)) => ns_a == ns_b && a == b,
+            (SExpr::Keyword(ns_a, a), SExpr::Keyword(ns_b, b)) => ns_a == ns_b && a == b,
             (SExpr::List(a), SExpr::List(b)) => a == b,
             (SExpr::Vector(a), SExpr::Vector(b)) => a == b,
             // Map/Set are logically unordered — and when reflected from a runtime
@@ -414,6 +444,7 @@ impl std::fmt::Display for SExpr {
             SExpr::Bool(b) => write!(f, "{}", if *b { "true" } else { "false" }),
             SExpr::String(s) => write!(f, "\"{}\"", s),
             SExpr::Symbol(ns, s) => if ns.is_empty() { write!(f, "{}", s) } else {  write!(f, "{}/{}", ns, s) },
+            SExpr::Keyword(ns, s) => if ns.is_empty() { write!(f, ":{}", s) } else {  write!(f, ":{}/{}", ns, s) },
             SExpr::List(exprs) => {
                         write!(f, "(")?;
                         for (i, expr) in exprs.iter().enumerate() {
@@ -449,6 +480,7 @@ impl std::fmt::Display for SExpr {
                         write!(f, "}}")
                     }
             SExpr::BuiltinFn(name, _) => write!(f, "#<builtin:{}>", name),
+            
         }
     }
 }

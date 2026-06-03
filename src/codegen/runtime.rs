@@ -13,6 +13,7 @@ pub const TAG_VECTOR: u8 = 6;
 pub const TAG_MAP: u8 = 7;
 pub const TAG_SET: u8 = 8;
 pub const TAG_SYMBOL: u8 =  9;
+pub const TAG_KEYWORD: u8 =  10;
 
 // ┌─────────────────┐
 // │ LispVal         │
@@ -70,6 +71,7 @@ pub enum MapKey {
     Int(i64),
     Bool(bool),
     String(String),
+    Keyword(String)
 }
 
 // Safety: collection element pointers are managed by refcounting
@@ -520,6 +522,12 @@ fn lisp_val_to_map_key(val: *mut LispValLayout) -> Option<MapKey> {
                 let c_str = std::ffi::CStr::from_ptr(str_ptr);
                 Some(MapKey::String(c_str.to_string_lossy().into_owned()))
             }
+            TAG_KEYWORD  => {
+                let str_ptr = (*val).data as *const i8;
+                if str_ptr.is_null() { return None; }
+                let c_str = std::ffi::CStr::from_ptr(str_ptr);
+                Some(MapKey::Keyword(c_str.to_string_lossy().into_owned()))
+            }
             _ => None
         }
     }
@@ -534,6 +542,11 @@ pub fn map_key_to_sexpr(key: &MapKey) -> SExpr {
         MapKey::Int(i) => SExpr::Int(*i),
         MapKey::Bool(b) => SExpr::Bool(*b),
         MapKey::String(s) => SExpr::String(s.clone()),
+        MapKey::Keyword(k) => match k.split_once('/') {
+                Some((ns, sym)) if !ns.is_empty() && !sym.is_empty() =>
+                    SExpr::qualified_keyword(ns, sym),
+                _ => SExpr::keyword(k),
+            }
     }
 }
 
@@ -1367,6 +1380,11 @@ fn map_key_to_lisp_val(key: &MapKey) -> *mut LispValLayout {
                 let c_str = std::ffi::CString::new(s.as_str()).unwrap();
                 (*lisp_val).data = c_str.into_raw() as i64;
             }
+            MapKey::Keyword(k) => {
+                (*lisp_val).tag = TAG_KEYWORD;
+                let c_str = std::ffi::CString::new(k.as_str()).unwrap();
+                (*lisp_val).data = c_str.into_raw() as i64;
+            },
         }
     }
     lisp_val
@@ -1439,7 +1457,7 @@ pub fn lisp_val_to_display_string(val: *mut LispValLayout) -> String {
     unsafe {
         match (*val).tag {
             TAG_INT => format!("{}", (*val).data),
-            TAG_BOOL => if (*val).data != 0 { ":true".to_string() } else { ":false".to_string() },
+            TAG_BOOL => if (*val).data != 0 { "true".to_string() } else { "false".to_string() },
             TAG_STRING => {
                 let str_ptr = (*val).data as *const i8;
                 if str_ptr.is_null() { return "\"\"".to_string(); }
@@ -1458,8 +1476,9 @@ pub fn lisp_val_to_display_string(val: *mut LispValLayout) -> String {
                 let entries: Vec<String> = tl_map.0.iter().map(|(k, &v)| {
                     let key_str = match k {
                         MapKey::Int(i) => format!("{}", i),
-                        MapKey::Bool(b) => if *b { ":true".to_string() } else { ":false".to_string() },
+                        MapKey::Bool(b) => if *b { "true".to_string() } else { "false".to_string() },
                         MapKey::String(s) => format!("\"{}\"", s),
+                        MapKey::Keyword(k) => format!(":{}", k),
                     };
                     format!("{} {}", key_str, lisp_val_to_display_string(v))
                 }).collect();
@@ -1470,8 +1489,9 @@ pub fn lisp_val_to_display_string(val: *mut LispValLayout) -> String {
                 let contents: Vec<String> = tl_set.0.iter().map(|k| {
                     match k {
                         MapKey::Int(i) => format!("{}", i),
-                        MapKey::Bool(b) => if *b { ":true".to_string() } else { ":false".to_string() },
+                        MapKey::Bool(b) => if *b { "true".to_string() } else { "false".to_string() },
                         MapKey::String(s) => format!("\"{}\"", s),
+                        MapKey::Keyword(k) => format!(":{}", k),
                     }
                 }).collect();
                 format!("#{{{}}}", contents.join(" "))
@@ -1494,7 +1514,7 @@ fn free_lisp_val(val: *mut LispValLayout) {
 
     let tag = unsafe { (*val).tag };
     match tag {
-        TAG_STRING | TAG_SYMBOL => {
+        TAG_STRING | TAG_SYMBOL | TAG_KEYWORD => {
             unsafe {
                 let str_ptr =  (*val).data as *mut u8 ;
                 if !str_ptr.is_null() {

@@ -32,15 +32,14 @@ fn prelude_function_resolves_via_core_qualifier() {
 #[test]
 fn prelude_macro_resolves_bare_from_user() {
     let mut t = with_prelude();
-    let result = t.eval("(when :true 42)").unwrap();
+    let result = t.eval("(when true 42)").unwrap();
     assert_eq!(result, "42");
 }
 
 #[test]
 fn user_can_shadow_prelude_def() {
     let mut t = with_prelude();
-    // sentinel value 999 (we can't use a keyword like :overridden — lexer only
-    // supports :true/:false for now)
+    // sentinel value 999
     t.eval("(def map (fn [_ _] 999))").unwrap();
     // bare `map` now resolves to user's def
     let result = t.eval("(map (fn [x] x) '(1 2 3))").unwrap();
