@@ -112,8 +112,8 @@ fn redef_with_type_change_works() {
     let mut t = fresh();
     t.eval("(def v 7)").unwrap();
     assert_eq!(t.eval("v").unwrap(), "7");
-    t.eval("(def v :true)").unwrap();
-    assert_eq!(t.eval("v").unwrap(), ":true");
+    t.eval("(def v true)").unwrap();
+    assert_eq!(t.eval("v").unwrap(), "true");
     t.eval("(def v '(1 2 3))").unwrap();
     assert_eq!(t.eval("v").unwrap(), "(1 2 3)");
 }

@@ -326,6 +326,7 @@ impl Interpreter {
             SExpr::Int(n) => Ok(SExpr::Int(n)),
             SExpr::Bool(b) => Ok(SExpr::Bool(b)),
             SExpr::String(s) => Ok(SExpr::String(s)),
+            SExpr::Keyword(ns, s) => Ok(SExpr::Keyword(ns, s)),
             SExpr::Symbol(sym_ns, sym) => self.lookup_symbol(ns, locals, &sym_ns, &sym),
             SExpr::Vector(sexprs) => {
                 let vs: Result<Vec<SExpr>> = sexprs.into_iter().map(|e| self.eval_expr(ns, locals, e)).collect();
