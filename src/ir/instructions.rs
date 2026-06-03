@@ -560,7 +560,7 @@ pub struct SsaInfo {
     pub function_id: Option<FunctionId>
 }
 
-/// Namespace (module) containing all functions in current compilation unit
+/// Struct containing all functions and other metadata in current compilation unit
 pub struct CompilationState {
     pub functions: HashMap<FunctionId, Function>,
     // Ssa -> Type (and other metadata)

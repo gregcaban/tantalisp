@@ -394,6 +394,13 @@ impl PartialEq for SExpr {
             (SExpr::Symbol(ns_a, a), SExpr::Symbol(ns_b, b)) => ns_a == ns_b && a == b,
             (SExpr::List(a), SExpr::List(b)) => a == b,
             (SExpr::Vector(a), SExpr::Vector(b)) => a == b,
+            // Map/Set are logically unordered — and when reflected from a runtime
+            // HashMap (e.g. macro expansion) the iteration order is nondeterministic,
+            // so compare order-independently.
+            (SExpr::Map(a), SExpr::Map(b)) =>
+                a.len() == b.len() && a.iter().all(|pair| b.contains(pair)),
+            (SExpr::Set(a), SExpr::Set(b)) =>
+                a.len() == b.len() && a.iter().all(|e| b.contains(e)),
             (SExpr::BuiltinFn(n1, _), SExpr::BuiltinFn(n2, _)) => n1 == n2,
             _ => false,
         }

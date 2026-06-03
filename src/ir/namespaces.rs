@@ -5,23 +5,6 @@ use crate::{ir::ir_types::SymbolId, macro_expander::MacroDef};
 pub const DEFAULT_NAMESPACE_NAME: &str = "user";
 pub const CORE_NAMESPACE_NAME: &str = "core"; 
 
-/// Per-namespace name-resolution state.
-///
-/// NOTE — divergence from Clojure: we store values (`defs`) and macros
-/// (`macros`) in *two separate maps*. Clojure unifies both into a single
-/// `Var` slot per name. Consequence: in tantalisp, `(def foo 1)` and
-/// `(defmacro foo ...)` in the same ns silently coexist; in Clojure the
-/// second would replace the first (with a warning).
-///
-/// Macros still win at call sites — `macro_expander.rs::expand_list` checks
-/// `is_macro_sym` before falling through to value dispatch. So a same-name
-/// value/macro pair is invisible in practice.
-///
-/// Long-term fix: unify into a single `bindings: HashMap<String, Binding>`
-/// where `Binding` carries a kind tag (Value / Macro / Primop / SpecialForm).
-/// Best landed alongside the Option C primop migration; see
-/// `proposals/namespace-system-implementation.md` §7 and the entry in
-/// `memory/TODO.md`.
 pub struct Namespace {
     pub name: String,
     pub defs: HashMap<String, SymbolId>,
