@@ -6,7 +6,7 @@
 //!       `(do (in-ns ~ns-name) ~@clauses))
 //!
 //! Both regular clauses (def, defn, let) and quoted-spec clauses
-//! (`(require 'foo)`, `(require '(foo as f))`, etc.) work — the parser
+//! (`(require 'foo)`, `(require '[foo :as f])`, etc.) work — the parser
 //! desugars `'foo` to `(quote foo)`, so the quote survives macro splices.
 //!
 //! The unsupported tests are intentionally `assert!(...is_err())` so they
@@ -86,14 +86,14 @@ fn ns_macro_with_require_bare() {
 #[test]
 fn ns_macro_with_require_as() {
     let mut t = fresh();
-    t.eval("(ns my.app (require '(tests.fixtures.g as g)))").unwrap();
+    t.eval("(ns my.app (require '[tests.fixtures.g :as g]))").unwrap();
     assert_eq!(t.eval("g/hi").unwrap(), "1");
 }
 
 #[test]
 fn ns_macro_with_require_refer() {
     let mut t = fresh();
-    t.eval("(ns my.app (require '(tests.fixtures.r refer [foo])))").unwrap();
+    t.eval("(ns my.app (require '[tests.fixtures.r :refer [foo]]))").unwrap();
     assert_eq!(t.eval("foo").unwrap(), "7");
 }
 
@@ -119,42 +119,38 @@ fn do_form_also_works_for_in_ns_plus_require() {
 }
 
 // ============================================================================
-// NOT implemented — Clojure-style keyword syntax
+// Clojure-style keyword require specs — `:as` / `:refer`
 // ============================================================================
-//
-// Tantalisp's lexer only accepts `:true` and `:false` after a colon.
-// Real keywords (`:require`, `:as`, `:refer`, `:exclude`) need
-// generalizing `consume_bool` first.
 
 #[test]
-fn unsupported_clojure_keyword_require_syntax_fails() {
+fn require_keyword_as_clause_works() {
+    let mut t = fresh();
+    t.eval("(require '[tests.fixtures.g :as g])").unwrap();
+    assert_eq!(t.eval("g/hi").unwrap(), "1");
+}
+
+#[test]
+fn require_keyword_refer_clause_works() {
+    let mut t = fresh();
+    t.eval("(require '[tests.fixtures.r :refer [foo]])").unwrap();
+    assert_eq!(t.eval("foo").unwrap(), "7");
+}
+
+// ============================================================================
+// NOT implemented — `(ns ... (:require ...))` clause form
+// ============================================================================
+//
+// Keywords now lex and `(require '[lib :as x])` works, but the `ns` macro
+// does not yet expand a `(:require ...)` clause into require calls — it still
+// splices clauses verbatim, so a keyword-headed clause evaluates as a call.
+
+#[test]
+fn unsupported_ns_require_clause_fails() {
     let mut t = fresh();
     let result = t.eval("(ns my.app (:require [tests.fixtures.greet]))");
     assert!(
         result.is_err(),
-        "Clojure-style (:require ...) should fail until keywords land — got {:?}",
-        result
-    );
-}
-
-#[test]
-fn unsupported_keyword_as_clause_fails() {
-    let mut t = fresh();
-    let result = t.eval("(require '[tests.fixtures.g :as g])");
-    assert!(
-        result.is_err(),
-        ":as keyword unsupported — got {:?}",
-        result
-    );
-}
-
-#[test]
-fn unsupported_keyword_refer_clause_fails() {
-    let mut t = fresh();
-    let result = t.eval("(require '[tests.fixtures.r :refer [foo]])");
-    assert!(
-        result.is_err(),
-        ":refer keyword unsupported — got {:?}",
+        "(ns ... (:require ...)) clause not wired yet — got {:?}",
         result
     );
 }

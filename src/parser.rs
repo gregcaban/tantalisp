@@ -334,19 +334,35 @@ impl<'a> Parser<'a> {
     }
 
     fn consume_keyword(&mut self) -> Result<SExpr> {
-        if let Some(Token::Keyword(s)) = self.consume() {
-            // Only treat `/` as a namespace separator when both sides are non-empty.
-            // The bare `/` symbol is the division operator, not a qualifier; and
-            // `foo/` / `/foo` aren't valid qualified names.
-            match s.split_once('/') {
-                Some((ns, sym)) if !ns.is_empty() && !sym.is_empty() =>
-                    Ok(SExpr::qualified_keyword(ns, sym)),
-                Some((s, t)) if t.is_empty() && s.starts_with(":") =>   
-                    Ok(SExpr::qualified_keyword(self.current_ns(), s)),
-                _ => Ok(SExpr::keyword(s)),
+        if let Some(Token::Keyword(body)) = self.consume() {
+            // The lexer strips only the FIRST `:`. A `::`-prefixed keyword
+            // therefore arrives with a leading `:` still on `body` — these are
+            // auto-resolved: `::name` → current ns, `::alias/name` → the ns the
+            // alias points to (resolved here, at read time).
+            if let Some(rest) = body.strip_prefix(':') {
+                return match rest.split_once('/') {
+                    Some((alias, name)) if !alias.is_empty() && !name.is_empty() => {
+                        let ns = self.namespaces.resolve_alias(alias).ok_or_else(|| {
+                            anyhow!("unknown namespace alias `{}` in `::{}`", alias, rest)
+                        })?;
+                        Ok(SExpr::qualified_keyword(ns, name))
+                    }
+                    None if !rest.is_empty() =>
+                        Ok(SExpr::qualified_keyword(self.current_ns(), rest)),
+                    _ => bail!("malformed auto-resolved keyword `::{}`", rest),
+                };
+            }
+
+            // Literal keyword. Only treat `/` as a ns separator when both sides
+            // are non-empty; otherwise it's a bare keyword (e.g. `:/`). The ns of
+            // a literal `:ns/name` is kept verbatim — not resolved or validated.
+            match body.split_once('/') {
+                Some((ns, name)) if !ns.is_empty() && !name.is_empty() =>
+                    Ok(SExpr::qualified_keyword(ns, name)),
+                _ => Ok(SExpr::keyword(body)),
             }
         } else {
-            bail!("Failed to parse String, expected int.")
+            bail!("Expected a keyword token")
         }
     }
     
