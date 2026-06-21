@@ -63,7 +63,7 @@ fn require_is_idempotent() {
 #[test]
 fn require_as_creates_resolvable_alias() {
     let mut t = fresh();
-    t.eval("(require '(tests.fixtures.g as g))").unwrap();
+    t.eval("(require '[tests.fixtures.g :as g])").unwrap();
     let result = t.eval("g/hi").unwrap();
     assert_eq!(result, "1");
 }
@@ -71,7 +71,7 @@ fn require_as_creates_resolvable_alias() {
 #[test]
 fn require_refer_imports_bare_names() {
     let mut t = fresh();
-    t.eval("(require '(tests.fixtures.r refer [foo]))").unwrap();
+    t.eval("(require '[tests.fixtures.r :refer [foo]])").unwrap();
     // foo was :refer'd — bare reference resolves
     assert_eq!(t.eval("foo").unwrap(), "7");
     // bar was NOT :refer'd — only the fully qualified form works
