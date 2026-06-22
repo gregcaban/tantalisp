@@ -469,7 +469,8 @@ impl Operator {
         use Operator::*;
         match self {
             Add | Sub | Mul | Div | Mod => vec![Type::Int, Type::Int],
-            Lt | Gt | Le | Ge | Eq | Ne => vec![Type::Int, Type::Int],
+            Lt | Gt | Le | Ge => vec![Type::Int, Type::Int],
+            Eq | Ne => vec![Type::Any, Type::Any],
             And | Or => vec![Type::Bool, Type::Bool],
             Not => vec![Type::Bool],
             ListHead | ListTail | ListLen => vec![Type::List],
@@ -823,10 +824,15 @@ mod ir_types_tests {
     #[test]
     fn test_required_arg_types_comparison() {
         use Operator::*;
-        for op in [Lt, Gt, Le, Ge, Eq, Ne] {
+        for op in [Lt, Gt, Le, Ge] {
             assert_eq!(op.required_arg_types(), vec![Type::Int, Type::Int],
                 "{:?} should require two Ints", op);
         }
+        for op in [Eq, Ne] {
+            assert_eq!(op.required_arg_types(), vec![Type::Any, Type::Any],
+                "{:?} should require two Any vals", op);
+        }
+         
     }
 
     #[test]
