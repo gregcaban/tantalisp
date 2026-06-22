@@ -5,7 +5,7 @@ use std::{
 
 use crate::{
     MacroEvaluator, codegen::runtime::{
-        self, DispatchCache, JitCompilerHandle, TAG_KEYWORD, TAG_LIST, TAG_SYMBOL, alloc_closure, alloc_cons_cell, alloc_lisp_val, alloc_string, lisp_val_decref, lisp_val_incref, lisp_val_print_refcount, runtime_get_var, runtime_list_concat, runtime_lookup_fn, runtime_map_assoc, runtime_map_contains, runtime_map_dissoc, runtime_map_get, runtime_map_keys, runtime_map_len, runtime_map_merge, runtime_map_new, runtime_map_vals, runtime_poly_assoc, runtime_poly_conj, runtime_poly_contains, runtime_poly_count, runtime_poly_empty_q, runtime_poly_first, runtime_poly_get, runtime_poly_nth, runtime_poly_rest, runtime_poly_seq, runtime_println, runtime_register_fn, runtime_require, runtime_set_add, runtime_set_contains, runtime_set_difference, runtime_set_intersection, runtime_set_len, runtime_set_new, runtime_set_remove, runtime_set_union, runtime_set_var, runtime_specialize_and_call, runtime_vector_get, runtime_vector_len, runtime_vector_new, runtime_vector_push, runtime_vector_set
+        self, DispatchCache, JitCompilerHandle, TAG_KEYWORD, TAG_LIST, TAG_SYMBOL, alloc_closure, alloc_cons_cell, alloc_lisp_val, alloc_string, lisp_val_decref, lisp_val_incref, lisp_val_print_refcount, runtime_equals, runtime_get_var, runtime_list_concat, runtime_lookup_fn, runtime_map_assoc, runtime_map_contains, runtime_map_dissoc, runtime_map_get, runtime_map_keys, runtime_map_len, runtime_map_merge, runtime_map_new, runtime_map_vals, runtime_poly_assoc, runtime_poly_conj, runtime_poly_contains, runtime_poly_count, runtime_poly_empty_q, runtime_poly_first, runtime_poly_get, runtime_poly_nth, runtime_poly_rest, runtime_poly_seq, runtime_println, runtime_register_fn, runtime_require, runtime_set_add, runtime_set_contains, runtime_set_difference, runtime_set_intersection, runtime_set_len, runtime_set_new, runtime_set_remove, runtime_set_union, runtime_set_var, runtime_specialize_and_call, runtime_vector_get, runtime_vector_len, runtime_vector_new, runtime_vector_push, runtime_vector_set
     }, ir::{
         abstract_interpreter::AbstractInterpreter, instructions::{self, CompilationState, Function, Instruction, Terminator}, ir_types::{BlockId, Constant, FunctionId, FunctionSpecializationInterner, Operator, SpecializationKey, SsaId, SymbolId, Type, TypedValue}, lower_to_ir, type_applicator::TypeApplicator
     }, parser::SExpr
@@ -68,6 +68,9 @@ pub struct CodeGen<'ctx> {
 
     // I/O runtime FFI
     runtime_println_fn: FunctionValue<'ctx>,
+
+    // runtime equals
+    runtime_equals_fn: FunctionValue<'ctx>,
 
     // runtime require 
     runtime_require_fn: FunctionValue<'ctx>,
@@ -469,6 +472,10 @@ impl<'ctx> CodeGen<'ctx> {
 
         let runtime_set_var_fn = module.add_function("runtime_set_var", set_var_type, None);
 
+        // declare fn: runtime_equals(ptr lisp_val, ptr lisp_val)
+        let runtime_equals_fn_type = ptr_type.fn_type(&[ptr_type.into(), ptr_type.into()], false);
+        let runtime_equals_fn = module.add_function("runtime_equals", runtime_equals_fn_type, None);
+
         //pub extern "C" fn runtime_register_fn(table_ptr: *mut std::ffi::c_void, function_id: u32, fn_ptr: *const u8) 
         let runtime_register_function_type = ctx.void_type().fn_type(&[
             ptr_type.into(), //function_table_ptr
@@ -602,6 +609,7 @@ impl<'ctx> CodeGen<'ctx> {
             runtime_lookup_function_fn,
             runtime_specialize_and_call_fn,
             runtime_println_fn,
+            runtime_equals_fn,
             runtime_require_fn,
             runtime_list_concat_fn,
             runtime_vector_new_fn,
@@ -699,6 +707,9 @@ impl<'ctx> CodeGen<'ctx> {
 
         // I/O FFI
         engine.add_global_mapping(&self.runtime_println_fn, runtime_println as *const () as usize);
+
+        // runtime_equals
+        engine.add_global_mapping(&self.runtime_equals_fn, runtime_equals as *const () as usize);
 
         // runtime require FFI
         engine.add_global_mapping(&self.runtime_require_fn, runtime_require as *const () as usize);
@@ -1432,6 +1443,40 @@ impl<'ctx> CodeGen<'ctx> {
             | Operator::And | Operator::Or)
     }
 
+    fn emit_equals(&mut self, args: &[SsaId], negate: bool) -> Result<BasicValueEnum<'ctx>> {
+        let (ty0, _) = self.lookup_ssa_id_with_type(&args[0])?;
+        let (ty1, _) = self.lookup_ssa_id_with_type(&args[1])?;
+        if ty0 == &Type::Int && ty1 == &Type::Int {
+            if negate {
+                emit_int_cmp_binop!(self, args[0], args[1], IntPredicate::NE, "ne")
+            } else {
+                emit_int_cmp_binop!(self, args[0], args[1], IntPredicate::EQ, "eq")
+            }
+            
+        } else {
+            let a0 = self.ensure_boxed(&args[0])?;
+            let a1 = self.ensure_boxed(&args[1])?;
+
+            let result = self.builder.build_call(self.runtime_equals_fn, 
+                &[
+                    a0.into(),
+                    a1.into()
+                ], "runtime_equals")?
+                .try_as_basic_value()
+                .left()
+                .ok_or(anyhow!("runtime_equals error"))?; 
+            let boolean_result = self.unbox_bool(result.into_pointer_value())?;
+            if negate {
+                let res = self.builder.build_not(boolean_result, "not")?;
+                Ok(res.into())
+            } else {
+                Ok(boolean_result.into())
+            }
+            
+            
+        }       
+    }
+
     fn emit_prim_op(&mut self, op: &Operator, args: &[SsaId], dest: &TypedValue) -> Result<BasicValueEnum<'ctx>> {
         if self.is_binop(op) && args.len() != 2 {
             bail!("{:?} required exactly 2 arguments, got: {}", op, args.len());
@@ -1444,10 +1489,10 @@ impl<'ctx> CodeGen<'ctx> {
             Operator::Mod => emit_int_binop!(self, args[0], args[1], build_int_signed_rem, "mod_int"),
             Operator::Lt => emit_int_cmp_binop!(self, args[0], args[1], IntPredicate::SLT, "lt"),
             Operator::Gt => emit_int_cmp_binop!(self, args[0], args[1], IntPredicate::SGT, "gt"),
-            Operator::Eq => emit_int_cmp_binop!(self, args[0], args[1], IntPredicate::EQ, "eq"),
+            Operator::Eq => self.emit_equals(args, false),
             Operator::Le => emit_int_cmp_binop!(self, args[0], args[1], IntPredicate::SLE, "le"),
             Operator::Ge => emit_int_cmp_binop!(self, args[0], args[1], IntPredicate::SGE, "ge"),
-            Operator::Ne => emit_int_cmp_binop!(self, args[0], args[1], IntPredicate::NE, "ne"),
+            Operator::Ne => self.emit_equals(args, true),
             Operator::And => emit_int_binop!(self, args[0], args[1], build_and, "and"),
             Operator::Or => emit_int_binop!(self, args[0], args[1], build_or, "or"),
             Operator::Not => {
