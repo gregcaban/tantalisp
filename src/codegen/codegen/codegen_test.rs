@@ -148,6 +148,131 @@ mod codegen_test {
     }
 
     // ============================================================================
+    // Polymorphic Equality (= / !=) over non-int types
+    //
+    // `=`/`!=` dispatch to runtime_equals for any operand that isn't statically
+    // Int. Covers scalars, collections (structural), cross-type, and nesting.
+    // ============================================================================
+
+    #[test]
+    fn test_eq_int_fast_path() {
+        // both operands statically Int -> fast native compare (no runtime_equals)
+        let mut lisp = new_bare();
+        assert_eq!(lisp.eval("(= 1 1)").unwrap(), "true");
+        assert_eq!(lisp.eval("(= 1 2)").unwrap(), "false");
+        assert_eq!(lisp.eval("(!= 1 2)").unwrap(), "true");
+        assert_eq!(lisp.eval("(!= 1 1)").unwrap(), "false");
+    }
+
+    #[test]
+    fn test_eq_keywords() {
+        let mut lisp = new_bare();
+        assert_eq!(lisp.eval("(= :a :a)").unwrap(), "true");
+        assert_eq!(lisp.eval("(= :a :b)").unwrap(), "false");
+    }
+
+    #[test]
+    fn test_eq_strings() {
+        let mut lisp = new_bare();
+        assert_eq!(lisp.eval("(= \"a\" \"a\")").unwrap(), "true");
+        assert_eq!(lisp.eval("(= \"a\" \"b\")").unwrap(), "false");
+    }
+
+    #[test]
+    fn test_eq_symbols() {
+        let mut lisp = new_bare();
+        assert_eq!(lisp.eval("(= 'a 'a)").unwrap(), "true");
+        assert_eq!(lisp.eval("(= 'a 'b)").unwrap(), "false");
+    }
+
+    #[test]
+    fn test_eq_bools() {
+        let mut lisp = new_bare();
+        assert_eq!(lisp.eval("(= true true)").unwrap(), "true");
+        assert_eq!(lisp.eval("(= true false)").unwrap(), "false");
+        assert_eq!(lisp.eval("(= false false)").unwrap(), "true");
+    }
+
+    #[test]
+    fn test_eq_nil() {
+        let mut lisp = new_bare();
+        assert_eq!(lisp.eval("(= nil nil)").unwrap(), "true");
+    }
+
+    #[test]
+    fn test_eq_distinguishes_types() {
+        // different tags are never equal (no scalar collisions, nil/false/0 distinct)
+        let mut lisp = new_bare();
+        assert_eq!(lisp.eval("(= 'a \"a\")").unwrap(), "false");  // symbol vs string
+        assert_eq!(lisp.eval("(= :a \"a\")").unwrap(), "false");  // keyword vs string
+        assert_eq!(lisp.eval("(= true 1)").unwrap(), "false");    // bool vs int
+        assert_eq!(lisp.eval("(= nil false)").unwrap(), "false"); // nil vs false
+        assert_eq!(lisp.eval("(= nil 0)").unwrap(), "false");     // nil vs int
+        assert_eq!(lisp.eval("(= :a [1 2 3])").unwrap(), "false"); // keyword vs vector
+    }
+
+    #[test]
+    fn test_eq_lists() {
+        let mut lisp = new_bare();
+        assert_eq!(lisp.eval("(= (list 1 2 3) (list 1 2 3))").unwrap(), "true");
+        assert_eq!(lisp.eval("(= (list 1 2 3) (list 1 9 3))").unwrap(), "false");
+        // a prefix of b is not equal (regression guard, both directions)
+        assert_eq!(lisp.eval("(= (list 1 2) (list 1 2 3))").unwrap(), "false");
+        assert_eq!(lisp.eval("(= (list 1 2 3) (list 1 2))").unwrap(), "false");
+    }
+
+    #[test]
+    fn test_eq_vectors() {
+        let mut lisp = new_bare();
+        assert_eq!(lisp.eval("(= [1 2 3] [1 2 3])").unwrap(), "true");
+        assert_eq!(lisp.eval("(= [1 2 3] [1 2 4])").unwrap(), "false");
+        assert_eq!(lisp.eval("(= [1 2 3] [1 2 3 4])").unwrap(), "false"); // length differs
+    }
+
+    #[test]
+    fn test_eq_sets() {
+        // structural, order-independent
+        let mut lisp = new_bare();
+        assert_eq!(lisp.eval("(= #{1 2 3} #{3 2 1})").unwrap(), "true");
+        assert_eq!(lisp.eval("(= #{1 2} #{1 3})").unwrap(), "false");
+    }
+
+    #[test]
+    fn test_eq_maps() {
+        let mut lisp = new_bare();
+        assert_eq!(lisp.eval("(= {:a 1 :b 2} {:b 2 :a 1})").unwrap(), "true"); // order-independent
+        assert_eq!(lisp.eval("(= {:a 1} {:a 2})").unwrap(), "false");          // differing value
+        assert_eq!(lisp.eval("(= {:a 1} {:a 1 :b 2})").unwrap(), "false");     // differing size
+    }
+
+    #[test]
+    fn test_eq_nested_collections() {
+        let mut lisp = new_bare();
+        assert_eq!(lisp.eval("(= [1 2 3 {:a 1}] [1 2 3 {:a 1}])").unwrap(), "true");
+        assert_eq!(lisp.eval("(= [1 2 3 {:a 1}] [1 2 3 {:a 2}])").unwrap(), "false");
+        assert_eq!(lisp.eval("(= {:a [1 2]} {:a [1 2]})").unwrap(), "true");
+    }
+
+    #[test]
+    fn test_eq_across_repl_lines() {
+        // operand pulled from a global defined on an earlier line
+        let mut lisp = new_bare();
+        assert_eq!(lisp.eval("(def x :a)").unwrap(), ":a");
+        assert_eq!(lisp.eval("(def y 42)").unwrap(), "42");
+        assert_eq!(lisp.eval("(= :a x)").unwrap(), "true");
+        assert_eq!(lisp.eval("(= :a y)").unwrap(), "false");
+    }
+
+    #[test]
+    fn test_ne_polymorphic() {
+        let mut lisp = new_bare();
+        assert_eq!(lisp.eval("(!= :a :b)").unwrap(), "true");
+        assert_eq!(lisp.eval("(!= :a :a)").unwrap(), "false");
+        assert_eq!(lisp.eval("(!= [1 2] [1 3])").unwrap(), "true");
+        assert_eq!(lisp.eval("(!= [1 2] [1 2])").unwrap(), "false");
+    }
+
+    // ============================================================================
     // If Expressions
     // ============================================================================
 
