@@ -517,16 +517,10 @@ fn lisp_val_to_map_key(val: *mut LispValLayout) -> Option<MapKey> {
             TAG_INT => Some(MapKey::Int((*val).data)),
             TAG_BOOL => Some(MapKey::Bool((*val).data != 0)),
             TAG_STRING | TAG_SYMBOL => {
-                let str_ptr = (*val).data as *const i8;
-                if str_ptr.is_null() { return None; }
-                let c_str = std::ffi::CStr::from_ptr(str_ptr);
-                Some(MapKey::String(c_str.to_string_lossy().into_owned()))
+                lisp_val_data_as_string(val).map(|s| MapKey::String(s))
             }
             TAG_KEYWORD  => {
-                let str_ptr = (*val).data as *const i8;
-                if str_ptr.is_null() { return None; }
-                let c_str = std::ffi::CStr::from_ptr(str_ptr);
-                Some(MapKey::Keyword(c_str.to_string_lossy().into_owned()))
+                lisp_val_data_as_string(val).map(|s| MapKey::Keyword(s))
             }
             _ => None
         }
@@ -814,6 +808,111 @@ pub extern "C" fn runtime_set_len(set_ptr: *mut LispValLayout) -> i64 {
 // ============================================================================
 // Polymorphic collection operations (runtime tag dispatch)
 // ============================================================================
+
+fn lisp_val_data_as_string(v: *mut LispValLayout) -> Option<String> {
+    let str_ptr =  unsafe { (*v).data as *const i8 };
+    if str_ptr.is_null() { return None; }
+    let c_str =  unsafe { std::ffi::CStr::from_ptr(str_ptr) };
+    Some(c_str.to_string_lossy().into_owned())
+}
+
+
+fn alloc_bool_lisp_val(v: bool) -> *mut LispValLayout {
+    let lisp_val = alloc_lisp_val();
+
+    unsafe {
+        (*lisp_val).tag = TAG_BOOL;
+        (*lisp_val).data = if v { 1 } else { 0 };
+    }
+
+    lisp_val
+}
+
+fn list_equal(a: *mut LispValLayout, b: *mut LispValLayout) -> bool {
+    let mut current_a = a;
+    let mut current_b = b;
+
+    unsafe {
+        while !current_a.is_null() && (*current_a).tag == TAG_LIST {
+            if current_b.is_null() || (*current_b).tag != TAG_LIST {
+                return false;
+            }
+            let cons_cell_a = (*current_a).data as *mut ConsCellLayout;
+            let cons_cell_b = (*current_b).data as *mut ConsCellLayout;
+            if cons_cell_a.is_null() && cons_cell_b.is_null() {
+                return true;
+            }
+            if cons_cell_a.is_null() || cons_cell_b.is_null() {
+                return false;
+            }
+            if !lisp_val_equal((*cons_cell_a).head, (*cons_cell_b).head) {
+                return false;
+            }
+            current_a = (*cons_cell_a).tail;
+            current_b = (*cons_cell_b).tail;
+        }
+    }
+
+    // since we iterated over whole list a, below will assure current_b is also empty
+    lisp_val_equal(current_a, current_b)
+}
+
+fn lisp_val_equal(a: *mut LispValLayout, b: *mut LispValLayout) -> bool {
+    if a.is_null() && b.is_null() {
+        return true;
+    }
+
+    if a.is_null() || b.is_null() {
+        return false;
+    }
+
+    unsafe {
+        match ((*a).tag, (*b).tag)  {
+            (TAG_NIL, TAG_NIL) => true,
+            (TAG_INT, TAG_INT) => (*a).data == (*b).data,
+            (TAG_BOOL, TAG_BOOL) => (*a).data == (*b).data,
+            (TAG_SYMBOL, TAG_SYMBOL) =>  lisp_val_data_as_string(a) == lisp_val_data_as_string(b),
+            (TAG_KEYWORD, TAG_KEYWORD) =>  lisp_val_data_as_string(a) == lisp_val_data_as_string(b),
+            (TAG_STRING, TAG_STRING) =>  lisp_val_data_as_string(a) == lisp_val_data_as_string(b),
+            (TAG_LIST, TAG_LIST) => list_equal(a, b),
+            (TAG_VECTOR, TAG_VECTOR) => {
+                let vec_a = &*((*a).data as *const TlVector);
+                let vec_b = &*((*b).data as *const TlVector);
+                vec_a.0.len() == vec_b.0.len() 
+                    && vec_a.0.iter()
+                        .zip(vec_b.0.iter())
+                        .all(|(&a, &b)| lisp_val_equal(a, b))
+            },
+            (TAG_SET, TAG_SET) => {
+                let set_a = &*((*a).data as *const TlSet);
+                let set_b = &*((*b).data as *const TlSet);
+                //just compare the underlying HashSets, since contents are MapKey vals and can be compared using ==
+                set_a.0 == set_b.0
+            },
+            (TAG_MAP, TAG_MAP) => {
+                let map_a = &*((*a).data as *const TlMap);
+                let map_b = &*((*b).data as *const TlMap);
+                map_a.0.len() == map_b.0.len()
+                    && map_a.0.iter()
+                        .all(|(k, &va)| map_b.0.get(k)
+                            .map_or(false, |&vb| 
+                                lisp_val_equal(va, vb)))
+            },
+            (TAG_LAMBDA, TAG_LAMBDA) => (*a).data == (*b).data, // lambdas are equal if data pointer refers to the same object
+            _ => false,
+            
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn runtime_equals(a: *mut LispValLayout, b: *mut LispValLayout) -> *mut LispValLayout {
+    let comp_result = lisp_val_equal(a, b);
+    lisp_val_decref(a);
+    lisp_val_decref(b);
+    alloc_bool_lisp_val(comp_result)
+}
+
 
 /// count: returns element count for any collection or string
 #[unsafe(no_mangle)]
@@ -2056,5 +2155,169 @@ mod tests {
         }
         lisp_val_print_refcount(nil_val);
         lisp_val_decref(nil_val);
+    }
+
+    // ----- equality (lisp_val_equal / runtime_eq) ------------------------------
+
+    fn mk_int(n: i64) -> *mut LispValLayout {
+        let v = alloc_lisp_val();
+        unsafe { (*v).tag = TAG_INT; (*v).data = n; }
+        v
+    }
+
+    fn mk_tagged_str(tag: u8, s: &str) -> *mut LispValLayout {
+        let v = alloc_lisp_val();
+        let p = CString::new(s).unwrap().into_raw();
+        unsafe { (*v).tag = tag; (*v).data = p as i64; }
+        v
+    }
+
+    #[test]
+    fn test_eq_scalars() {
+        // ints
+        let (a, b, c) = (mk_int(5), mk_int(5), mk_int(6));
+        assert!(lisp_val_equal(a, b), "5 == 5");
+        assert!(!lisp_val_equal(a, c), "5 != 6");
+        // keywords — the motivating case (= :a :a)
+        let (ka, ka2, kb) = (
+            mk_tagged_str(TAG_KEYWORD, "a"),
+            mk_tagged_str(TAG_KEYWORD, "a"),
+            mk_tagged_str(TAG_KEYWORD, "b"),
+        );
+        assert!(lisp_val_equal(ka, ka2), ":a == :a");
+        assert!(!lisp_val_equal(ka, kb), ":a != :b");
+
+        for v in [a, b, c, ka, ka2, kb] { lisp_val_decref(v); }
+    }
+
+    #[test]
+    fn test_eq_distinguishes_tags() {
+        // symbol "a" and string "a" must NOT be equal (no scalar collision)
+        let sym = mk_tagged_str(TAG_SYMBOL, "a");
+        let string = mk_tagged_str(TAG_STRING, "a");
+        assert!(!lisp_val_equal(sym, string), "'a != \"a\"");
+        // cross-tag: int vs keyword
+        let i = mk_int(1);
+        let kw = mk_tagged_str(TAG_KEYWORD, "a");
+        assert!(!lisp_val_equal(i, kw), "1 != :a");
+
+        for v in [sym, string, i, kw] { lisp_val_decref(v); }
+    }
+
+    #[test]
+    fn test_eq_nulls() {
+        assert!(lisp_val_equal(ptr::null_mut(), ptr::null_mut()), "null == null");
+        let v = mk_int(1);
+        assert!(!lisp_val_equal(v, ptr::null_mut()), "val != null");
+        assert!(!lisp_val_equal(ptr::null_mut(), v), "null != val");
+        lisp_val_decref(v);
+    }
+
+    #[test]
+    fn test_eq_lists() {
+        let a = build_list_from_elements(&[mk_int(1), mk_int(2), mk_int(3)]);
+        let b = build_list_from_elements(&[mk_int(1), mk_int(2), mk_int(3)]);
+        let prefix = build_list_from_elements(&[mk_int(1), mk_int(2)]);
+        let diff = build_list_from_elements(&[mk_int(1), mk_int(9), mk_int(3)]);
+
+        assert!(lisp_val_equal(a, b), "(1 2 3) == (1 2 3)");
+        assert!(!lisp_val_equal(a, prefix), "(1 2 3) != (1 2) — prefix is not equal");
+        assert!(!lisp_val_equal(prefix, a), "(1 2) != (1 2 3) — other direction");
+        assert!(!lisp_val_equal(a, diff), "(1 2 3) != (1 9 3)");
+
+        for v in [a, b, prefix, diff] { lisp_val_decref(v); }
+    }
+
+    #[test]
+    fn test_eq_vectors() {
+        let mk = |xs: &[i64]| {
+            let elems: Vec<_> = xs.iter().map(|&n| mk_int(n)).collect();
+            runtime_vector_new(elems.as_ptr(), elems.len() as u64)
+        };
+        let a = mk(&[1, 2, 3]);
+        let b = mk(&[1, 2, 3]);
+        let shorter = mk(&[1, 2]);
+        let diff = mk(&[1, 2, 4]);
+
+        assert!(lisp_val_equal(a, b), "[1 2 3] == [1 2 3]");
+        assert!(!lisp_val_equal(a, shorter), "[1 2 3] != [1 2] — length differs");
+        assert!(!lisp_val_equal(a, diff), "[1 2 3] != [1 2 4]");
+
+        for v in [a, b, shorter, diff] { lisp_val_decref(v); }
+    }
+
+    #[test]
+    fn test_eq_sets() {
+        let mk = |xs: &[i64]| {
+            let elems: Vec<_> = xs.iter().map(|&n| mk_int(n)).collect();
+            runtime_set_new(elems.as_ptr(), elems.len() as u64)
+        };
+        // same members, different insertion order -> still equal
+        let a = mk(&[1, 2, 3]);
+        let b = mk(&[3, 1, 2]);
+        let diff = mk(&[1, 2, 4]);
+
+        assert!(lisp_val_equal(a, b), "set 1,2,3 == set 3,1,2 (order-independent)");
+        assert!(!lisp_val_equal(a, diff), "set 1,2,3 != set 1,2,4");
+
+        for v in [a, b, diff] { lisp_val_decref(v); }
+    }
+
+    #[test]
+    fn test_eq_maps() {
+        let mk = |pairs: &[(i64, i64)]| {
+            let keys: Vec<_> = pairs.iter().map(|&(k, _)| mk_int(k)).collect();
+            let vals: Vec<_> = pairs.iter().map(|&(_, v)| mk_int(v)).collect();
+            runtime_map_new(keys.as_ptr(), vals.as_ptr(), pairs.len() as u64)
+        };
+        let a = mk(&[(1, 10), (2, 20)]);
+        let b = mk(&[(2, 20), (1, 10)]); // same entries, different order
+        let diff_val = mk(&[(1, 10), (2, 99)]);
+        let diff_size = mk(&[(1, 10)]);
+
+        assert!(lisp_val_equal(a, b), "map 1->10,2->20 == same entries reordered");
+        assert!(!lisp_val_equal(a, diff_val), "differing value -> not equal");
+        assert!(!lisp_val_equal(a, diff_size), "differing size -> not equal");
+
+        for v in [a, b, diff_val, diff_size] { lisp_val_decref(v); }
+    }
+
+    #[test]
+    fn test_eq_lambda_identity() {
+        // lambdas compare by data pointer identity
+        let a = alloc_lisp_val();
+        let b = alloc_lisp_val();
+        let c = alloc_lisp_val();
+        unsafe {
+            (*a).tag = TAG_LAMBDA; (*a).data = 0xBEEF;
+            (*b).tag = TAG_LAMBDA; (*b).data = 0xBEEF; // same identity
+            (*c).tag = TAG_LAMBDA; (*c).data = 0xCAFE; // different
+            assert!(lisp_val_equal(a, b), "same closure ptr -> equal");
+            assert!(!lisp_val_equal(a, c), "different closure ptr -> not equal");
+            // free only the LispVal boxes (data is a fake ptr, not a real closure)
+            drop(Box::from_raw(a));
+            drop(Box::from_raw(b));
+            drop(Box::from_raw(c));
+        }
+    }
+
+    #[test]
+    fn test_runtime_eq_boxes_and_consumes_args() {
+        let a = mk_int(7);
+        let b = mk_int(7);
+        // pretend each call slot holds its own ref
+        unsafe { (*a).refcount = 2; (*b).refcount = 2; }
+
+        let res = runtime_equals(a, b);
+        unsafe {
+            assert_eq!((*res).tag, TAG_BOOL, "result is a boxed bool");
+            assert_eq!((*res).data, 1, "7 == 7 -> true");
+            // runtime_eq consumes its operands (one decref each)
+            assert_eq!((*a).refcount, 1, "runtime_eq decref'd operand a");
+            assert_eq!((*b).refcount, 1, "runtime_eq decref'd operand b");
+        }
+        lisp_val_decref(res);
+        lisp_val_decref(a);
+        lisp_val_decref(b);
     }
 }
