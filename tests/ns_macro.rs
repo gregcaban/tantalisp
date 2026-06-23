@@ -137,22 +137,17 @@ fn require_keyword_refer_clause_works() {
 }
 
 // ============================================================================
-// NOT implemented — `(ns ... (:require ...))` clause form
+// `(ns ... (:require ...))` clause form
 // ============================================================================
 //
-// Keywords now lex and `(require '[lib :as x])` works, but the `ns` macro
-// does not yet expand a `(:require ...)` clause into require calls — it still
-// splices clauses verbatim, so a keyword-headed clause evaluates as a call.
+// The `ns` macro interprets a `(:require ...)` clause (Clojure-style) rather
+// than splicing it verbatim: each spec becomes its own `(require 'spec)` call.
 
 #[test]
-fn unsupported_ns_require_clause_fails() {
+fn ns_require_clause_loads_namespace() {
     let mut t = fresh();
-    let result = t.eval("(ns my.app (:require [tests.fixtures.greet]))");
-    assert!(
-        result.is_err(),
-        "(ns ... (:require ...)) clause not wired yet — got {:?}",
-        result
-    );
+    t.eval("(ns my.app (:require [tests.fixtures.greet]))").unwrap();
+    assert_eq!(t.eval("tests.fixtures.greet/hello").unwrap(), "42");
 }
 
 // ============================================================================
