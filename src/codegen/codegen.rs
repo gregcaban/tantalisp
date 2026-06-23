@@ -1510,9 +1510,11 @@ impl<'ctx> CodeGen<'ctx> {
                         Type::Int => self.box_int(v.into_int_value()),
                         Type::Bool => self.box_bool(v.into_int_value()),
                         Type::String => Ok(v.into_pointer_value()),
-                        Type::List => { 
-                            self.emit_retain(ssa_id)?;
-                            Ok(v.into_pointer_value())},
+                        // ListNew is in consumes(): the RefCountOptimizer Retains
+                        // each rc-typed arg before this instruction, so box_list
+                        // stores the optimizer's ref. No ad-hoc retain here — that
+                        // would double-count (leak), as it did only for List.
+                        Type::List => Ok(v.into_pointer_value()),
                         Type::Vector | Type::Map | Type::Set => Ok(v.into_pointer_value()),
                         Type::BoxedLispVal => Ok(v.into_pointer_value()),
                         Type::Function { .. } => Ok(v.into_pointer_value()),
