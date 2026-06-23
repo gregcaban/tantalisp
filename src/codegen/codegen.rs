@@ -2659,19 +2659,19 @@ fn lisp_val_to_string(lisp_val_ptr: *mut LispValLayout) -> Result<String> {
         TAG_LAMBDA => Ok("#<lambda>".to_string()), // Lambda
         TAG_VECTOR => {
             let vec = unsafe { &*(lisp_val.data as *const runtime::TlVector) };
-            let elems: Result<Vec<String>> = vec.0.iter().map(|&e| lisp_val_to_string(e)).collect();
+            let elems: Result<Vec<String>> = vec.0.iter().map(|e| lisp_val_to_string(e.ptr())).collect();
             Ok(format!("[{}]", elems?.join(" ")))
         }
         TAG_MAP => {
             let map = unsafe { &*(lisp_val.data as *const runtime::TlMap) };
-            let pairs: Result<Vec<String>> = map.0.iter().map(|(k, &v)| {
+            let pairs: Result<Vec<String>> = map.0.iter().map(|(k, v)| {
                 let key_str = match k {
                     runtime::MapKey::Int(i) => format!("{}", i),
                     runtime::MapKey::Bool(b) => if *b { "true".to_string() } else { "false".to_string() },
                     runtime::MapKey::String(s) => format!("\"{}\"", s),
                     runtime::MapKey::Keyword(s) => format!(":{}", s),
                 };
-                let val_str = lisp_val_to_string(v)?;
+                let val_str = lisp_val_to_string(v.ptr())?;
                 Ok(format!("{} {}", key_str, val_str))
             }).collect();
             Ok(format!("{{{}}}", pairs?.join(" ")))
@@ -2749,7 +2749,7 @@ pub fn lisp_val_to_sexpr(lisp_val_ptr: *mut LispValLayout) -> Result<SExpr> {
             let tl_vec = unsafe { &*(lisp_val.data as *const runtime::TlVector) };
             let mut items = vec![];
             for elem in tl_vec.0.iter() {
-                items.push(lisp_val_to_sexpr(*elem)?);
+                items.push(lisp_val_to_sexpr(elem.ptr())?);
             }
             Ok(SExpr::Vector(items))
         }
@@ -2757,7 +2757,7 @@ pub fn lisp_val_to_sexpr(lisp_val_ptr: *mut LispValLayout) -> Result<SExpr> {
             let tl_map = unsafe { &*(lisp_val.data as *const runtime::TlMap) };
             let mut pairs = vec![];
             for (k, v) in tl_map.0.iter() {
-                pairs.push((runtime::map_key_to_sexpr(k), lisp_val_to_sexpr(*v)?));
+                pairs.push((runtime::map_key_to_sexpr(k), lisp_val_to_sexpr(v.ptr())?));
             }
             Ok(SExpr::Map(pairs))
         }
