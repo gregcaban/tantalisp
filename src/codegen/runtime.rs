@@ -60,9 +60,64 @@ pub struct ClosureLayout {
 // if you add more fields, make sure to update it or LLVM will generate bad loads
 pub(crate) const CLOSURE_CAPTURES_FIELD_INDEX: u32 = 2;
 
-// Immutable collection wrappers (backed by imbl)
-pub struct TlVector(pub imbl::Vector<*mut LispValLayout>);
-pub struct TlMap(pub imbl::HashMap<MapKey, *mut LispValLayout>);
+/// Owning handle to a heap `LispVal` stored inside a collection.
+///
+/// `Clone` increfs and `Drop` decrefs, so imbl's structural sharing drives
+/// refcounting automatically: `imbl::clone()` shares Arc nodes WITHOUT cloning
+/// elements (no incref); a persistent update copies only the O(log n) changed
+/// path, cloning (increfing) just those elements; and dropping a collection
+/// decrefs exactly the elements in its uniquely-owned nodes. This makes
+/// structural sharing and refcounting compose correctly — see
+/// docs/adr/0001-single-ownership-refcounting.md (Option B).
+#[repr(transparent)]
+pub struct RcLispVal(pub *mut LispValLayout);
+
+impl RcLispVal {
+    /// Adopt an already-owned reference WITHOUT increfing. Used by container
+    /// CONSTRUCTORS (VectorNew/MapNew — in `consumes()`), where the optimizer
+    /// already Retained the element (or it's a freshly-boxed scalar).
+    #[inline]
+    pub fn adopt(p: *mut LispValLayout) -> Self {
+        RcLispVal(p)
+    }
+    /// Acquire a NEW owned reference to a borrowed pointer (increfs). Used by
+    /// UPDATE ops (push/set/assoc/conj — NOT in `consumes()`, so their args are
+    /// borrowed) when storing a borrowed element into the new collection.
+    #[inline]
+    pub fn acquire(p: *mut LispValLayout) -> Self {
+        lisp_val_incref(p);
+        RcLispVal(p)
+    }
+    /// Borrow the raw pointer (no refcount change).
+    #[inline]
+    pub fn ptr(&self) -> *mut LispValLayout {
+        self.0
+    }
+    /// Hand a NEW owned reference out of the collection (increfs).
+    #[inline]
+    pub fn share_out(&self) -> *mut LispValLayout {
+        lisp_val_incref(self.0);
+        self.0
+    }
+}
+
+impl Clone for RcLispVal {
+    fn clone(&self) -> Self {
+        lisp_val_incref(self.0);
+        RcLispVal(self.0)
+    }
+}
+
+impl Drop for RcLispVal {
+    fn drop(&mut self) {
+        lisp_val_decref(self.0);
+    }
+}
+
+// Immutable collection wrappers (backed by imbl). Elements are RcLispVal so
+// refcounting follows imbl's structural sharing (see RcLispVal).
+pub struct TlVector(pub imbl::Vector<RcLispVal>);
+pub struct TlMap(pub imbl::HashMap<MapKey, RcLispVal>);
 pub struct TlSet(pub imbl::HashSet<MapKey>);
 
 // Keys for maps and sets — must be hashable
@@ -75,6 +130,7 @@ pub enum MapKey {
 }
 
 // Safety: collection element pointers are managed by refcounting
+unsafe impl Send for RcLispVal {}
 unsafe impl Send for TlVector {}
 unsafe impl Send for TlMap {}
 unsafe impl Send for TlSet {}
@@ -396,8 +452,9 @@ pub extern "C" fn runtime_vector_new(elements: *const *mut LispValLayout, count:
     let mut vec = imbl::Vector::new();
     for i in 0..count as usize {
         let elem = unsafe { *elements.add(i) };
-        lisp_val_incref(elem);
-        vec.push_back(elem);
+        // adopt the caller's ref (the optimizer Retained rc elements; scalars
+        // are freshly boxed at rc 1) — no extra incref.
+        vec.push_back(RcLispVal::adopt(elem));
     }
     let tl_vec = Box::new(TlVector(vec));
     let lisp_val = alloc_lisp_val();
@@ -453,10 +510,7 @@ pub extern "C" fn runtime_vector_get(vec_ptr: *mut LispValLayout, index: i64) ->
     unsafe {
         let tl_vec = &*((*vec_ptr).data as *const TlVector);
         match tl_vec.0.get(index as usize) {
-            Some(&elem) => {
-                lisp_val_incref(elem);
-                elem
-            }
+            Some(rc) => rc.share_out(),
             None => alloc_lisp_val() // nil for out of bounds
         }
     }
@@ -469,11 +523,9 @@ pub extern "C" fn runtime_vector_set(vec_ptr: *mut LispValLayout, index: i64, va
         let mut new_vec = tl_vec.0.clone();
         let idx = index as usize;
         if idx < new_vec.len() {
-            // Decref old element, incref new
-            let old = new_vec[idx];
-            lisp_val_decref(old);
-            lisp_val_incref(val);
-            new_vec[idx] = val;
+            // Overwriting drops the replaced RcLispVal (decref); val is borrowed
+            // (vector_set is not a consuming op) so acquire our own ref.
+            new_vec[idx] = RcLispVal::acquire(val);
         }
         let result = Box::new(TlVector(new_vec));
         let lisp_val = alloc_lisp_val();
@@ -495,9 +547,11 @@ pub extern "C" fn runtime_vector_len(vec_ptr: *mut LispValLayout) -> i64 {
 pub extern "C" fn runtime_vector_push(vec_ptr: *mut LispValLayout, val: *mut LispValLayout) -> *mut LispValLayout {
     unsafe {
         let tl_vec = &*((*vec_ptr).data as *const TlVector);
+        // clone() shares Arc nodes (no element incref); push_back copies only
+        // the changed path, increfing just those elements via RcLispVal::clone.
+        // val is borrowed (push is not a consuming op) → acquire our own ref.
         let mut new_vec = tl_vec.0.clone();
-        lisp_val_incref(val);
-        new_vec.push_back(val);
+        new_vec.push_back(RcLispVal::acquire(val));
         let result = Box::new(TlVector(new_vec));
         let lisp_val = alloc_lisp_val();
         (*lisp_val).tag = TAG_VECTOR;
@@ -552,8 +606,7 @@ pub extern "C" fn runtime_map_new(keys: *const *mut LispValLayout, vals: *const 
             let key_val = *keys.add(i);
             let val = *vals.add(i);
             if let Some(key) = lisp_val_to_map_key(key_val) {
-                lisp_val_incref(val);
-                map.insert(key, val);
+                map.insert(key, RcLispVal::adopt(val));
             }
         }
     }
@@ -572,10 +625,7 @@ pub extern "C" fn runtime_map_get(map_ptr: *mut LispValLayout, key_ptr: *mut Lis
         let tl_map = &*((*map_ptr).data as *const TlMap);
         if let Some(key) = lisp_val_to_map_key(key_ptr) {
             match tl_map.0.get(&key) {
-                Some(&val) => {
-                    lisp_val_incref(val);
-                    val
-                }
+                Some(rc) => rc.share_out(),
                 None => alloc_lisp_val() // nil
             }
         } else {
@@ -590,12 +640,10 @@ pub extern "C" fn runtime_map_assoc(map_ptr: *mut LispValLayout, key_ptr: *mut L
         let tl_map = &*((*map_ptr).data as *const TlMap);
         let mut new_map = tl_map.0.clone();
         if let Some(key) = lisp_val_to_map_key(key_ptr) {
-            // Decref old value if key existed
-            if let Some(&old_val) = new_map.get(&key) {
-                lisp_val_decref(old_val);
-            }
-            lisp_val_incref(val);
-            new_map.insert(key, val);
+            // insert returns the replaced RcLispVal (if any), which drops here
+            // → decref of the old value. val is borrowed (assoc is not a
+            // consuming op) → acquire our own ref.
+            new_map.insert(key, RcLispVal::acquire(val));
         }
         let result = Box::new(TlMap(new_map));
         let lisp_val = alloc_lisp_val();
@@ -611,9 +659,7 @@ pub extern "C" fn runtime_map_dissoc(map_ptr: *mut LispValLayout, key_ptr: *mut 
         let tl_map = &*((*map_ptr).data as *const TlMap);
         let mut new_map = tl_map.0.clone();
         if let Some(key) = lisp_val_to_map_key(key_ptr) {
-            if let Some(&old_val) = new_map.get(&key) {
-                lisp_val_decref(old_val);
-            }
+            // remove returns the RcLispVal, which drops here → decref.
             new_map.remove(&key);
         }
         let result = Box::new(TlMap(new_map));
@@ -662,7 +708,7 @@ pub extern "C" fn runtime_map_keys(map_ptr: *mut LispValLayout) -> *mut LispValL
 pub extern "C" fn runtime_map_vals(map_ptr: *mut LispValLayout) -> *mut LispValLayout {
     unsafe {
         let tl_map = &*((*map_ptr).data as *const TlMap);
-        let val_ptrs: Vec<*mut LispValLayout> = tl_map.0.values().map(|&v| { lisp_val_incref(v); v }).collect();
+        let val_ptrs: Vec<*mut LispValLayout> = tl_map.0.values().map(|rc| rc.share_out()).collect();
         build_list_from_elements(&val_ptrs)
     }
 }
@@ -673,12 +719,10 @@ pub extern "C" fn runtime_map_merge(map1_ptr: *mut LispValLayout, map2_ptr: *mut
         let tl_map1 = &*((*map1_ptr).data as *const TlMap);
         let tl_map2 = &*((*map2_ptr).data as *const TlMap);
         let mut merged = tl_map1.0.clone();
-        for (k, &v) in tl_map2.0.iter() {
-            lisp_val_incref(v);
-            if let Some(&old) = merged.get(k) {
-                lisp_val_decref(old);
-            }
-            merged.insert(k.clone(), v);
+        for (k, v) in tl_map2.0.iter() {
+            // merged co-owns map2's value → clone (incref). insert returns the
+            // replaced RcLispVal, which drops here → decref of the old value.
+            merged.insert(k.clone(), v.clone());
         }
         let result = Box::new(TlMap(merged));
         let lisp_val = alloc_lisp_val();
@@ -878,10 +922,10 @@ fn lisp_val_equal(a: *mut LispValLayout, b: *mut LispValLayout) -> bool {
             (TAG_VECTOR, TAG_VECTOR) => {
                 let vec_a = &*((*a).data as *const TlVector);
                 let vec_b = &*((*b).data as *const TlVector);
-                vec_a.0.len() == vec_b.0.len() 
+                vec_a.0.len() == vec_b.0.len()
                     && vec_a.0.iter()
                         .zip(vec_b.0.iter())
-                        .all(|(&a, &b)| lisp_val_equal(a, b))
+                        .all(|(a, b)| lisp_val_equal(a.ptr(), b.ptr()))
             },
             (TAG_SET, TAG_SET) => {
                 let set_a = &*((*a).data as *const TlSet);
@@ -894,9 +938,9 @@ fn lisp_val_equal(a: *mut LispValLayout, b: *mut LispValLayout) -> bool {
                 let map_b = &*((*b).data as *const TlMap);
                 map_a.0.len() == map_b.0.len()
                     && map_a.0.iter()
-                        .all(|(k, &va)| map_b.0.get(k)
-                            .map_or(false, |&vb| 
-                                lisp_val_equal(va, vb)))
+                        .all(|(k, va)| map_b.0.get(k)
+                            .map_or(false, |vb|
+                                lisp_val_equal(va.ptr(), vb.ptr())))
             },
             (TAG_LAMBDA, TAG_LAMBDA) => (*a).data == (*b).data, // lambdas are equal if data pointer refers to the same object
             _ => false,
@@ -977,26 +1021,14 @@ pub extern "C" fn runtime_poly_first(coll: *mut LispValLayout) -> *mut LispValLa
             TAG_VECTOR => {
                 let tl_vec = &*((*coll).data as *const TlVector);
                 match tl_vec.0.get(0) {
-                    Some(&elem) => { lisp_val_incref(elem); elem }
+                    Some(rc) => rc.share_out(),
                     None => alloc_lisp_val(), // nil
                 }
             }
             TAG_MAP => {
                 let tl_map = &*((*coll).data as *const TlMap);
                 match tl_map.0.iter().next() {
-                    Some((k, &v)) => {
-                        // Return [key value] vector
-                        let key_val = map_key_to_lisp_val(k);
-                        let mut vec = imbl::Vector::new();
-                        vec.push_back(key_val);
-                        lisp_val_incref(v);
-                        vec.push_back(v);
-                        let tl_vec = Box::new(TlVector(vec));
-                        let result = alloc_lisp_val();
-                        (*result).tag = TAG_VECTOR;
-                        (*result).data = Box::into_raw(tl_vec) as i64;
-                        result
-                    }
+                    Some((k, v)) => map_entry_vector(k, v),
                     None => alloc_lisp_val(),
                 }
             }
@@ -1035,7 +1067,7 @@ pub extern "C" fn runtime_poly_rest(coll: *mut LispValLayout) -> *mut LispValLay
                     // Build cons list from elements 1..n
                     let elems: Vec<*mut LispValLayout> = tl_vec.0.iter()
                         .skip(1)
-                        .map(|&e| { lisp_val_incref(e); e })
+                        .map(|rc| rc.share_out())
                         .collect();
                     build_list_from_elements(&elems)
                 }
@@ -1044,18 +1076,7 @@ pub extern "C" fn runtime_poly_rest(coll: *mut LispValLayout) -> *mut LispValLay
                 let tl_map = &*((*coll).data as *const TlMap);
                 let entries: Vec<*mut LispValLayout> = tl_map.0.iter()
                     .skip(1)
-                    .map(|(k, &v)| {
-                        let key_val = map_key_to_lisp_val(k);
-                        lisp_val_incref(v);
-                        let mut vec = imbl::Vector::new();
-                        vec.push_back(key_val);
-                        vec.push_back(v);
-                        let tl_vec = Box::new(TlVector(vec));
-                        let entry = alloc_lisp_val();
-                        (*entry).tag = TAG_VECTOR;
-                        (*entry).data = Box::into_raw(tl_vec) as i64;
-                        entry
-                    })
+                    .map(|(k, v)| map_entry_vector(k, v))
                     .collect();
                 if entries.is_empty() {
                     alloc_lisp_val()
@@ -1099,7 +1120,7 @@ pub extern "C" fn runtime_poly_seq(coll: *mut LispValLayout) -> *mut LispValLayo
                     alloc_lisp_val()
                 } else {
                     let elems: Vec<*mut LispValLayout> = tl_vec.0.iter()
-                        .map(|&e| { lisp_val_incref(e); e })
+                        .map(|rc| rc.share_out())
                         .collect();
                     build_list_from_elements(&elems)
                 }
@@ -1110,18 +1131,7 @@ pub extern "C" fn runtime_poly_seq(coll: *mut LispValLayout) -> *mut LispValLayo
                     alloc_lisp_val()
                 } else {
                     let entries: Vec<*mut LispValLayout> = tl_map.0.iter()
-                        .map(|(k, &v)| {
-                            let key_val = map_key_to_lisp_val(k);
-                            lisp_val_incref(v);
-                            let mut vec = imbl::Vector::new();
-                            vec.push_back(key_val);
-                            vec.push_back(v);
-                            let tl_vec = Box::new(TlVector(vec));
-                            let entry = alloc_lisp_val();
-                            (*entry).tag = TAG_VECTOR;
-                            (*entry).data = Box::into_raw(tl_vec) as i64;
-                            entry
-                        })
+                        .map(|(k, v)| map_entry_vector(k, v))
                         .collect();
                     build_list_from_elements(&entries)
                 }
@@ -1154,7 +1164,7 @@ pub extern "C" fn runtime_poly_get(coll: *mut LispValLayout, key: *mut LispValLa
                     let idx = (*key).data;
                     let tl_vec = &*((*coll).data as *const TlVector);
                     match tl_vec.0.get(idx as usize) {
-                        Some(&elem) => { lisp_val_incref(elem); elem }
+                        Some(rc) => rc.share_out(),
                         None => alloc_lisp_val(),
                     }
                 } else {
@@ -1165,7 +1175,7 @@ pub extern "C" fn runtime_poly_get(coll: *mut LispValLayout, key: *mut LispValLa
                 if let Some(map_key) = lisp_val_to_map_key(key) {
                     let tl_map = &*((*coll).data as *const TlMap);
                     match tl_map.0.get(&map_key) {
-                        Some(&val) => { lisp_val_incref(val); val }
+                        Some(rc) => rc.share_out(),
                         None => alloc_lisp_val(),
                     }
                 } else {
@@ -1201,7 +1211,7 @@ pub extern "C" fn runtime_poly_nth(coll: *mut LispValLayout, index: *mut LispVal
             TAG_VECTOR => {
                 let tl_vec = &*((*coll).data as *const TlVector);
                 match tl_vec.0.get(idx) {
-                    Some(&elem) => { lisp_val_incref(elem); elem }
+                    Some(rc) => rc.share_out(),
                     None => alloc_lisp_val(),
                 }
             }
@@ -1260,8 +1270,7 @@ pub extern "C" fn runtime_poly_conj(coll: *mut LispValLayout, elem: *mut LispVal
                 // Append
                 let tl_vec = &*((*coll).data as *const TlVector);
                 let mut new_vec = tl_vec.0.clone();
-                lisp_val_incref(elem);
-                new_vec.push_back(elem);
+                new_vec.push_back(RcLispVal::acquire(elem));
                 let tl = Box::new(TlVector(new_vec));
                 let result = alloc_lisp_val();
                 (*result).tag = TAG_VECTOR;
@@ -1288,13 +1297,12 @@ pub extern "C" fn runtime_poly_conj(coll: *mut LispValLayout, elem: *mut LispVal
                 if (*elem).tag == TAG_VECTOR {
                     let pair_vec = &*((*elem).data as *const TlVector);
                     if pair_vec.0.len() == 2 {
-                        let k = *pair_vec.0.get(0).unwrap();
-                        let v = *pair_vec.0.get(1).unwrap();
+                        let k = pair_vec.0.get(0).unwrap().ptr();
+                        let v = pair_vec.0.get(1).unwrap().ptr();
                         if let Some(map_key) = lisp_val_to_map_key(k) {
                             let tl_map = &*((*coll).data as *const TlMap);
                             let mut new_map = tl_map.0.clone();
-                            lisp_val_incref(v);
-                            new_map.insert(map_key, v);
+                            new_map.insert(map_key, RcLispVal::acquire(v));
                             let tl = Box::new(TlMap(new_map));
                             let result = alloc_lisp_val();
                             (*result).tag = TAG_MAP;
@@ -1316,8 +1324,7 @@ pub extern "C" fn runtime_poly_conj(coll: *mut LispValLayout, elem: *mut LispVal
             _ => alloc_lisp_val(),
         }
     };
-    lisp_val_decref(coll);
-    lisp_val_decref(elem);
+    // coll and elem are borrowed: released by the RefCountOptimizer at last use.
     result
 }
 
@@ -1332,10 +1339,9 @@ pub extern "C" fn runtime_poly_assoc(coll: *mut LispValLayout, key: *mut LispVal
                     let tl_vec = &*((*coll).data as *const TlVector);
                     if idx < tl_vec.0.len() {
                         let mut new_vec = tl_vec.0.clone();
-                        let old = new_vec[idx];
-                        lisp_val_incref(val);
-                        new_vec[idx] = val;
-                        lisp_val_decref(old);
+                        // overwrite drops the replaced RcLispVal (decref); val
+                        // is borrowed → acquire our own ref.
+                        new_vec[idx] = RcLispVal::acquire(val);
                         let tl = Box::new(TlVector(new_vec));
                         let result = alloc_lisp_val();
                         (*result).tag = TAG_VECTOR;
@@ -1354,8 +1360,7 @@ pub extern "C" fn runtime_poly_assoc(coll: *mut LispValLayout, key: *mut LispVal
                 if let Some(map_key) = lisp_val_to_map_key(key) {
                     let tl_map = &*((*coll).data as *const TlMap);
                     let mut new_map = tl_map.0.clone();
-                    lisp_val_incref(val);
-                    new_map.insert(map_key, val);
+                    new_map.insert(map_key, RcLispVal::acquire(val));
                     let tl = Box::new(TlMap(new_map));
                     let result = alloc_lisp_val();
                     (*result).tag = TAG_MAP;
@@ -1372,9 +1377,7 @@ pub extern "C" fn runtime_poly_assoc(coll: *mut LispValLayout, key: *mut LispVal
             }
         }
     };
-    lisp_val_decref(coll);
-    lisp_val_decref(key);
-    lisp_val_decref(val);
+    // coll, key, val are borrowed: released by the RefCountOptimizer at last use.
     result
 }
 
@@ -1486,6 +1489,22 @@ fn map_key_to_lisp_val(key: &MapKey) -> *mut LispValLayout {
     lisp_val
 }
 
+/// Build a fresh `[key value]` 2-element vector LispVal from a map entry.
+/// The key is materialized fresh (owned, rc 1 → adopt); the value is shared
+/// out of the map, so the new vector co-owns it (clone → incref).
+fn map_entry_vector(k: &MapKey, v: &RcLispVal) -> *mut LispValLayout {
+    let mut vec = imbl::Vector::new();
+    vec.push_back(RcLispVal::adopt(map_key_to_lisp_val(k)));
+    vec.push_back(v.clone());
+    let tl_vec = Box::new(TlVector(vec));
+    let result = alloc_lisp_val();
+    unsafe {
+        (*result).tag = TAG_VECTOR;
+        (*result).data = Box::into_raw(tl_vec) as i64;
+    }
+    result
+}
+
 /// Build a cons-cell list from a slice of LispVal pointers.
 /// Elements are already incref'd by the caller.
 fn build_list_from_elements(elements: &[*mut LispValLayout]) -> *mut LispValLayout {
@@ -1564,19 +1583,19 @@ pub fn lisp_val_to_display_string(val: *mut LispValLayout) -> String {
             TAG_LAMBDA => "#<lambda>".to_string(),
             TAG_VECTOR => {
                 let tl_vec = &*((*val).data as *const TlVector);
-                let contents: Vec<String> = tl_vec.0.iter().map(|&e| lisp_val_to_display_string(e)).collect();
+                let contents: Vec<String> = tl_vec.0.iter().map(|e| lisp_val_to_display_string(e.ptr())).collect();
                 format!("[{}]", contents.join(" "))
             }
             TAG_MAP => {
                 let tl_map = &*((*val).data as *const TlMap);
-                let entries: Vec<String> = tl_map.0.iter().map(|(k, &v)| {
+                let entries: Vec<String> = tl_map.0.iter().map(|(k, v)| {
                     let key_str = match k {
                         MapKey::Int(i) => format!("{}", i),
                         MapKey::Bool(b) => if *b { "true".to_string() } else { "false".to_string() },
                         MapKey::String(s) => format!("\"{}\"", s),
                         MapKey::Keyword(k) => format!(":{}", k),
                     };
-                    format!("{} {}", key_str, lisp_val_to_display_string(v))
+                    format!("{} {}", key_str, lisp_val_to_display_string(v.ptr()))
                 }).collect();
                 format!("{{{}}}", entries.join(", "))
             }
@@ -1651,24 +1670,22 @@ fn free_lisp_val(val: *mut LispValLayout) {
         }
         TAG_VECTOR => {
             unsafe {
-                let tl_vec = Box::from_raw((*val).data as *mut TlVector);
-                for &elem in tl_vec.0.iter() {
-                    lisp_val_decref(elem);
-                }
+                // Dropping the Box drops the imbl::Vector, which drops each
+                // RcLispVal in its uniquely-owned nodes → decref. Shared (Arc)
+                // nodes are only dropped when the last referencing collection
+                // dies, so shared elements are decref'd exactly once.
+                drop(Box::from_raw((*val).data as *mut TlVector));
             }
         }
         TAG_MAP => {
             unsafe {
-                let tl_map = Box::from_raw((*val).data as *mut TlMap);
-                for (_, &v) in tl_map.0.iter() {
-                    lisp_val_decref(v);
-                }
+                drop(Box::from_raw((*val).data as *mut TlMap));
             }
         }
         TAG_SET => {
             unsafe {
-                let _tl_set = Box::from_raw((*val).data as *mut TlSet);
-                // MapKey values are owned, no LispVal pointers to decref
+                // TlSet stores MapKeys (no LispVal pointers); just drop the box.
+                drop(Box::from_raw((*val).data as *mut TlSet));
             }
         }
         TAG_INT | TAG_BOOL | TAG_NIL => {
@@ -2318,5 +2335,70 @@ mod tests {
         unsafe { (*a).refcount = 1; (*b).refcount = 1; }
         lisp_val_decref(a);
         lisp_val_decref(b);
+    }
+
+    // ----- structural-sharing refcounting (RcLispVal / Option B) ---------------
+    //
+    // A persistent update shares most elements with its source via imbl's Arc
+    // nodes. Both collections must co-own a shared rc-typed element, so freeing
+    // BOTH must decref it exactly as many times as it was increfed — no double-
+    // free, no leak. These are deterministic (no heap-nondeterminism), and they
+    // FAIL on the pre-RcLispVal code where `clone()` shared element pointers
+    // without increfing while `free_lisp_val` decref'd each one.
+
+    #[test]
+    fn test_vector_push_shares_element_no_double_free() {
+        let l = mk_int(42);
+        // keep-alive: the test holds one ref independent of any collection, so
+        // we can read l's refcount AFTER both collections are freed.
+        lisp_val_incref(l);
+        unsafe { assert_eq!((*l).refcount, 2); }
+
+        let elems = [l];
+        let v1 = runtime_vector_new(elems.as_ptr(), 1); // adopt: v1 owns 1 of l's refs
+        let x = mk_int(9);
+        let v2 = runtime_vector_push(v1, x); // v2 co-owns l (shared via imbl)
+
+        // free both collections
+        lisp_val_decref(v1);
+        lisp_val_decref(v2);
+
+        // l must be back to exactly the keep-alive ref: freed once per owner,
+        // never twice. (Buggy code decref'd it to 0 here → use-after-free.)
+        unsafe {
+            assert_eq!((*l).refcount, 1, "shared element double-freed or leaked");
+        }
+        lisp_val_decref(l); // cleanup keep-alive
+        lisp_val_decref(x); // mk(1) + acquire(2) - v2 free(1) = 1 remaining
+    }
+
+    #[test]
+    fn test_map_assoc_shares_value_no_double_free() {
+        let l = mk_int(7); // shared map value (rc-typed stand-in)
+        lisp_val_incref(l); // keep-alive
+        unsafe { assert_eq!((*l).refcount, 2); }
+
+        let key_a = mk_tagged_str(TAG_KEYWORD, "a");
+        let keys = [key_a];
+        let vals = [l];
+        let m1 = runtime_map_new(keys.as_ptr(), vals.as_ptr(), 1); // adopt l
+
+        // assoc a NEW key → m2 shares :a's value (l) with m1
+        let key_b = mk_tagged_str(TAG_KEYWORD, "b");
+        let x = mk_int(2);
+        let m2 = runtime_map_assoc(m1, key_b, x);
+
+        lisp_val_decref(m1);
+        lisp_val_decref(m2);
+
+        unsafe {
+            assert_eq!((*l).refcount, 1, "shared map value double-freed or leaked");
+        }
+        lisp_val_decref(l);
+        // keys/x are borrowed by the FFI ops (map_new adopts the value, not the
+        // key; assoc acquires its own ref to x) — clean up the test's refs.
+        lisp_val_decref(key_a);
+        lisp_val_decref(key_b);
+        lisp_val_decref(x);
     }
 }
