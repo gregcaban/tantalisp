@@ -9,9 +9,6 @@
 (defmacro unless [test & body]
   `(if ~test nil (do ~@body)))
 
-(defmacro ns [ns-name & clauses]
-  `(do (in-ns ~ns-name) ~@clauses))
-
 (defn map [f lst]
   (if lst
     (cons (f (first lst)) (map f (rest lst)))
@@ -88,3 +85,23 @@
 
 (defn range [n]
   (range-helper 0 n))
+
+(defn ns-require-forms [specs]
+  (if specs
+    (cons (list 'require (list 'quote (first specs)))
+          (ns-require-forms (rest specs)))
+    '()))
+
+(defn ns-expand-clauses [clauses]
+  (if clauses
+    (append
+      (if (= (first (first clauses)) :require)
+        (ns-require-forms (rest (first clauses)))
+        (list (first clauses)))
+      (ns-expand-clauses (rest clauses)))
+    '()))
+
+(defmacro ns [ns-name & clauses]
+  (cons 'do
+    (cons (list 'in-ns ns-name)
+      (ns-expand-clauses clauses))))

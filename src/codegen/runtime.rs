@@ -907,9 +907,8 @@ fn lisp_val_equal(a: *mut LispValLayout, b: *mut LispValLayout) -> bool {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn runtime_equals(a: *mut LispValLayout, b: *mut LispValLayout) -> *mut LispValLayout {
+    // a and b are borrowed: released by the RefCountOptimizer at last use.
     let comp_result = lisp_val_equal(a, b);
-    lisp_val_decref(a);
-    lisp_val_decref(b);
     alloc_bool_lisp_val(comp_result)
 }
 
@@ -954,7 +953,7 @@ pub extern "C" fn runtime_poly_count(coll: *mut LispValLayout) -> *mut LispValLa
             _ => 0,
         }
     };
-    lisp_val_decref(coll);
+    // coll is borrowed: released by the RefCountOptimizer at last use.
     let result = alloc_lisp_val();
     unsafe {
         (*result).tag = TAG_INT;
@@ -1011,7 +1010,8 @@ pub extern "C" fn runtime_poly_first(coll: *mut LispValLayout) -> *mut LispValLa
             _ => alloc_lisp_val(),
         }
     };
-    lisp_val_decref(coll);
+    // coll is borrowed: the RefCountOptimizer releases it at its last use.
+    // Runtime ops must not touch input refcounts (single-ownership model).
     result
 }
 
@@ -1078,7 +1078,7 @@ pub extern "C" fn runtime_poly_rest(coll: *mut LispValLayout) -> *mut LispValLay
             _ => alloc_lisp_val(),
         }
     };
-    lisp_val_decref(coll);
+    // coll is borrowed: released by the RefCountOptimizer at last use.
     result
 }
 
@@ -1140,7 +1140,7 @@ pub extern "C" fn runtime_poly_seq(coll: *mut LispValLayout) -> *mut LispValLayo
             _ => alloc_lisp_val(),
         }
     };
-    lisp_val_decref(coll);
+    // coll is borrowed: released by the RefCountOptimizer at last use.
     result
 }
 
@@ -1188,8 +1188,7 @@ pub extern "C" fn runtime_poly_get(coll: *mut LispValLayout, key: *mut LispValLa
             _ => alloc_lisp_val(),
         }
     };
-    lisp_val_decref(coll);
-    lisp_val_decref(key);
+    // coll and key are borrowed: released by the RefCountOptimizer at last use.
     result
 }
 
@@ -1209,7 +1208,7 @@ pub extern "C" fn runtime_poly_nth(coll: *mut LispValLayout, index: *mut LispVal
             TAG_LIST => {
                 let mut cur = coll;
                 for _ in 0..idx {
-                    if (*cur).tag != TAG_LIST { return { lisp_val_decref(coll); lisp_val_decref(index); alloc_lisp_val() }; }
+                    if (*cur).tag != TAG_LIST { return alloc_lisp_val(); }
                     let cell = (*cur).data as *mut ConsCellLayout;
                     cur = (*cell).tail;
                 }
@@ -1225,8 +1224,7 @@ pub extern "C" fn runtime_poly_nth(coll: *mut LispValLayout, index: *mut LispVal
             _ => alloc_lisp_val(),
         }
     };
-    lisp_val_decref(coll);
-    lisp_val_decref(index);
+    // coll and index are borrowed: released by the RefCountOptimizer at last use.
     result
 }
 
@@ -1413,8 +1411,7 @@ pub extern "C" fn runtime_poly_contains(coll: *mut LispValLayout, key: *mut Lisp
             _ => false,
         }
     };
-    lisp_val_decref(coll);
-    lisp_val_decref(key);
+    // coll and key are borrowed: released by the RefCountOptimizer at last use.
     let result = alloc_lisp_val();
     unsafe {
         (*result).tag = TAG_BOOL;
@@ -1449,7 +1446,7 @@ pub extern "C" fn runtime_poly_empty_q(coll: *mut LispValLayout) -> *mut LispVal
             _ => true,
         }
     };
-    lisp_val_decref(coll);
+    // coll is borrowed: released by the RefCountOptimizer at last use.
     let result = alloc_lisp_val();
     unsafe {
         (*result).tag = TAG_BOOL;
@@ -2302,21 +2299,23 @@ mod tests {
     }
 
     #[test]
-    fn test_runtime_eq_boxes_and_consumes_args() {
+    fn test_runtime_eq_boxes_and_borrows_args() {
         let a = mk_int(7);
         let b = mk_int(7);
-        // pretend each call slot holds its own ref
         unsafe { (*a).refcount = 2; (*b).refcount = 2; }
 
         let res = runtime_equals(a, b);
         unsafe {
             assert_eq!((*res).tag, TAG_BOOL, "result is a boxed bool");
             assert_eq!((*res).data, 1, "7 == 7 -> true");
-            // runtime_eq consumes its operands (one decref each)
-            assert_eq!((*a).refcount, 1, "runtime_eq decref'd operand a");
-            assert_eq!((*b).refcount, 1, "runtime_eq decref'd operand b");
+            // Single-ownership model: operands are borrowed, NOT consumed.
+            // The RefCountOptimizer releases them at last use, so runtime_equals
+            // must leave their refcounts untouched.
+            assert_eq!((*a).refcount, 2, "runtime_equals borrows operand a (no decref)");
+            assert_eq!((*b).refcount, 2, "runtime_equals borrows operand b (no decref)");
         }
         lisp_val_decref(res);
+        unsafe { (*a).refcount = 1; (*b).refcount = 1; }
         lisp_val_decref(a);
         lisp_val_decref(b);
     }
