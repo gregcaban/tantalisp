@@ -16,47 +16,8 @@
 //! Run with:
 //!     cargo test --test hof_integration -- --test-threads=1
 
-use std::io::Write;
-use std::process::{Command, Stdio};
-
-/// Feed `expr` to the built tantalisp binary on stdin (prelude auto-loads in
-/// JIT REPL mode) and return `(exited_cleanly, full_stdout)`.
-fn run(expr: &str) -> (bool, String) {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_tantalisp"))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("failed to spawn tantalisp binary");
-
-    child
-        .stdin
-        .take()
-        .expect("child stdin")
-        .write_all(expr.as_bytes())
-        .expect("write expr to child stdin");
-
-    let out = child.wait_with_output().expect("wait for child");
-    (out.status.success(), String::from_utf8_lossy(&out.stdout).into_owned())
-}
-
-/// Assert the binary evaluated `expr` cleanly and printed `expected` somewhere
-/// in its output. A crash (segfault / abort) fails here instead of aborting the
-/// whole test binary.
-fn assert_evals(expr: &str, expected: &str) {
-    let (ok, out) = run(expr);
-    assert!(ok, "tantalisp crashed evaluating `{expr}`\n--- stdout ---\n{out}");
-    assert!(
-        out.contains(expected),
-        "evaluating `{expr}` did not produce `{expected}`\n--- stdout ---\n{out}"
-    );
-}
-
-/// Assert the binary did not crash evaluating `expr` (output content unchecked).
-fn assert_no_crash(expr: &str) {
-    let (ok, out) = run(expr);
-    assert!(ok, "tantalisp crashed evaluating `{expr}`\n--- stdout ---\n{out}");
-}
+mod common;
+use common::{assert_evals, assert_no_crash};
 
 // ============================================================================
 // Working HOF compositions — regression guards for the category 1-2 RC fix.
