@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use super::{instructions::{Function, Instruction, CompilationState}, ir_types::{BlockId, SsaId, Type, TypedValue}};
+use super::{instructions::{Function, Instruction, Terminator, CompilationState}, ir_types::{BlockId, SsaId, Type, TypedValue}};
 use anyhow::Result;
 
 pub struct RefCountOptimizer {
@@ -150,6 +150,36 @@ impl RefCountOptimizer {
             .map(|bb| (bb.id, bb.terminator.successors()))
             .collect();
 
+        // Ownership transfer out of the function. Borrowed params/captures are
+        // not owned by us, so when one flows OUT — into a phi result that
+        // outlives its source block, or as a return value — we must retain it
+        // in the block that hands it over. Otherwise the caller releases the
+        // matching argument and frees a value the result still aliases (UAF).
+        //
+        // Container/store consumption is already covered by the `consumed`
+        // retain loop below; phi-inputs and returns are the remaining transfer
+        // points. Phi predecessors here always end in an unconditional jump
+        // (the IR builder emits if-merge blocks that way), so retaining at the
+        // predecessor's end runs only on that edge.
+        let needs_rc = |id: &SsaId| self.type_map.get(id).is_some_and(|t| t.needs_rc());
+        let mut retain_at_block_end: HashMap<BlockId, Vec<SsaId>> = HashMap::new();
+        for bb in &f.blocks {
+            for i in &bb.instructions {
+                if let Instruction::Phi { incoming, .. } = i {
+                    for (val, pred) in incoming {
+                        if borrowed_ids.contains(val) && needs_rc(val) {
+                            retain_at_block_end.entry(*pred).or_default().push(*val);
+                        }
+                    }
+                }
+            }
+            if let Terminator::Return { value } = &bb.terminator {
+                if borrowed_ids.contains(value) && needs_rc(value) {
+                    retain_at_block_end.entry(bb.id).or_default().push(*value);
+                }
+            }
+        }
+
         for bb in &mut f.blocks {
             let mut new_instr = Vec::new();
             for (idx, i) in bb.instructions.iter().enumerate() {
@@ -192,6 +222,14 @@ impl RefCountOptimizer {
                             }
                         }
                     }
+                }
+            }
+
+            // Manufacture owned refs for borrowed values handed out of this
+            // block (phi-input / return transfer points — see above).
+            if let Some(vals) = retain_at_block_end.get(&bb.id) {
+                for v in vals {
+                    new_instr.push(Instruction::Retain { value: *v });
                 }
             }
 
