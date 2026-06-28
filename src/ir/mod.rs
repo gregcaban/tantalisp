@@ -16,7 +16,7 @@ pub mod abstract_interpreter;
 mod constraint_solver;
 mod type_inference;
 pub mod type_applicator;
-mod ref_count_optimizer;
+pub mod ref_count_optimizer;
 
 #[cfg(test)]
 mod ir_builder_tests;

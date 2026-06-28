@@ -89,6 +89,20 @@ fn reduce_append_inline_list_does_not_crash() {
     assert_no_crash("(reduce (fn [acc x] (append acc (list x))) (quote ()) (list 1 2 3))");
 }
 
+// Regression guard: a user-defined recursive function that calls `append`
+// (which it reaches INDIRECTLY via load_global, so it's specialized at runtime)
+// shares its borrowed `ys` into the result. If runtime-specialized clones don't
+// run the RefCountOptimizer, the shared nil tail is double-freed (nondeterministic
+// UAF — misaligned-pointer abort in debug). Run at scale to force it if it regresses.
+#[test]
+fn indirect_append_recursion_at_scale() {
+    assert_evals(
+        "(do (def build (fn [xs] (if xs (append (list (first xs)) (build (rest xs))) (quote ())))) \
+             (count (build (range 100))))",
+        "100",
+    );
+}
+
 // ----------------------------------------------------------------------------
 // Root-cause regression guards for #8: a borrowed param/capture handed OUT of a
 // function (returned directly, or via a phi branch) must be retained, else the

@@ -242,31 +242,50 @@ impl<'l> Tantalisp<'l> {
                 .map_err(|e| anyhow!("Failed to load ns_path: {}", e))
     }
 
+    /// Parse a single require spec and apply it. Clojure-style, order-independent:
+    ///   lib                              — load only
+    ///   [lib :as x]                      — alias
+    ///   [lib :refer [a b]]               — refer the named symbols
+    ///   [lib :refer :all]                — refer every public symbol
+    ///   [lib :as x :refer [a b]]         — combine options (any order)
     fn process_require_inner(&mut self, specs: &[SExpr]) -> Result<()> {
-        match specs {
-             [SExpr::Symbol(_, name)] => {
-                self.ensure_namespace_loaded(name)?;
-                Ok(())
-            },
-            [SExpr::Symbol(_, full_ns_name), SExpr::Keyword(_, as_sym), SExpr::Symbol(_, alias)] if as_sym == "as" => {
-                self.ensure_namespace_loaded(full_ns_name)?;
-                self.namespaces.alias_ns(alias, full_ns_name);
-                Ok(())
-            },
-            [SExpr::Symbol(_, name), SExpr::Keyword(_, refer_sym), SExpr::Vector(referred_symbols)] if refer_sym == "refer" => {
-                self.ensure_namespace_loaded(name)?;
+        let (name, opts) = match specs {
+            [SExpr::Symbol(_, name), opts @ ..] => (name.clone(), opts),
+            _ => bail!("require spec must start with a namespace symbol, got: {:?}", specs),
+        };
+        self.ensure_namespace_loaded(&name)?;
 
-                let referred_syms  = referred_symbols.iter().map(|s| match s {
-                    SExpr::Symbol(_, n) => Ok(n.clone()),
-                    _ => Err(anyhow!("refer requires a list of symbols only"))
-                }).collect::<Result<Vec<String>>>()?;
-                
-
-                self.namespaces.refer_symbols(name, referred_syms);
-                Ok(())
+        let mut i = 0;
+        while i < opts.len() {
+            match &opts[i] {
+                SExpr::Keyword(_, k) if k == "as" => {
+                    let Some(SExpr::Symbol(_, alias)) = opts.get(i + 1) else {
+                        bail!(":as requires an alias symbol");
+                    };
+                    self.namespaces.alias_ns(alias, &name);
+                    i += 2;
+                }
+                SExpr::Keyword(_, k) if k == "refer" => {
+                    match opts.get(i + 1) {
+                        Some(SExpr::Vector(referred)) => {
+                            let syms = referred.iter().map(|s| match s {
+                                SExpr::Symbol(_, n) => Ok(n.clone()),
+                                _ => Err(anyhow!(":refer requires a vector of symbols, got: {:?}", s)),
+                            }).collect::<Result<Vec<String>>>()?;
+                            self.namespaces.refer_symbols(&name, syms);
+                        }
+                        Some(SExpr::Keyword(_, all)) if all == "all" => {
+                            let current = self.namespaces.current_name.clone();
+                            self.namespaces.refer_into(&current, &name);
+                        }
+                        other => bail!(":refer requires a vector of symbols or :all, got: {:?}", other),
+                    }
+                    i += 2;
+                }
+                other => bail!("unsupported require option: {:?}", other),
             }
-            _ => bail!("Unsupported require specs")
         }
+        Ok(())
     }
 
     fn ensure_namespace_loaded(&mut self, name: &str) -> Result<()> {
