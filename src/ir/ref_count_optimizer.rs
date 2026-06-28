@@ -39,7 +39,24 @@ impl RefCountOptimizer {
         }
     }
     
-    fn process_function(&mut self, f: &mut Function) -> Result<()> {
+    /// Stateless entry point, mirroring `TypeApplicator::apply_types`: run
+    /// refcount insertion on a single function without the caller managing an
+    /// instance. The optimizer holds only per-function scratch (`last_uses`,
+    /// `type_map`), so a fresh instance per call is both correct and cheap.
+    ///
+    /// Used by `runtime_specialize` so runtime-created clones get the same
+    /// Retain/Release treatment as the compile-time path — without it,
+    /// indirect-call clones that share a borrowed param into their result
+    /// (e.g. `append` returning `ys`) double-free.
+    pub fn run(f: &mut Function) -> Result<()> {
+        Self::new().process_function(f)
+    }
+
+    /// Run refcount insertion on a single function. Prefer `run` at call sites;
+    /// this remains for `process` (the compile-time loop) and the unit tests,
+    /// which reuse one instance across functions (safe only because SSA ids are
+    /// globally unique — see `CompilationState::next_ssa_id`).
+    pub fn process_function(&mut self, f: &mut Function) -> Result<()> {
         // First, strip any existing Release/Retain instructions from previous runs
         // This prevents duplicate releases when re-processing functions across REPL lines
         self.strip_existing_rc_instructions(f);

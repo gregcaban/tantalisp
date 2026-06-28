@@ -88,3 +88,17 @@ fn require_propagates_missing_namespace_as_error() {
         result
     );
 }
+
+#[test]
+fn multiple_requires_in_one_form() {
+    // Direct regression guard for the compiler-handle save/restore fix: the
+    // first require recursively compiles the loaded namespace, and its exit
+    // must RESTORE (not null) the outer compiler handle, or the second require
+    // in the same compiled `do` fails with "require called without Tantalisp
+    // context". (The `ns` macro relies on this for multi-spec :require.)
+    let mut t = fresh();
+    t.eval("(do (require '[tests.fixtures.g :as g]) (require '[tests.fixtures.r :refer [foo]]))")
+        .unwrap();
+    assert_eq!(t.eval("g/hi").unwrap(), "1");
+    assert_eq!(t.eval("foo").unwrap(), "7");
+}
