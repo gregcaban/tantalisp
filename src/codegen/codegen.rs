@@ -335,6 +335,9 @@ impl<'ctx> CodeGen<'ctx> {
             };
             TypeApplicator::rewrite_calls(&mut ns, &mut clone_fn, &spec_cache);
             TypeApplicator::apply_types(&mut ns, &mut clone_fn);
+            // After apply_types (required by normalize_call_args), before
+            // RefCountOptimizer so RC sees the final instruction shape.
+            TypeApplicator::normalize_call_args(&mut ns, &mut clone_fn);
             if RefCountOptimizer::run(&mut clone_fn).is_err() {
                 self.compilation_state = Some(ns);
                 return std::ptr::null();
