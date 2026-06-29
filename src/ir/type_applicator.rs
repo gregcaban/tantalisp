@@ -104,11 +104,14 @@ impl TypeApplicator {
             }
         }
 
-        Self::normalize_call_args(ns, f);
     }
 
     /// Insert Box/Unbox instructions before DirectCall/Call sites where arg SSA types
     /// don't match the callee's param types.
+    ///
+    /// Must run AFTER `apply_types`: indirect-call result types are only finalized
+    /// there, and this pass compares the final arg/param types to decide coercions
+    /// (the sumf #9 bug was this running on stale types).
     pub fn normalize_call_args(ns: &mut CompilationState, f: &mut Function) {
         struct CallFixup {
             block_idx: usize,
@@ -363,6 +366,7 @@ impl TypeApplicator {
                 let mut function = ns.functions.get(&func_id).unwrap().clone();
                 Self::rewrite_calls(ns, &mut function, spec_cache);
                 Self::apply_types(ns, &mut function);
+                Self::normalize_call_args(ns, &mut function);
                 ns.functions.insert(func_id, function);
             } else {
                 // Snapshot pristine blocks on originals before any mutation.
