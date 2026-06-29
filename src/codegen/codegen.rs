@@ -1041,10 +1041,12 @@ impl<'ctx> CodeGen<'ctx> {
     }
 
     fn emit_load_capture(&mut self, dest: &TypedValue, index: u32) -> Result<()> {
-        // TODO: Captures are always boxed (*mut LispValLayout), but dest.ty may be refined
-        // (e.g. Type::Int) by type inference. We load a ptr here regardless — if dest.ty
-        // is not BoxedLispVal/Any, type_applicator or type_inference should inject an
-        // explicit Unbox after this instruction.
+        // Captures are always boxed (*mut LispValLayout), and a LoadCapture dest is
+        // ALWAYS BoxedLispVal — it can't be refined to an unboxed type: the IR builder
+        // creates it BoxedLispVal, the abstract interpreter hardcodes its type to
+        // BoxedLispVal, and backward refinement only narrows parameters (a capture dest
+        // is never a param). Consumers unbox as needed (get_int_operand for arithmetic,
+        // normalize_call_args for call args), so no Unbox is needed here.
         // calling convention is that captured_env ptr is always the first parameter
         let captured_env = self.current_function
                             .map(|f| f.get_first_param())

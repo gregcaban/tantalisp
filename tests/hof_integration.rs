@@ -159,3 +159,42 @@ fn map_named_fn_after_respecialization() {
         "(1 2 3 4 5)",
     );
 }
+
+// ----------------------------------------------------------------------------
+// Captured Int flowing into arithmetic THROUGH indirect dispatch. These would
+// break if a `LoadCapture` result (always a boxed ptr at the LLVM level) were
+// misread as an unboxed `i64`. They confirm captures stay boxed and consumers
+// unbox — the invariant that let us delete the `emit_load_capture` TODO (a
+// LoadCapture dest is structurally always BoxedLispVal; see emit_load_capture).
+// ----------------------------------------------------------------------------
+
+#[test]
+fn map_over_capturing_closure_with_int_capture() {
+    // `(scale 3)` captures factor=3 (Int), used in `(* x factor)`, mapped indirectly.
+    assert_evals(
+        "(do (def scale (fn [factor] (fn [x] (* x factor)))) (map (scale 3) (range 4)))",
+        "(0 3 6 9)",
+    );
+}
+
+#[test]
+fn capturing_closure_passed_to_named_fn() {
+    // The capturing closure `(adder 7)` is handed to a named fn that calls it.
+    assert_evals(
+        "(do (def apply-to-100 (fn [g] (g 100))) \
+             (def adder (fn [n] (fn [x] (+ x n)))) \
+             (apply-to-100 (adder 7)))",
+        "107",
+    );
+}
+
+#[test]
+fn reduce_combiner_capturing_int() {
+    // Combiner captures `k` (Int) and uses it in `(* k x)` — capture + indirect
+    // combiner inside a reduce specialized to an unboxed acc (the sumf shape).
+    assert_evals(
+        "(do (def scaled-sum (fn [k coll] (reduce (fn [acc x] (+ acc (* k x))) 0 coll))) \
+             (scaled-sum 10 (list 1 2 3)))",
+        "60",
+    );
+}
