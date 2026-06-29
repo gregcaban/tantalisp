@@ -124,3 +124,38 @@ fn if_branch_returns_borrowed_value() {
     // The borrowed value flows out through a phi (the if-merge), not a direct return.
     assert_evals("(if false (list 1) (list 9))", "(9)");
 }
+
+// ----------------------------------------------------------------------------
+// #9 — indirect-call ABI mismatch. A HOF (reduce) gets specialized with an
+// unboxed `acc: i64`, but its combiner call stays INDIRECT (the combiner
+// captures `f`, so it can't be DirectCall'd) and indirect dispatch always
+// returns a boxed `ptr`. The recursive reduce call then feeds that boxed result
+// into the `i64` acc slot → LLVM verification failure ("Call parameter type does
+// not match function signature").
+//
+// Root cause: `normalize_call_args` (which would insert the Unbox at the call-arg
+// site) ran BEFORE `apply_types` finalized the indirect-call result type, so it
+// compared stale types and skipped the coercion. Fix: run normalize_call_args
+// AFTER apply_types. See type_applicator.rs::rewrite_calls (note) / apply_all.
+// ----------------------------------------------------------------------------
+
+#[test]
+fn sumf_higher_order_with_captured_combiner() {
+    // The combiner `(fn [acc x] (+ acc (f x)))` captures `f`; reduce specializes
+    // to acc:i64. Before the fix this failed LLVM verification.
+    assert_evals(
+        "(do (def sumf (fn [f coll] (reduce (fn [acc x] (+ acc (f x))) 0 coll))) \
+             (sumf (fn [x] (* x 2)) (list 1 2 3)))",
+        "12",
+    );
+}
+
+#[test]
+fn map_named_fn_after_respecialization() {
+    // `inc` is defined, then called directly (re-specialized to i32 ABI), then
+    // passed to `map` — the documented (map inc ...) indirect-ABI crash.
+    assert_evals(
+        "(do (def inc (fn [x] (+ x 1))) (inc 2) (map inc (range 5)))",
+        "(1 2 3 4 5)",
+    );
+}
