@@ -74,9 +74,24 @@ impl MacroExpander {
     fn expand_list(&mut self, ns: &mut Namespaces, evaluator: &mut dyn MacroEvaluator, exprs: Vec<SExpr>) -> Result<SExpr> {
         match &exprs[..] {
             [e] if is_quote(e) => Ok(SExpr::List(exprs)),
-            [e, SExpr::Symbol(macro_ns, macro_name), SExpr::Vector(params), body] 
+            [e, SExpr::Symbol(macro_ns, macro_name), SExpr::Vector(params), body]
                 if is_defmacro(e) => self.define_macro(ns, macro_ns,
                         macro_name.to_string(), params.to_owned(), body.to_owned() ),
+            // (macroexpand <form>) — a debugging primitive handled here, at the
+            // expansion phase, rather than as a runtime fn. Fully expands <form>
+            // and returns it as data (quoted), so the REPL prints the expansion
+            // instead of evaluating it. The arg is normally quoted —
+            // `(macroexpand '(when x y))` — so peel one `quote` layer to expand
+            // the datum itself, not the `(quote ...)` wrapper.
+            [SExpr::Symbol(mx_ns, mx_name), form]
+                if mx_ns.is_empty() && mx_name == "macroexpand" => {
+                let target = match form {
+                    SExpr::List(xs) if xs.len() == 2 && is_quote(&xs[0]) => xs[1].clone(),
+                    other => other.clone(),
+                };
+                let expanded = self.expand(ns, evaluator, target)?;
+                Ok(SExpr::quoted(expanded))
+            },
             [SExpr::Symbol(macro_ns, macro_sym), args @ ..] if if macro_ns.is_empty()  { ns.resolve_macro(macro_sym).is_some() } else {   ns.resolve_macro_fqs(macro_ns, macro_sym).is_some() } => 
                 self.expand_macro(ns, evaluator, macro_ns, macro_sym, args), 
             _ => {
@@ -143,12 +158,19 @@ impl MacroExpander {
 
     fn replace_gensyms(&mut self, expr: &SExpr) -> SExpr {
         match expr {
-            SExpr::Symbol(ns, s) if s.ends_with('#') => {
+            SExpr::Symbol(_ns, s) if s.ends_with('#') => {
                 let unique = self.gensyms.entry(s.clone()).or_insert_with(|| {
                     self.gensym_counter += 1;
                     format!("{}__{}", &s[..s.len()-1], self.gensym_counter)
                 });
-                SExpr::Symbol(ns.to_string(), unique.clone())
+                // A gensym is a unique local introduced by the macro — it never
+                // resolves through namespaces, so emit it UNQUALIFIED (drop the
+                // ns that parse-time hygiene incidentally stamped onto the `t#`
+                // template symbol). Keeping the defining-ns qualification broke
+                // `(let [t# ...] ...)`: `emit_let` rejects qualified binding
+                // names, and a defining-ns-qualified body reference fails to
+                // resolve at a call site in a different namespace.
+                SExpr::Symbol(String::new(), unique.clone())
             }
             SExpr::List(xs) => SExpr::List(xs.iter().map(|e| self.replace_gensyms(e)).collect()),
             SExpr::Vector(xs) => SExpr::Vector(xs.iter().map(|e| self.replace_gensyms(e)).collect()),
@@ -497,15 +519,15 @@ mod macro_expander_tests {
             "(defmacro or [a b] `(let [t# ~a] (if t# t# ~b)))",
             "(or (expensive) fallback)"
         );
-        // t# should become a unique symbol like t__1, qualified to the macro's
-        // defining ns ("user" in tests) by parse-time hygiene on the template.
+        // t# should become a unique symbol like t__1, emitted UNQUALIFIED — a
+        // gensym is a unique local and never resolves through namespaces.
         match &result {
             SExpr::List(items) => {
                 assert_eq!(items[0], SExpr::symbol("let"));
                 // The binding vector should have a gensym'd name
                 if let SExpr::Vector(bindings) = &items[1] {
                     if let SExpr::Symbol(ns, name) = &bindings[0] {
-                        assert_eq!(ns, "user", "gensym should carry macro's defining ns");
+                        assert_eq!(ns, "", "gensym must be unqualified");
                         assert!(name.starts_with("t__"), "expected gensym, got: {}", name);
                     }
                 }
@@ -522,17 +544,17 @@ mod macro_expander_tests {
             "(or x y)"
         );
         // (let [t__N x] (if t__N t__N y)) — extract the gensym and check consistency.
-        // Gensym is qualified to "user" (macro's defining ns) by parse-time hygiene.
+        // Gensym is emitted unqualified (empty ns).
         if let SExpr::List(items) = &result {
             let bindings = match &items[1] { SExpr::Vector(v) => v, _ => panic!("expected vector") };
             let gensym_name = match &bindings[0] {
-                SExpr::Symbol(ns, s) if ns == "user" => s.clone(),
-                _ => panic!("expected user-qualified symbol"),
+                SExpr::Symbol(ns, s) if ns.is_empty() => s.clone(),
+                _ => panic!("expected unqualified gensym symbol"),
             };
             assert!(gensym_name.starts_with("t__"), "expected gensym, got: {}", gensym_name);
 
-            // The if branch should use the same gensym (also user-qualified)
-            let qualified = SExpr::Symbol("user".to_string(), gensym_name.clone());
+            // The if branch should use the same gensym (also unqualified)
+            let qualified = SExpr::Symbol(String::new(), gensym_name.clone());
             if let SExpr::List(if_items) = &items[2] {
                 assert_eq!(if_items[0], SExpr::symbol(IF));
                 assert_eq!(if_items[1], qualified, "condition should match binding");
@@ -558,12 +580,12 @@ mod macro_expander_tests {
         let r2 = e.expand(&mut ns, &mut codegen, source_to_ast("(or c d)").unwrap()).unwrap();
 
         // Extract gensym name from each expansion's let binding.
-        // Gensyms are qualified to macro's defining ns ("user") by parse-time hygiene.
+        // Gensyms are emitted unqualified (empty ns).
         let get_gensym = |result: &SExpr| -> String {
             if let SExpr::List(items) = result {
                 if let SExpr::Vector(bindings) = &items[1] {
                     if let SExpr::Symbol(ns, s) = &bindings[0] {
-                        assert_eq!(ns, "user", "gensym should carry macro's defining ns");
+                        assert_eq!(ns, "", "gensym must be unqualified");
                         return s.clone();
                     }
                 }
