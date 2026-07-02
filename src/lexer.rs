@@ -105,6 +105,12 @@ impl<'a> Tokenizer<'a> {
         }
     }
 
+    fn consume_at(&mut self) -> Result<Token> {
+        self.consume();
+        Ok(Token::At)
+    }
+
+
     fn consume_quote(&mut self) -> Result<Token> {
         self.consume();
         Ok(Token::Quote)
@@ -144,6 +150,7 @@ pub enum Token {
     QuasiQuote, // `
     Unquote,  // ~
     UnquoteSplice, // ~@
+    At, // @
 }
 
 impl Token {
@@ -178,6 +185,7 @@ impl<'a> Iterator for Tokenizer<'a> {
             '\'' => self.consume_quote(),
             '`'  => self.consume_backtick(),
             '~' => self.consume_unquote(),
+            '@' => self.consume_at(),
             '(' | ')' => self.consume_paren(),
             '[' | ']' => self.consume_bracket(),
             '{' | '}' => self.consume_brace(),
@@ -242,6 +250,19 @@ mod lexer_tests {
     fn quoted_int() {
         assert_eq!(tokenize("'42").unwrap(),
             vec![Quote, Int(42)]);
+    }
+
+    #[test]
+    fn type_annotation_with_at() {
+        assert_eq!(tokenize("x@Int").unwrap(),
+            vec![Token::symbol("x"), At,  Token::symbol("Int")]);
+        assert_eq!(tokenize("x @ Int").unwrap(),
+            vec![Token::symbol("x"), At,  Token::symbol("Int")]);
+        assert_eq!(tokenize("@Int").unwrap(),
+            vec![At,  Token::symbol("Int")]);
+        
+        assert_eq!(tokenize("x@[Int]").unwrap(),
+            vec![Token::symbol("x"), At,  LeftBracket, Token::symbol("Int"), RightBracket]);
     }
 
     #[test]

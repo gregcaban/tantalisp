@@ -117,34 +117,76 @@ impl<'a, 'b> Iterator for Parser<'a> {
     type Item = Result<SExpr>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        Some(
-        match self.peek()? {
-            Token::Int(_) => self.consume_int(), 
-            Token::Bool(_) => self.consume_bool(),
-            Token::String(_) => self.consume_string(),
-            Token::Symbol(_) => self.consume_symbol(),
-            Token::Keyword(_) => self.consume_keyword(),
-            Token::LeftBracket => self.consume_vector(),
-            Token::LeftBrace => self.consume_map(),
-            Token::HashBrace => self.consume_set(),
-            Token::LeftParen => self.consume_list(),
-            Token::Quote => self.consume_quote(),
-            Token::QuasiQuote => self.consume_quasi_quote(),
-            Token::Unquote => self.consume_unquote(),
-            Token::UnquoteSplice => self.consume_unquote_splice(),
-            c => Err(anyhow::anyhow!("Invalid Token stream, found: {:?}", c))
-        })
+        self.consume_with_type_annotation()
     }
 }
 
 
 impl<'a> Parser<'a> {
+
     pub fn new(tokens: &'a [Token], namespaces: &'a Namespaces) -> Self {
         Parser {
             tokens,
             pos: 0,
             namespaces,
         }
+    }
+
+    fn consume_with_type_annotation(&mut self) -> Option<Result<SExpr>> {
+        match self.consume_expr() {
+            Some(Ok(sexpr)) => {
+                if matches!(self.peek(), Some(Token::At)) {
+                    self.consume(); // consume '@'
+                    self.consume_type_expr().map(|ty_expr| {
+                        match ty_expr {
+                            Ok(ty_expr) => Ok(SExpr::list_of(&[SExpr::symbol("@"), sexpr, ty_expr])),
+                            e => e,
+                        }
+                    })
+                } else {
+                    Some(Ok(sexpr))
+                }
+            }
+            e => e
+        }
+    }
+
+    fn consume_expr(&mut self) -> Option<Result<SExpr>> {
+        self.peek()
+            .map(|e| {
+                match e {
+                    Token::Int(_) => self.consume_int(), 
+                    Token::Bool(_) => self.consume_bool(),
+                    Token::String(_) => self.consume_string(),
+                    Token::Symbol(_) => self.consume_symbol(),
+                    Token::Keyword(_) => self.consume_keyword(),
+                    Token::LeftBracket => self.consume_vector(),
+                    Token::LeftBrace => self.consume_map(),
+                    Token::HashBrace => self.consume_set(),
+                    Token::LeftParen => self.consume_list(),
+                    Token::Quote => self.consume_quote(),
+                    Token::QuasiQuote => self.consume_quasi_quote(),
+                    Token::Unquote => self.consume_unquote(),
+                    Token::UnquoteSplice => self.consume_unquote_splice(),
+                    c => Err(anyhow::anyhow!("Invalid Token stream, found: {:?}", c))
+                }
+        })
+    }
+
+        
+    fn consume_type_expr(&mut self) -> Option<Result<SExpr>> {
+        self.consume_expr().map(|e| {
+            match e {
+                Ok(SExpr::Symbol(_, t)) => Ok(SExpr::symbol(&t)),
+                Ok(SExpr::List(exprs)) => Ok(SExpr::list_of(&exprs)),
+                Ok(SExpr::Vector(exprs)) => Ok(SExpr::vector_of(&exprs)),
+                Ok(SExpr::Map(kvs)) => Ok(SExpr::Map(kvs)),
+                Ok(SExpr::Set(elems)) => Ok(SExpr::Set(elems)),
+                Ok(expr) => Err(anyhow!("Type form needs to be a symbol, list, vector, map or set. Found: {}", expr)),
+                Err(e) => Err(anyhow!(e)), 
+            }
+        }).or(Some(Err(anyhow!("@ must be followed by type form"))))
+
     }
 
     fn current_ns(&self) -> &str {
@@ -607,6 +649,74 @@ mod parser_tests {
         assert_eq!(
             parse_one(&[Token::symbol("fn")]),
             SExpr::symbol("fn")
+        );
+
+        // x@Int
+        assert_eq!(
+            parse_one(&[Token::symbol("x"), Token::At, Token::symbol("Int")]),
+            SExpr::list_of(&[SExpr::symbol("@"), SExpr::symbol("x"), SExpr::symbol("Int")])
+        );
+
+        // x@[Int]
+        assert_eq!(
+            parse_one(&[Token::symbol("x"), Token::At, Token::LeftBracket, Token::symbol("Int"), Token::RightBracket]),
+            SExpr::list_of(&[SExpr::symbol("@"), SExpr::symbol("x"), SExpr::vector_of(&[SExpr::symbol("Int")])])
+        );
+
+        // x@(fn [Int] Int)
+        assert_eq!(
+            parse_one(&[
+                Token::symbol("x"), Token::At,
+                Token::LeftParen, Token::symbol("fn"),
+                Token::LeftBracket, Token::symbol("Int"), Token::RightBracket,
+                Token::symbol("Int"), Token::RightParen
+            ]),
+            SExpr::list_of(&[
+                SExpr::symbol("@"),
+                SExpr::symbol("x"),
+                SExpr::list_of(&[SExpr::symbol("fn"), SExpr::vector_of(&[SExpr::symbol("Int")]), SExpr::symbol("Int")])
+            ])
+        );
+
+        // x@{String Int}
+        assert_eq!(
+            parse_one(&[
+                Token::symbol("x"), Token::At,
+                Token::LeftBrace, Token::symbol("String"), Token::symbol("Int"), Token::RightBrace
+            ]),
+            SExpr::list_of(&[
+                SExpr::symbol("@"),
+                SExpr::symbol("x"),
+                SExpr::Map(vec![(SExpr::symbol("String"), SExpr::symbol("Int"))])
+            ])
+        );
+
+        // x@#{String}
+        assert_eq!(
+            parse_one(&[Token::symbol("x"), Token::At, Token::HashBrace, Token::symbol("String"), Token::RightBrace]),
+            SExpr::list_of(&[SExpr::symbol("@"), SExpr::symbol("x"), SExpr::Set(vec![SExpr::symbol("String")])])
+        );
+
+        // x@'(Int)
+        assert_eq!(
+            parse_one(&[Token::symbol("x"), Token::At, Token::Quote, Token::LeftParen, Token::symbol("Int"), Token::RightParen]),
+            SExpr::list_of(&[SExpr::symbol("@"), SExpr::symbol("x"), SExpr::quoted(SExpr::list_of(&[SExpr::symbol("Int")]))])
+        );
+
+        // trailing @ with no type form
+        assert!(parse_default(&[Token::symbol("x"), Token::At]).is_err());
+
+        // @ followed by a scalar literal isn't a valid type form
+        assert!(parse_default(&[Token::symbol("x"), Token::At, Token::Int(1)]).is_err());
+
+        assert_eq!(
+            parse_one(&[Token::symbol("x"), Token::At, Token::symbol("Int")]),
+            SExpr::list_of(&[SExpr::symbol("@"), SExpr::symbol("x"), SExpr::symbol("Int")])
+        );
+
+        assert_eq!(
+            parse_one(&[Token::symbol("x"), Token::At, Token::LeftBracket, Token::symbol("Int"), Token::RightBracket]),
+            SExpr::list_of(&[SExpr::symbol("@"), SExpr::symbol("x"), SExpr::vector_of(&[SExpr::symbol("Int")])])
         );
     }
 
