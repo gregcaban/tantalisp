@@ -253,8 +253,14 @@ impl<'n> IrLoweringContext<'n> {
         for pair in bindings.chunks(2) {
             match pair {
                 [SExpr::Symbol(ns, name), val] => {
-                    if !ns.is_empty() {
-                        bail!("let binding name must be unqualified, got: {}/{}", ns, name);
+                    // A let binding is a plain local. It's normally unqualified,
+                    // but parse-time macro hygiene can qualify a template-introduced
+                    // local to the macro's defining namespace. Accept that (binding
+                    // under the bare name, which is how `lower_get_var` resolves
+                    // body references); reject only a binding qualified to a
+                    // *different* namespace, which is meaningless.
+                    if !self.namespaces.is_current(ns) {
+                        bail!("let binding name must be unqualified or in the current namespace, got: {}/{}", ns, name);
                     }
                     let val_id = self.lower_expr(val)?;
                     self.env.insert(name.clone(), val_id);

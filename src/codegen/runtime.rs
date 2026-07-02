@@ -150,6 +150,31 @@ fn set_runtime_error(msg: String) {
     RUNTIME_ERROR.with(|slot| *slot.borrow_mut() = Some(msg));
 }
 
+/// Set a runtime error only if none is pending. Used by guards downstream of the
+/// original fault so the first, most specific message survives — e.g. calling an
+/// undefined function: `runtime_get_var` already set "undefined variable …", and
+/// the not-callable guard shouldn't clobber it with a vaguer message.
+fn set_runtime_error_if_unset(msg: String) {
+    RUNTIME_ERROR.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(msg);
+        }
+    });
+}
+
+/// Guard for the indirect-call path: the callee value's tag was not a lambda, so
+/// it isn't callable. Record a clean error (without clobbering a more specific
+/// pending one) and return nil, so the JIT function returns normally instead of
+/// dereferencing a non-closure pointer and segfaulting. The caller surfaces the
+/// error via `take_runtime_error` once control returns to the REPL.
+#[unsafe(no_mangle)]
+pub extern "C" fn value_not_a_function_error_handler(tag: u8) -> *mut LispValLayout {
+    set_runtime_error_if_unset(
+        format!("Error: value is not a function (tag {}), cannot call it", tag));
+    alloc_lisp_val()
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn runtime_get_var(
     env_ptr: *mut std::ffi::c_void,
