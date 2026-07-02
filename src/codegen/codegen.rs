@@ -5,7 +5,7 @@ use std::{
 
 use crate::{
     MacroEvaluator, codegen::runtime::{
-        self, DispatchCache, JitCompilerHandle, TAG_KEYWORD, TAG_LIST, TAG_SYMBOL, alloc_closure, alloc_cons_cell, alloc_lisp_val, alloc_string, lisp_val_decref, lisp_val_incref, lisp_val_print_refcount, runtime_equals, runtime_get_var, runtime_list_concat, runtime_lookup_fn, runtime_map_assoc, runtime_map_contains, runtime_map_dissoc, runtime_map_get, runtime_map_keys, runtime_map_len, runtime_map_merge, runtime_map_new, runtime_map_vals, runtime_poly_assoc, runtime_poly_conj, runtime_poly_contains, runtime_poly_count, runtime_poly_empty_q, runtime_poly_first, runtime_poly_get, runtime_poly_nth, runtime_poly_rest, runtime_poly_seq, runtime_println, runtime_register_fn, runtime_require, runtime_set_add, runtime_set_contains, runtime_set_difference, runtime_set_intersection, runtime_set_len, runtime_set_new, runtime_set_remove, runtime_set_union, runtime_set_var, runtime_specialize_and_call, runtime_vector_get, runtime_vector_len, runtime_vector_new, runtime_vector_push, runtime_vector_set
+        self, DispatchCache, JitCompilerHandle, TAG_KEYWORD, TAG_LIST, TAG_SYMBOL, alloc_closure, alloc_cons_cell, alloc_lisp_val, alloc_string, lisp_val_decref, lisp_val_incref, lisp_val_print_refcount, runtime_equals, runtime_get_var, runtime_list_concat, runtime_lookup_fn, runtime_map_assoc, runtime_map_contains, runtime_map_dissoc, runtime_map_get, runtime_map_keys, runtime_map_len, runtime_map_merge, runtime_map_new, runtime_map_vals, runtime_poly_assoc, runtime_poly_conj, runtime_poly_contains, runtime_poly_count, runtime_poly_empty_q, runtime_poly_first, runtime_poly_get, runtime_poly_nth, runtime_poly_rest, runtime_poly_seq, runtime_println, runtime_register_fn, runtime_require, runtime_set_add, runtime_set_contains, runtime_set_difference, runtime_set_intersection, runtime_set_len, runtime_set_new, runtime_set_remove, runtime_set_union, runtime_set_var, runtime_specialize_and_call, runtime_vector_get, runtime_vector_len, runtime_vector_new, runtime_vector_push, runtime_vector_set, value_not_a_function_error_handler
     }, ir::{
         abstract_interpreter::AbstractInterpreter, instructions::{self, CompilationState, Function, Instruction, Terminator}, ir_types::{BlockId, Constant, FunctionId, FunctionSpecializationInterner, Operator, SpecializationKey, SsaId, SymbolId, Type, TypedValue}, lower_to_ir, ref_count_optimizer::RefCountOptimizer, type_applicator::TypeApplicator
     }, parser::SExpr
@@ -74,6 +74,7 @@ pub struct CodeGen<'ctx> {
     runtime_register_function_fn: FunctionValue<'ctx>,
     runtime_lookup_function_fn: FunctionValue<'ctx>,
     runtime_specialize_and_call_fn: FunctionValue<'ctx>,
+    value_not_a_function_error_handler_fn: FunctionValue<'ctx>,
 
     // I/O runtime FFI
     runtime_println_fn: FunctionValue<'ctx>,
@@ -535,6 +536,12 @@ impl<'ctx> CodeGen<'ctx> {
         let runtime_specialize_and_call_fn = module.add_function(
             "runtime_specialize_and_call", runtime_specialize_and_call_type, None);
 
+        // value_not_a_function_error_handler(tag: i8) -> ptr  — indirect-call guard
+        let value_not_a_function_error_handler_type =
+            ptr_type.fn_type(&[ctx.i8_type().into()], false);
+        let value_not_a_function_error_handler_fn = module.add_function(
+            "value_not_a_function_error_handler", value_not_a_function_error_handler_type, None);
+
         // I/O FFI declarations
         let runtime_println_fn = module.add_function("runtime_println",
             ptr_type.fn_type(&[ptr_type.into()], false), None);
@@ -636,6 +643,7 @@ impl<'ctx> CodeGen<'ctx> {
             runtime_register_function_fn,
             runtime_lookup_function_fn,
             runtime_specialize_and_call_fn,
+            value_not_a_function_error_handler_fn,
             runtime_println_fn,
             runtime_equals_fn,
             runtime_require_fn,
@@ -732,6 +740,7 @@ impl<'ctx> CodeGen<'ctx> {
         engine.add_global_mapping(&self.runtime_register_function_fn, runtime_register_fn as *const () as usize);
 
         engine.add_global_mapping(&self.runtime_specialize_and_call_fn, runtime_specialize_and_call as *const () as usize);
+        engine.add_global_mapping(&self.value_not_a_function_error_handler_fn, value_not_a_function_error_handler as *const () as usize);
 
         // I/O FFI
         engine.add_global_mapping(&self.runtime_println_fn, runtime_println as *const () as usize);
@@ -933,7 +942,7 @@ impl<'ctx> CodeGen<'ctx> {
         Ok(())
     }
       
-    fn emit_instruction(&mut self, _bb: &instructions::BasicBlock, i: &instructions::Instruction, ns: &CompilationState) -> Result<()> {
+    fn emit_instruction(&mut self, bb: &instructions::BasicBlock, i: &instructions::Instruction, ns: &CompilationState) -> Result<()> {
         match i {
             Instruction::Const { dest, value } => {
                         let val = self.emit_constant(value)?;
@@ -950,7 +959,7 @@ impl<'ctx> CodeGen<'ctx> {
             Instruction::StoreGlobal { dest, sym_id, val_id, expected_type } => self.emit_store_global(dest, sym_id, val_id, expected_type),
     
             Instruction::DirectCall { dest, func, args } => self.emit_direct_call(ns, dest, *func, args),
-            Instruction::Call { dest, func, args } => self.emit_call(ns, dest, func, args),
+            Instruction::Call { dest, func, args } => self.emit_call(bb.id, ns, dest, func, args),
             Instruction::MakeClosure { dest, func, captures } => self.emit_lambda(ns, dest, *func, captures),
             Instruction::MakeVector { dest, elements } => {
                 // Allocate a stack array of element pointers, call runtime_vector_new
@@ -963,12 +972,9 @@ impl<'ctx> CodeGen<'ctx> {
                     let arr_type = self.ptr_type.array_type(count as u32);
                     let alloca = self.builder.build_alloca(arr_type, "vec_elems")?;
                     for (i, elem_ssa) in elements.iter().enumerate() {
-                        let (_, elem_val) = self.lookup_ssa_id_with_type(elem_ssa)?;
-                        let elem_ptr = if elem_val.is_pointer_value() {
-                            elem_val.into_pointer_value()
-                        } else {
-                            self.box_int(elem_val.into_int_value())?
-                        };
+                        let (elem_ty, elem_val) = self.lookup_ssa_id_with_type(elem_ssa)?;
+                        let (elem_ty, elem_val) = (elem_ty.clone(), *elem_val);
+                        let elem_ptr = self.box_value_by_type(&elem_ty, elem_val)?;
                         let gep = unsafe {
                             self.builder.build_gep(arr_type, alloca, &[
                                 self.ctx.i64_type().const_zero(),
@@ -1149,7 +1155,7 @@ impl<'ctx> CodeGen<'ctx> {
         )?)
     }
 
-    fn emit_call(&mut self, ns: &CompilationState, dest: &TypedValue, func: &SsaId, args: &Vec<SsaId>) -> Result<()> {
+    fn emit_call(&mut self, block_id: BlockId, ns: &CompilationState, dest: &TypedValue, func: &SsaId, args: &Vec<SsaId>) -> Result<()> {
         let (lambda_type, _) = self.lookup_ssa_id_with_type(func)?;
         let lambda_type = lambda_type.clone();
 
@@ -1194,6 +1200,30 @@ impl<'ctx> CodeGen<'ctx> {
             (Type::Function { .. } | Type::Any | Type::BoxedLispVal, _) => {
                 let (_, func_val) = self.lookup_ssa_id_with_type(func)?;
                 let lisp_val_ptr = func_val.into_pointer_value();
+
+                // Guard the callee's tag before treating it as a closure. An
+                // indirect call whose value resolved to a non-function — e.g. an
+                // undefined global (`runtime_get_var` returns nil) or a misused
+                // scalar — must NOT be dereferenced as a ClosureLayout: that reads
+                // `function_id` off a bogus pointer and segfaults. Branch on the
+                // tag: a lambda dispatches normally; anything else lands in
+                // `value_not_a_function_error_handler`, which records a clean error
+                // and yields nil, so this function returns normally and the REPL
+                // reports the error via `take_runtime_error`.
+                let fn_val = self.current_function
+                    .ok_or(anyhow!("emit_call: indirect call without current_function"))?;
+                let tag = self.lisp_val_tag(lisp_val_ptr)?;
+                let is_lambda = self.builder.build_int_compare(
+                    IntPredicate::EQ, tag,
+                    self.ctx.i8_type().const_int(TAG_LAMBDA as u64, false),
+                    "callee_is_lambda")?;
+                let call_bb = self.ctx.append_basic_block(fn_val, "indirect_call");
+                let not_fn_bb = self.ctx.append_basic_block(fn_val, "not_a_function");
+                let merge_bb = self.ctx.append_basic_block(fn_val, "call_merge");
+                self.builder.build_conditional_branch(is_lambda, call_bb, not_fn_bb)?;
+
+                // --- callee is a lambda: dispatch ---
+                self.builder.position_at_end(call_bb);
                 let closure_val_ptr = self.unbox_closure(lisp_val_ptr)?;
                 let function_id_ptr = self.builder.build_struct_gep(
                     self.closure_val_type,
@@ -1247,10 +1277,35 @@ impl<'ctx> CodeGen<'ctx> {
                     ],
                     "specialize_and_call"
                 )?;
-
                 let call_result = call_val.try_as_basic_value().left()
                     .ok_or(anyhow!("Failed to get call result as basic value"))?;
-                self.ssa_values.insert(dest.id, (dest.ty.clone(), call_result));
+                self.builder.build_unconditional_branch(merge_bb)?;
+                let call_bb_end = self.builder.get_insert_block()
+                    .ok_or(anyhow!("no insert block after indirect call"))?;
+
+                // --- callee is not a function: clean error, yield nil ---
+                self.builder.position_at_end(not_fn_bb);
+                let err_val = self.builder.build_call(
+                    self.value_not_a_function_error_handler_fn,
+                    &[tag.into()],
+                    "not_a_function")?
+                    .try_as_basic_value().left()
+                    .ok_or(anyhow!("value_not_a_function_error_handler returned void"))?;
+                self.builder.build_unconditional_branch(merge_bb)?;
+                let not_fn_bb_end = self.builder.get_insert_block()
+                    .ok_or(anyhow!("no insert block after not-a-function handler"))?;
+
+                // --- merge both paths ---
+                self.builder.position_at_end(merge_bb);
+                let phi = self.builder.build_phi(self.ptr_type, "call_result")?;
+                phi.add_incoming(&[(&call_result, call_bb_end), (&err_val, not_fn_bb_end)]);
+                self.ssa_values.insert(dest.id, (dest.ty.clone(), phi.as_basic_value()));
+
+                // This IR block split into multiple LLVM blocks; `merge_bb` is now
+                // its exit. Re-point the block map so the IR-block terminator emits
+                // here and any successor Phi that names this block resolves to the
+                // block that actually branches to it (and where `dest` is defined).
+                self.basic_blocks.insert(block_id, merge_bb);
                 Ok(())
             }
 
@@ -1532,26 +1587,14 @@ impl<'ctx> CodeGen<'ctx> {
                 Ok(res.into())
             },
             Operator::ListNew => {
-                let ptr_vals: Result<Vec<PointerValue>> =  args.iter().map(|ssa_id| { 
+                // ListNew is in consumes(): the RefCountOptimizer Retains each
+                // rc-typed arg before this instruction, so box_value_by_type just
+                // stores the optimizer's ref for heap types (no ad-hoc retain —
+                // that would double-count/leak, as it did only for List).
+                let ptr_vals: Result<Vec<PointerValue>> =  args.iter().map(|ssa_id| {
                     let (ty, v) = self.lookup_ssa_id_with_type(ssa_id)?;
-                    let ty = ty.clone();
-                    let v = v.clone();
-                    match ty {
-                        Type::Int => self.box_int(v.into_int_value()),
-                        Type::Bool => self.box_bool(v.into_int_value()),
-                        Type::String => Ok(v.into_pointer_value()),
-                        // ListNew is in consumes(): the RefCountOptimizer Retains
-                        // each rc-typed arg before this instruction, so box_list
-                        // stores the optimizer's ref. No ad-hoc retain here — that
-                        // would double-count (leak), as it did only for List.
-                        Type::List => Ok(v.into_pointer_value()),
-                        Type::Vector | Type::Map | Type::Set => Ok(v.into_pointer_value()),
-                        Type::BoxedLispVal => Ok(v.into_pointer_value()),
-                        Type::Function { .. } => Ok(v.into_pointer_value()),
-                        Type::Any => Ok(v.into_pointer_value()),
-                        Type::Union(..) => Ok(v.into_pointer_value()),
-                        Type::Bottom => todo!(),
-                    }
+                    let (ty, v) = (ty.clone(), *v);
+                    self.box_value_by_type(&ty, v)
                 }
                 ).collect();
                 let ptr_vals = ptr_vals?;
@@ -1718,12 +1761,9 @@ impl<'ctx> CodeGen<'ctx> {
                 let arr_type = self.ptr_type.array_type(count as u32);
                 let arr_alloca = self.builder.build_alloca(arr_type, "vec_elems")?;
                 for (i, arg_ssa) in args.iter().enumerate() {
-                    let (_, arg_val) = self.lookup_ssa_id_with_type(arg_ssa)?;
-                    let arg_ptr = if arg_val.is_pointer_value() {
-                        arg_val.into_pointer_value()
-                    } else {
-                        self.box_int(arg_val.into_int_value())?
-                    };
+                    let (arg_ty, arg_val) = self.lookup_ssa_id_with_type(arg_ssa)?;
+                    let (arg_ty, arg_val) = (arg_ty.clone(), *arg_val);
+                    let arg_ptr = self.box_value_by_type(&arg_ty, arg_val)?;
                     let gep = unsafe {
                         self.builder.build_gep(arr_type, arr_alloca, &[
                             self.ctx.i64_type().const_zero(),
@@ -2068,6 +2108,27 @@ impl<'ctx> CodeGen<'ctx> {
         Ok(closure_val_ptr)
     }
 
+
+    /// Box an SSA value into a heap `LispVal` pointer according to its IR type.
+    /// Unboxed scalars (Int, Bool) get a fresh boxed cell with the correct tag;
+    /// already-boxed/heap types (String, collections, closures, Any) pass through
+    /// as pointers. Every variadic collection constructor (ListNew, MakeVector,
+    /// VectorNew) must use this — boxing every non-pointer element as Int
+    /// silently turned `false`/`:false` into `0` when stored in a vector.
+    fn box_value_by_type(&mut self, ty: &Type, v: BasicValueEnum<'ctx>) -> Result<PointerValue<'ctx>> {
+        match ty {
+            Type::Int => self.box_int(v.into_int_value()),
+            Type::Bool => self.box_bool(v.into_int_value()),
+            Type::String
+            | Type::List
+            | Type::Vector | Type::Map | Type::Set
+            | Type::BoxedLispVal
+            | Type::Function { .. }
+            | Type::Any
+            | Type::Union(..) => Ok(v.into_pointer_value()),
+            Type::Bottom => bail!("cannot box a Bottom-typed value"),
+        }
+    }
 
     fn box_int(&mut self, value: IntValue<'ctx>) -> Result<PointerValue<'ctx>> {
         let new_lisp_val_ptr = self.alloc_lisp_val()?;

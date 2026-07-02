@@ -166,6 +166,52 @@ impl<'a> Parser<'a> {
         Ok(SExpr::List(parts))
     }
 
+    /// Parse a quasiquoted vector body: elements between [ and ], desugared to
+    /// (vec ...). Caller consumes the opening '['; this consumes the closing ']'.
+    /// Unlike a list (built via concat of `(list ...)` parts), a vector is built
+    /// by `vec`, a variadic vector constructor, so each element is a *direct*
+    /// positional arg:
+    ///   bare expr => 'expr   — template symbol; qualified to current_ns for hygiene.
+    ///   ~expr     => expr    — unquoted; embedded as-is.
+    ///   (...)     => (concat ...)   — nested qq list; evaluates to a list value.
+    ///   [...]     => (vec ...)      — nested qq vector.
+    /// `~@` splice is unsupported here: `vec` takes positional args, not a spliced
+    /// sequence. The common case (binding vectors like `[t# ~a]`) needs no splice.
+    fn consume_qq_vector(&mut self) -> Result<SExpr> {
+        let mut parts = vec![SExpr::symbol("vec")];
+        loop {
+            match self.peek() {
+                Some(Token::RightBracket) => break,
+                None => bail!("unclosed quasiquoted vector"),
+                Some(Token::UnquoteSplice) =>
+                    bail!("unquote-splice (~@) is not supported inside a quasiquoted vector"),
+                Some(Token::Unquote) => {
+                    self.consume();
+                    parts.push(self.next().ok_or(anyhow!("expected expression after ~"))??);
+                }
+                Some(Token::LeftParen) => {
+                    self.consume();
+                    parts.push(self.consume_qq_list()?);
+                }
+                Some(Token::LeftBracket) => {
+                    self.consume();
+                    parts.push(self.consume_qq_vector()?);
+                }
+                Some(Token::QuasiQuote) => {
+                    let inner = self.next().ok_or(anyhow!("expected expression after `"))??;
+                    parts.push(SExpr::quoted(inner));
+                }
+                Some(_) => {
+                    let current_ns = self.current_ns().to_string();
+                    let e = self.next().ok_or(anyhow!("unexpected end in quasiquoted vector"))??;
+                    parts.push(SExpr::quoted(qualify_template_sexpr(e, &current_ns)));
+                }
+            }
+        }
+        self.consume(); // consume ]
+        Ok(SExpr::List(parts))
+    }
+
     /// Parse the next element inside a quasiquoted list.
     /// Wraps result for use as an arg to (concat ...):
     ///   bare expr => (list 'expr)   — template symbol; qualified to current_ns
@@ -174,6 +220,7 @@ impl<'a> Parser<'a> {
     ///   ~@expr    => expr           — unquote-splice; same.
     ///   (...)     => (list (concat ...))   — recursive qq; symbols inside its
     ///                                        bare arms get qualified by recursion.
+    ///   [...]     => (list (vec ...))      — recursive qq vector.
     fn next_quoted(&mut self) -> Option<Result<SExpr>> {
         Some(match self.peek()? {
             Token::Unquote => {
@@ -189,6 +236,11 @@ impl<'a> Parser<'a> {
                 self.consume();
                 self.consume_qq_list()
                     .map(|concat| SExpr::list_of(&[SExpr::symbol("list"), concat]))
+            }
+            Token::LeftBracket => {
+                self.consume();
+                self.consume_qq_vector()
+                    .map(|vec_form| SExpr::list_of(&[SExpr::symbol("list"), vec_form]))
             }
             Token::QuasiQuote => {
                 // Nested quasiquote — the inner `\`` already applied its own
@@ -383,6 +435,11 @@ impl<'a> Parser<'a> {
             Some(Token::LeftParen) => {
                 self.consume();
                 self.consume_qq_list()
+            }
+            // `[a ~b] => (vec 'a b)
+            Some(Token::LeftBracket) => {
+                self.consume();
+                self.consume_qq_vector()
             }
             // `x => 'x
             _ => self.next()
