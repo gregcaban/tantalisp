@@ -121,7 +121,6 @@ impl<'a, 'b> Iterator for Parser<'a> {
     }
 }
 
-
 impl<'a> Parser<'a> {
 
     pub fn new(tokens: &'a [Token], namespaces: &'a Namespaces) -> Self {
@@ -136,13 +135,18 @@ impl<'a> Parser<'a> {
         match self.consume_expr() {
             Some(Ok(sexpr)) => {
                 if matches!(self.peek(), Some(Token::At)) {
-                    self.consume(); // consume '@'
-                    self.consume_type_expr().map(|ty_expr| {
-                        match ty_expr {
-                            Ok(ty_expr) => Ok(SExpr::list_of(&[SExpr::symbol("@"), sexpr, ty_expr])),
-                            e => e,
-                        }
-                    })
+                    if let sexpr @ SExpr::Symbol(_, _) = sexpr {
+                        self.consume(); // consume '@'
+                        self.consume_type_expr().map(|ty_expr| {
+                            match ty_expr {
+                                Ok(ty_expr) => Ok(SExpr::list_of(&[SExpr::symbol("@"), sexpr, ty_expr])),
+                                e => e,
+                            }
+                        })
+                    } else {
+                        Some(Err(anyhow!("@ Type annotations only allowed on symbols, found: {}", sexpr)))
+                    }
+
                 } else {
                     Some(Ok(sexpr))
                 }
@@ -172,21 +176,18 @@ impl<'a> Parser<'a> {
                 }
         })
     }
-
         
     fn consume_type_expr(&mut self) -> Option<Result<SExpr>> {
         self.consume_expr().map(|e| {
-            match e {
-                Ok(SExpr::Symbol(_, t)) => Ok(SExpr::symbol(&t)),
-                Ok(SExpr::List(exprs)) => Ok(SExpr::list_of(&exprs)),
-                Ok(SExpr::Vector(exprs)) => Ok(SExpr::vector_of(&exprs)),
-                Ok(SExpr::Map(kvs)) => Ok(SExpr::Map(kvs)),
-                Ok(SExpr::Set(elems)) => Ok(SExpr::Set(elems)),
-                Ok(expr) => Err(anyhow!("Type form needs to be a symbol, list, vector, map or set. Found: {}", expr)),
-                Err(e) => Err(anyhow!(e)), 
-            }
+            e.and_then(|expr| match expr {
+                expr @ (SExpr::Symbol(_,_) 
+                    | SExpr::List(_) 
+                    | SExpr::Vector(_)
+                    | SExpr::Map(_)
+                    | SExpr::Set(_)) => Ok(expr), 
+                expr => Err(anyhow!("Type form needs to be a symbol, list, vector, map or set. Found: {}", expr))
+            })
         }).or(Some(Err(anyhow!("@ must be followed by type form"))))
-
     }
 
     fn current_ns(&self) -> &str {
@@ -657,6 +658,13 @@ mod parser_tests {
             SExpr::list_of(&[SExpr::symbol("@"), SExpr::symbol("x"), SExpr::symbol("Int")])
         );
 
+        // x@core/Int — qualified type symbols must keep their namespace,
+        // not get silently rebuilt as a bare symbol (regression test)
+        assert_eq!(
+            parse_one(&[Token::symbol("x"), Token::At, Token::symbol("core/Int")]),
+            SExpr::list_of(&[SExpr::symbol("@"), SExpr::symbol("x"), SExpr::qualified_symbol("core", "Int")])
+        );
+
         // x@[Int]
         assert_eq!(
             parse_one(&[Token::symbol("x"), Token::At, Token::LeftBracket, Token::symbol("Int"), Token::RightBracket]),
@@ -718,6 +726,26 @@ mod parser_tests {
             parse_one(&[Token::symbol("x"), Token::At, Token::LeftBracket, Token::symbol("Int"), Token::RightBracket]),
             SExpr::list_of(&[SExpr::symbol("@"), SExpr::symbol("x"), SExpr::vector_of(&[SExpr::symbol("Int")])])
         );
+    }
+
+    #[test]
+    fn parse_fails_for_type_annotations_on_non_symbols() {
+        // 1@Int
+        assert!(
+            parse_default(&[Token::Int(1), Token::At, Token::symbol("Int")]).is_err(),
+        );
+
+        // (+ (* 2 3) 4)@Int
+        assert!(parse_default(&[
+            Token::LeftParen,
+                Token::symbol("+"),
+                Token::LeftParen,
+                    Token::symbol("*"), Token::Int(2), Token::Int(3),
+                Token::RightParen,
+                Token::Int(4),
+            Token::RightParen,
+            Token::At, Token::symbol("Int")
+        ]).is_err())
     }
 
     // ===== Lists =====
