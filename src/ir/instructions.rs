@@ -1,4 +1,6 @@
 use std::collections::{HashMap, HashSet};
+use crate::ir::ir_types::TypeId;
+
 use super::ir_types::{BlockId, Constant, FunctionId, Operator, SsaId, SymbolId, Type, TypedValue};
 
 
@@ -566,6 +568,7 @@ pub struct CompilationState {
     // Ssa -> Type (and other metadata)
     pub ssa_types: HashMap<SsaId, SsaInfo>,
 
+    type_table: Vec<Type>,
     // global env, SymbolId -> GlobalBinding
     pub globals: HashMap<SymbolId, GlobalBinding>,
     // string interning Name -> SymbolId
@@ -600,6 +603,7 @@ impl CompilationState {
     pub(crate) fn new() -> Self {
         Self {
             functions: HashMap::new(),
+            type_table: Vec::new(),
             ssa_types: HashMap::new(),
             globals: HashMap::new(),
             symbol_names: HashMap::new(),
@@ -619,6 +623,21 @@ impl CompilationState {
         let id = f.id;
         self.functions.insert(id, f);
         id
+    }
+
+    pub(crate) fn intern_type(&mut self, ty: &Type) -> TypeId {
+        match self.type_table.iter().enumerate().find(|(i, t)| t == &ty) {
+            Some((i, _)) => TypeId(i.try_into().unwrap()),
+            None => {
+                let next_type_id = self.type_table.len();
+                self.type_table.push(ty.clone());
+                TypeId(next_type_id.try_into().unwrap())
+            },
+        }
+    }
+
+    pub(crate) fn lookup_type(&self, id: TypeId) -> Option<&Type> {
+        self.type_table.get(id.0 as usize)
     }
 
     pub(crate) fn intern_symbol(&mut self, ns: &str, var_id: &str) -> SymbolId {
