@@ -80,6 +80,9 @@ impl Display for SymbolId {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TypeId(pub u32);
+
 // Type system
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd)]
 pub enum Type {

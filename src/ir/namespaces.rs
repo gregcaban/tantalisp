@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use crate::{ir::ir_types::SymbolId, macro_expander::MacroDef};
+use crate::{ir::ir_types::{SymbolId, TypeId}, macro_expander::MacroDef};
 
 pub const DEFAULT_NAMESPACE_NAME: &str = "user";
 pub const CORE_NAMESPACE_NAME: &str = "core"; 
@@ -9,10 +9,7 @@ pub struct Namespace {
     pub name: String,
     pub defs: HashMap<String, SymbolId>,
     pub aliases: HashMap<String, String>,
-    /// Selective `:refer` imports — symbol name -> source ns name.
-    /// Consulted by both `resolve` (against `source.defs`) and
-    /// `resolve_macro` (against `source.macros`), since the same map
-    /// covers both kinds. Diverges from Clojure (see struct doc).
+    pub types: HashMap<String, TypeId>,
     pub referred_syms: HashMap<String, String>,
     pub macros: HashMap<String, MacroDef>,
     pub referred_nss: Vec<String>
@@ -24,9 +21,10 @@ impl Namespace {
             name: name.to_string(),
             defs: HashMap::new(),
             aliases: HashMap::new(),
+            types: HashMap::new(),
             referred_syms: HashMap::new(),
             macros: HashMap::new(),
-            referred_nss: Vec::new()
+            referred_nss: Vec::new(),
         }
     }
 
@@ -52,6 +50,27 @@ impl Namespace {
         None
     }
 
+    pub fn resolve_type_id(&self, name: &str, namespaces: &HashMap<String, Namespace>) -> Option<TypeId> {
+        // 1. Namespace's own types
+        if let Some(&ty) = self.types.get(name) { return Some(ty); }
+
+        // 2. explicit refered type  
+        if let Some(source_ns) = self.referred_syms.get(name) {
+            if let Some(&ty) = namespaces.get(source_ns)?.types.get(name) {
+                return Some(ty);
+            }
+        }
+
+        // 3. for all referred namespace, iterate in reverse order, so that last referred one wins
+        for ns_name in self.referred_nss.iter().rev() {
+            if let Some(&ty) = namespaces.get(ns_name)?.types.get(name) {
+                return Some(ty);
+            }
+        }
+        // 4. Not found
+        None
+    }
+
     pub fn resolve_macro<'a>(&'a self, name: &str, namespaces: &'a HashMap<String, Namespace>) -> Option<&'a MacroDef> {
         if let Some(m) = self.macros.get(name) {
             return Some(m);
@@ -69,8 +88,6 @@ impl Namespace {
                 return Some(def);
             }
         }
-
-
         None
     }
 
@@ -242,6 +259,16 @@ impl Namespaces {
     pub fn resolve_fqs(&self, ns: &str, name:&str) -> Option<SymbolId> {
         let n = self.namespaces.get(ns)?;
         n.resolve(name, &self.namespaces)
+    }
+
+    pub fn resolve_type_id(&self, name:&str) -> Option<TypeId> {
+        let n = self.current()?;
+        n.resolve_type_id(name, &self.namespaces)
+    }
+
+    pub fn resolve_type_id_fqn(&self, ns:&str, name:&str) -> Option<TypeId> {
+        let n = self.namespaces.get(ns)?;
+        n.resolve_type_id(name, &self.namespaces)
     }
 
     pub fn resolve_macro<'a>(&'a self, name: &str) -> Option<&'a MacroDef> {
