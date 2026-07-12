@@ -80,9 +80,6 @@ impl Display for SymbolId {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct TypeId(pub u32);
-
 // Type system
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd)]
 pub enum Type {
@@ -113,6 +110,21 @@ pub enum Type {
     // Bottom type ( never returns - infinite loop, panic)
     Bottom,
 }
+
+/// Ground types pre-registered in every `core` namespace at creation. Stored
+/// inline in `Namespace::types` (no interning / `TypeId` indirection), so
+/// registration needs nothing but the namespace itself. Reintroduce interning
+/// only when user-defined recursive types (`deftype`) require it.
+pub(crate) const GROUND_TYPES: &[(&str, Type)] = &[
+    ("Int", Type::Int),
+    ("Bool", Type::Bool),
+    ("String", Type::String),
+    ("List", Type::List),
+    ("Vector", Type::Vector),
+    ("Map", Type::Map),
+    ("Set", Type::Set),
+    ("Any", Type::Any),
+];
 
 impl Type {
     pub fn is_concrete(&self) -> bool {

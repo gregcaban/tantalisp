@@ -1,7 +1,8 @@
 use std::collections::{HashMap, HashSet};
 
 use anyhow::{anyhow, bail, Result};
-use crate::ir::special_forms::{is_def, is_defmacro, is_do, is_fn, is_if, is_in_ns, is_let, is_nil, is_prim_op, is_quote, is_special_form};
+use crate::ir::special_forms::{is_at_op, is_def, is_defmacro, is_do, is_fn, is_if, is_in_ns, is_let, is_nil, is_prim_op, is_quote, is_special_form};
+use crate::ir::type_reader::read_type;
 use crate::{ir::{instructions::Terminator, ir_types::{Constant, SsaId, SymbolId}}, parser::SExpr};
 use crate::ir::namespaces::Namespaces;
 use super::{
@@ -220,12 +221,20 @@ impl<'n> IrLoweringContext<'n> {
 
     }
 
-
+    fn extract_type(&mut self, e: &SExpr) -> Result<Type> {
+        read_type(self.namespaces, e)
+    }
 
     fn lower_list(&mut self, items:&[SExpr]) -> Result<SsaId> {
         match items {
             [] => self.emit_nil(),
             [e, SExpr::Symbol(_, ns_name)] if is_in_ns(e) => self.emit_in_ns(ns_name),
+            [op, e, ty] if is_at_op(op) => {
+                let id = self.lower_expr(e)?;
+                let ty = self.extract_type(ty)?;
+                let id = self.emit_type_assert(id, &ty)?;
+                Ok(id)
+            }
             [e, sexpr] if is_quote(e)=> self.emit_quoted(sexpr),
             [e, pred, truthy_exprs, falsy_exprs] if is_if(e) => self.emit_if(pred, truthy_exprs, falsy_exprs),
             [e, SExpr::Vector(params), body @ ..] if is_fn(e) => self.emit_lambda(params, body),
@@ -242,6 +251,28 @@ impl<'n> IrLoweringContext<'n> {
         self.namespaces.set_current(name);
         self.emit_nil()
     }
+
+    fn extract_type_annotation(&mut self, e: &SExpr) -> Result<(String, Option<Type>)> {
+        match e {
+            SExpr::Symbol(ns, s) => {
+                    if !self.namespaces.is_current(ns) {
+                        bail!("let / fn param binding name must be unqualified or in the current namespace, got: {}/{}", ns, s);
+                    }
+                Ok((s.clone(), None))
+            },
+            SExpr::List(xs) => match xs.as_slice() {
+                [op, SExpr::Symbol(ns, s), ty_form] if is_at_op(op) => {
+                    if !self.namespaces.is_current(ns) {
+                        bail!("let / fn param binding name must be unqualified or in the current namespace, got: {}/{}", ns, s);
+                    }
+                    let ty = self.extract_type(ty_form)?;
+                    Ok((s.clone(), Some(ty)))
+                }
+                _ => Err(anyhow!("Invalid binding form, only list (@ symbol Type) are supported, found: {}", e))
+            }
+            _ => Err(anyhow!("Invalid binding form, only symbol or (@ symbol Type) are supported, found: {}", e))
+        }
+    }
     
     fn emit_let(&mut self, bindings: &[SExpr], body: &[SExpr]) -> Result<SsaId> {
         if bindings.len() % 2 != 0 {
@@ -252,17 +283,20 @@ impl<'n> IrLoweringContext<'n> {
         // expand local env with provided bindings
         for pair in bindings.chunks(2) {
             match pair {
-                [SExpr::Symbol(ns, name), val] => {
+                [e, val] => {
                     // A let binding is a plain local. It's normally unqualified,
                     // but parse-time macro hygiene can qualify a template-introduced
                     // local to the macro's defining namespace. Accept that (binding
                     // under the bare name, which is how `lower_get_var` resolves
                     // body references); reject only a binding qualified to a
                     // *different* namespace, which is meaningless.
-                    if !self.namespaces.is_current(ns) {
-                        bail!("let binding name must be unqualified or in the current namespace, got: {}/{}", ns, name);
-                    }
+
                     let val_id = self.lower_expr(val)?;
+                    let (name, ty) = self.extract_type_annotation(e)?;
+                    let val_id = match ty {
+                        Some(ty) =>  self.emit_type_assert(val_id, &ty)?,
+                        None => val_id
+                    };
                     self.env.insert(name.clone(), val_id);
                 }
                 _ => bail!("let binding must be [symbol expr], got: {:?}", pair),
@@ -515,6 +549,13 @@ impl<'n> IrLoweringContext<'n> {
         self.emit_constant(Type::List, Constant::Nil)
     }
 
+    fn emit_type_assert(&mut self, value: SsaId, ty: &Type) -> Result<SsaId> {
+        let bb = self.current_block()?;
+
+        bb.emit(Instruction::TypeAssert {value, expected_type: ty.clone() });
+        Ok(value)
+    }
+
     fn lower_sequence(&mut self, exprs:&[SExpr]) -> Result<Vec<SsaId>> {
         if exprs.is_empty() {
             return    Ok(vec![self.emit_nil()?]); 
@@ -682,14 +723,12 @@ impl<'n> IrLoweringContext<'n> {
             bb.emit(Instruction::LoadCapture { dest, index: i as u32 });
             self.env.insert(var_name.clone(), dest_id);
         }
-        let typed_params: Vec<TypedValue> = params.iter().map(|p| match p {
-            SExpr::Symbol(ns, sym) if !ns.is_empty() => bail!("Parameter expressions cannot be qualified symbols, got: {}/{}", ns, sym),
-            SExpr::Symbol(_, sym) => {
-                let id = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, Type::Any);
-                self.env.insert(sym.clone(), id.id);
-                Ok(id)
-            },
-            _ => bail!("Parameter expressions must be a symbol!"),
+        let typed_params: Vec<TypedValue> = params.iter().map(|p| {
+            let (sym, ty) = self.extract_type_annotation(p)?;
+            let param_type = ty.unwrap_or(Type::Any);
+            let id = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, param_type);
+                self.env.insert(sym, id.id);
+            Ok(id)
          }).collect::<Result<_>>()?;
          self.current_params = typed_params.clone();
 

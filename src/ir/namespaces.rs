@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use crate::{ir::ir_types::{SymbolId, TypeId}, macro_expander::MacroDef};
+use crate::{ir::ir_types::{SymbolId, Type, GROUND_TYPES}, macro_expander::MacroDef};
 
 pub const DEFAULT_NAMESPACE_NAME: &str = "user";
 pub const CORE_NAMESPACE_NAME: &str = "core"; 
@@ -9,7 +9,7 @@ pub struct Namespace {
     pub name: String,
     pub defs: HashMap<String, SymbolId>,
     pub aliases: HashMap<String, String>,
-    pub types: HashMap<String, TypeId>,
+    pub types: HashMap<String, Type>,
     pub referred_syms: HashMap<String, String>,
     pub macros: HashMap<String, MacroDef>,
     pub referred_nss: Vec<String>
@@ -50,21 +50,21 @@ impl Namespace {
         None
     }
 
-    pub fn resolve_type_id(&self, name: &str, namespaces: &HashMap<String, Namespace>) -> Option<TypeId> {
+    pub fn resolve_type(&self, name: &str, namespaces: &HashMap<String, Namespace>) -> Option<Type> {
         // 1. Namespace's own types
-        if let Some(&ty) = self.types.get(name) { return Some(ty); }
+        if let Some(ty) = self.types.get(name) { return Some(ty.clone()); }
 
-        // 2. explicit refered type  
+        // 2. explicit refered type
         if let Some(source_ns) = self.referred_syms.get(name) {
-            if let Some(&ty) = namespaces.get(source_ns)?.types.get(name) {
-                return Some(ty);
+            if let Some(ty) = namespaces.get(source_ns)?.types.get(name) {
+                return Some(ty.clone());
             }
         }
 
         // 3. for all referred namespace, iterate in reverse order, so that last referred one wins
         for ns_name in self.referred_nss.iter().rev() {
-            if let Some(&ty) = namespaces.get(ns_name)?.types.get(name) {
-                return Some(ty);
+            if let Some(ty) = namespaces.get(ns_name)?.types.get(name) {
+                return Some(ty.clone());
             }
         }
         // 4. Not found
@@ -261,14 +261,14 @@ impl Namespaces {
         n.resolve(name, &self.namespaces)
     }
 
-    pub fn resolve_type_id(&self, name:&str) -> Option<TypeId> {
+    pub fn resolve_type(&self, name:&str) -> Option<Type> {
         let n = self.current()?;
-        n.resolve_type_id(name, &self.namespaces)
+        n.resolve_type(name, &self.namespaces)
     }
 
-    pub fn resolve_type_id_fqn(&self, ns:&str, name:&str) -> Option<TypeId> {
+    pub fn resolve_type_fqn(&self, ns:&str, name:&str) -> Option<Type> {
         let n = self.namespaces.get(ns)?;
-        n.resolve_type_id(name, &self.namespaces)
+        n.resolve_type(name, &self.namespaces)
     }
 
     pub fn resolve_macro<'a>(&'a self, name: &str) -> Option<&'a MacroDef> {
@@ -291,7 +291,11 @@ impl Namespaces {
     }
 
     fn init_core_namespace() -> Namespace {
-        Namespace::new("core")
+        let mut core = Namespace::new("core");
+        for (name, ty) in GROUND_TYPES {
+            core.types.insert((*name).to_string(), ty.clone());
+        }
+        core
     }
     
 
