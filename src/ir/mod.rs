@@ -12,6 +12,7 @@ pub mod instructions;
 pub mod special_forms;
 pub mod namespaces;
 pub mod ir_builder;
+mod type_reader;
 pub mod abstract_interpreter;
 mod constraint_solver;
 mod type_inference;

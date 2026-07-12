@@ -344,6 +344,7 @@ impl<'n> AbstractInterpreter<'n> {
             },
             Instruction::Box { .. } => Ok(Type::BoxedLispVal),
             Instruction::Unbox { expected_type, .. } => Ok(expected_type.clone()),
+            Instruction::TypeAssert { value, expected_type } => todo!(),
         }
     }
 }
