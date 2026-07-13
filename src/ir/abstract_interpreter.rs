@@ -344,7 +344,13 @@ impl<'n> AbstractInterpreter<'n> {
             },
             Instruction::Box { .. } => Ok(Type::BoxedLispVal),
             Instruction::Unbox { expected_type, .. } => Ok(expected_type.clone()),
-            Instruction::TypeAssert { value, expected_type } => todo!(),
+            Instruction::TypeAssert { value, expected_type } => { 
+                let current = self.namespace.lookup_ssa_type(value).cloned().unwrap_or(Type::Any);
+                if current.meet(expected_type) == Type::Bottom  {
+                      bail!("Type assertion conflict: value has type {current}, asserted {expected_type}");
+                }
+                Ok(Type::Any)
+            },
         }
     }
 }
