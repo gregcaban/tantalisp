@@ -1344,4 +1344,34 @@ mod codegen_test {
         let err = lisp.eval(r#"(f "hello")"#).unwrap_err().to_string();
         assert!(err.contains("cannot be called with"), "unexpected error: {err}");
     }
+
+    #[test]
+    fn test_annot_contradiction_boxed_union_result() {
+        // The init is a call whose static type is a boxed union (if returns Int
+        // OR String) → `meet(BoxedLispVal, Int) = Bottom` rejects the @Int binding
+        // at compile time. Exercises the `meet` on a NON-literal, boxed value.
+        let mut lisp = new_bare();
+        lisp.eval(r#"(def gimme (fn [b] (if b 7 "nope")))"#).unwrap();
+        let err = lisp.eval("(let [x@Int (gimme false)] (+ x 1))").unwrap_err().to_string();
+        assert!(err.contains("Type assertion conflict"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn test_annot_contradiction_global_string() {
+        // A global holding a String, bound to an @Int slot → the LoadGlobal type
+        // (String) meets Int to Bottom at compile time.
+        let mut lisp = new_bare();
+        lisp.eval(r#"(def g "hello")"#).unwrap();
+        let err = lisp.eval("(let [x@Int g] (+ x 1))").unwrap_err().to_string();
+        assert!(err.contains("Type assertion conflict"), "unexpected error: {err}");
+    }
+
+    // NOTE on the runtime tag-trap (lisp_val_check_tag → type_assert_error_handler):
+    // it is a *backstop* for a value that is statically `Type::Any` yet non-Int at
+    // runtime. Because `meet` rejects every statically-known mismatch above at
+    // compile time (String/BoxedLispVal/Union vs Int all = Bottom), and inference
+    // rarely leaves a genuinely-`Any` value that turns out non-Int, the trap is not
+    // reachable from ordinary source here — so there's no e2e test for its message.
+    // The happy path (correct unboxes never trapping) is covered by the entire
+    // arithmetic/list/HOF suite, which unboxes constantly.
 }
