@@ -104,7 +104,13 @@ impl<'n> AbstractInterpreter<'n> {
 
         for (i, param_ty) in param_types.iter().enumerate() {
             if i < cloned.params.len() {
-                cloned.params[i].ty = param_ty.clone();
+                let declared_ty = self.namespace.functions[&original_id].params[i].ty.clone();
+                let clone_ty = declared_ty.meet(param_ty); //
+                if clone_ty == Type::Bottom { 
+                    // if arg type and declared type are not compatible
+                    bail!("TypeError: FunctionId: {original_id} with param types: {param_types:?} cannot be called with {param_ty} as {i} argument");
+                }
+                cloned.params[i].ty = clone_ty.clone();
                 if let Some(&orig_ssa) = original_param_ssas.get(i) {
                     let new_ssa = ssa_remap[&orig_ssa];
                     if let Some(fn_id) = param_fn_ids.get(i).copied().flatten() {
@@ -344,12 +350,13 @@ impl<'n> AbstractInterpreter<'n> {
             },
             Instruction::Box { .. } => Ok(Type::BoxedLispVal),
             Instruction::Unbox { expected_type, .. } => Ok(expected_type.clone()),
-            Instruction::TypeAssert { value, expected_type } => { 
+            Instruction::TypeAssert { value, expected_type, .. } => { 
                 let current = self.namespace.lookup_ssa_type(value).cloned().unwrap_or(Type::Any);
-                if current.meet(expected_type) == Type::Bottom  {
+                let narrowed_ty = current.meet(expected_type);
+                if narrowed_ty == Type::Bottom  {
                       bail!("Type assertion conflict: value has type {current}, asserted {expected_type}");
                 }
-                Ok(Type::Any)
+                Ok(narrowed_ty)
             },
         }
     }

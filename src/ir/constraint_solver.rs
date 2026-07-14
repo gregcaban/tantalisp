@@ -6,8 +6,11 @@ use super::ir_types::{SsaId, Type};
 pub struct ConstraintSolver;
 
 impl ConstraintSolver {
-    /// Walk a function's PrimOp instructions, map arg SSAs back to parameter
-    /// indices, and narrow param types via `Type::meet()`.
+    /// Walk a function's PrimOp usages and `TypeAssert` annotations, map the
+    /// constrained SSAs back to parameter indices, and narrow param types via
+    /// `Type::meet()`. PrimOps constrain a param to the op's required arg type;
+    /// a `TypeAssert` on a param-valued SSA constrains it to the asserted type
+    /// (backward-to-params, §7.2 of the type-annotations proposal).
     /// Returns `Some(refined_params)` if any parameter was narrowed, else `None`.
     pub fn solve_function(f: &Function) -> Option<Vec<Type>> {
         let param_ids: HashMap<SsaId, usize> = f
@@ -24,22 +27,35 @@ impl ConstraintSolver {
         let mut param_types: Vec<Type> = f.params.iter().map(|p| p.ty.clone()).collect();
         let mut changed = false;
 
+        let narrow = |pidx: usize, req:&Type, param_types: &mut Vec<Type>, changed:&mut bool| {
+            let refined = param_types[pidx].meet(req);
+            if refined != param_types[pidx] && refined != Type::Bottom {
+                param_types[pidx] = refined;
+                *changed = true;
+            }
+        };
+
+
         for bb in &f.blocks {
             for instr in &bb.instructions {
-                if let Instruction::PrimOp { op, args, .. } = instr {
-                    let required = op.required_arg_types();
-                    for (i, arg) in args.iter().enumerate() {
-                        if let Some(&pidx) = param_ids.get(arg) {
-                            if let Some(req) = required.get(i) {
-                                let refined = param_types[pidx].meet(req);
-                                if refined != param_types[pidx] && refined != Type::Bottom {
-                                    param_types[pidx] = refined;
-                                    changed = true;
+                match instr {
+                    Instruction::PrimOp { op, args, .. } =>      {
+                        let required = op.required_arg_types();
+                        for (i, arg) in args.iter().enumerate() {
+                            if let Some(&pidx) = param_ids.get(arg) {
+                                if let Some(req) = required.get(i) {
+                                    narrow(pidx, req, &mut param_types, &mut changed);
                                 }
                             }
                         }
+                    },
+                    Instruction::TypeAssert { value, expected_type, .. } => {
+                        if let Some(&pidx) = param_ids.get(value) {
+                            narrow(pidx, expected_type, &mut param_types, &mut changed);
+                        }
                     }
-                }
+                    _ => {}
+                } 
             }
         }
 
@@ -48,5 +64,64 @@ impl ConstraintSolver {
         } else {
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod constraint_solver_tests {
+    use super::*;
+    use super::super::instructions::{BasicBlock, Function, Instruction, Terminator};
+    use super::super::ir_types::{BlockId, FunctionId, SsaId, TypedValue};
+
+    fn tv(id: u32, ty: Type) -> TypedValue {
+        TypedValue { id: SsaId(id), ty }
+    }
+
+    fn fn_with(params: Vec<TypedValue>, instrs: Vec<Instruction>, ret: SsaId) -> Function {
+        Function {
+            id: FunctionId(0),
+            name: "f".to_string(),
+            params,
+            return_type: Type::Any,
+            blocks: vec![BasicBlock {
+                id: BlockId(0),
+                instructions: instrs,
+                terminator: Terminator::Return { value: ret },
+                predecessors: vec![],
+            }],
+            entry_block: BlockId(0),
+            entry_point: false,
+            lowered_ir: None,
+        }
+    }
+
+    #[test]
+    fn type_assert_on_param_narrows_it() {
+        // (fn [x] ... (@ x Int) ...) — the assert on the param SSA constrains x to Int.
+        let f = fn_with(
+            vec![tv(0, Type::Any)],
+            vec![Instruction::TypeAssert {
+                dest: tv(1, Type::Int),
+                value: SsaId(0),
+                expected_type: Type::Int,
+            }],
+            SsaId(0),
+        );
+        assert_eq!(ConstraintSolver::solve_function(&f), Some(vec![Type::Int]));
+    }
+
+    #[test]
+    fn type_assert_on_non_param_does_not_narrow() {
+        // The asserted SSA (1) is not a param, so nothing is refined.
+        let f = fn_with(
+            vec![tv(0, Type::Any)],
+            vec![Instruction::TypeAssert {
+                dest: tv(2, Type::Int),
+                value: SsaId(1),
+                expected_type: Type::Int,
+            }],
+            SsaId(0),
+        );
+        assert_eq!(ConstraintSolver::solve_function(&f), None);
     }
 }

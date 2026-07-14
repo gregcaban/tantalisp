@@ -1262,4 +1262,86 @@ mod codegen_test {
     fn test_count_empty_string() {
         assert_result(r#"(count "")"#, "0");
     }
+
+    // ============================================================================
+    // Type Annotations (`name@Type`) — end-to-end: source → result.
+    //
+    // We can't assert the *inferred types* from here, only observable behavior:
+    // (1) annotated forms produce correct values (via the elide / Unbox / Box
+    //     lowering in TypeApplicator::lower_type_asserts), and
+    // (2) inconsistent annotations and call-args are rejected at *compile time*
+    //     (the TypeAssert `meet` in inference + the get_or_create_clone `meet`),
+    //     never reaching codegen.
+    //
+    // NOTE: only the `name@Type` binding form is wired (fn params, let bindings).
+    // Inline expression asserts `(@ expr Type)` are not parser-supported yet.
+    // ============================================================================
+
+    #[test]
+    fn test_annot_param_single() {
+        // Annotated param on an inline lambda, called on the same form.
+        assert_result("((fn [x@Int] (+ x 1)) 41)", "42");
+    }
+
+    #[test]
+    fn test_annot_param_multi() {
+        assert_result("((fn [a@Int b@Int] (+ a b)) 3 4)", "7");
+    }
+
+    #[test]
+    fn test_annot_def_then_call_persists() {
+        // Annotated named function defined, then called on later evals (the
+        // asm.js-style param-annotation workflow: no call site needed to type it).
+        let mut lisp = new_bare();
+        lisp.eval("(def inc (fn [x@Int] (+ x 1)))").unwrap();
+        assert_eq!(lisp.eval("(inc 5)").unwrap(), "6");
+        assert_eq!(lisp.eval("(inc 100)").unwrap(), "101");
+    }
+
+    #[test]
+    fn test_annot_let_scalar_elide() {
+        // value already Int, assert Int → representation-preserving elide path.
+        assert_result("(let [x@Int 5] (+ x 1))", "6");
+    }
+
+    #[test]
+    fn test_annot_let_string_elide() {
+        // value already String (pointer), assert String → elide (both pointers).
+        assert_result(r#"(let [s@String "hi"] s)"#, "hi");
+    }
+
+    #[test]
+    fn test_annot_let_binding_on_call_result() {
+        // Annotated binding whose init is a function-call result (boxed at the
+        // call boundary). Exercises the annotation lowering on a non-literal init.
+        let mut lisp = new_bare();
+        lisp.eval("(def pick (fn [a b] (if (< a 0) a b)))").unwrap();
+        assert_eq!(lisp.eval("(let [x@Int (pick 3 7)] (+ x 100))").unwrap(), "107");
+    }
+
+    #[test]
+    fn test_annot_contradiction_let_binding() {
+        // String value bound to an @Int slot → caught at compile time by the
+        // TypeAssert `meet` in inference (does NOT reach codegen). Fresh instance:
+        // a compile error poisons the REPL compilation_state.
+        let err = new_bare().eval(r#"(let [x@Int "42"] x)"#).unwrap_err().to_string();
+        assert!(err.contains("Type assertion conflict"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn test_annot_contradiction_call_arg_inline() {
+        // Annotated param called with a String literal → get_or_create_clone `meet`
+        // (declared Int vs call-site String = Bottom) rejects it at compile time.
+        let err = new_bare().eval(r#"((fn [x@Int] x) "hello")"#).unwrap_err().to_string();
+        assert!(err.contains("cannot be called with"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn test_annot_contradiction_call_arg_named() {
+        // Same contradiction, but through a named function across evals.
+        let mut lisp = new_bare();
+        lisp.eval("(def f (fn [x@Int] x))").unwrap();
+        let err = lisp.eval(r#"(f "hello")"#).unwrap_err().to_string();
+        assert!(err.contains("cannot be called with"), "unexpected error: {err}");
+    }
 }
