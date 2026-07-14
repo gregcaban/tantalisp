@@ -5,7 +5,7 @@ use std::{
 
 use crate::{
     MacroEvaluator, codegen::runtime::{
-        self, DispatchCache, JitCompilerHandle, TAG_KEYWORD, TAG_LIST, TAG_SYMBOL, alloc_closure, alloc_cons_cell, alloc_lisp_val, alloc_string, lisp_val_decref, lisp_val_incref, lisp_val_print_refcount, runtime_equals, runtime_get_var, runtime_list_concat, runtime_lookup_fn, runtime_map_assoc, runtime_map_contains, runtime_map_dissoc, runtime_map_get, runtime_map_keys, runtime_map_len, runtime_map_merge, runtime_map_new, runtime_map_vals, runtime_poly_assoc, runtime_poly_conj, runtime_poly_contains, runtime_poly_count, runtime_poly_empty_q, runtime_poly_first, runtime_poly_get, runtime_poly_nth, runtime_poly_rest, runtime_poly_seq, runtime_println, runtime_register_fn, runtime_require, runtime_set_add, runtime_set_contains, runtime_set_difference, runtime_set_intersection, runtime_set_len, runtime_set_new, runtime_set_remove, runtime_set_union, runtime_set_var, runtime_specialize_and_call, runtime_vector_get, runtime_vector_len, runtime_vector_new, runtime_vector_push, runtime_vector_set, value_not_a_function_error_handler
+        self, DispatchCache, JitCompilerHandle, TAG_KEYWORD, TAG_LIST, TAG_SYMBOL, alloc_closure, alloc_cons_cell, alloc_lisp_val, alloc_string, lisp_val_decref, lisp_val_incref, lisp_val_print_refcount, runtime_equals, runtime_get_var, runtime_list_concat, runtime_lookup_fn, runtime_map_assoc, runtime_map_contains, runtime_map_dissoc, runtime_map_get, runtime_map_keys, runtime_map_len, runtime_map_merge, runtime_map_new, runtime_map_vals, runtime_poly_assoc, runtime_poly_conj, runtime_poly_contains, runtime_poly_count, runtime_poly_empty_q, runtime_poly_first, runtime_poly_get, runtime_poly_nth, runtime_poly_rest, runtime_poly_seq, runtime_println, runtime_register_fn, runtime_require, runtime_set_add, runtime_set_contains, runtime_set_difference, runtime_set_intersection, runtime_set_len, runtime_set_new, runtime_set_remove, runtime_set_union, runtime_set_var, runtime_specialize_and_call, runtime_vector_get, runtime_vector_len, runtime_vector_new, runtime_vector_push, runtime_vector_set, value_not_a_function_error_handler, type_assert_error_handler
     }, ir::{
         abstract_interpreter::AbstractInterpreter, instructions::{self, CompilationState, Function, Instruction, Terminator}, ir_types::{BlockId, Constant, FunctionId, FunctionSpecializationInterner, Operator, SpecializationKey, SsaId, SymbolId, Type, TypedValue}, lower_to_ir, ref_count_optimizer::RefCountOptimizer, type_applicator::TypeApplicator
     }, parser::SExpr
@@ -75,6 +75,7 @@ pub struct CodeGen<'ctx> {
     runtime_lookup_function_fn: FunctionValue<'ctx>,
     runtime_specialize_and_call_fn: FunctionValue<'ctx>,
     value_not_a_function_error_handler_fn: FunctionValue<'ctx>,
+    type_assert_error_handler_fn: FunctionValue<'ctx>,
 
     // I/O runtime FFI
     runtime_println_fn: FunctionValue<'ctx>,
@@ -123,6 +124,11 @@ pub struct CodeGen<'ctx> {
     memcpy_fn: FunctionValue<'ctx>,
     //track function parameters during lambda compilation
     current_function: Option<FunctionValue<'ctx>>,
+    // IR block currently being emitted. Splitters (lisp_val_check_tag's tag trap,
+    // the indirect-call guard) re-point `basic_blocks[current_block_id]` to their
+    // terminal sub-block so successor Phis resolve to the block that actually
+    // branches out and where the value is defined.
+    current_block_id: Option<BlockId>,
     // print debug info like LLVM IR
     debug: bool,
 
@@ -542,6 +548,12 @@ impl<'ctx> CodeGen<'ctx> {
         let value_not_a_function_error_handler_fn = module.add_function(
             "value_not_a_function_error_handler", value_not_a_function_error_handler_type, None);
 
+        // type_assert_error_handler(actual_tag: i8, expected_tag: i8) -> void — checked-unbox trap
+        let type_assert_error_handler_type =
+            ctx.void_type().fn_type(&[ctx.i8_type().into(), ctx.i8_type().into()], false);
+        let type_assert_error_handler_fn = module.add_function(
+            "type_assert_error_handler", type_assert_error_handler_type, None);
+
         // I/O FFI declarations
         let runtime_println_fn = module.add_function("runtime_println",
             ptr_type.fn_type(&[ptr_type.into()], false), None);
@@ -644,6 +656,7 @@ impl<'ctx> CodeGen<'ctx> {
             runtime_lookup_function_fn,
             runtime_specialize_and_call_fn,
             value_not_a_function_error_handler_fn,
+            type_assert_error_handler_fn,
             runtime_println_fn,
             runtime_equals_fn,
             runtime_require_fn,
@@ -681,6 +694,7 @@ impl<'ctx> CodeGen<'ctx> {
             runtime_poly_contains_fn,
             runtime_poly_empty_q_fn,
             current_function: None,
+            current_block_id: None,
             runtime_env: Box::into_raw(Box::new(Vec::new())),
             function_table: Box::into_raw(Box::new(Vec::new())),
             dispatch_cache: Box::into_raw(Box::new(DispatchCache::new())),
@@ -741,6 +755,7 @@ impl<'ctx> CodeGen<'ctx> {
 
         engine.add_global_mapping(&self.runtime_specialize_and_call_fn, runtime_specialize_and_call as *const () as usize);
         engine.add_global_mapping(&self.value_not_a_function_error_handler_fn, value_not_a_function_error_handler as *const () as usize);
+        engine.add_global_mapping(&self.type_assert_error_handler_fn, type_assert_error_handler as *const () as usize);
 
         // I/O FFI
         engine.add_global_mapping(&self.runtime_println_fn, runtime_println as *const () as usize);
@@ -930,8 +945,8 @@ impl<'ctx> CodeGen<'ctx> {
     }
 
     fn emit_basic_block(&mut self, f: &Function, bb: &instructions::BasicBlock, ns: &CompilationState) -> Result<()> {
+        self.current_block_id = Some(bb.id);
         let llvm_bb = self.lookup_block_id(&bb.id)?;
-
         self.builder.position_at_end(*llvm_bb);
 
         for i in &bb.instructions {
@@ -2614,8 +2629,38 @@ impl<'ctx> CodeGen<'ctx> {
     fn lisp_val_check_tag(&mut self, lisp_val_ptr: PointerValue<'ctx>, expected_tag: u8) -> Result<()> {
         let tag = self.lisp_val_tag(lisp_val_ptr)?;
         let expected_tag = self.ctx.i8_type().const_int(expected_tag as u64, false);
-        self.builder.build_int_compare(IntPredicate::EQ, tag, expected_tag, "is_correct_tag")?;
-        //TODO - branch and throw error, leaving for now
+        let is_ok = self.builder.build_int_compare(IntPredicate::EQ, tag, expected_tag, "is_correct_tag")?;
+        let current_fn = self.current_function
+            .ok_or(anyhow!("lisp_val_check_tag called without current_function set"))?;
+
+        let ok_bb = self.ctx.append_basic_block(current_fn, "tag_ok");
+        let trap_bb = self.ctx.append_basic_block(current_fn, "tag_trap");
+        self.builder.build_conditional_branch(is_ok, ok_bb, trap_bb)?;
+
+        // on failed check, record the error, then bail out of current_fn
+        self.builder.position_at_end(trap_bb);
+        self.builder.build_call(self.type_assert_error_handler_fn, 
+            &[tag.into(), expected_tag.into()], 
+            "type_assert_fail")?;
+        match current_fn.get_type().get_return_type() {
+            Some(t) if t.is_pointer_type() => {
+                let nil = self.box_nil()?;
+                self.builder.build_return(Some(&nil))?;
+            }
+            Some(t) if t.is_int_type() =>  {
+                let zero = t.into_int_type().const_zero();
+                self.builder.build_return(Some(&zero))?;
+            }
+            other => bail!("unexpected return type for tag-trap: {other:?}"),
+        }
+
+        self.builder.position_at_end(ok_bb);
+        // The current IR block split; `ok_bb` is now its exit. Re-point the block
+        // map so successor Phis that name this IR block resolve to `ok_bb` (where
+        // the unboxed value is defined), not the original pre-split LLVM block.
+        if let Some(bid) = self.current_block_id {
+            self.basic_blocks.insert(bid, ok_bb);
+        }
         Ok(())
     }
 

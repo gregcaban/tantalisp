@@ -176,6 +176,11 @@ pub extern "C" fn value_not_a_function_error_handler(tag: u8) -> *mut LispValLay
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn type_assert_error_handler(actual_tag: u8, expected_tag: u8) {
+    set_runtime_error_if_unset(format!("Error: type assertion failed — value has tag {actual_tag}, expected tag {expected_tag}"));
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn runtime_get_var(
     env_ptr: *mut std::ffi::c_void,
     symbol_id: u64,
