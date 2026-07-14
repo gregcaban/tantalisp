@@ -326,6 +326,101 @@ impl TypeApplicator {
         }
     }
 
+    /// Lower every `TypeAssert` into a concrete instruction so it never reaches
+    /// codegen (§7.3 of the type-annotations proposal). `needs_boxing()` is the
+    /// representation discriminator — true only for `Int`/`Bool` (unboxed
+    /// scalars), false for every pointer type (`Any`, `String`, `List`, …). A
+    /// representation change happens iff `value` and `dest` disagree on it:
+    ///
+    ///   - dest scalar, value pointer  → checked `Unbox` (narrowing, e.g. `Any`→`Int`)
+    ///   - dest pointer, value scalar  → `Box` (widening, e.g. `Int`→`Any`)
+    ///   - same representation         → elide; there is no `Copy` instruction, so
+    ///     alias the dest to the value by remapping downstream uses (`Instruction::remap`).
+    ///
+    /// Must run after `apply_types` (needs the finalized dest/value types) and after
+    /// `normalize_call_args` (so call-arg coercions see the refined dest types, then
+    /// get their own uses remapped here if they referenced an elided assert).
+    pub fn lower_type_asserts(ns: &mut CompilationState, f: &mut Function) {
+        enum Action {
+            Replace(Instruction),
+            Elide { dest: SsaId, value: SsaId },
+        }
+        let mut actions: Vec<(usize, usize, Action)> = Vec::new();
+
+        for (bi, bb) in f.blocks.iter().enumerate() {
+            for (ii, instr) in bb.instructions.iter().enumerate() {
+                if let Instruction::TypeAssert { dest, value, .. } = instr {
+                    let vty = ns.lookup_ssa_type(value).cloned().unwrap_or(Type::Any);
+                    let dty = ns.lookup_ssa_type(&dest.id).cloned().unwrap_or(dest.ty.clone());
+                    let action = if vty.needs_boxing() == dty.needs_boxing() {
+                        // No representation change → alias dest to value.
+                        Action::Elide { dest: dest.id, value: *value }
+                    } else if dty.needs_boxing() {
+                        // dest is Int/Bool, value is a pointer → checked unbox.
+                        Action::Replace(Instruction::Unbox {
+                            dest: dest.clone(),
+                            value: *value,
+                            expected_type: dty.clone(),
+                        })
+                    } else {
+                        // dest is a pointer, value is Int/Bool → box.
+                        Action::Replace(Instruction::Box {
+                            dest: dest.clone(),
+                            value: *value,
+                        })
+                    };
+                    actions.push((bi, ii, action));
+                }
+            }
+        }
+
+        if actions.is_empty() {
+            return;
+        }
+
+        // Alias map (elided dest → value), resolving chains so a use of an elided
+        // dest whose value is itself an elided dest lands on the ultimate source.
+        let mut alias: HashMap<SsaId, SsaId> = HashMap::new();
+        for (_, _, action) in &actions {
+            if let Action::Elide { dest, value } = action {
+                alias.insert(*dest, *value);
+            }
+        }
+        let resolved: HashMap<SsaId, SsaId> = alias.keys().map(|&start| {
+            let mut id = start;
+            let mut guard = 0;
+            while let Some(&next) = alias.get(&id) {
+                id = next;
+                guard += 1;
+                if guard > alias.len() { break; } // defensive: no cycles expected
+            }
+            (start, id)
+        }).collect();
+
+        // Replace representation-changing asserts in place (before retain shifts indices).
+        for (bi, ii, action) in &actions {
+            if let Action::Replace(new_instr) = action {
+                f.blocks[*bi].instructions[*ii] = new_instr.clone();
+            }
+        }
+
+        // Drop elided asserts, then substitute aliased uses everywhere (including the
+        // Box/Unbox just inserted, and any coercions normalize_call_args added).
+        if !resolved.is_empty() {
+            let empty_blocks: HashMap<BlockId, BlockId> = HashMap::new();
+            for bb in &mut f.blocks {
+                bb.instructions.retain(|i| match i {
+                    Instruction::TypeAssert { dest, .. } => !resolved.contains_key(&dest.id),
+                    _ => true,
+                });
+                for i in &mut bb.instructions {
+                    *i = i.remap(&resolved, &empty_blocks);
+                }
+                bb.terminator = bb.terminator.remap(&resolved, &empty_blocks);
+            }
+        }
+    }
+
     /// Register all SSA types from a function's instruction dest types and
     /// normalize phi inputs. Used for originals that skip full type inference
     /// but still need consistent SSA types for codegen.
@@ -367,6 +462,7 @@ impl TypeApplicator {
                 Self::rewrite_calls(ns, &mut function, spec_cache);
                 Self::apply_types(ns, &mut function);
                 Self::normalize_call_args(ns, &mut function);
+                Self::lower_type_asserts(ns, &mut function);
                 ns.functions.insert(func_id, function);
             } else {
                 // Snapshot pristine blocks on originals before any mutation.
@@ -378,5 +474,90 @@ impl TypeApplicator {
                 Self::register_and_normalize(ns, &func_id);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod lower_type_asserts_tests {
+    use super::*;
+    use super::super::instructions::{BasicBlock, Instruction, Terminator};
+
+    fn tv(id: u32, ty: Type) -> TypedValue {
+        TypedValue { id: SsaId(id), ty }
+    }
+
+    fn one_block_fn(instrs: Vec<Instruction>, ret: SsaId) -> Function {
+        Function {
+            id: FunctionId(0),
+            name: "f".to_string(),
+            params: vec![],
+            return_type: Type::Any,
+            blocks: vec![BasicBlock {
+                id: BlockId(0),
+                instructions: instrs,
+                terminator: Terminator::Return { value: ret },
+                predecessors: vec![],
+            }],
+            entry_block: BlockId(0),
+            entry_point: false,
+            lowered_ir: None,
+        }
+    }
+
+    #[test]
+    fn narrowing_assert_becomes_unbox() {
+        // (@ v0 Int) where v0: Any (pointer) → checked Unbox into dest d1: Int.
+        let mut ns = CompilationState::new();
+        ns.set_ssa_type(SsaId(0), Type::Any);
+        ns.set_ssa_type(SsaId(1), Type::Int);
+
+        let mut f = one_block_fn(
+            vec![Instruction::TypeAssert {
+                dest: tv(1, Type::Int),
+                value: SsaId(0),
+                expected_type: Type::Int,
+            }],
+            SsaId(1),
+        );
+
+        TypeApplicator::lower_type_asserts(&mut ns, &mut f);
+
+        let instrs = &f.blocks[0].instructions;
+        assert_eq!(instrs.len(), 1);
+        match &instrs[0] {
+            Instruction::Unbox { dest, value, expected_type } => {
+                assert_eq!(dest.id, SsaId(1));
+                assert_eq!(*value, SsaId(0));
+                assert_eq!(*expected_type, Type::Int);
+            }
+            other => panic!("expected Unbox, got {other:?}"),
+        }
+        // Return still points at the unbox dest.
+        assert!(matches!(f.blocks[0].terminator, Terminator::Return { value } if value == SsaId(1)));
+    }
+
+    #[test]
+    fn same_representation_assert_is_elided_and_uses_remapped() {
+        // (@ v0 Int) where v0: Int already → no representation change → elide,
+        // aliasing dest d1 back to v0. The Return d1 must be remapped to v0.
+        let mut ns = CompilationState::new();
+        ns.set_ssa_type(SsaId(0), Type::Int);
+        ns.set_ssa_type(SsaId(1), Type::Int);
+
+        let mut f = one_block_fn(
+            vec![Instruction::TypeAssert {
+                dest: tv(1, Type::Int),
+                value: SsaId(0),
+                expected_type: Type::Int,
+            }],
+            SsaId(1),
+        );
+
+        TypeApplicator::lower_type_asserts(&mut ns, &mut f);
+
+        // The assert is gone entirely.
+        assert!(f.blocks[0].instructions.is_empty());
+        // Return d1 was remapped to the aliased source v0.
+        assert!(matches!(f.blocks[0].terminator, Terminator::Return { value } if value == SsaId(0)));
     }
 }

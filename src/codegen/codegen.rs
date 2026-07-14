@@ -1043,7 +1043,8 @@ impl<'ctx> CodeGen<'ctx> {
             Instruction::Phi { dest, incoming } => self.emit_phi(dest, incoming),
             Instruction::Box { dest, value } => self.emit_box(dest, value),
             Instruction::Unbox { dest, value, expected_type } => self.emit_unbox(dest, value, expected_type),
-            Instruction::TypeAssert { value, expected_type } => todo!()
+            Instruction::TypeAssert { .. } =>
+                unreachable!("TypeAssert must be lowered to Box/Unbox/elide by TypeApplicator::lower_type_asserts before codegen"),
         }
     }
 

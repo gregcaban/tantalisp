@@ -550,10 +550,12 @@ impl<'n> IrLoweringContext<'n> {
     }
 
     fn emit_type_assert(&mut self, value: SsaId, ty: &Type) -> Result<SsaId> {
+        let dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, ty.clone());
+        let dest_id = dest.id;
         let bb = self.current_block()?;
 
-        bb.emit(Instruction::TypeAssert {value, expected_type: ty.clone() });
-        Ok(value)
+        bb.emit(Instruction::TypeAssert {dest, value, expected_type: ty.clone() });
+        Ok(dest_id)
     }
 
     fn lower_sequence(&mut self, exprs:&[SExpr]) -> Result<Vec<SsaId>> {

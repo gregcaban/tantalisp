@@ -64,6 +64,7 @@ pub enum Instruction {
     },
     // Runtime type assertion 
     TypeAssert {
+        dest:TypedValue,
         value: SsaId,
         expected_type: Type
     },
@@ -116,8 +117,9 @@ impl Instruction {
                     | Instruction::Unbox { dest,.. } 
                     | Instruction::LoadGlobal { dest, .. }
                     | Instruction::StoreGlobal { dest, ..}
-                    | Instruction::LoadCapture { dest, .. } => Some(dest),
-            Instruction::Retain { .. } | Instruction::Release { .. } | Instruction::TypeAssert { .. } => None
+                    | Instruction::LoadCapture { dest, .. } 
+                    | Instruction::TypeAssert { dest, .. }=> Some(dest),
+            Instruction::Retain { .. } | Instruction::Release { .. }  => None
         }
     }
 
@@ -137,8 +139,9 @@ impl Instruction {
             | Instruction::Unbox { dest,.. }
             | Instruction::LoadGlobal { dest, ..}
             | Instruction::StoreGlobal { dest, .. }
-            | Instruction::LoadCapture { dest, .. } => Some(dest),
-            Instruction::Retain { .. } | Instruction::Release { .. } | Instruction::TypeAssert { .. }=> None,
+            | Instruction::LoadCapture { dest, .. } 
+            | Instruction::TypeAssert { dest, .. }=> Some(dest),
+            Instruction::Retain { .. } | Instruction::Release { .. } => None,
         }
     }
 
@@ -301,8 +304,8 @@ impl Instruction {
 
             Instruction::Release { value } =>
                 Instruction::Release { value: remap_ssa(value) },
-            Instruction::TypeAssert { value, expected_type } => 
-                Instruction::TypeAssert { value: remap_ssa(value), expected_type: expected_type.clone() },
+            Instruction::TypeAssert { dest, value, expected_type } => 
+                Instruction::TypeAssert { dest: remap_tv(dest),  value: remap_ssa(value), expected_type: expected_type.clone() },
                 
             Instruction::Phi { dest, incoming } =>
                 Instruction::Phi {
@@ -373,7 +376,7 @@ impl Instruction {
             Instruction::LoadGlobal { .. } => vec![],
             Instruction::StoreGlobal { val_id, .. } => vec![val_id.clone()],
             Instruction::LoadCapture { .. } => vec![],
-            Instruction::TypeAssert { value, expected_type } => vec![*value],
+            Instruction::TypeAssert { value, .. } => vec![*value],
         }
     }
 }
@@ -925,8 +928,8 @@ impl fmt::Display for Instruction {
                     if let Some(ty) = expected_type { format!(" as {}", ty)} else {"".to_string()}),
             Instruction::LoadCapture { dest, index } =>
                 write!(f, "  {}: {} = load_capture {}", dest.id, dest.ty, index),
-            Instruction::TypeAssert { value, expected_type } => 
-                 write!(f, "  type_assert {}: {}", value, expected_type),
+            Instruction::TypeAssert { dest, value, expected_type } => 
+                 write!(f, "{}: {} =  type_assert {}: {}", dest.id, dest.ty, value, expected_type),
         }
     }
 }
