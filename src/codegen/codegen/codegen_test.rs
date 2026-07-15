@@ -1366,6 +1366,88 @@ mod codegen_test {
         assert!(err.contains("Type assertion conflict"), "unexpected error: {err}");
     }
 
+    // ---- prefix `(@ expr Type)` surface ----
+    // The tests above all spell annotations with the `name@Type` sugar. These
+    // compile the explicit form the sugar desugars to, end-to-end. Reader-level
+    // equivalence is pinned in `parser.rs`; these assert the whole pipeline
+    // (reader → ir_builder → inference → codegen) treats the two the same.
+
+    #[test]
+    fn test_annot_prefix_param_binding() {
+        // (fn [(@ x Int)] ...) — annotated param, prefix spelling.
+        assert_result("((fn [(@ x Int)] (+ x 1)) 41)", "42");
+    }
+
+    #[test]
+    fn test_annot_prefix_param_multi() {
+        assert_result("((fn [(@ a Int) (@ b Int)] (+ a b)) 3 4)", "7");
+    }
+
+    #[test]
+    fn test_annot_prefix_param_mixed_with_sugar() {
+        // Both surfaces in one param vector — they lower to the same shape, so
+        // mixing them is meaningless to everything downstream of the reader.
+        assert_result("((fn [(@ a Int) b@Int] (+ a b)) 3 4)", "7");
+    }
+
+    #[test]
+    fn test_annot_prefix_let_binding() {
+        assert_result("(let [(@ x Int) 5] (+ x 1))", "6");
+    }
+
+    #[test]
+    fn test_annot_prefix_let_string() {
+        assert_result(r#"(let [(@ s String) "hi"] s)"#, "hi");
+    }
+
+    #[test]
+    fn test_annot_prefix_def_then_call_persists() {
+        // Prefix twin of test_annot_def_then_call_persists: an annotated param
+        // types the function with no call site, across evals.
+        let mut lisp = new_bare();
+        lisp.eval("(def inc (fn [(@ x Int)] (+ x 1)))").unwrap();
+        assert_eq!(lisp.eval("(inc 5)").unwrap(), "6");
+        assert_eq!(lisp.eval("(inc 100)").unwrap(), "101");
+    }
+
+    #[test]
+    fn test_annot_prefix_inline_on_literal() {
+        // `(@ 5 Int)` in expression position — unreachable via the sugar, which
+        // only annotates symbols. Lowers through lower_list's `@`-head arm.
+        assert_result("(@ 5 Int)", "5");
+        assert_result("(+ (@ 5 Int) 1)", "6");
+    }
+
+    #[test]
+    fn test_annot_prefix_inline_on_call_result() {
+        // Annotation on a computed, boxed value — the case the sugar can't spell.
+        let mut lisp = new_bare();
+        lisp.eval("(def pick (fn [a b] (if (< a 0) a b)))").unwrap();
+        assert_eq!(lisp.eval("(+ (@ (pick 3 7) Int) 100)").unwrap(), "107");
+    }
+
+    #[test]
+    fn test_annot_prefix_contradiction_let_binding() {
+        // Contradictions are caught identically whichever surface spells them
+        // (compare test_annot_contradiction_let_binding). Fresh instance: a
+        // compile error poisons the REPL compilation_state.
+        let err = new_bare().eval(r#"(let [(@ x Int) "42"] x)"#).unwrap_err().to_string();
+        assert!(err.contains("Type assertion conflict"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn test_annot_prefix_contradiction_inline_literal() {
+        // (@ "42" Int) — the inline form's own contradiction path.
+        let err = new_bare().eval(r#"(@ "42" Int)"#).unwrap_err().to_string();
+        assert!(err.contains("Type assertion conflict"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn test_annot_prefix_contradiction_call_arg() {
+        let err = new_bare().eval(r#"((fn [(@ x Int)] x) "hello")"#).unwrap_err().to_string();
+        assert!(err.contains("cannot be called with"), "unexpected error: {err}");
+    }
+
     // NOTE on the runtime tag-trap (lisp_val_check_tag → type_assert_error_handler):
     // it is a *backstop* for a value that is statically `Type::Any` yet non-Int at
     // runtime. Because `meet` rejects every statically-known mismatch above at
