@@ -137,12 +137,12 @@ impl<'a> Parser<'a> {
                 if matches!(self.peek(), Some(Token::At)) {
                     if let sexpr @ SExpr::Symbol(_, _) = sexpr {
                         self.consume(); // consume '@'
-                        self.consume_type_expr().map(|ty_expr| {
-                            match ty_expr {
-                                Ok(ty_expr) => Ok(SExpr::list_of(&[SExpr::symbol("@"), sexpr, ty_expr])),
-                                e => e,
-                            }
-                        })
+                        let ty_expr = self.consume_type_expr();
+                        match ty_expr {
+                            Ok(ty_expr) => Some(Ok(SExpr::list_of(&[SExpr::symbol("@"), sexpr, ty_expr]))),
+                            e => Some(e),
+                        }
+
                     } else {
                         Some(Err(anyhow!("@ Type annotations only allowed on symbols, found: {}", sexpr)))
                     }
@@ -177,17 +177,18 @@ impl<'a> Parser<'a> {
         })
     }
         
-    fn consume_type_expr(&mut self) -> Option<Result<SExpr>> {
-        self.consume_expr().map(|e| {
-            e.and_then(|expr| match expr {
-                expr @ (SExpr::Symbol(_,_) 
-                    | SExpr::List(_) 
-                    | SExpr::Vector(_)
-                    | SExpr::Map(_)
-                    | SExpr::Set(_)) => Ok(expr), 
-                expr => Err(anyhow!("Type form needs to be a symbol, list, vector, map or set. Found: {}", expr))
-            })
-        }).or(Some(Err(anyhow!("@ must be followed by type form"))))
+    fn consume_type_expr(&mut self) -> Result<SExpr> {
+        let expr = self.consume_expr()
+            .ok_or(anyhow!("@ must be followed by type form"))??;
+        
+        match expr {
+            expr @ (SExpr::Symbol(_,_) 
+                | SExpr::List(_) 
+                | SExpr::Vector(_)
+                | SExpr::Map(_)
+                | SExpr::Set(_)) => Ok(expr), 
+            expr => Err(anyhow!("Type form needs to be a symbol, list, vector, map or set. Found: {}", expr))
+        }
     }
 
     fn current_ns(&self) -> &str {
@@ -385,8 +386,28 @@ impl<'a> Parser<'a> {
     
     fn consume_list(&mut self) -> Result<SExpr> {
         self.consume(); // consume `(`
-          let vec_contents = self.consume_while(|t| t != &Token::RightParen);
-          self.close_list_and_return(SExpr::List(vec_contents?))
+        if matches!(self.peek(), Some(Token::At)) {
+            return self.consume_at_form();
+        }
+        let vec_contents = self.consume_while(|t| t != &Token::RightParen);
+        self.close_list_and_return(SExpr::List(vec_contents?))
+    }
+
+    fn consume_at_form(&mut self) -> Result<SExpr> {
+        self.consume(); // consume '@'
+
+        let expr = self.consume_expr()
+            .ok_or(anyhow!("(@ ...) form requires an expression before type form"))??;
+        let type_expr = self.consume_type_expr()?;
+        
+        match self.peek() {
+            Some(Token::RightParen) => {
+                self.consume();
+                Ok(SExpr::list_of(&[SExpr::symbol("@"), expr, type_expr]))
+            }
+            _ => bail!("(@ expr Type) takes exactly two forms, found extra input: {:?}", self.peek()),
+        }
+
     }
 
     fn consume_bool(&mut self) -> Result<SExpr> {
@@ -746,6 +767,181 @@ mod parser_tests {
             Token::RightParen,
             Token::At, Token::symbol("Int")
         ]).is_err())
+    }
+
+    // ===== Prefix `(@ expr Type)` form =====
+
+    /// `x@Type` is documented as reader *sugar* for `(@ x Type)`
+    /// (proposals/type-annotations-implementation.md §3.2), so the two surfaces
+    /// must read to the same SExpr for every type form in the grammar. If this
+    /// ever diverges, the sugar isn't sugar and the IR builder sees two shapes.
+    ///
+    /// `Token` isn't `Clone`, so each case rebuilds its tokens via a thunk.
+    #[test]
+    fn parse_prefix_at_form_is_identical_to_infix_sugar() {
+        let type_forms: Vec<(&str, fn() -> Vec<Token>)> = vec![
+            ("Int", || vec![Token::symbol("Int")]),
+            ("core/Int", || vec![Token::symbol("core/Int")]),
+            ("[Int]", || vec![Token::LeftBracket, Token::symbol("Int"), Token::RightBracket]),
+            ("(fn [Int] Int)", || vec![
+                Token::LeftParen, Token::symbol("fn"),
+                Token::LeftBracket, Token::symbol("Int"), Token::RightBracket,
+                Token::symbol("Int"), Token::RightParen,
+            ]),
+            ("{String Int}", || vec![
+                Token::LeftBrace, Token::symbol("String"), Token::symbol("Int"), Token::RightBrace,
+            ]),
+            ("#{String}", || vec![Token::HashBrace, Token::symbol("String"), Token::RightBrace]),
+            ("'(Int)", || vec![
+                Token::Quote, Token::LeftParen, Token::symbol("Int"), Token::RightParen,
+            ]),
+        ];
+
+        for (label, make_type) in type_forms {
+            // x@T
+            let mut sugar = vec![Token::symbol("x"), Token::At];
+            sugar.extend(make_type());
+
+            // (@ x T)
+            let mut prefix = vec![Token::LeftParen, Token::At, Token::symbol("x")];
+            prefix.extend(make_type());
+            prefix.push(Token::RightParen);
+
+            assert_eq!(
+                parse_one(&sugar), parse_one(&prefix),
+                "sugar and prefix surfaces diverged for type form: {}", label
+            );
+        }
+    }
+
+    #[test]
+    fn parse_prefix_at_form_in_fn_param_position() {
+        // (fn [(@ x Int)] x)
+        let parsed = parse_one(&[
+            Token::LeftParen, Token::symbol("fn"),
+                Token::LeftBracket,
+                    Token::LeftParen, Token::At, Token::symbol("x"), Token::symbol("Int"), Token::RightParen,
+                Token::RightBracket,
+                Token::symbol("x"),
+            Token::RightParen,
+        ]);
+
+        assert_eq!(
+            parsed,
+            SExpr::list_of(&[
+                SExpr::symbol("fn"),
+                SExpr::vector_of(&[
+                    SExpr::list_of(&[SExpr::symbol("@"), SExpr::symbol("x"), SExpr::symbol("Int")])
+                ]),
+                SExpr::symbol("x"),
+            ])
+        );
+
+        // ...and is indistinguishable from the sugar spelling `(fn [x@Int] x)`
+        assert_eq!(parsed, parse_one(&[
+            Token::LeftParen, Token::symbol("fn"),
+                Token::LeftBracket, Token::symbol("x"), Token::At, Token::symbol("Int"), Token::RightBracket,
+                Token::symbol("x"),
+            Token::RightParen,
+        ]));
+    }
+
+    #[test]
+    fn parse_prefix_at_form_in_let_binding_position() {
+        // (let [(@ x Int) 5] x)
+        let parsed = parse_one(&[
+            Token::LeftParen, Token::symbol("let"),
+                Token::LeftBracket,
+                    Token::LeftParen, Token::At, Token::symbol("x"), Token::symbol("Int"), Token::RightParen,
+                    Token::Int(5),
+                Token::RightBracket,
+                Token::symbol("x"),
+            Token::RightParen,
+        ]);
+
+        assert_eq!(
+            parsed,
+            SExpr::list_of(&[
+                SExpr::symbol("let"),
+                SExpr::vector_of(&[
+                    SExpr::list_of(&[SExpr::symbol("@"), SExpr::symbol("x"), SExpr::symbol("Int")]),
+                    SExpr::Int(5),
+                ]),
+                SExpr::symbol("x"),
+            ])
+        );
+
+        // ...and is indistinguishable from the sugar spelling `(let [x@Int 5] x)`
+        assert_eq!(parsed, parse_one(&[
+            Token::LeftParen, Token::symbol("let"),
+                Token::LeftBracket, Token::symbol("x"), Token::At, Token::symbol("Int"), Token::Int(5), Token::RightBracket,
+                Token::symbol("x"),
+            Token::RightParen,
+        ]));
+    }
+
+    /// The prefix form is the documented escape hatch for exactly the cases the
+    /// sugar refuses (§3.2 Change 2), so it must accept non-symbol expressions.
+    /// Enforcing symbol-ness in *binding* position is the IR builder's job
+    /// (`extract_type_annotation`), not the reader's.
+    #[test]
+    fn parse_prefix_at_form_allows_non_symbol_expressions() {
+        // (@ 5 Int) — `5@Int` is a parse error; this spelling is not
+        assert_eq!(
+            parse_one(&[Token::LeftParen, Token::At, Token::Int(5), Token::symbol("Int"), Token::RightParen]),
+            SExpr::list_of(&[SExpr::symbol("@"), SExpr::Int(5), SExpr::symbol("Int")])
+        );
+
+        // (@ (foo) Int) — annotation on a call result
+        assert_eq!(
+            parse_one(&[
+                Token::LeftParen, Token::At,
+                    Token::LeftParen, Token::symbol("foo"), Token::RightParen,
+                    Token::symbol("Int"),
+                Token::RightParen,
+            ]),
+            SExpr::list_of(&[
+                SExpr::symbol("@"),
+                SExpr::list_of(&[SExpr::symbol("foo")]),
+                SExpr::symbol("Int"),
+            ])
+        );
+    }
+
+    #[test]
+    fn parse_prefix_at_form_rejects_malformed_forms() {
+        // (@ x) — no type form
+        assert!(parse_default(&[
+            Token::LeftParen, Token::At, Token::symbol("x"), Token::RightParen
+        ]).is_err());
+
+        // (@) — nothing at all
+        assert!(parse_default(&[Token::LeftParen, Token::At, Token::RightParen]).is_err());
+
+        // (@ x Int extra) — arity: exactly one expr + one type form
+        assert!(parse_default(&[
+            Token::LeftParen, Token::At, Token::symbol("x"), Token::symbol("Int"),
+            Token::symbol("extra"), Token::RightParen
+        ]).is_err());
+
+        // (@ x  — EOF mid-form
+        assert!(parse_default(&[Token::LeftParen, Token::At, Token::symbol("x")]).is_err());
+
+        // (@  — EOF right after the marker
+        assert!(parse_default(&[Token::LeftParen, Token::At]).is_err());
+    }
+
+    /// Both surfaces route the type slot through `consume_type_expr`, so a bad
+    /// type form must be rejected identically whichever way it's spelled. This
+    /// shared validator is what makes the two surfaces actually converge.
+    #[test]
+    fn parse_prefix_at_form_rejects_scalar_type_forms_like_the_sugar_does() {
+        // x@1
+        assert!(parse_default(&[Token::symbol("x"), Token::At, Token::Int(1)]).is_err());
+        // (@ x 1)
+        assert!(parse_default(&[
+            Token::LeftParen, Token::At, Token::symbol("x"), Token::Int(1), Token::RightParen
+        ]).is_err());
     }
 
     // ===== Lists =====
