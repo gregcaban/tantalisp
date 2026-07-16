@@ -34,7 +34,7 @@ mod codegen_test {
         let mut ns = Namespaces::new_default();
         let ast = parse(&tokens, &ns)?;
         let mut cs = std::mem::take(&mut codegen.compilation_state)
-            .ok_or(anyhow!("codegen with empty namespace!"))?;
+            .ok_or(anyhow!("codegen with empty CompilationState!"))?;
         lower_to_ir(&mut cs, &mut ns, &ast, DEBUG_MODE)?;
         codegen.compilation_state = Some(cs);
         Ok(())

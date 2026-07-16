@@ -159,8 +159,10 @@ impl<'l> Tantalisp<'l> {
         // Optional --print-ir pre-pass (JIT mode only): dry-run IR lowering for inspection.
         if self.print_ir && !self.interpreted_mode {
             use ir::ir_builder::IrLoweringContext;
-            let codegen = self.codegen.as_mut().ok_or(anyhow!("compiled_mode but empty codegen"))?;
-            let mut cs = std::mem::take(&mut codegen.compilation_state).ok_or(anyhow!("codegen with empty namespace!"))?;
+            let codegen = self.codegen.as_mut()
+                .ok_or(anyhow!("compiled_mode but empty codegen"))?;
+            let mut cs = std::mem::take(&mut codegen.compilation_state)
+                .ok_or(anyhow!("codegen with empty CompilationState!"))?;
             let ctx = IrLoweringContext::new(&mut cs, &mut self.namespaces);
             match ctx.lower_program(&ast) {
                 Ok(()) => println!("\nIR:\n{}", cs),
@@ -189,10 +191,11 @@ impl<'l> Tantalisp<'l> {
             let codegen = self.codegen.as_mut()
                 .ok_or(anyhow!("compiled_mode but empty codegen"))?;
             let expanded = self.macro_expander.expand(&mut self.namespaces, codegen, expr)?;
-            let mut ns = std::mem::take(&mut codegen.compilation_state)
-                .ok_or(anyhow!("codegen with empty namespace!"))?;
-            lower_to_ir(&mut ns, &mut self.namespaces, &[expanded], self.debug_mode)?;
-            codegen.compilation_state = Some(ns);
+            let mut cs = std::mem::take(&mut codegen.compilation_state)
+                .ok_or(anyhow!("codegen with empty CompilationState!"))?;
+            let res = lower_to_ir(&mut cs, &mut self.namespaces, &[expanded], self.debug_mode);
+            codegen.compilation_state = Some(cs);
+            res?;
             codegen.tantalisp_ptr = std::ptr::null_mut();
             codegen.repl_compile(tantalisp_ptr)
             

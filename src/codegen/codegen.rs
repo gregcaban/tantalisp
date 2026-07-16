@@ -240,14 +240,15 @@ impl<'ctx> CodeGen<'ctx> {
 
     pub fn eval_to_sexpr(&mut self, ns: &mut Namespaces, expr: &SExpr, tantalisp_ptr: *mut std::ffi::c_void) -> Result<SExpr> {
 
-        let mut cs = std::mem::take(&mut self.compilation_state).ok_or(anyhow!("codegen with empty namespace!"))?;
-        lower_to_ir(
+        let mut cs = std::mem::take(&mut self.compilation_state).ok_or(anyhow!("codegen with empty CompilationState!"))?;
+        let lower_res = lower_to_ir(
             &mut cs,
                ns,
             &[expr.clone()],
             self.debug
-        )?;      
+        );      
         self.compilation_state = Some(cs);
+        lower_res?;
 
         // Delete old entry function from LLVM module and our tracking maps
         if let Some(ns) = self.compilation_state.as_ref() {
@@ -813,65 +814,70 @@ impl<'ctx> CodeGen<'ctx> {
         let ns = std::mem::take(&mut self.compilation_state)
             .ok_or(anyhow!("emit_ns called with namespace: None"))?;
 
-        // Incremental compilation: only compile functions not already emitted
-        let new_functions: Vec<FunctionId> = ns.functions.keys()
-            .filter(|fid| !self.emitted_functions.contains(fid))
-            .cloned()
-            .collect();
+        let res: Result<String> =  (||{
+            // Incremental compilation: only compile functions not already emitted
+            let new_functions: Vec<FunctionId> = ns.functions.keys()
+                .filter(|fid| !self.emitted_functions.contains(fid))
+                .cloned()
+                .collect();
 
-        if self.debug {
-            eprintln!("Pass 1: Registering {} new functions ({} total in namespace)",
-                new_functions.len(), ns.functions.len());
-        }
-
-        // Pass 1: Declare new function signatures (skip originals — they're IR templates only)
-        for fid in &new_functions {
-            let f = &ns.functions[fid];
-            let is_original = !f.is_entry_point() && !ns.clone_origins.contains_key(fid);
-            if is_original {
-                continue;
-            }
-            let has_captures = f.blocks.iter()
-                .flat_map(|bb| bb.instructions.iter())
-                .any(|i| matches!(i, Instruction::LoadCapture { .. }));
-            let param_types: Vec<_> = f.params.iter().map(|p| p.ty.clone()).collect();
-            // Functions with captures need env as first LLVM param for LoadCapture.
-            // All-Any clones of closure targets also need it for uniform indirect call ABI.
-            let is_closure_target_clone = ns.clone_origins.get(fid)
-                .map(|orig| ns.closure_targets.contains(orig))
-                .unwrap_or(false);
-            let needs_env = has_captures || is_closure_target_clone;
-            let llvm_param_types = if needs_env {
-                let mut with_env = vec![Type::Any]; // env ptr
-                with_env.extend(param_types.iter().cloned());
-                with_env
-            } else {
-                param_types.clone()
-            };
             if self.debug {
-                eprintln!("  Registering: f.id={:?}, f.name={}, params={:?}, llvm_params={:?}", f.id, f.name, param_types, llvm_param_types);
+                eprintln!("Pass 1: Registering {} new functions ({} total in namespace)",
+                    new_functions.len(), ns.functions.len());
             }
-            let fn_type = self.compute_fn_signature(&llvm_param_types, &f.return_type)?;
-            let fn_val = self.module.add_function(&f.name, fn_type, None);
-            self.add_function(f.id, &param_types, fn_val);
-        }
 
-        // Pass 2: Emit bodies for new functions (originals are skipped)
-        for fid in &new_functions {
-            let f = &ns.functions[fid];
-            let is_original = !f.is_entry_point() && !ns.clone_origins.contains_key(fid);
-            if is_original {
-                continue;
+            // Pass 1: Declare new function signatures (skip originals — they're IR templates only)
+            for fid in &new_functions {
+                let f = &ns.functions[fid];
+                let is_original = !f.is_entry_point() && !ns.clone_origins.contains_key(fid);
+                if is_original {
+                    continue;
+                }
+                let has_captures = f.blocks.iter()
+                    .flat_map(|bb| bb.instructions.iter())
+                    .any(|i| matches!(i, Instruction::LoadCapture { .. }));
+                let param_types: Vec<_> = f.params.iter().map(|p| p.ty.clone()).collect();
+                // Functions with captures need env as first LLVM param for LoadCapture.
+                // All-Any clones of closure targets also need it for uniform indirect call ABI.
+                let is_closure_target_clone = ns.clone_origins.get(fid)
+                    .map(|orig| ns.closure_targets.contains(orig))
+                    .unwrap_or(false);
+                let needs_env = has_captures || is_closure_target_clone;
+                let llvm_param_types = if needs_env {
+                    let mut with_env = vec![Type::Any]; // env ptr
+                    with_env.extend(param_types.iter().cloned());
+                    with_env
+                } else {
+                    param_types.clone()
+                };
+                if self.debug {
+                    eprintln!("  Registering: f.id={:?}, f.name={}, params={:?}, llvm_params={:?}", f.id, f.name, param_types, llvm_param_types);
+                }
+                let fn_type = self.compute_fn_signature(&llvm_param_types, &f.return_type)?;
+                let fn_val = self.module.add_function(&f.name, fn_type, None);
+                self.add_function(f.id, &param_types, fn_val);
             }
-            self.emit_fn_body(f, &ns)?;
-        }
 
-        let entry_fn = ns
-            .get_entry_fn()
-            .ok_or(anyhow!("Ns without entry_fn set"))?;
+            // Pass 2: Emit bodies for new functions (originals are skipped)
+            for fid in &new_functions {
+                let f = &ns.functions[fid];
+                let is_original = !f.is_entry_point() && !ns.clone_origins.contains_key(fid);
+                if is_original {
+                    continue;
+                }
+                self.emit_fn_body(f, &ns)?;
+            }
 
-        let entry_fn_name = entry_fn.name.clone();
+            let entry_fn = ns
+                .get_entry_fn()
+                .ok_or(anyhow!("Ns without entry_fn set"))?;
+
+            let entry_fn_name = entry_fn.name.clone();
+            Ok(entry_fn_name)
+        })();
+
         self.compilation_state = Some(ns);
+        let entry_fn_name = res?;
         Ok(entry_fn_name)
     }
 
