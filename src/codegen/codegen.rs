@@ -380,8 +380,10 @@ impl<'ctx> CodeGen<'ctx> {
     fn runtime_specialize(&mut self, cs: &mut CompilationState,  function_id: u32, arg_tags: &[u8]) -> *const u8 {
         match self.runtime_specialize_inner(cs, function_id, arg_tags) {
             Ok(addr) => addr as *const u8,
-            Err(_) => {
-                //TODO: maybe log this somewhere ?
+            Err(e) => {
+                // Null tells the caller to fall back to the all-Any function-table
+                // entry; the error itself would otherwise vanish, so surface it.
+                eprintln!("runtime_specialize failed for function_id={}: {}", function_id, e);
                 std::ptr::null()
             },
         }
