@@ -179,7 +179,10 @@ impl<'l> Tantalisp<'l> {
             if let Backend::Jit { cs, .. } = &mut self.backend {
                 let ctx = IrLoweringContext::new(cs, &mut self.namespaces);
                 match ctx.lower_program(&ast) {
-                    Ok(()) => println!("\nIR:\n{}", cs),
+                    Ok(()) => {
+                        println!("\n{}", self.namespaces);
+                        println!("IR:\n{}", cs);
+                    }
                     Err(e) => eprintln!("IR lowering error: {}", e),
                 }
             }

@@ -216,7 +216,8 @@ pub type Locals = HashMap<String, SExpr>;
 ///   * `globals` — flat `Vec<Option<SExpr>>` indexed by `SymbolId`,
 ///     analog of `runtime_env` in codegen.
 ///   * `symbol_names` / `next_symbol_id` — interner that hands out
-///     stable per-(ns,name) `SymbolId`s, analog of `CompilationState::intern_symbol`.
+///     stable per-(ns,name) `SymbolId`s, analog of `Namespaces::resolve_or_intern`
+///     (still separate; folding it into the shared interner is proposal step 5).
 /// Locals (let / fn params) live in a separate `Locals` HashMap that's
 /// snapshotted per scope and threaded through the eval methods as a
 /// parameter (so we don't need a parent-pointer chain).
@@ -246,7 +247,7 @@ impl Interpreter {
     }
 
     /// Intern a `(ns, name)` pair into a `SymbolId`. Empty `ns` is normalized
-    /// to `current_name` (matching `CompilationState::intern_symbol`).
+    /// to `current_name` (matching `Namespaces::resolve_or_intern`).
     fn intern_symbol(&mut self, ns: &mut Namespaces, sym_ns: &str, name: &str) -> SymbolId {
         let resolved_ns: &str = if sym_ns.is_empty() { &ns.current_name } else { sym_ns };
         let fqs = format!("{}/{}", resolved_ns, name);
