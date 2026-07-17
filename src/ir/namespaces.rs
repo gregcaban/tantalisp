@@ -144,14 +144,18 @@ impl Namespace {
 
 pub struct Namespaces {
     pub(crate) namespaces: HashMap<String, Namespace>,
-    pub(crate) current_name: String
+    pub(crate) current_name: String,
+    symbol_names: HashMap<String, SymbolId>,
+    next_symbol_id: u32,
 }
 
 impl Namespaces {
     pub fn new(current: &str) -> Namespaces {
         let mut nss = Self {
             namespaces: HashMap::new(),
-            current_name: current.to_string()
+            current_name: current.to_string(),
+            symbol_names: HashMap::new(),
+            next_symbol_id: 0
         };
         // Auto-create the core namespace (special forms + primops registered as
         // sentinels) so resolve fallthroughs to core succeed.
@@ -298,6 +302,71 @@ impl Namespaces {
         core
     }
     
+    pub fn resolve_or_intern(&mut self, ns: &str, name:&str) -> Option<SymbolId> {
+        let ns = if ns.is_empty() { self.current_name.as_str() } else { ns };
 
+        let n =  self.namespaces.get_mut(ns)?;
 
+        let id = *self.symbol_names
+            .entry(format!("{ns}/{name}"))
+            .or_insert_with(|| {
+                let id = SymbolId(self.next_symbol_id);
+                self.next_symbol_id += 1;
+                id
+            });
+        n.define(name, id); 
+        Some(id)
+        
+    }
+
+    pub fn symbol_name(&self, id: SymbolId) -> Option<&str> {
+        self.symbol_names
+            .iter()
+            .find(|&(_, v)| *v == id)
+            .map(|(k, _)| k.as_str())
+    }
+
+}
+
+#[cfg(test)]
+mod namespaces_tests {
+    use super::*;
+
+    #[test]
+    fn resolve_or_intern_is_idempotent_and_normalizes_empty_ns() {
+        let mut nss = Namespaces::new_default();
+        let a = nss.resolve_or_intern("", "x").expect("current ns must exist");
+        let b = nss.resolve_or_intern("user", "x").expect("explicit user ns must exist");
+        assert_eq!(a, b, "empty ns must normalize to current, reusing the same id");
+        assert_eq!(nss.resolve_fqs("user", "x"), Some(a), "interned symbol must have its defs entry");
+        assert_eq!(nss.symbol_name(a), Some("user/x"));
+    }
+
+    #[test]
+    fn resolve_or_intern_missing_namespace_is_an_atomic_noop() {
+        let mut nss = Namespaces::new_default();
+        let a = nss.resolve_or_intern("", "a").unwrap();
+        assert!(nss.resolve_or_intern("nope", "x").is_none(), "missing namespace must not intern");
+        let b = nss.resolve_or_intern("", "b").unwrap();
+        assert_eq!(b.0, a.0 + 1, "failed intern must not consume an id");
+        assert_eq!(nss.symbol_name(SymbolId(b.0 + 1)), None, "failed intern must not leave an interner entry");
+    }
+}
+
+impl std::fmt::Display for Namespaces {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        writeln!(f, "; Namespaces (current: {}), {} symbols",
+            self.current_name,
+            self.symbol_names.len())?;
+
+        if !self.symbol_names.is_empty() {
+            writeln!(f, "; Symbol Table:")?;
+            let mut syms: Vec<_> = self.symbol_names.iter().collect();
+            syms.sort_by_key(|(_, id)| id.0);
+            for (fqs, id) in syms {
+                writeln!(f, ";   {} = SymbolId({})", fqs, id.0)?;
+            }
+        }
+        Ok(())
+    }
 }

@@ -450,21 +450,17 @@ impl<'n> IrLoweringContext<'n> {
         if self.namespaces.is_current(ns) {
             self.namespaces
                 .resolve(sym)
-                .unwrap_or_else(|| {
-                    // intern new symbol, assume it's forward reference
-                    let ns = if ns.is_empty() { &self.namespaces.current_name.clone() } else { ns };
-                    let sym_id = self.compilation_state
-                                            .intern_symbol(ns, sym);
-                    self.namespaces.define_qualified_symbol(&ns, sym, sym_id);
-                    sym_id
+                .or_else(|| {
+                    self.namespaces.resolve_or_intern(ns, sym)
                 })
+                .ok_or_else(|| anyhow!("failed to resolve_or_intern: {}/{}", ns, sym))
         } else {
             // 
             self.namespaces
                 .resolve_fqs(ns, sym)
-                .ok_or_else(|| anyhow!("Undefined symbol: {}/{}", ns, sym))?
+                .ok_or_else(|| anyhow!("Undefined symbol: {}/{}", ns, sym))
         };
-        Ok(sym_id)
+        sym_id
     }
     
     /// Emit a MakeClosure that wraps a binary primop. Lazily constructs (and
@@ -485,10 +481,9 @@ impl<'n> IrLoweringContext<'n> {
     }
 
     fn lower_def(&mut self,  sym: &str,  val_expr: &SExpr) -> Result<SsaId> {
-        // intern symbol
-        let sym_id = self.compilation_state.intern_symbol(&self.namespaces.current_name, sym);
-        // register symbol in current namespace
-        self.namespaces.define_symbol(sym, sym_id);
+        let sym_id = self.namespaces
+            .resolve_or_intern("", sym)  // "" = current namespace
+            .ok_or_else(|| anyhow!("lower_def: current namespace missing for '{}'", sym))?;
 
         let val_id = self.lower_expr(val_expr)?;
 
