@@ -1342,6 +1342,45 @@ mod codegen_test {
         assert!(err.contains("Type assertion conflict"), "unexpected error: {err}");
     }
 
+    // ============================================================================
+    // Session recovery after compile errors (the old `compilation_state`
+    // take/restore poisoning — now structurally impossible: `cs` lives in
+    // `Backend::Jit`, never `mem::take`n. See proposals/compiler-state-ownership.md)
+    // ============================================================================
+
+    #[test]
+    fn test_session_survives_compile_error() {
+        // The original poisoning repro: any lower_to_ir error used to leave
+        // compilation_state = None, and EVERY later form failed with
+        // "codegen with empty namespace!" until restart.
+        let mut lisp = new_bare();
+        assert!(lisp.eval(r#"(let [x@Int "42"] x)"#).is_err());
+        assert_eq!(lisp.eval("(+ 1 2)").unwrap(), "3");
+        // State carried across the error is intact, not just fresh evals:
+        lisp.eval("(def n 40)").unwrap();
+        assert!(lisp.eval(r#"(let [y@Int "nope"] y)"#).is_err());
+        assert_eq!(lisp.eval("(+ n 2)").unwrap(), "42");
+    }
+
+    #[test]
+    fn test_session_survives_repeated_and_corrected_error() {
+        // Same *corrected* form re-evaluates after failing (exercises recovery
+        // when the failed attempt already touched cs/LLVM declarations), and a
+        // repeated identical error stays graceful rather than compounding.
+        let mut lisp = new_bare();
+        assert!(lisp.eval(r#"(let [x@Int "42"] x)"#).is_err());
+        assert!(lisp.eval(r#"(let [x@Int "42"] x)"#).is_err());
+        assert_eq!(lisp.eval("(let [x@Int 42] x)").unwrap(), "42");
+    }
+
+    #[test]
+    fn test_interpreter_backend_smoke() {
+        // Backend::Interpreted through the same enum-dispatched eval path.
+        let mut lisp = Tantalisp::new_without_prelude(DEBUG_MODE, true, false);
+        lisp.eval("(def inc (fn [x] (+ x 1)))").unwrap();
+        assert_eq!(lisp.eval("(inc 41)").unwrap(), "42");
+    }
+
     #[test]
     fn test_annot_contradiction_global_string() {
         // A global holding a String, bound to an @Int slot → the LoadGlobal type
