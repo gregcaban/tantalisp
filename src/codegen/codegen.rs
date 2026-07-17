@@ -42,11 +42,26 @@ fn specialize_trampoline(
 }
 
 /// Snapshot of the JitCompilerHandle fields, captured by `setup_compiler_handle`
-/// and restored by `clear_compiler_handle`, so nested compilation (a `require`
-/// loading a namespace mid-eval) restores the outer context instead of nulling it.
-struct SavedCompilerHandle {
-    specialize_fn: Option<fn(*mut std::ffi::c_void, u32, *const u8, u32) -> *const u8>,
-    tantalisp_ptr: *mut std::ffi::c_void,
+/// and restored on Drop, so nested compilation (a `require` loading a namespace
+/// mid-eval) restores the outer context instead of nulling it. Drop-based restore
+/// covers error and panic paths, not just success — an early `?` between setup
+/// and execution can no longer leave a stale pointer installed.
+///
+/// Holds the raw handle pointer rather than borrowing CodeGen, so the guard
+/// doesn't block `&mut self` use during the execution window.
+struct CompilerHandleScope {
+    handle: *mut JitCompilerHandle,
+    saved_specialize_fn: Option<fn(*mut std::ffi::c_void, u32, *const u8, u32) -> *const u8>,
+    saved_tantalisp_ptr: *mut std::ffi::c_void,
+}
+
+impl Drop for CompilerHandleScope {
+    fn drop(&mut self) {
+        unsafe {
+            (*self.handle).specialize_fn = self.saved_specialize_fn;
+            (*self.handle).tantalisp_ptr = self.saved_tantalisp_ptr;
+        }
+    }
 }
 
 pub struct CodeGen<'ctx> {
@@ -206,18 +221,16 @@ impl<'ctx> CodeGen<'ctx> {
             println!("--------------------------");
         }
 
-        let saved_handle = self.setup_compiler_handle(tantalisp_ptr);
-
         let engine = self.create_execution_engine_for_repl()?;
 
         unsafe {
             type MainFunc = unsafe extern "C" fn() -> *mut LispValLayout;
             let jit_function: JitFunction<MainFunc> = engine.get_function(&entry_fn_name)?;
 
+            // Guard restores the previous handle on drop (success, `?`, or panic).
+            let _handle_scope = self.setup_compiler_handle(tantalisp_ptr);
             let lisp_val_ptr = jit_function.call();
 
-            // Restore the previous compiler handle after execution
-            self.clear_compiler_handle(saved_handle);
             if let Some(err) = runtime::take_runtime_error() {
                 bail!(err);
             }
@@ -264,19 +277,16 @@ impl<'ctx> CodeGen<'ctx> {
             println!("--------------------------");
         }
 
-        // Set up compiler handle BEFORE creating engine (avoids borrow conflict)
-        let saved_handle = self.setup_compiler_handle(tantalisp_ptr);
-
         let engine = self.create_execution_engine_for_repl()?;
 
         unsafe {
             type MainFunc = unsafe extern "C" fn() -> *mut LispValLayout;
             let jit_function: JitFunction<MainFunc> = engine.get_function(&entry_fn_name)?;
 
+            // Guard restores the previous handle on drop (success, `?`, or panic).
+            let _handle_scope = self.setup_compiler_handle(tantalisp_ptr);
             let lisp_val_ptr = jit_function.call();
 
-            // Restore the previous compiler handle after execution
-            self.clear_compiler_handle(saved_handle);
             if let Some(err) = runtime::take_runtime_error() {
                 bail!(err);
             }
@@ -385,22 +395,17 @@ impl<'ctx> CodeGen<'ctx> {
     /// which sets up its own handle; on exit it must RESTORE the outer handle,
     /// not null it — otherwise a second `require` in the same compiled form
     /// (e.g. multi-spec `(:require [a] [b])`) sees a cleared context.
-    fn setup_compiler_handle(&mut self, tantalisp_ptr: *mut std::ffi::c_void) -> SavedCompilerHandle {
+    #[must_use = "the guard restores the previous handle on drop — binding it to _ restores immediately"]
+    fn setup_compiler_handle(&mut self, tantalisp_ptr: *mut std::ffi::c_void) -> CompilerHandleScope {
         unsafe {
-            let saved = SavedCompilerHandle {
-                specialize_fn: (*self.compiler_handle).specialize_fn,
-                tantalisp_ptr: (*self.compiler_handle).tantalisp_ptr,
+            let scope = CompilerHandleScope {
+                handle: self.compiler_handle,
+                saved_specialize_fn: (*self.compiler_handle).specialize_fn,
+                saved_tantalisp_ptr: (*self.compiler_handle).tantalisp_ptr,
             };
             (*self.compiler_handle).specialize_fn = Some(specialize_trampoline);
             (*self.compiler_handle).tantalisp_ptr = tantalisp_ptr;
-            saved
-        }
-    }
-
-    fn clear_compiler_handle(&mut self, saved: SavedCompilerHandle) {
-        unsafe {
-            (*self.compiler_handle).specialize_fn = saved.specialize_fn;
-            (*self.compiler_handle).tantalisp_ptr = saved.tantalisp_ptr;
+            scope
         }
     }
 
