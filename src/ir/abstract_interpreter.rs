@@ -6,15 +6,15 @@ use super::ir_types::{BlockId, FunctionId, SsaId, SpecKey, Type};
 const MAX_ITERATIONS: usize = 1000;
 
 pub(crate) struct AbstractInterpreter<'n> {
-    pub(crate) namespace: &'n mut CompilationState,
+    pub(crate) cs: &'n mut CompilationState,
     pub(crate) spec_cache: HashMap<SpecKey, (FunctionId, Type)>,
     in_progress: HashSet<SpecKey>,
 }
 
 impl<'n> AbstractInterpreter<'n> {
-    pub fn new(namespace: &'n mut CompilationState) -> Self {
+    pub fn new(cs: &'n mut CompilationState) -> Self {
         Self {
-            namespace,
+            cs,
             spec_cache: HashMap::new(),
             in_progress: HashSet::new(),
         }
@@ -45,7 +45,7 @@ impl<'n> AbstractInterpreter<'n> {
             .collect();
         let param_types = &param_types;
 
-        let original_id = self.namespace.clone_origins.get(&func_id).copied().unwrap_or(func_id);
+        let original_id = self.cs.clone_origins.get(&func_id).copied().unwrap_or(func_id);
         let spec_key = (original_id, param_types.to_vec(), param_fn_ids.to_vec());
 
         // Cache hit
@@ -60,7 +60,7 @@ impl<'n> AbstractInterpreter<'n> {
         self.in_progress.insert(spec_key.clone());
 
         // Entry functions: analyze directly. Others: create/lookup clone.
-        let is_entry = self.namespace.functions.get(&func_id)
+        let is_entry = self.cs.functions.get(&func_id)
             .map(|f| f.is_entry_point()).unwrap_or(false);
         let analyze_id = if is_entry {
             func_id
@@ -86,25 +86,25 @@ impl<'n> AbstractInterpreter<'n> {
     ) -> Result<FunctionId> {
         // Check cross-REPL specialization cache first
         let cache_key = (original_id, param_types.to_vec(), param_fn_ids.to_vec());
-        if let Some(&clone_id) = self.namespace.specialization_cache.get(&cache_key) {
+        if let Some(&clone_id) = self.cs.specialization_cache.get(&cache_key) {
             return Ok(clone_id);
         }
 
         // Create new specialized clone
-        let (mut cloned, ssa_remap) = self.namespace
+        let (mut cloned, ssa_remap) = self.cs
             .clone_function(original_id)
             .ok_or(anyhow!(
                 "get_or_create_clone: FunctionId {:?} not found", original_id
             ))?;
 
-        let original_param_ssas: Vec<SsaId> = self.namespace.functions
+        let original_param_ssas: Vec<SsaId> = self.cs.functions
             .get(&original_id)
             .map(|f| f.params.iter().map(|p| p.id).collect())
             .unwrap_or_default();
 
         for (i, param_ty) in param_types.iter().enumerate() {
             if i < cloned.params.len() {
-                let declared_ty = self.namespace.functions[&original_id].params[i].ty.clone();
+                let declared_ty = self.cs.functions[&original_id].params[i].ty.clone();
                 let clone_ty = declared_ty.meet(param_ty); //
                 if clone_ty == Type::Bottom { 
                     // if arg type and declared type are not compatible
@@ -114,9 +114,9 @@ impl<'n> AbstractInterpreter<'n> {
                 if let Some(&orig_ssa) = original_param_ssas.get(i) {
                     let new_ssa = ssa_remap[&orig_ssa];
                     if let Some(fn_id) = param_fn_ids.get(i).copied().flatten() {
-                        self.namespace.add_ssa_info(new_ssa, param_ty.clone(), Some(fn_id));
+                        self.cs.add_ssa_info(new_ssa, param_ty.clone(), Some(fn_id));
                     } else {
-                        self.namespace.set_ssa_type(new_ssa, param_ty.clone());
+                        self.cs.set_ssa_type(new_ssa, param_ty.clone());
                     }
                 }
             }
@@ -124,10 +124,10 @@ impl<'n> AbstractInterpreter<'n> {
 
         // Copy SSA type info for all remapped SSAs from the original
         for (orig_ssa, new_ssa) in &ssa_remap {
-            if let Some(info) = self.namespace.lookup_ssa_info(orig_ssa).cloned() {
+            if let Some(info) = self.cs.lookup_ssa_info(orig_ssa).cloned() {
                 // Don't overwrite params we just set above
-                if !self.namespace.ssa_types.contains_key(new_ssa) {
-                    self.namespace.add_ssa_info(*new_ssa, info.ty, info.function_id);
+                if !self.cs.ssa_types.contains_key(new_ssa) {
+                    self.cs.add_ssa_info(*new_ssa, info.ty, info.function_id);
                 }
             }
         }
@@ -145,9 +145,9 @@ impl<'n> AbstractInterpreter<'n> {
             }
         }
 
-        self.namespace.clone_origins.insert(clone_id, original_id);
-        self.namespace.specialization_cache.insert(cache_key, clone_id);
-        self.namespace.functions.insert(clone_id, cloned);
+        self.cs.clone_origins.insert(clone_id, original_id);
+        self.cs.specialization_cache.insert(cache_key, clone_id);
+        self.cs.functions.insert(clone_id, cloned);
 
         Ok(clone_id)
     }
@@ -155,7 +155,7 @@ impl<'n> AbstractInterpreter<'n> {
     /// Run worklist-based type inference on a single function (analysis only).
     /// Returns the predicted return type without mutating the function's IR.
     pub fn process_function(&mut self, func_id: &FunctionId) -> Result<Type> {
-        let mut function = self.namespace.functions.get(func_id)
+        let mut function = self.cs.functions.get(func_id)
             .ok_or(anyhow!("process_function: FunctionId: {} not found!", func_id))?
             .clone();
 
@@ -198,7 +198,7 @@ impl<'n> AbstractInterpreter<'n> {
                     Terminator::Return { value } => Some(value),
                     _ => None,
                 })
-                .and_then(|v| self.namespace.lookup_ssa_type(v).cloned())
+                .and_then(|v| self.cs.lookup_ssa_type(v).cloned())
                 .unwrap_or(Type::BoxedLispVal);
         }
 
@@ -207,7 +207,7 @@ impl<'n> AbstractInterpreter<'n> {
 
         for bb in &f.blocks {
             if let Terminator::Return { value: return_value } = &bb.terminator {
-                let mut effective_type = self.namespace.lookup_ssa_type(return_value)
+                let mut effective_type = self.cs.lookup_ssa_type(return_value)
                     .cloned().unwrap_or(Type::Any);
 
                 // Predict box removal: if the return value is a Box whose input
@@ -218,7 +218,7 @@ impl<'n> AbstractInterpreter<'n> {
                             matches!(i, Instruction::Box { dest, .. } if dest.id == *return_value)
                         })
                     {
-                        if let Some(ty) = self.namespace.lookup_ssa_type(unboxed_id) {
+                        if let Some(ty) = self.cs.lookup_ssa_type(unboxed_id) {
                             if ty.needs_boxing() {
                                 effective_type = ty.clone();
                             }
@@ -235,7 +235,7 @@ impl<'n> AbstractInterpreter<'n> {
 
     fn initialize_types(&mut self, f: &Function) {
         for param in &f.params {
-            self.namespace.set_ssa_type(param.id, param.ty.clone());
+            self.cs.set_ssa_type(param.id, param.ty.clone());
         }
 
         for bb in &f.blocks {
@@ -246,7 +246,7 @@ impl<'n> AbstractInterpreter<'n> {
                         Some((dest.id, value.ty())),
                     _ => None
                 }).for_each(|(id, ty)| {
-                    self.namespace.set_ssa_type(id, ty);
+                    self.cs.set_ssa_type(id, ty);
                 });
         }
     }
@@ -260,10 +260,10 @@ impl<'n> AbstractInterpreter<'n> {
         for i in &bb.instructions {
             let new_type = self.infer_instruction(i, bb)?;
             if let Some(dest) = i.dest() {
-                let old_type = self.namespace.lookup_ssa_type(&dest.id);
+                let old_type = self.cs.lookup_ssa_type(&dest.id);
 
                 if old_type != Some(&new_type) {
-                    self.namespace.set_ssa_type(dest.id, new_type);
+                    self.cs.set_ssa_type(dest.id, new_type);
                     type_changed = true;
                 }
             }
@@ -278,14 +278,14 @@ impl<'n> AbstractInterpreter<'n> {
             Instruction::PrimOp { op, args , ..} => {
                 let arg_types: Vec<_> = args
                                             .iter()
-                                            .map(|a| self.namespace.lookup_ssa_type(a).unwrap_or(&Type::Any))
+                                            .map(|a| self.cs.lookup_ssa_type(a).unwrap_or(&Type::Any))
                                             .cloned()
                                             .collect();
                 Ok(op.result_type(&arg_types))
             },
             Instruction::LoadGlobal { dest, sym_id, expected_type } => {
-                if let Some(bnd) = self.namespace.lookup_global_binding(sym_id).cloned() {
-                    self.namespace.add_ssa_info(dest.id, bnd.ty.clone(), bnd.function_id);
+                if let Some(bnd) = self.cs.lookup_global_binding(sym_id).cloned() {
+                    self.cs.add_ssa_info(dest.id, bnd.ty.clone(), bnd.function_id);
                     Ok(bnd.ty)
                 } else {
                     Ok(expected_type.clone().unwrap_or(Type::Any))
@@ -299,23 +299,23 @@ impl<'n> AbstractInterpreter<'n> {
             },
             Instruction::DirectCall { func, args, .. } => {
                 let arg_types: Vec<_> = args.iter()
-                    .map(|a| self.namespace.lookup_ssa_type(a).cloned().unwrap_or(Type::Any))
+                    .map(|a| self.cs.lookup_ssa_type(a).cloned().unwrap_or(Type::Any))
                     .collect();
                 let arg_fn_ids: Vec<_> = args.iter()
-                    .map(|a| self.namespace.lookup_ssa_info(a).and_then(|i| i.function_id))
+                    .map(|a| self.cs.lookup_ssa_info(a).and_then(|i| i.function_id))
                     .collect();
                 self.analyze_function(*func, &arg_types, &arg_fn_ids)
             },
             Instruction::Call { func, args, .. } => {
-                if let Some(SsaInfo { function_id: Some(f_id), .. }) = self.namespace.lookup_ssa_info(func).cloned() {
+                if let Some(SsaInfo { function_id: Some(f_id), .. }) = self.cs.lookup_ssa_info(func).cloned() {
                     let arg_types: Vec<_> = args.iter()
-                        .map(|a| self.namespace.lookup_ssa_type(a).cloned().unwrap_or(Type::Any))
+                        .map(|a| self.cs.lookup_ssa_type(a).cloned().unwrap_or(Type::Any))
                         .collect();
                     let arg_fn_ids: Vec<_> = args.iter()
-                        .map(|a| self.namespace.lookup_ssa_info(a).and_then(|i| i.function_id))
+                        .map(|a| self.cs.lookup_ssa_info(a).and_then(|i| i.function_id))
                         .collect();
                     self.analyze_function(f_id, &arg_types, &arg_fn_ids)
-                } else if let Some(Type::Function { return_type, .. }) = self.namespace.lookup_ssa_type(func) {
+                } else if let Some(Type::Function { return_type, .. }) = self.cs.lookup_ssa_type(func) {
                     Ok((**return_type).clone())
                 } else {
                     Ok(Type::Any)
@@ -323,9 +323,9 @@ impl<'n> AbstractInterpreter<'n> {
             },
             Instruction::MakeClosure { func, .. } => {
                 // Try global binding first (for named functions)
-                if let Some(fn_type) = self.namespace.lookup_global_fn_id(*func).map(|b| b.ty.clone()) {
+                if let Some(fn_type) = self.cs.lookup_global_fn_id(*func).map(|b| b.ty.clone()) {
                     Ok(fn_type.clone())
-                } else if let Some(f) = self.namespace.functions.get(func) {
+                } else if let Some(f) = self.cs.functions.get(func) {
                     // For inline lambdas, construct type from function signature
                     Ok(Type::Function {
                         params: f.params.iter().map(|p| p.ty.clone()).collect(),
@@ -343,7 +343,7 @@ impl<'n> AbstractInterpreter<'n> {
             Instruction::Phi { incoming, .. } => {
                 let joined_type = incoming
                     .iter()
-                    .map(|(id, _)| self.namespace.lookup_ssa_type(id)
+                    .map(|(id, _)| self.cs.lookup_ssa_type(id)
                                             .unwrap_or(&Type::Any))
                     .fold(Type::Bottom, |acc, ty| acc.join(ty));
                 Ok(joined_type)
@@ -351,7 +351,7 @@ impl<'n> AbstractInterpreter<'n> {
             Instruction::Box { .. } => Ok(Type::BoxedLispVal),
             Instruction::Unbox { expected_type, .. } => Ok(expected_type.clone()),
             Instruction::TypeAssert { value, expected_type, .. } => { 
-                let current = self.namespace.lookup_ssa_type(value).cloned().unwrap_or(Type::Any);
+                let current = self.cs.lookup_ssa_type(value).cloned().unwrap_or(Type::Any);
                 let narrowed_ty = current.meet(expected_type);
                 if narrowed_ty == Type::Bottom  {
                       bail!("Type assertion conflict: value has type {current}, asserted {expected_type}");
