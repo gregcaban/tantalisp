@@ -285,9 +285,8 @@ pub struct JitCompilerHandle {
     /// Function that performs specialization. Called on dispatch cache miss.
     /// Args: (handle_ptr, function_id, arg_tags_ptr, arg_count) -> fn_ptr
     pub specialize_fn: Option<fn(*mut std::ffi::c_void, u32, *const u8, u32) -> *const u8>,
-    /// Opaque pointer to compiler state (CodeGen)
-    pub compiler_ptr: *mut std::ffi::c_void,
-    /// Opaque pointer to Tantalisp, used by runtime_require to access Namespaces
+    /// Opaque pointer to Tantalisp; specialize_fn and runtime_require reach
+    /// the compiler/namespaces through it
     pub tantalisp_ptr: *mut std::ffi::c_void,
 }
 
@@ -327,7 +326,7 @@ pub extern "C" fn runtime_specialize_and_call(
             let handle = &*(compiler_handle_ptr as *const JitCompilerHandle);
             let new_fn_ptr = if let Some(specialize) = handle.specialize_fn {
                 let ptr = specialize(
-                    handle.compiler_ptr,
+                    handle.tantalisp_ptr,
                     function_id,
                     arg_tags.as_ptr(),
                     arg_count,

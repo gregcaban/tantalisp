@@ -4,8 +4,8 @@ use std::{
 };
 
 use crate::{
-    MacroEvaluator, codegen::runtime::{
-        self, DispatchCache, JitCompilerHandle, TAG_KEYWORD, TAG_LIST, TAG_SYMBOL, alloc_closure, alloc_cons_cell, alloc_lisp_val, alloc_string, lisp_val_decref, lisp_val_incref, lisp_val_print_refcount, runtime_equals, runtime_get_var, runtime_list_concat, runtime_lookup_fn, runtime_map_assoc, runtime_map_contains, runtime_map_dissoc, runtime_map_get, runtime_map_keys, runtime_map_len, runtime_map_merge, runtime_map_new, runtime_map_vals, runtime_poly_assoc, runtime_poly_conj, runtime_poly_contains, runtime_poly_count, runtime_poly_empty_q, runtime_poly_first, runtime_poly_get, runtime_poly_nth, runtime_poly_rest, runtime_poly_seq, runtime_println, runtime_register_fn, runtime_require, runtime_set_add, runtime_set_contains, runtime_set_difference, runtime_set_intersection, runtime_set_len, runtime_set_new, runtime_set_remove, runtime_set_union, runtime_set_var, runtime_specialize_and_call, runtime_vector_get, runtime_vector_len, runtime_vector_new, runtime_vector_push, runtime_vector_set, value_not_a_function_error_handler, type_assert_error_handler
+    Backend, Tantalisp, codegen::runtime::{
+        self, DispatchCache, JitCompilerHandle, TAG_KEYWORD, TAG_LIST, TAG_SYMBOL, alloc_closure, alloc_cons_cell, alloc_lisp_val, alloc_string, lisp_val_decref, lisp_val_incref, lisp_val_print_refcount, runtime_equals, runtime_get_var, runtime_list_concat, runtime_lookup_fn, runtime_map_assoc, runtime_map_contains, runtime_map_dissoc, runtime_map_get, runtime_map_keys, runtime_map_len, runtime_map_merge, runtime_map_new, runtime_map_vals, runtime_poly_assoc, runtime_poly_conj, runtime_poly_contains, runtime_poly_count, runtime_poly_empty_q, runtime_poly_first, runtime_poly_get, runtime_poly_nth, runtime_poly_rest, runtime_poly_seq, runtime_println, runtime_register_fn, runtime_require, runtime_set_add, runtime_set_contains, runtime_set_difference, runtime_set_intersection, runtime_set_len, runtime_set_new, runtime_set_remove, runtime_set_union, runtime_set_var, runtime_specialize_and_call, runtime_vector_get, runtime_vector_len, runtime_vector_new, runtime_vector_push, runtime_vector_set, type_assert_error_handler, value_not_a_function_error_handler
     }, ir::{
         abstract_interpreter::AbstractInterpreter, instructions::{self, CompilationState, Function, Instruction, Terminator}, ir_types::{BlockId, Constant, FunctionId, FunctionSpecializationInterner, Operator, SpecializationKey, SsaId, SymbolId, Type, TypedValue}, lower_to_ir, ref_count_optimizer::RefCountOptimizer, type_applicator::TypeApplicator
     }, parser::SExpr
@@ -22,16 +22,22 @@ use super::runtime::{LispValLayout, TAG_BOOL, TAG_INT, TAG_LAMBDA, TAG_MAP, TAG_
 mod codegen_test;
 
 /// FFI callback for runtime specialization. Cast compiler_ptr back to CodeGen and delegate.
-fn specialize_callback(
-    compiler_ptr: *mut std::ffi::c_void,
+fn specialize_trampoline(
+    tantalisp_ptr: *mut std::ffi::c_void,
     function_id: u32,
     arg_tags_ptr: *const u8,
     arg_count: u32,
 ) -> *const u8 {
+    if tantalisp_ptr.is_null() {
+        return std::ptr::null();
+    }
     unsafe {
-        let codegen = &mut *(compiler_ptr as *mut CodeGen);
+        let t = &mut *(tantalisp_ptr as *mut Tantalisp);
+        let Backend::Jit { codegen, cs } = &mut t.backend else {
+            return std::ptr::null();
+        }; 
         let arg_tags = std::slice::from_raw_parts(arg_tags_ptr, arg_count as usize);
-        codegen.runtime_specialize(function_id, arg_tags)
+        codegen.runtime_specialize(cs, function_id, arg_tags)
     }
 }
 
@@ -40,7 +46,6 @@ fn specialize_callback(
 /// loading a namespace mid-eval) restores the outer context instead of nulling it.
 struct SavedCompilerHandle {
     specialize_fn: Option<fn(*mut std::ffi::c_void, u32, *const u8, u32) -> *const u8>,
-    compiler_ptr: *mut std::ffi::c_void,
     tantalisp_ptr: *mut std::ffi::c_void,
 }
 
@@ -132,7 +137,6 @@ pub struct CodeGen<'ctx> {
     // print debug info like LLVM IR
     debug: bool,
 
-    pub(crate) compilation_state: Option<CompilationState>,
     // Runtime symbol table - use raw pointer for stable address
     runtime_env: *mut Vec<*mut LispValLayout>,
     // Runtime Function table (FunctionId -> FunctionPointer) lookup
@@ -155,7 +159,6 @@ pub struct CodeGen<'ctx> {
     // Keep execution engines alive so JIT-compiled code remains valid
     // Function pointers stored in runtime_env point to code in these engines
     execution_engines: Vec<ExecutionEngine<'ctx>>,
-    pub(crate) tantalisp_ptr: *mut std::ffi::c_void,  // transient, null when not in eval_form
 }
 
 macro_rules! emit_int_binop {
@@ -176,34 +179,25 @@ macro_rules! emit_int_cmp_binop {
     }};
 }
 
-impl<'ctx> MacroEvaluator for CodeGen<'ctx> {
-    fn eval(&mut self, ns: &mut Namespaces,  expr: &SExpr) -> Result<SExpr> {
-        self.eval_to_sexpr(ns, expr, self.tantalisp_ptr)
-    }
-}
 
 impl<'ctx> CodeGen<'ctx> {
-    pub fn repl_compile(&mut self, tantalisp_ptr: *mut std::ffi::c_void) -> Result<String> {
+    pub fn repl_compile(&mut self, cs: &mut CompilationState, tantalisp_ptr: *mut std::ffi::c_void) -> Result<String> {
 
         // Delete old entry function from LLVM module and our tracking maps
-        if let Some(ns) = self.compilation_state.as_ref() {
-            if let Some(entry_fn) = ns.get_entry_fn() {
-                if let Some(llvm_fn) = self.module.get_function(&entry_fn.name) {
-                    unsafe { llvm_fn.delete(); }
-                }
-                self.emitted_functions.remove(&entry_fn.id);
+        if let Some(entry_fn) = cs.get_entry_fn() {
+            if let Some(llvm_fn) = self.module.get_function(&entry_fn.name) {
+                unsafe { llvm_fn.delete(); }
             }
+            self.emitted_functions.remove(&entry_fn.id);
         }
 
         if self.debug {
             println!("-------- SSA IR ----------");
-            println!("{}", self.compilation_state.as_ref()
-                .map(|ns| ns.to_string())
-                .unwrap_or("repl_compile got EMPTY Namespace".to_string()));
+            println!("{}", cs.to_string());
             println!("--------------------------\n");
         }
 
-        let entry_fn_name = self.emit_ns()?;
+        let entry_fn_name = self.emit_ns(cs)?;
 
 
         if self.debug {
@@ -238,37 +232,30 @@ impl<'ctx> CodeGen<'ctx> {
         }
     }
 
-    pub fn eval_to_sexpr(&mut self, ns: &mut Namespaces, expr: &SExpr, tantalisp_ptr: *mut std::ffi::c_void) -> Result<SExpr> {
+    pub fn eval_to_sexpr(&mut self, cs: &mut CompilationState, ns: &mut Namespaces, expr: &SExpr, tantalisp_ptr: *mut std::ffi::c_void) -> Result<SExpr> {
 
-        let mut cs = std::mem::take(&mut self.compilation_state).ok_or(anyhow!("codegen with empty CompilationState!"))?;
-        let lower_res = lower_to_ir(
-            &mut cs,
-               ns,
+        lower_to_ir(
+                cs,
+                ns,
             &[expr.clone()],
             self.debug
-        );      
-        self.compilation_state = Some(cs);
-        lower_res?;
+        )?;      
 
         // Delete old entry function from LLVM module and our tracking maps
-        if let Some(ns) = self.compilation_state.as_ref() {
-            if let Some(entry_fn) = ns.get_entry_fn() {
-                if let Some(llvm_fn) = self.module.get_function(&entry_fn.name) {
-                    unsafe { llvm_fn.delete(); }
-                }
-                self.emitted_functions.remove(&entry_fn.id);
+        if let Some(entry_fn) = cs.get_entry_fn() {
+            if let Some(llvm_fn) = self.module.get_function(&entry_fn.name) {
+                unsafe { llvm_fn.delete(); }
             }
+            self.emitted_functions.remove(&entry_fn.id);
         }
 
         if self.debug {
             println!("-------- SSA IR ----------");
-            println!("{}", self.compilation_state.as_ref()
-                .map(|ns| ns.to_string())
-                .unwrap_or("repl_compile got EMPTY Namespace".to_string()));
+            println!("{}", cs.to_string());
             println!("--------------------------\n");
         }
 
-        let entry_fn_name = self.emit_ns()?;
+        let entry_fn_name = self.emit_ns(cs)?;
 
 
         if self.debug {
@@ -300,10 +287,7 @@ impl<'ctx> CodeGen<'ctx> {
         }
     }
 
-    /// Runtime specialization: compile a new version of a function for specific arg types.
-    /// Called from the JitCompilerHandle callback during JIT execution.
-    /// Returns the function pointer for the new specialization, or null on failure.
-    fn runtime_specialize(&mut self, function_id: u32, arg_tags: &[u8]) -> *const u8 {
+    fn runtime_specialize_inner(&mut self, cs: &mut CompilationState,  function_id: u32, arg_tags: &[u8]) -> Result<usize> {
         let func_id = FunctionId(function_id);
 
         // For indirect calls, always use all-Any params. The function body
@@ -314,53 +298,38 @@ impl<'ctx> CodeGen<'ctx> {
         let param_types: Vec<Type> = vec![Type::Any; param_count];
         let no_fn_ids: Vec<Option<FunctionId>> = vec![None; param_count];
 
-        // Take namespace for mutable access (same pattern as emit_ns)
-        let mut ns = match std::mem::take(&mut self.compilation_state) {
-            Some(ns) => ns,
-            None => return std::ptr::null(),
-        };
-
         // Create specialized clone and analyze
-        let mut ai = AbstractInterpreter::new(&mut ns);
-        let _ret_type = match ai.analyze_function(func_id, &param_types, &no_fn_ids) {
-            Ok(t) => t,
-            Err(_) => { self.compilation_state = Some(ns); return std::ptr::null(); }
-        };
+        let mut ai = AbstractInterpreter::new(cs);
+        ai.analyze_function(func_id, &param_types, &no_fn_ids)?;
+
+
         let spec_cache = ai.take_spec_cache();
 
         // Find the clone that was created
         let cache_key = (func_id, param_types.clone(), no_fn_ids);
-        let clone_id = match spec_cache.get(&cache_key) {
-            Some(&(cid, _)) => cid,
-            None => { self.compilation_state = Some(ns); return std::ptr::null(); }
-        };
+        let &(clone_id, _) = spec_cache.get(&cache_key).ok_or(anyhow!("runtime_specialise: Empty spec_cache for {:?}", cache_key))?;
 
         // Apply types to the clone
         {
-            let mut clone_fn = match ns.functions.get(&clone_id) {
-                Some(f) => f.clone(),
-                None => { self.compilation_state = Some(ns); return std::ptr::null(); }
-            };
-            TypeApplicator::rewrite_calls(&mut ns, &mut clone_fn, &spec_cache);
-            TypeApplicator::apply_types(&mut ns, &mut clone_fn);
+            let clone_fn = cs.functions.get(&clone_id).ok_or(anyhow!("runtime_specialise: Function not found for clone_id: {} ", clone_id))?;
+            let mut clone_fn = clone_fn.clone();
+            TypeApplicator::rewrite_calls(cs, &mut clone_fn, &spec_cache);
+            TypeApplicator::apply_types(cs, &mut clone_fn);
             // After apply_types (required by normalize_call_args), before
             // RefCountOptimizer so RC sees the final instruction shape.
-            TypeApplicator::normalize_call_args(&mut ns, &mut clone_fn);
-            if RefCountOptimizer::run(&mut clone_fn).is_err() {
-                self.compilation_state = Some(ns);
-                return std::ptr::null();
-            }
-            ns.functions.insert(clone_id, clone_fn);
+            TypeApplicator::normalize_call_args(cs, &mut clone_fn);
+            RefCountOptimizer::run(&mut clone_fn)?;
+            cs.functions.insert(clone_id, clone_fn);
         }
 
         // Declare the LLVM function
         let (fn_name, _clone_param_types) = {
-            let f = &ns.functions[&clone_id];
+            let f = &cs.functions[&clone_id];
             let has_captures = f.blocks.iter()
                 .flat_map(|bb| bb.instructions.iter())
                 .any(|i| matches!(i, Instruction::LoadCapture { .. }));
-            let is_closure_target_clone = ns.clone_origins.get(&clone_id)
-                .map(|orig| ns.closure_targets.contains(orig))
+            let is_closure_target_clone = cs.clone_origins.get(&clone_id)
+                .map(|orig| cs.closure_targets.contains(orig))
                 .unwrap_or(false);
             let clone_param_types: Vec<Type> = f.params.iter().map(|p| p.ty.clone()).collect();
             let needs_env = has_captures || is_closure_target_clone;
@@ -372,10 +341,7 @@ impl<'ctx> CodeGen<'ctx> {
                 clone_param_types.clone()
             };
 
-            let fn_type = match self.compute_fn_signature(&llvm_param_types, &f.return_type) {
-                Ok(t) => t,
-                Err(_) => { self.compilation_state = Some(ns); return std::ptr::null(); }
-            };
+            let fn_type =  self.compute_fn_signature(&llvm_param_types, &f.return_type)?;
             let fn_val = self.module.add_function(&f.name, fn_type, None);
             self.add_function(clone_id, &clone_param_types, fn_val);
             (f.name.clone(), clone_param_types)
@@ -383,25 +349,31 @@ impl<'ctx> CodeGen<'ctx> {
 
         // Emit function body
         {
-            let f = &ns.functions[&clone_id];
-            if let Err(_) = self.emit_fn_body(f, &ns) {
-                self.compilation_state = Some(ns);
-                return std::ptr::null();
-            }
+            let f = &cs.functions[&clone_id];
+            self.emit_fn_body(f, cs)?;
+
         }
 
-        // Put namespace back
-        self.compilation_state = Some(ns);
-
         // Create a new execution engine from the updated module
-        match self.create_execution_engine_for_repl() {
-            Ok(engine) => {
-                match engine.get_function_address(&fn_name) {
-                    Ok(addr) => addr as *const u8,
-                    Err(_) => std::ptr::null(),
-                }
+        self.create_execution_engine_for_repl().and_then(|engine| {
+             match engine.get_function_address(&fn_name) {
+                Ok(addr) => Ok(addr),
+                Err(e) => bail!(e),
             }
-            Err(_) => std::ptr::null(),
+        })
+
+    }
+
+    /// Runtime specialization: compile a new version of a function for specific arg types.
+    /// Called from the JitCompilerHandle callback during JIT execution.
+    /// Returns the function pointer for the new specialization, or null on failure.
+    fn runtime_specialize(&mut self, cs: &mut CompilationState,  function_id: u32, arg_tags: &[u8]) -> *const u8 {
+        match self.runtime_specialize_inner(cs, function_id, arg_tags) {
+            Ok(addr) => addr as *const u8,
+            Err(_) => {
+                //TODO: maybe log this somewhere ?
+                std::ptr::null()
+            },
         }
     }
 
@@ -417,11 +389,9 @@ impl<'ctx> CodeGen<'ctx> {
         unsafe {
             let saved = SavedCompilerHandle {
                 specialize_fn: (*self.compiler_handle).specialize_fn,
-                compiler_ptr: (*self.compiler_handle).compiler_ptr,
                 tantalisp_ptr: (*self.compiler_handle).tantalisp_ptr,
             };
-            (*self.compiler_handle).specialize_fn = Some(specialize_callback);
-            (*self.compiler_handle).compiler_ptr = self as *mut CodeGen<'ctx> as *mut std::ffi::c_void;
+            (*self.compiler_handle).specialize_fn = Some(specialize_trampoline);
             (*self.compiler_handle).tantalisp_ptr = tantalisp_ptr;
             saved
         }
@@ -430,7 +400,6 @@ impl<'ctx> CodeGen<'ctx> {
     fn clear_compiler_handle(&mut self, saved: SavedCompilerHandle) {
         unsafe {
             (*self.compiler_handle).specialize_fn = saved.specialize_fn;
-            (*self.compiler_handle).compiler_ptr = saved.compiler_ptr;
             (*self.compiler_handle).tantalisp_ptr = saved.tantalisp_ptr;
         }
     }
@@ -701,10 +670,8 @@ impl<'ctx> CodeGen<'ctx> {
             dispatch_cache: Box::into_raw(Box::new(DispatchCache::new())),
             compiler_handle: Box::into_raw(Box::new(JitCompilerHandle {
                 specialize_fn: None,
-                compiler_ptr: std::ptr::null_mut(),
                 tantalisp_ptr: std::ptr::null_mut(),
             })),
-            compilation_state: Some(CompilationState::new()),
             debug: debug_mode,
             ssa_values: HashMap::new(),
             basic_blocks: HashMap::new(),
@@ -712,8 +679,7 @@ impl<'ctx> CodeGen<'ctx> {
             emitted_functions: HashSet::new(),
             execution_engines: Vec::new(),
             function_interner: FunctionSpecializationInterner::new(),
-            pending_phis: Vec::new(),
-            tantalisp_ptr: std::ptr::null_mut()
+            pending_phis: Vec::new()
         }
     }
 
@@ -810,74 +776,66 @@ impl<'ctx> CodeGen<'ctx> {
 
 
 
-    fn emit_ns(&mut self) -> Result<String> {
-        let ns = std::mem::take(&mut self.compilation_state)
-            .ok_or(anyhow!("emit_ns called with namespace: None"))?;
+    fn emit_ns(&mut self, ns: &mut CompilationState) -> Result<String> {
+        // Incremental compilation: only compile functions not already emitted
+        let new_functions: Vec<FunctionId> = ns.functions.keys()
+            .filter(|fid| !self.emitted_functions.contains(fid))
+            .cloned()
+            .collect();
 
-        let res: Result<String> =  (||{
-            // Incremental compilation: only compile functions not already emitted
-            let new_functions: Vec<FunctionId> = ns.functions.keys()
-                .filter(|fid| !self.emitted_functions.contains(fid))
-                .cloned()
-                .collect();
+        if self.debug {
+            eprintln!("Pass 1: Registering {} new functions ({} total in namespace)",
+                new_functions.len(), ns.functions.len());
+        }
 
+        // Pass 1: Declare new function signatures (skip originals — they're IR templates only)
+        for fid in &new_functions {
+            let f = &ns.functions[fid];
+            let is_original = !f.is_entry_point() && !ns.clone_origins.contains_key(fid);
+            if is_original {
+                continue;
+            }
+            let has_captures = f.blocks.iter()
+                .flat_map(|bb| bb.instructions.iter())
+                .any(|i| matches!(i, Instruction::LoadCapture { .. }));
+            let param_types: Vec<_> = f.params.iter().map(|p| p.ty.clone()).collect();
+            // Functions with captures need env as first LLVM param for LoadCapture.
+            // All-Any clones of closure targets also need it for uniform indirect call ABI.
+            let is_closure_target_clone = ns.clone_origins.get(fid)
+                .map(|orig| ns.closure_targets.contains(orig))
+                .unwrap_or(false);
+            let needs_env = has_captures || is_closure_target_clone;
+            let llvm_param_types = if needs_env {
+                let mut with_env = vec![Type::Any]; // env ptr
+                with_env.extend(param_types.iter().cloned());
+                with_env
+            } else {
+                param_types.clone()
+            };
             if self.debug {
-                eprintln!("Pass 1: Registering {} new functions ({} total in namespace)",
-                    new_functions.len(), ns.functions.len());
+                eprintln!("  Registering: f.id={:?}, f.name={}, params={:?}, llvm_params={:?}", f.id, f.name, param_types, llvm_param_types);
             }
+            let fn_type = self.compute_fn_signature(&llvm_param_types, &f.return_type)?;
+            let fn_val = self.module.add_function(&f.name, fn_type, None);
+            self.add_function(f.id, &param_types, fn_val);
+        }
 
-            // Pass 1: Declare new function signatures (skip originals — they're IR templates only)
-            for fid in &new_functions {
-                let f = &ns.functions[fid];
-                let is_original = !f.is_entry_point() && !ns.clone_origins.contains_key(fid);
-                if is_original {
-                    continue;
-                }
-                let has_captures = f.blocks.iter()
-                    .flat_map(|bb| bb.instructions.iter())
-                    .any(|i| matches!(i, Instruction::LoadCapture { .. }));
-                let param_types: Vec<_> = f.params.iter().map(|p| p.ty.clone()).collect();
-                // Functions with captures need env as first LLVM param for LoadCapture.
-                // All-Any clones of closure targets also need it for uniform indirect call ABI.
-                let is_closure_target_clone = ns.clone_origins.get(fid)
-                    .map(|orig| ns.closure_targets.contains(orig))
-                    .unwrap_or(false);
-                let needs_env = has_captures || is_closure_target_clone;
-                let llvm_param_types = if needs_env {
-                    let mut with_env = vec![Type::Any]; // env ptr
-                    with_env.extend(param_types.iter().cloned());
-                    with_env
-                } else {
-                    param_types.clone()
-                };
-                if self.debug {
-                    eprintln!("  Registering: f.id={:?}, f.name={}, params={:?}, llvm_params={:?}", f.id, f.name, param_types, llvm_param_types);
-                }
-                let fn_type = self.compute_fn_signature(&llvm_param_types, &f.return_type)?;
-                let fn_val = self.module.add_function(&f.name, fn_type, None);
-                self.add_function(f.id, &param_types, fn_val);
+        // Pass 2: Emit bodies for new functions (originals are skipped)
+        for fid in &new_functions {
+            let f = &ns.functions[fid];
+            let is_original = !f.is_entry_point() && !ns.clone_origins.contains_key(fid);
+            if is_original {
+                continue;
             }
+            self.emit_fn_body(f, &ns)?;
+        }
 
-            // Pass 2: Emit bodies for new functions (originals are skipped)
-            for fid in &new_functions {
-                let f = &ns.functions[fid];
-                let is_original = !f.is_entry_point() && !ns.clone_origins.contains_key(fid);
-                if is_original {
-                    continue;
-                }
-                self.emit_fn_body(f, &ns)?;
-            }
+        let entry_fn = ns
+            .get_entry_fn()
+            .ok_or(anyhow!("Ns without entry_fn set"))?;
 
-            let entry_fn = ns
-                .get_entry_fn()
-                .ok_or(anyhow!("Ns without entry_fn set"))?;
+        let entry_fn_name = entry_fn.name.clone();
 
-            let entry_fn_name = entry_fn.name.clone();
-            Ok(entry_fn_name)
-        })();
-
-        self.compilation_state = Some(ns);
-        let entry_fn_name = res?;
         Ok(entry_fn_name)
     }
 

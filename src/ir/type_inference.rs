@@ -19,8 +19,8 @@ pub fn infer_namespace(namespace: &mut CompilationState) -> Result<()> {
         let mut ai = AbstractInterpreter::new(namespace);
 
         // Pass 1: Forward analysis (recursive from entry function)
-        if let Some(entry_fn_id) = ai.namespace.entry_fn_id {
-            let entry = ai.namespace.functions.get(&entry_fn_id).unwrap();
+        if let Some(entry_fn_id) = ai.cs.entry_fn_id {
+            let entry = ai.cs.functions.get(&entry_fn_id).unwrap();
             let param_types: Vec<Type> = entry.params.iter().map(|p| p.ty.clone()).collect();
             let param_fn_ids: Vec<Option<FunctionId>> = vec![None; param_types.len()];
             ai.analyze_function(entry_fn_id, &param_types, &param_fn_ids)?;
@@ -80,17 +80,17 @@ fn track_closures(namespace: &mut CompilationState) -> Result<()> {
 /// original functions. If `(+ a b)` appears in a function body, we know
 /// `a` and `b` must be `Int` — even without a call site.
 fn backward_refine(ai: &mut AbstractInterpreter) -> Result<()> {
-    let refinements: Vec<(FunctionId, Vec<Type>)> = ai.namespace.functions
+    let refinements: Vec<(FunctionId, Vec<Type>)> = ai.cs.functions
         .iter()
         .filter(|(id, _)| {
-            let is_entry = ai.namespace.functions.get(id)
+            let is_entry = ai.cs.functions.get(id)
                 .map(|f| f.is_entry_point()).unwrap_or(false);
-            let is_clone = ai.namespace.clone_origins.contains_key(id);
+            let is_clone = ai.cs.clone_origins.contains_key(id);
             !(is_entry || is_clone)
         })
         .filter(|(id, _)| {
             // Skip functions that were already forward-analyzed via a call site
-            !ai.namespace.specialization_cache.keys().any(|(orig, _, _)| orig == *id)
+            !ai.cs.specialization_cache.keys().any(|(orig, _, _)| orig == *id)
         })
         .filter_map(|(id, f)| {
             ConstraintSolver::solve_function(f).map(|params| (*id, params))

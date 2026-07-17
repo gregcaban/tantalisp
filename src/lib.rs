@@ -22,6 +22,8 @@ pub use evaluator::Interpreter;
 // Re-export GC debug functions
 pub use codegen::{set_gc_debug_mode, start_gc_monitor};
 
+use crate::ir::instructions::CompilationState;
+use crate::ir::ir_builder::IrLoweringContext;
 use crate::ir::namespaces::{DEFAULT_NAMESPACE_NAME, Namespaces};
 use crate::{macro_expander::MacroExpander, parser::SExpr};
 
@@ -31,12 +33,31 @@ pub struct Tantalisp<'l> {
     print_ir: bool,
     macro_expander: MacroExpander,
     namespaces: Namespaces,
-    interpreter: Option<Interpreter>,
-    codegen: Option<CodeGen<'l>>
+    backend: Backend<'l>
+}
+
+pub enum Backend<'l> {
+    Jit {
+        codegen: CodeGen<'l>,
+        cs: CompilationState
+    }, 
+    Interpreted(Interpreter),
 }
 
 pub trait MacroEvaluator { 
     fn eval(&mut self, ns: &mut Namespaces,  expr: &SExpr) -> Result<SExpr>;
+}
+
+struct JitEvaluator<'a, 'l> {
+    codegen: &'a mut CodeGen<'l>,
+    cs: &'a mut CompilationState,
+    tantalisp_ptr: *mut std::ffi::c_void,
+}
+
+impl MacroEvaluator for JitEvaluator<'_, '_> {
+    fn eval(&mut self, ns: &mut Namespaces,  expr: &SExpr) -> Result<SExpr> {
+        self.codegen.eval_to_sexpr(self.cs, ns, expr, self.tantalisp_ptr)
+    }
 }
 
 impl<'l> Tantalisp<'l> {
@@ -58,10 +79,9 @@ impl<'l> Tantalisp<'l> {
                 debug_mode,
                 interpreted_mode,
                 print_ir,
-                interpreter: Some(interpreter),
+                backend: Backend::Interpreted(interpreter),
                 macro_expander: MacroExpander::new(),
                 namespaces,
-                codegen: None,
             }
         } else {
             // allocate Ctx and don't store it, it will outlive codegen
@@ -71,10 +91,11 @@ impl<'l> Tantalisp<'l> {
                 debug_mode,
                 interpreted_mode,
                 print_ir,
-                interpreter: None,
                 macro_expander: MacroExpander::new(),
                 namespaces: Namespaces::new(DEFAULT_NAMESPACE_NAME),
-                codegen: Some(CodeGen::new(ctx, debug_mode))
+                backend: Backend::Jit { 
+                    codegen: CodeGen::new(ctx, debug_mode), 
+                    cs: CompilationState::new() }
             }
         }
     }
@@ -157,18 +178,14 @@ impl<'l> Tantalisp<'l> {
         }
 
         // Optional --print-ir pre-pass (JIT mode only): dry-run IR lowering for inspection.
-        if self.print_ir && !self.interpreted_mode {
-            use ir::ir_builder::IrLoweringContext;
-            let codegen = self.codegen.as_mut()
-                .ok_or(anyhow!("compiled_mode but empty codegen"))?;
-            let mut cs = std::mem::take(&mut codegen.compilation_state)
-                .ok_or(anyhow!("codegen with empty CompilationState!"))?;
-            let ctx = IrLoweringContext::new(&mut cs, &mut self.namespaces);
-            match ctx.lower_program(&ast) {
-                Ok(()) => println!("\nIR:\n{}", cs),
-                Err(e) => eprintln!("IR lowering error: {}", e),
+        if  self.print_ir {
+            if let Backend::Jit { cs, .. } = &mut self.backend {
+                let ctx = IrLoweringContext::new(cs, &mut self.namespaces);
+                match ctx.lower_program(&ast) {
+                    Ok(()) => println!("\nIR:\n{}", cs),
+                    Err(e) => eprintln!("IR lowering error: {}", e),
+                }
             }
-            codegen.compilation_state = Some(cs);
         }
 
         ast.into_iter().map(|expr| self.eval_form(expr)).collect()
@@ -177,28 +194,18 @@ impl<'l> Tantalisp<'l> {
     /// Evaluate one form: macro-expand, lower to IR, JIT-compile (or interpret), return result string.
     fn eval_form(&mut self, expr: SExpr) -> Result<String> {
         let tantalisp_ptr = self as *mut Self as *mut std::ffi::c_void;
-        if let Some(cg) = self.codegen.as_mut() {
-             cg.tantalisp_ptr = tantalisp_ptr;
-        }
-        if self.interpreted_mode {
-            // Split-borrow self so we can pass &mut namespaces alongside &mut interpreter.
-            let Self { interpreter, namespaces, macro_expander, .. } = self;
-            let interpreter = interpreter.as_mut()
-                .ok_or(anyhow!("interpreter_mode: ON but missing interpreter_env!"))?;
-            let expanded = macro_expander.expand(namespaces, interpreter, expr)?;
-            Ok(interpreter.eval(namespaces, vec![expanded])?.to_string())
-        } else {
-            let codegen = self.codegen.as_mut()
-                .ok_or(anyhow!("compiled_mode but empty codegen"))?;
-            let expanded = self.macro_expander.expand(&mut self.namespaces, codegen, expr)?;
-            let mut cs = std::mem::take(&mut codegen.compilation_state)
-                .ok_or(anyhow!("codegen with empty CompilationState!"))?;
-            let res = lower_to_ir(&mut cs, &mut self.namespaces, &[expanded], self.debug_mode);
-            codegen.compilation_state = Some(cs);
-            res?;
-            codegen.tantalisp_ptr = std::ptr::null_mut();
-            codegen.repl_compile(tantalisp_ptr)
-            
+        match &mut self.backend {
+            Backend::Interpreted(interpreter) => {
+                let expanded = self.macro_expander.expand(&mut self.namespaces, interpreter, expr)?;
+                Ok(interpreter.eval(&mut self.namespaces, vec![expanded])?.to_string())
+            },
+            Backend::Jit { codegen, cs } => {
+                let mut jit_evaluator = JitEvaluator { codegen, cs, tantalisp_ptr};
+                let expanded = self.macro_expander.expand(&mut self.namespaces, &mut jit_evaluator, expr)?;
+                lower_to_ir(cs, &mut self.namespaces, &[expanded], self.debug_mode)?;
+
+                codegen.repl_compile(cs, tantalisp_ptr)
+            }
         }
 
     }
