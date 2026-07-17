@@ -112,7 +112,7 @@ impl TypeApplicator {
     /// Must run AFTER `apply_types`: indirect-call result types are only finalized
     /// there, and this pass compares the final arg/param types to decide coercions
     /// (the sumf #9 bug was this running on stale types).
-    pub fn normalize_call_args(ns: &mut CompilationState, f: &mut Function) {
+    pub fn normalize_call_args(cs: &mut CompilationState, f: &mut Function) {
         struct CallFixup {
             block_idx: usize,
             instr_idx: usize,
@@ -127,7 +127,7 @@ impl TypeApplicator {
                     Instruction::DirectCall { func, args, .. } => (*func, args),
                     Instruction::Call { func, args, .. } => {
                         if let Some(SsaInfo { function_id: Some(f_id), .. }) =
-                            ns.lookup_ssa_info(func).cloned()
+                            cs.lookup_ssa_info(func).cloned()
                         {
                             (f_id, args)
                         } else {
@@ -137,7 +137,7 @@ impl TypeApplicator {
                     _ => continue,
                 };
 
-                let param_types: Vec<Type> = match ns.functions.get(&target_func_id) {
+                let param_types: Vec<Type> = match cs.functions.get(&target_func_id) {
                     Some(target_fn) => target_fn.params.iter().map(|p| p.ty.clone()).collect(),
                     None => continue,
                 };
@@ -147,16 +147,16 @@ impl TypeApplicator {
                 let mut changed = false;
 
                 for (i, arg_ssa) in args.iter().enumerate() {
-                    let Some(arg_type) = ns.lookup_ssa_type(arg_ssa).cloned() else {
+                    let Some(arg_type) = cs.lookup_ssa_type(arg_ssa).cloned() else {
                         continue;
                     };
                     let Some(param_type) = param_types.get(i) else { continue };
 
                     if arg_type.needs_boxing() && !param_type.needs_boxing() {
                         // Arg is Int/Bool (unboxed), param expects ptr → insert Box
-                        let boxed_id = SsaId(ns.next_ssa_id);
-                        ns.next_ssa_id += 1;
-                        ns.set_ssa_type(boxed_id, Type::BoxedLispVal);
+                        let boxed_id = SsaId(cs.next_ssa_id);
+                        cs.next_ssa_id += 1;
+                        cs.set_ssa_type(boxed_id, Type::BoxedLispVal);
                         coercions.push(Instruction::Box {
                             dest: TypedValue { id: boxed_id, ty: Type::BoxedLispVal },
                             value: *arg_ssa,
@@ -165,9 +165,9 @@ impl TypeApplicator {
                         changed = true;
                     } else if !arg_type.needs_boxing() && param_type.needs_boxing() {
                         // Arg is ptr (boxed), param expects Int/Bool → insert Unbox
-                        let unboxed_id = SsaId(ns.next_ssa_id);
-                        ns.next_ssa_id += 1;
-                        ns.set_ssa_type(unboxed_id, param_type.clone());
+                        let unboxed_id = SsaId(cs.next_ssa_id);
+                        cs.next_ssa_id += 1;
+                        cs.set_ssa_type(unboxed_id, param_type.clone());
                         coercions.push(Instruction::Unbox {
                             dest: TypedValue { id: unboxed_id, ty: param_type.clone() },
                             value: *arg_ssa,

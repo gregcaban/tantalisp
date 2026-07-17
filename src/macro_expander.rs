@@ -186,9 +186,7 @@ impl MacroExpander {
 
 #[cfg(test)]
 mod macro_expander_tests {
-    use inkwell::context::Context;
-
-    use crate::{codegen::CodeGen, ir::special_forms::{IF, QUOTE, DO}, lexer::tokenize, parser::parse};
+    use crate::{Backend, JitEvaluator, Tantalisp, ir::special_forms::{DO, IF, QUOTE}, lexer::tokenize, parser::parse};
 
     use super::*;
 
@@ -199,18 +197,34 @@ mod macro_expander_tests {
         Ok(ast.remove(0))
     }
 
+    fn new_lisp() -> Tantalisp<'static> {
+        Tantalisp::new_without_prelude(false, false, false)
+    }
+
+    fn new_jit<'a, 'l>(t: &'a mut Tantalisp<'l>) -> JitEvaluator<'a, 'l> {
+        // let mut t = Tantalisp::new(false, false, false).expect("Failed to init Tantalisp");
+        let tantalisp_ptr =  t as *mut Tantalisp as *mut std::ffi::c_void;
+        match &mut t.backend {
+            Backend::Jit { codegen, cs } => 
+                JitEvaluator { codegen, cs, tantalisp_ptr },
+            Backend::Interpreted(_) => panic!("new_jit called on interpreted backend"),
+        }
+        
+    }
+
     #[test]
     fn test_when() {
         let mut e = MacroExpander::new();
-        let ctx = Context::create();
-        let mut codegen = CodeGen::new(&ctx, false);
+        let mut t = new_lisp();
+        let mut jit = new_jit(&mut t);
         let mut ns = Namespaces::new_default();
+        
 
         let expr = source_to_ast("(defmacro when [p x] (list 'if p x '()))").expect("failed to parse");
-        e.expand(&mut ns, &mut codegen, expr).expect("macro definition");
+        e.expand(&mut ns, &mut jit, expr).expect("macro definition");
 
         let expr = source_to_ast("(when (> 2 1) 42)").expect("failed to parse");
-        let result = e.expand(&mut ns, &mut codegen, expr).expect("failed to expand");
+        let result = e.expand(&mut ns, &mut jit, expr).expect("failed to expand");
 
         // Auto-quoting: args stay as syntax trees
         // (list 'if '(> 2 1) '42 '()) => (if (> 2 1) 42 ())
@@ -225,12 +239,12 @@ mod macro_expander_tests {
     #[test]
     fn test_defmacro_returns_nil() {
         let mut e = MacroExpander::new();
-        let ctx = Context::create();
-        let mut codegen = CodeGen::new(&ctx, false);
+        let mut t = new_lisp();
+        let mut jit = new_jit(&mut t);
         let mut ns = Namespaces::new_default();
 
         let expr = source_to_ast("(defmacro nop [x] x)").expect("failed to parse");
-        let result = e.expand(&mut ns, &mut codegen, expr).expect("macro definition");
+        let result = e.expand(&mut ns, &mut jit, expr).expect("macro definition");
 
         // defmacro returns quoted empty list (nil)
         assert_eq!(result, SExpr::quoted(SExpr::empty()));
@@ -241,17 +255,17 @@ mod macro_expander_tests {
     fn test_identity_macro() {
         // Simplest possible macro — just returns its argument
         let mut e = MacroExpander::new();
-        let ctx = Context::create();
-        let mut codegen = CodeGen::new(&ctx, false);
+        let mut t = new_lisp();
+        let mut jit = new_jit(&mut t);
         let mut ns = Namespaces::new_default();
 
         let expr = source_to_ast("(defmacro identity [x] x)").expect("failed to parse");
-        e.expand(&mut ns, &mut codegen, expr).expect("macro definition");
+        e.expand(&mut ns, &mut jit, expr).expect("macro definition");
 
         // (identity 42) — body is just `x`, substitution produces '42,
         // JIT evaluates '42 → 42
         let expr = source_to_ast("(identity 42)").expect("failed to parse");
-        let result = e.expand(&mut ns, &mut codegen, expr).expect("failed to expand");
+        let result = e.expand(&mut ns, &mut jit, expr).expect("failed to expand");
         assert_eq!(result, SExpr::Int(42));
     }
 
@@ -259,15 +273,15 @@ mod macro_expander_tests {
     fn test_unless() {
         // (unless pred body) → (if pred '() body)
         let mut e = MacroExpander::new();
-        let ctx = Context::create();
-        let mut codegen = CodeGen::new(&ctx, false);
+        let mut t = new_lisp();
+        let mut jit = new_jit(&mut t);
         let mut ns = Namespaces::new_default();
 
         let expr = source_to_ast("(defmacro unless [p x] (list 'if p '() x))").expect("failed to parse");
-        e.expand(&mut ns, &mut codegen, expr).expect("macro definition");
+        e.expand(&mut ns, &mut jit, expr).expect("macro definition");
 
         let expr = source_to_ast("(unless (> 1 2) 99)").expect("failed to parse");
-        let result = e.expand(&mut ns, &mut codegen, expr).expect("failed to expand");
+        let result = e.expand(&mut ns, &mut jit, expr).expect("failed to expand");
 
         // Auto-quoting: args stay as syntax trees
         // (list 'if '(> 1 2) '() '99) => (if (> 1 2) () 99)
@@ -282,13 +296,13 @@ mod macro_expander_tests {
     #[test]
     fn test_non_macro_list_passes_through() {
         let mut e = MacroExpander::new();
-        let ctx = Context::create();
-        let mut codegen = CodeGen::new(&ctx, false);
+        let mut t = new_lisp();
+        let mut jit = new_jit(&mut t);
         let mut ns = Namespaces::new_default();
 
         // (+ 1 2) is not a macro — should pass through unchanged
         let expr = source_to_ast("(+ 1 2)").expect("failed to parse");
-        let result = e.expand(&mut ns, &mut codegen, expr).expect("failed to expand");
+        let result = e.expand(&mut ns, &mut jit, expr).expect("failed to expand");
 
         assert_eq!(result, SExpr::list_of(&[
             SExpr::symbol("+"),
@@ -301,16 +315,16 @@ mod macro_expander_tests {
     fn test_macro_in_nested_position() {
         // Macro call inside a larger expression
         let mut e = MacroExpander::new();
-        let ctx = Context::create();
-        let mut codegen = CodeGen::new(&ctx, false);
+        let mut t = new_lisp();
+        let mut jit = new_jit(&mut t);
         let mut ns = Namespaces::new_default();
 
         let expr = source_to_ast("(defmacro const42 [] (list '+ 40 2))").expect("failed to parse");
-        e.expand(&mut ns, &mut codegen, expr).expect("macro definition");
+        e.expand(&mut ns, &mut jit, expr).expect("macro definition");
 
         // (def x (const42)) — macro in value position
         let expr = source_to_ast("(def x (const42))").expect("failed to parse");
-        let result = e.expand(&mut ns, &mut codegen, expr).expect("failed to expand");
+        let result = e.expand(&mut ns, &mut jit, expr).expect("failed to expand");
 
         assert_eq!(result, SExpr::list_of(&[
             SExpr::symbol("def"),
@@ -323,15 +337,15 @@ mod macro_expander_tests {
     fn test_macro_with_list_construction() {
         // Macro that builds a def expression
         let mut e = MacroExpander::new();
-        let ctx = Context::create();
-        let mut codegen = CodeGen::new(&ctx, false);
+        let mut t = new_lisp();
+        let mut jit = new_jit(&mut t);
         let mut ns = Namespaces::new_default();
 
         let expr = source_to_ast("(defmacro defconst [name val] (list 'def name val))").expect("failed to parse");
-        e.expand(&mut ns, &mut codegen, expr).expect("macro definition");
+        e.expand(&mut ns, &mut jit, expr).expect("macro definition");
 
         let expr = source_to_ast("(defconst x 42)").expect("failed to parse");
-        let result = e.expand(&mut ns, &mut codegen, expr).expect("failed to expand");
+        let result = e.expand(&mut ns, &mut jit, expr).expect("failed to expand");
 
         // name and val are evaluated by JIT: Symbol("x") → error (undefined)
         // Actually 'x' needs to be quoted in the macro call for this to work.
@@ -348,25 +362,25 @@ mod macro_expander_tests {
     #[test]
     fn test_scalar_passthrough() {
         let mut e = MacroExpander::new();
-        let ctx = Context::create();
-        let mut codegen = CodeGen::new(&ctx, false);
+        let mut t = new_lisp();
+        let mut jit = new_jit(&mut t);
         let mut ns = Namespaces::new_default();
 
-        assert_eq!(e.expand(&mut ns, &mut codegen, SExpr::Int(42)).unwrap(), SExpr::Int(42));
-        assert_eq!(e.expand(&mut ns, &mut codegen, SExpr::Bool(true)).unwrap(), SExpr::Bool(true));
-        assert_eq!(e.expand(&mut ns, &mut codegen, SExpr::String("hi".to_string())).unwrap(), SExpr::String("hi".to_string()));
-        assert_eq!(e.expand(&mut ns, &mut codegen, SExpr::symbol("foo")).unwrap(), SExpr::symbol("foo"));
+        assert_eq!(e.expand(&mut ns, &mut jit, SExpr::Int(42)).unwrap(), SExpr::Int(42));
+        assert_eq!(e.expand(&mut ns, &mut jit, SExpr::Bool(true)).unwrap(), SExpr::Bool(true));
+        assert_eq!(e.expand(&mut ns, &mut jit, SExpr::String("hi".to_string())).unwrap(), SExpr::String("hi".to_string()));
+        assert_eq!(e.expand(&mut ns, &mut jit, SExpr::symbol("foo")).unwrap(), SExpr::symbol("foo"));
     }
 
     #[test]
     fn test_quoted_passthrough() {
         let mut e = MacroExpander::new();
-        let ctx = Context::create();
-        let mut codegen = CodeGen::new(&ctx, false);
+        let mut t = new_lisp();
+        let mut jit = new_jit(&mut t);
         let mut ns = Namespaces::new_default();
 
         let expr = SExpr::quoted(SExpr::symbol("hello"));
-        let result = e.expand(&mut ns, &mut codegen, expr.clone()).unwrap();
+        let result = e.expand(&mut ns, &mut jit, expr.clone()).unwrap();
         assert_eq!(result, expr);
     }
 
@@ -375,15 +389,15 @@ mod macro_expander_tests {
     /// Helper: define a macro and expand an expression in one step.
     fn expand_with_macro(macro_def: &str, expr: &str) -> SExpr {
         let mut e = MacroExpander::new();
-        let ctx = Context::create();
-        let mut codegen = CodeGen::new(&ctx, false);
+        let mut t = new_lisp();
+        let mut jit = new_jit(&mut t);
         let mut ns = Namespaces::new_default();
 
         let def = source_to_ast(macro_def).expect("failed to parse macro def");
-        e.expand(&mut ns, &mut codegen, def).expect("macro definition failed");
+        e.expand(&mut ns, &mut jit, def).expect("macro definition failed");
 
         let input = source_to_ast(expr).expect("failed to parse expression");
-        e.expand(&mut ns, &mut codegen, input).expect("macro expansion failed")
+        e.expand(&mut ns, &mut jit, input).expect("macro expansion failed")
     }
 
     // ----- when -----
@@ -569,15 +583,16 @@ mod macro_expander_tests {
     fn test_gensym_different_across_expansions() {
         // Each expansion gets a different gensym — no collisions
         let mut e = MacroExpander::new();
-        let ctx = Context::create();
-        let mut codegen = CodeGen::new(&ctx, false);
+        let mut t = new_lisp();
+        let mut jit = new_jit(&mut t);
         let mut ns = Namespaces::new_default();
 
-        let def = source_to_ast("(defmacro or [a b] `(let [t# ~a] (if t# t# ~b)))").unwrap();
-        e.expand(&mut ns, &mut codegen, def).unwrap();
 
-        let r1 = e.expand(&mut ns, &mut codegen, source_to_ast("(or a b)").unwrap()).unwrap();
-        let r2 = e.expand(&mut ns, &mut codegen, source_to_ast("(or c d)").unwrap()).unwrap();
+        let def = source_to_ast("(defmacro or [a b] `(let [t# ~a] (if t# t# ~b)))").unwrap();
+        e.expand(&mut ns, &mut jit, def).unwrap();
+
+        let r1 = e.expand(&mut ns, &mut jit, source_to_ast("(or a b)").unwrap()).unwrap();
+        let r2 = e.expand(&mut ns, &mut jit, source_to_ast("(or c d)").unwrap()).unwrap();
 
         // Extract gensym name from each expansion's let binding.
         // Gensyms are emitted unqualified (empty ns).
@@ -768,19 +783,20 @@ mod macro_expander_tests {
     fn test_nested_when_in_defn() {
         // Define both macros, then use one inside the other
         let mut e = MacroExpander::new();
-        let ctx = Context::create();
-        let mut codegen = CodeGen::new(&ctx, false);
+        let mut t = new_lisp();
+        let mut jit = new_jit(&mut t);
         let mut ns = Namespaces::new_default();
 
+
         let def1 = source_to_ast("(defmacro when [test body] `(if ~test ~body nil))").unwrap();
-        e.expand(&mut ns, &mut codegen, def1).unwrap();
+        e.expand(&mut ns, &mut jit, def1).unwrap();
 
         let def2 = source_to_ast("(defmacro defn [name params body] `(def ~name (fn ~params ~body)))").unwrap();
-        e.expand(&mut ns, &mut codegen, def2).unwrap();
+        e.expand(&mut ns, &mut jit, def2).unwrap();
 
         // (defn abs [x] (when (> x 0) x)) should expand both macros
         let input = source_to_ast("(defn abs [x] (when (> x 0) x))").unwrap();
-        let result = e.expand(&mut ns, &mut codegen, input).unwrap();
+        let result = e.expand(&mut ns, &mut jit, input).unwrap();
 
         assert_eq!(result, SExpr::list_of(&[
             SExpr::symbol("def"),
@@ -801,20 +817,20 @@ mod macro_expander_tests {
     #[test]
     fn test_and_in_when() {
         let mut e = MacroExpander::new();
-        let ctx = Context::create();
-        let mut codegen = CodeGen::new(&ctx, false);
+        let mut t = new_lisp();
+        let mut jit = new_jit(&mut t);
         let mut ns = Namespaces::new_default();
 
 
         let def1 = source_to_ast("(defmacro and [a b] `(if ~a ~b false))").unwrap();
-        e.expand(&mut ns, &mut codegen, def1).unwrap();
+        e.expand(&mut ns, &mut jit, def1).unwrap();
 
         let def2 = source_to_ast("(defmacro when [test body] `(if ~test ~body nil))").unwrap();
-        e.expand(&mut ns, &mut codegen, def2).unwrap();
+        e.expand(&mut ns, &mut jit, def2).unwrap();
 
         // (when (and a b) x) → (if (if a b false) x nil)
         let input = source_to_ast("(when (and p q) 42)").unwrap();
-        let result = e.expand(&mut ns, &mut codegen, input).unwrap();
+        let result = e.expand(&mut ns, &mut jit, input).unwrap();
 
         assert_eq!(result, SExpr::list_of(&[
             SExpr::symbol(IF),
@@ -1038,20 +1054,20 @@ mod macro_expander_tests {
         // (when-let [x expr] & body) → (let [x expr] (when x body...))
         // Uses list-based construction because quasiquote can't do nested ~(nth ~bindings 0)
         let mut e = MacroExpander::new();
-        let ctx = Context::create();
-        let mut codegen = CodeGen::new(&ctx, false);
+        let mut t = new_lisp();
+        let mut jit = new_jit(&mut t);
         let mut ns = Namespaces::new_default();
 
         let def1 = source_to_ast("(defmacro when [test & body] `(if ~test (do ~@body) nil))").unwrap();
-        e.expand(&mut ns, &mut codegen, def1).unwrap();
+        e.expand(&mut ns, &mut jit, def1).unwrap();
 
         let def2 = source_to_ast(
             "(defmacro when-let [bindings & body] (list 'let bindings (cons 'when (cons (nth bindings 0) body))))"
         ).unwrap();
-        e.expand(&mut ns, &mut codegen, def2).unwrap();
+        e.expand(&mut ns, &mut jit, def2).unwrap();
 
         let input = source_to_ast("(when-let [x (find item)] (println x) x)").unwrap();
-        let result = e.expand(&mut ns, &mut codegen, input).unwrap();
+        let result = e.expand(&mut ns, &mut jit, input).unwrap();
 
         // Expands to: (let [x (find item)] (if x (do (println x) x) nil))
         assert_eq!(result, SExpr::list_of(&[

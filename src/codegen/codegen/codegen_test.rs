@@ -1,10 +1,6 @@
 #[cfg(test)]
 mod codegen_test {
-    use crate::ir::namespaces::Namespaces;
-    use crate::{lexer::tokenize, parser::parse, codegen::CodeGen, Tantalisp};
-    use crate::{ir::lower_to_ir};
-    use anyhow::{anyhow, Result};
-    use inkwell::context::Context;
+    use crate::Tantalisp;
 
     const DEBUG_MODE: bool = false;
 
@@ -28,17 +24,6 @@ mod codegen_test {
         Tantalisp::new_without_prelude(DEBUG_MODE, false, false)
     }
 
-
-    fn source_to_ir(codegen: &mut CodeGen, source: &str) -> Result<()> {
-        let tokens = tokenize(source)?;
-        let mut ns = Namespaces::new_default();
-        let ast = parse(&tokens, &ns)?;
-        let mut cs = std::mem::take(&mut codegen.compilation_state)
-            .ok_or(anyhow!("codegen with empty CompilationState!"))?;
-        lower_to_ir(&mut cs, &mut ns, &ast, DEBUG_MODE)?;
-        codegen.compilation_state = Some(cs);
-        Ok(())
-    }
 
     /// Compile and evaluate a single expression, assert the display output.
     /// Uses `new_bare()` — most assert_result callers don't need prelude.
@@ -763,22 +748,23 @@ mod codegen_test {
     #[test]
     fn test_dispatch_cache_populated_on_indirect_call() {
         // Codegen-internals test: pokes at codegen.dispatch_cache after execution.
-        // Keeps the direct CodeGen path — must not go through Tantalisp::eval.
-        let mut ctx = Context::create();
-        let mut codegen = CodeGen::new(&mut ctx, DEBUG_MODE);
-
-        source_to_ir(&mut codegen,
+        // Runtime specialization reaches the compiler through the Tantalisp
+        // back-pointer, so this must run inside a real Tantalisp — the Backend
+        // enum lets us reach the codegen internals afterwards.
+        let mut lisp = new_bare();
+        let result = lisp.eval(
             "(def inc (fn [x] (+ x 1))) \
              (def dec (fn [x] (- x 1))) \
              (def pick (fn [flag] (if flag inc dec))) \
              ((pick true) 41)"
-        ).expect("failed to parse");
-        let tantalisp_ptr = std::ptr::null_mut();
-        let result = codegen.repl_compile(tantalisp_ptr);
+        );
         assert!(result.is_ok(), "dispatch cache test failed: {:?}", result.err());
         assert_eq!(result.unwrap(), "42");
 
         // The dispatch cache should have an entry after the indirect call
+        let crate::Backend::Jit { codegen, .. } = &lisp.backend else {
+            panic!("expected JIT backend");
+        };
         let cache = unsafe { &*codegen.dispatch_cache };
         assert!(!cache.cache.is_empty(), "dispatch cache should be populated after indirect call");
     }
