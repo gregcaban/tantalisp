@@ -29,7 +29,6 @@ use crate::{macro_expander::MacroExpander, parser::SExpr};
 
 pub struct Tantalisp<'l> {
     debug_mode: bool,
-    interpreted_mode: bool,
     print_ir: bool,
     macro_expander: MacroExpander,
     namespaces: Namespaces,
@@ -77,7 +76,6 @@ impl<'l> Tantalisp<'l> {
             let interpreter = Interpreter::new(&mut namespaces);
             Self {
                 debug_mode,
-                interpreted_mode,
                 print_ir,
                 backend: Backend::Interpreted(interpreter),
                 macro_expander: MacroExpander::new(),
@@ -89,7 +87,6 @@ impl<'l> Tantalisp<'l> {
             let ctx = Box::leak(Box::new(Context::create()));
             Self {
                 debug_mode,
-                interpreted_mode,
                 print_ir,
                 macro_expander: MacroExpander::new(),
                 namespaces: Namespaces::new(DEFAULT_NAMESPACE_NAME),
@@ -101,7 +98,7 @@ impl<'l> Tantalisp<'l> {
     }
 
    pub fn repl(&mut self) -> Result<()> {
-        let mode = if self.interpreted_mode { "interpreter" } else { "JIT compiler" };
+        let mode = if matches!(self.backend, Backend::Interpreted(_)) { "interpreter" } else { "JIT compiler" };
         let debug = if self.debug_mode { "ON" } else { "OFF" };
 
         println!("Tantalisp REPL");
