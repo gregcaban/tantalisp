@@ -5,15 +5,15 @@ use std::{
 
 use crate::{
     Backend, Tantalisp, codegen::runtime::{
-        self, DispatchCache, JitCompilerHandle, TAG_KEYWORD, TAG_LIST, TAG_SYMBOL, alloc_closure, alloc_cons_cell, alloc_lisp_val, alloc_string, lisp_val_decref, lisp_val_incref, lisp_val_print_refcount, runtime_equals, runtime_get_var, runtime_list_concat, runtime_lookup_fn, runtime_map_assoc, runtime_map_contains, runtime_map_dissoc, runtime_map_get, runtime_map_keys, runtime_map_len, runtime_map_merge, runtime_map_new, runtime_map_vals, runtime_poly_assoc, runtime_poly_conj, runtime_poly_contains, runtime_poly_count, runtime_poly_empty_q, runtime_poly_first, runtime_poly_get, runtime_poly_nth, runtime_poly_rest, runtime_poly_seq, runtime_println, runtime_register_fn, runtime_require, runtime_set_add, runtime_set_contains, runtime_set_difference, runtime_set_intersection, runtime_set_len, runtime_set_new, runtime_set_remove, runtime_set_union, runtime_set_var, runtime_specialize_and_call, runtime_vector_get, runtime_vector_len, runtime_vector_new, runtime_vector_push, runtime_vector_set, type_assert_error_handler, value_not_a_function_error_handler
+        self, DispatchCache, JitCompilerHandle, TAG_FLOAT, TAG_KEYWORD, TAG_LIST, TAG_SYMBOL, alloc_closure, alloc_cons_cell, alloc_lisp_val, alloc_string, lisp_val_decref, lisp_val_incref, lisp_val_print_refcount, runtime_equals, runtime_get_var, runtime_list_concat, runtime_lookup_fn, runtime_map_assoc, runtime_map_contains, runtime_map_dissoc, runtime_map_get, runtime_map_keys, runtime_map_len, runtime_map_merge, runtime_map_new, runtime_map_vals, runtime_poly_assoc, runtime_poly_conj, runtime_poly_contains, runtime_poly_count, runtime_poly_empty_q, runtime_poly_first, runtime_poly_get, runtime_poly_nth, runtime_poly_rest, runtime_poly_seq, runtime_println, runtime_register_fn, runtime_require, runtime_set_add, runtime_set_contains, runtime_set_difference, runtime_set_intersection, runtime_set_len, runtime_set_new, runtime_set_remove, runtime_set_union, runtime_set_var, runtime_specialize_and_call, runtime_vector_get, runtime_vector_len, runtime_vector_new, runtime_vector_push, runtime_vector_set, type_assert_error_handler, value_not_a_function_error_handler
     }, ir::{
-        abstract_interpreter::AbstractInterpreter, instructions::{self, CompilationState, Function, Instruction, Terminator}, ir_types::{BlockId, Constant, FunctionId, FunctionSpecializationInterner, Operator, SpecializationKey, SsaId, SymbolId, Type, TypedValue}, lower_to_ir, ref_count_optimizer::RefCountOptimizer, type_applicator::TypeApplicator
+        abstract_interpreter::AbstractInterpreter, instructions::{self, CompilationState, Function, Instruction, Terminator}, ir_types::{BlockId, Constant, FunctionId, FunctionSpecializationInterner, Operator, SpecializationKey, SsaId, SymbolId, Type::self, TypedValue}, lower_to_ir, ref_count_optimizer::RefCountOptimizer, type_applicator::TypeApplicator
     }, parser::SExpr
 };
 use crate::ir::namespaces::Namespaces;
 use anyhow::{Result, anyhow, bail};
 use inkwell::{
-    AddressSpace, IntPredicate, basic_block::BasicBlock, builder::Builder, context::Context, execution_engine::{ExecutionEngine, JitFunction}, module::Module, types::{BasicMetadataTypeEnum, BasicTypeEnum, FunctionType, PointerType, StructType}, values::{BasicMetadataValueEnum, BasicValue, BasicValueEnum, FunctionValue, InstructionValue, IntValue, PhiValue, PointerValue}
+    AddressSpace, IntPredicate, basic_block::BasicBlock, builder::Builder, context::Context, execution_engine::{ExecutionEngine, JitFunction}, module::Module, types::{BasicMetadataTypeEnum, BasicTypeEnum, FunctionType, PointerType, StructType}, values::{BasicMetadataValueEnum, BasicValue, BasicValueEnum, FloatValue, FunctionValue, InstructionValue, IntValue, PhiValue, PointerValue}
 };
 
 #[cfg(target_pointer_width = "64")]
@@ -899,6 +899,7 @@ impl<'ctx> CodeGen<'ctx> {
         Ok(
             match return_type {
                 Type::Int => self.ctx.i64_type().fn_type(&param_types, false),
+                Type::Float => self.ctx.f64_type().fn_type(&param_types, false),
                 Type::Bool => self.ctx.bool_type().fn_type(&param_types, false),
                 Type::String
                 | Type::List
@@ -911,7 +912,7 @@ impl<'ctx> CodeGen<'ctx> {
                 Type::Function { .. } => self.ptr_type.fn_type(&param_types, false),
                 // After collapse_union, remaining Unions are all-pointer types
                 Type::Union(_) => self.ptr_type.fn_type(&param_types, false),
-                Type::Bottom => todo!(), // I'm sure there is a void type  in LLVM
+                Type::Bottom | Type::Numeric => bail!("Cannot compute_fn_signature returning abstract {return_type} type"), // I'm sure there is a void type  in LLVM
         })
     }
 
@@ -2026,6 +2027,7 @@ impl<'ctx> CodeGen<'ctx> {
     fn emit_constant(&mut self, c: &Constant ) -> Result<BasicValueEnum<'ctx>> {
         match c {
             Constant::Int(i) => Ok(self.ctx.i64_type().const_int(*i as u64, true).into()),
+            Constant::Float(f) => Ok(self.ctx.f64_type().const_float(*f).into()),
             Constant::Bool(b) => Ok(self.ctx.bool_type().const_int(*b as u64, false).into()),
             Constant::String(str) =>  self.box_string(str).map(|r| r.into()),
             Constant::Unit => self.box_nil().map(|p| p.into()), // Could use a null pointer, but really hate the idea and unsure we really have unit types
@@ -2097,15 +2099,11 @@ impl<'ctx> CodeGen<'ctx> {
     }
 
 
-    /// Box an SSA value into a heap `LispVal` pointer according to its IR type.
-    /// Unboxed scalars (Int, Bool) get a fresh boxed cell with the correct tag;
-    /// already-boxed/heap types (String, collections, closures, Any) pass through
-    /// as pointers. Every variadic collection constructor (ListNew, MakeVector,
-    /// VectorNew) must use this — boxing every non-pointer element as Int
-    /// silently turned `false`/`:false` into `0` when stored in a vector.
+
     fn box_value_by_type(&mut self, ty: &Type, v: BasicValueEnum<'ctx>) -> Result<PointerValue<'ctx>> {
         match ty {
             Type::Int => self.box_int(v.into_int_value()),
+            Type::Float => self.box_float(v.into_float_value()),
             Type::Bool => self.box_bool(v.into_int_value()),
             Type::String
             | Type::List
@@ -2114,8 +2112,18 @@ impl<'ctx> CodeGen<'ctx> {
             | Type::Function { .. }
             | Type::Any
             | Type::Union(..) => Ok(v.into_pointer_value()),
-            Type::Bottom => bail!("cannot box a Bottom-typed value"),
+            Type::Bottom | Type::Numeric => bail!("cannot box a {ty}-typed value"),
         }
+    }
+
+    fn box_float(&mut self, value: FloatValue<'ctx>) -> Result<PointerValue<'ctx>> {
+        let new_lisp_val_ptr = self.alloc_lisp_val()?;
+        self.lisp_val_set_tag(new_lisp_val_ptr, TAG_FLOAT)?;
+        // bit cast float64 to int64
+        let bits = self.builder
+            .build_bit_cast(value, self.ctx.i64_type(), "f64 bit cast to i64")?;
+        self.lisp_val_set_int_data(new_lisp_val_ptr, bits.into_int_value())?;
+        Ok(new_lisp_val_ptr)
     }
 
     fn box_int(&mut self, value: IntValue<'ctx>) -> Result<PointerValue<'ctx>> {
@@ -2300,6 +2308,15 @@ impl<'ctx> CodeGen<'ctx> {
         Ok(int_val)
     }
 
+    fn unbox_float(&mut self, lisp_val_ptr: PointerValue<'ctx>) -> Result<FloatValue<'ctx>> {
+        self.lisp_val_check_tag(lisp_val_ptr, TAG_FLOAT)?;
+        let bits = self.lisp_val_data(lisp_val_ptr)?;
+        let float_val = self.builder
+            .build_bit_cast(bits, self.ctx.f64_type(), "i64 bits to f64")?;
+        Ok(float_val.into_float_value())
+    }
+
+
     fn unbox_bool(&mut self, lisp_val_ptr: PointerValue<'ctx>) -> Result<IntValue<'ctx>>  {
         self.lisp_val_check_tag(lisp_val_ptr, TAG_BOOL)?;
         let int_val = self.lisp_val_data(lisp_val_ptr)?;
@@ -2336,6 +2353,7 @@ impl<'ctx> CodeGen<'ctx> {
     fn type_to_metadata_type(&self, ty: &Type) -> Result<BasicMetadataTypeEnum<'ctx>> {
         Ok(match ty {
             Type::Int => BasicMetadataTypeEnum::IntType(self.ctx.i64_type()),
+            Type::Float => BasicMetadataTypeEnum::FloatType(self.ctx.f64_type()),
             Type::Bool => BasicMetadataTypeEnum::IntType(self.ctx.bool_type()),
             Type::String | Type::List | Type::Vector | Type::Map | Type::Set | Type::BoxedLispVal | Type::Any => {
                 // All heap types are pointers to LispVal
@@ -2349,8 +2367,8 @@ impl<'ctx> CodeGen<'ctx> {
                 // Unions must be boxed to handle multiple types
                 BasicMetadataTypeEnum::PointerType(self.ptr_type)
             }
-            Type::Bottom => {
-                bail!("Cannot convert Bottom type to LLVM type (unreachable code)")
+            Type::Bottom | Type::Numeric => {
+                bail!("Cannot convert {} type to LLVM type (unreachable code)", ty)
             }
         })
     }
@@ -2359,14 +2377,15 @@ impl<'ctx> CodeGen<'ctx> {
     fn type_to_basic_type(&self, ty: &Type) -> Result<BasicTypeEnum<'ctx>> {
         Ok(match ty {
             Type::Int => BasicTypeEnum::IntType(self.ctx.i64_type()),
+            Type::Float => BasicTypeEnum::FloatType(self.ctx.f64_type()),
             Type::Bool => BasicTypeEnum::IntType(self.ctx.bool_type()),
             Type::String | Type::List | Type::Vector | Type::Map | Type::Set | Type::BoxedLispVal | Type::Any => {
                 BasicTypeEnum::PointerType(self.ptr_type)
             }
             Type::Function { .. } => BasicTypeEnum::PointerType(self.ptr_type),
             Type::Union(_) => BasicTypeEnum::PointerType(self.ptr_type),
-            Type::Bottom => {
-                bail!("Cannot convert Bottom type to LLVM type (unreachable code)")
+            Type::Bottom | Type::Numeric => {
+                bail!("Cannot convert {} type to LLVM type (unreachable code)", ty)
             }
         })
     }
@@ -2417,6 +2436,7 @@ impl<'ctx> CodeGen<'ctx> {
           let (ty,pred_val) = self.lookup_ssa_id_with_type(id)?;
           match ty {
             Type::Int => Ok(self.ctx.bool_type().const_int(1, false)),
+            Type::Float => Ok(self.ctx.bool_type().const_int(1, false)),
             Type::Bool => Ok(pred_val.into_int_value()),
             Type::String => Ok(self.ctx.bool_type().const_int(1, false)),
             Type::List => self.lisp_val_to_truthy(pred_val.into_pointer_value()),
@@ -2425,9 +2445,8 @@ impl<'ctx> CodeGen<'ctx> {
             Type::Function { .. } => Ok(self.ctx.bool_type().const_int(1, false)),
             Type::Any => self.lisp_val_to_truthy(pred_val.into_pointer_value()),
             Type::Union(..) => self.lisp_val_to_truthy(pred_val.into_pointer_value()),
-            Type::Bottom => todo!(),
+            Type::Bottom | Type::Numeric=> unreachable!(),
         }
-
     }
 
 

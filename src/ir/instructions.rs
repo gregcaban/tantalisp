@@ -804,6 +804,7 @@ impl fmt::Display for Instruction {
                 write!(f, "  {}: {} = const ", dest.id, dest.ty)?;
                 match value {
                     Constant::Int(i) => write!(f, "{}", i),
+                    Constant::Float(v) => write!(f, "{}", v),
                     Constant::Bool(b) => write!(f, "{}", b),
                     Constant::String(s) => write!(f, "\"{}\"", s.escape_debug()),
                     Constant::Unit => write!(f, "unit"),

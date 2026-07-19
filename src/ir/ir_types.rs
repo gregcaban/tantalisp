@@ -83,8 +83,10 @@ impl Display for SymbolId {
 // Type system
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd)]
 pub enum Type {
-    /// Int (i32)
+    // Int (i64)
     Int,
+    // Float (f64)
+    Float,
     // Boolean (i1)
     Bool,
     // String (heap-allocated)
@@ -103,6 +105,8 @@ pub enum Type {
         params: Vec<Type>,
         return_type: Box<Type>
     },
+    // Numeric = Int | Float (in future, user extensible)
+    Numeric,
     // Placeholder for the Type that needs to be inferred
     Any,
     // Union of types (Int | List)
@@ -117,6 +121,7 @@ pub enum Type {
 /// only when user-defined recursive types (`deftype`) require it.
 pub(crate) const GROUND_TYPES: &[(&str, Type)] = &[
     ("Int", Type::Int),
+    ("Float", Type::Float),
     ("Bool", Type::Bool),
     ("String", Type::String),
     ("List", Type::List),
@@ -128,11 +133,11 @@ pub(crate) const GROUND_TYPES: &[(&str, Type)] = &[
 
 impl Type {
     pub fn is_concrete(&self) -> bool {
-        !matches!(self, Type::Any | Type::Bottom | Type::Union(..))
+        !matches!(self, Type::Any | Type::Bottom | Type::Numeric | Type::Union(..))
     } 
 
     pub fn needs_boxing(&self) -> bool {
-        matches!(self, Type::Int | Type::Bool )
+        matches!(self, Type::Int | Type::Float | Type::Bool )
     }
 
     pub fn needs_rc(&self) -> bool {
@@ -155,7 +160,8 @@ impl Type {
         match (self, other) {
             (_, Any) => true, // everything is a subtype of Any, it's the Top type like Object in Java
             (Bottom, _) => true, // Bottom is a subtype of every type
-            (Int | Bool | String | List | Vector, BoxedLispVal) => true, // concrete types are subtypes of Box
+            (Int | Float, Numeric) => true, // Numeric is super type of numeric types
+            (Int | Float | Bool | String | List | Vector, BoxedLispVal) => true, // concrete types are subtypes of Box
             //function subtyping (contravariant in params, covariant in return_type) 
             (Function { params: p1, return_type: r1},
                 Function {params: p2, return_type: r2}) => {
@@ -210,6 +216,11 @@ impl Type {
             (Bottom, ty) | (ty, Bottom) => ty.clone(),
             // if both are the same type, just return it
             (ty1, ty2) if ty1 == ty2 => ty1.clone(),
+            (Numeric, Int | Float) => Numeric,
+            (Int|Float, Numeric) => Numeric,
+            // Note: why not (Int | Float) => Numeric
+            // join feeds phi nodes. A phi merging an unboxed i64 (Int) and an unboxed f64 (Float) 
+            // has no single native representation and needs to be boxed, this is handled by collape_union
             // Simplify unions
             (Union(types1), Union(types2)) => {
                 let mut all_types = types1.clone();
@@ -268,7 +279,9 @@ impl Type {
         // If either is Any, use the other (narrow down)
         match (self, other) {
             (Any, ty) | (ty, Any) => ty.clone(),  // Intersection not Union of types like for .join
-
+            (Numeric, ty @ (Int | Float | Numeric)) => ty.clone(),
+            (ty @ (Int | Float), Numeric) => ty.clone(),
+            (Numeric, _) |  (_, Numeric) => Bottom, // Numeric and something non-numeric is inconsistent
             // Same concrete type - consistent
             (ty1, ty2) if ty1 == ty2 => ty1.clone(),
 
@@ -319,6 +332,7 @@ impl fmt::Display for Type {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Type::Int => write!(f, "Int"),
+            Type::Float => write!(f, "Float"),
             Type::Bool => write!(f, "Bool"),
             Type::String => write!(f, "String"),
             Type::List => write!(f, "List"),
@@ -335,6 +349,7 @@ impl fmt::Display for Type {
                 write!(f, ") -> {}", return_type)
             }
             Type::Any => write!(f, "Any"),
+            Type::Numeric => write!(f, "Numeric"),
             Type::Union(types) => {
                 write!(f, "(")?;
                 for (i, ty) in types.iter().enumerate() {
@@ -356,6 +371,8 @@ impl Ord for Type {
         match (self, other) {
             // Same variant - compare contents
             (Int, Int) => Ordering::Equal,
+            (Float, Float) => Ordering::Equal,
+            (Numeric, Numeric) => Ordering::Equal,
             (Bool, Bool) => Ordering::Equal,
             (String, String) => Ordering::Equal,
             (List, List) => Ordering::Equal,
@@ -379,7 +396,10 @@ impl Ord for Type {
             // (Using the enum declaration order)
             (Int, _) => Ordering::Less,
             (_, Int) => Ordering::Greater,
-            
+
+            (Float, _) => Ordering::Less,
+            (_, Float) => Ordering::Greater,
+
             (Bool, _) => Ordering::Less,
             (_, Bool) => Ordering::Greater,
             
@@ -404,13 +424,15 @@ impl Ord for Type {
             (Function { .. }, _) => Ordering::Less,
             (_, Function { .. }) => Ordering::Greater,
             
+            (Numeric, _) => Ordering::Less,
+            (_, Numeric) => Ordering::Greater,
+            
+            
             (Any, _) => Ordering::Less,
             (_, Any) => Ordering::Greater,
             
             (Union(_), _) => Ordering::Less,
             (_, Union(_)) => Ordering::Greater,
-            
-            // Bottom is last
         }
     }
 }
@@ -658,6 +680,7 @@ pub struct TypedValue {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Constant {
     Int(i64),
+    Float(f64),
     Bool(bool),
     String(String),
     Symbol(String),
@@ -676,6 +699,7 @@ impl Constant {
             Constant::Nil => Type::List, // technically '() is a list? but also acts as bool 
             Constant::Symbol(_) => Type::BoxedLispVal,
             Constant::Keyword(_) => Type::BoxedLispVal,
+            Constant::Float(_) => Type::Float,
         }
     }
 }

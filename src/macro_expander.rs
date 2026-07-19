@@ -26,6 +26,7 @@ impl MacroExpander {
         match expr {
             SExpr::Int(_) | 
             SExpr::Bool(_) |
+            SExpr::Float(_) |
             SExpr::Keyword(_, _) |
             SExpr::String(_) => Ok(expr),
             SExpr::Symbol(ns, s) => Ok(SExpr::Symbol(ns, s)),
@@ -132,6 +133,7 @@ impl MacroExpander {
     fn substitude(&mut self, expr: &SExpr, params: &[String], rest_param: &Option<String>, args: &[SExpr]) -> SExpr {
         match expr {
             SExpr::Int(_) |
+            SExpr::Float(_) |
             SExpr::Bool(_) |
             SExpr::String(_) |
             SExpr::Keyword(_, _) |

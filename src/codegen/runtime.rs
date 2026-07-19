@@ -14,6 +14,7 @@ pub const TAG_MAP: u8 = 7;
 pub const TAG_SET: u8 = 8;
 pub const TAG_SYMBOL: u8 =  9;
 pub const TAG_KEYWORD: u8 =  10;
+pub const TAG_FLOAT: u8 = 11;
 
 // ┌─────────────────┐
 // │ LispVal         │
@@ -944,6 +945,7 @@ fn lisp_val_equal(a: *mut LispValLayout, b: *mut LispValLayout) -> bool {
             (TAG_NIL, TAG_NIL) => true,
             (TAG_INT, TAG_INT) => (*a).data == (*b).data,
             (TAG_BOOL, TAG_BOOL) => (*a).data == (*b).data,
+            (TAG_FLOAT, TAG_FLOAT) => f64::from_bits((*a).data as u64) == f64::from_bits((*b).data as u64),
             (TAG_SYMBOL, TAG_SYMBOL) =>  lisp_val_data_as_string(a) == lisp_val_data_as_string(b),
             (TAG_KEYWORD, TAG_KEYWORD) =>  lisp_val_data_as_string(a) == lisp_val_data_as_string(b),
             (TAG_STRING, TAG_STRING) =>  lisp_val_data_as_string(a) == lisp_val_data_as_string(b),
@@ -1601,6 +1603,7 @@ pub fn lisp_val_to_display_string(val: *mut LispValLayout) -> String {
     unsafe {
         match (*val).tag {
             TAG_INT => format!("{}", (*val).data),
+            TAG_FLOAT => format!("{}", (*val).data),
             TAG_BOOL => if (*val).data != 0 { "true".to_string() } else { "false".to_string() },
             TAG_STRING => {
                 let str_ptr = (*val).data as *const i8;
@@ -1717,7 +1720,7 @@ fn free_lisp_val(val: *mut LispValLayout) {
                 drop(Box::from_raw((*val).data as *mut TlSet));
             }
         }
-        TAG_INT | TAG_BOOL | TAG_NIL => {
+        TAG_INT | TAG_FLOAT | TAG_BOOL | TAG_NIL => {
             // No internal data to free
             // Note: LispVal wrapper is freed by caller (lisp_val_decref)
         }
