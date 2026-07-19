@@ -119,8 +119,9 @@ pub enum Type {
 /// `Type` (see `proposals/type-vs-representation.md`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Rep {
-    /// The type's native form: i64 for Int, f64 for Float, i1 for Bool,
-    /// payload ptr for String/List/Vector/Map/Set, closure ptr for Function.
+    /// An unboxed scalar in a register: i64 for Int, f64 for Float, i1 for
+    /// Bool. (Future: payload ptr for String/collections, closure ptr for
+    /// Function — today those all live as boxed LispVal pointers.)
     Native,
     /// *mut LispValLayout — tag + data. Valid for any type; required when the
     /// static type is Any/Union (unknown type has no native form).
@@ -128,17 +129,22 @@ pub enum Rep {
 }
 
 impl Rep {
-    /// The default rep for a type: Native when concrete, Boxed otherwise.
-    /// `(Any | Union | Bottom | Numeric, Native)` is illegal — an unknown type
-    /// has no native form (`Numeric` abstracts over two different native
-    /// forms, i64 and f64, which is the same problem).
+    /// The default rep for a type — the exact box boundary the runtime uses
+    /// today: only scalars live unboxed in registers; every heap type
+    /// (String, collections, Function) is a LispVal pointer.
+    ///
+    /// `Numeric` maps to Native as a *transitional wart* (inherited from
+    /// `needs_boxing`): builder-time boxing decisions must treat an abstract
+    /// numeric as "unboxed scalar of unknown flavor" or a raw i64/f64 leaks
+    /// through the ptr ABI. It dissolves once the `apply_types` §5e sweep
+    /// guarantees no `Numeric` survives to rep assignment.
     pub fn canonical(ty: &Type) -> Rep {
         match ty {
-            Type::Int | Type::Float | Type::Bool
-            | Type::String | Type::List | Type::Vector | Type::Map | Type::Set
-            | Type::Function { .. } => Rep::Native,
-            Type::BoxedLispVal | Type::Any | Type::Union(_)
-            | Type::Bottom | Type::Numeric => Rep::Boxed,
+            Type::Int | Type::Float | Type::Bool | Type::Numeric => Rep::Native,
+            Type::String | Type::List | Type::Vector | Type::Map | Type::Set
+            | Type::Function { .. }
+            | Type::BoxedLispVal | Type::Any | Type::Union(_)
+            | Type::Bottom => Rep::Boxed,
         }
     }
 }

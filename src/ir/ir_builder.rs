@@ -2,7 +2,9 @@ use std::collections::{HashMap, HashSet};
 
 use anyhow::{anyhow, bail, Result};
 use crate::ir::special_forms::{is_at_op, is_def, is_defmacro, is_do, is_fn, is_if, is_in_ns, is_let, is_nil, is_prim_op, is_quote, is_special_form};
+use crate::ir::type_applicator::{coerce, CoerceAction};
 use crate::ir::type_reader::read_type;
+use crate::ir::ir_types::Rep;
 use crate::{ir::{instructions::Terminator, ir_types::{Constant, SsaId, SymbolId}}, parser::SExpr};
 use crate::ir::namespaces::Namespaces;
 use super::{
@@ -430,10 +432,11 @@ impl<'n> IrLoweringContext<'n> {
         let bb = self.current_block()?;
         bb.emit(Instruction::LoadGlobal { dest, sym_id, expected_type:  Some(dest_type.clone())});
 
-        let dest_id = if dest_type.needs_boxing() {
-            self.emit_unbox(dest_id, dest_type)?
-        } else {
-            dest_id
+        // Global slots always hold boxed LispVals; unbox scalars into their
+        // canonical (native) local rep.
+        let dest_id = match coerce((&dest_type, Rep::Boxed), (&dest_type, Rep::canonical(&dest_type)))? {
+            CoerceAction::UnboxChecked => self.emit_unbox(dest_id, dest_type)?,
+            _ => dest_id,
         };
 
 
@@ -499,11 +502,10 @@ impl<'n> IrLoweringContext<'n> {
             None
         };
 
-        let val_id = if val_type.needs_boxing() {
-              let boxed_val_id = self.emit_box(val_id)?;
-              boxed_val_id
-        } else {
-            val_id
+        // The global slot is boxed — box native scalars before StoreGlobal.
+        let val_id = match coerce((&val_type, Rep::canonical(&val_type)), (&Type::Any, Rep::Boxed))? {
+            CoerceAction::Box => self.emit_box(val_id)?,
+            _ => val_id,
         };
 
         // Numeric is an inference-side constraint; the stored value is boxed
@@ -740,16 +742,13 @@ impl<'n> IrLoweringContext<'n> {
 
          // Originals always return BoxedLispVal (ptr ABI) so they can be called
          // indirectly via function pointers. Specialized clones will have their
-         // return types refined by type inference.
-         let return_type = if result_type.needs_boxing() {
-             // Scalar types (Int, Bool): box to pointer for ptr ABI
+         // return types refined by type inference. Native scalars get boxed here.
+         if let CoerceAction::Box = coerce(
+             (&result_type, Rep::canonical(&result_type)), (&Type::Any, Rep::Boxed))?
+         {
              result = self.emit_box(result)?;
-             Type::BoxedLispVal
-         } else {
-             // Already a pointer type (List, String, Any, BoxedLispVal, etc.)
-             // Normalize to BoxedLispVal for consistent ABI
-             Type::BoxedLispVal
-         };
+         }
+         let return_type = Type::BoxedLispVal;
 
          let bb = self.current_block()?;
          bb.terminate(Terminator::Return { value: result });
@@ -945,7 +944,7 @@ fn get_or_create_primop_wrapper(namespace: &mut CompilationState, op: Operator) 
     ];
 
     // Originals return BoxedLispVal (uniform ptr ABI) — box scalar results before return.
-    let return_val = if primop_result_ty.needs_boxing() {
+    let return_val = if Rep::canonical(&primop_result_ty) == Rep::Native {
         let box_id = SsaId(namespace.next_ssa_id); namespace.next_ssa_id += 1;
         let box_dest = TypedValue::new(box_id, Type::BoxedLispVal);
         instructions.push(Instruction::Box { dest: box_dest, value: primop_dest_id });

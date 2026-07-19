@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use anyhow::{anyhow, bail, Result};
 use super::instructions::{BasicBlock, Function, Instruction, CompilationState, SsaInfo, Terminator};
-use super::ir_types::{BlockId, FunctionId, SsaId, SpecKey, Type};
+use super::ir_types::{BlockId, FunctionId, Rep, SsaId, SpecKey, Type};
 
 const MAX_ITERATIONS: usize = 1000;
 
@@ -222,7 +222,7 @@ impl<'n> AbstractInterpreter<'n> {
                         })
                     {
                         if let Some(ty) = self.cs.lookup_ssa_type(unboxed_id) {
-                            if ty.needs_boxing() {
+                            if Rep::canonical(ty) == Rep::Native {
                                 effective_type = ty.clone();
                             }
                         }
