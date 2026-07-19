@@ -1399,14 +1399,28 @@ mod codegen_test {
     }
 
     #[test]
-    fn test_annot_contradiction_boxed_union_result() {
+    fn test_annot_union_result_narrows_with_checked_unbox() {
         // The init is a call whose static type is a boxed union (if returns Int
-        // OR String) → `meet(BoxedLispVal, Int) = Bottom` rejects the @Int binding
-        // at compile time. Exercises the `meet` on a NON-literal, boxed value.
+        // OR String). Since the type-vs-rep split, @Int on an (Int | String)
+        // value NARROWS (meet's union-member intersection) and lowers to a
+        // checked unbox — it is no longer a compile-time contradiction. The
+        // Int branch runs; the String branch traps gracefully at runtime.
         let mut lisp = new_bare();
         lisp.eval(r#"(def gimme (fn [b] (if b 7 "nope")))"#).unwrap();
+        assert_eq!(lisp.eval("(let [x@Int (gimme true)] (+ x 1))").unwrap(), "8");
         let err = lisp.eval("(let [x@Int (gimme false)] (+ x 1))").unwrap_err().to_string();
-        assert!(err.contains("Type assertion conflict"), "unexpected error: {err}");
+        assert!(err.contains("type assertion failed"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn test_annot_boxed_unknown_narrows_with_checked_unbox() {
+        // TODO #11's general case: @Int on a boxed unknown (a list element)
+        // is (Int, Boxed) — a representable state with an obvious coercion —
+        // not a lattice contradiction. Wrong runtime tag traps gracefully.
+        assert_result("(let [x@Int (car (list 5))] (+ x 1))", "6");
+        let err = new_bare().eval(r#"(let [x@Int (car (list "s"))] (+ x 1))"#)
+            .unwrap_err().to_string();
+        assert!(err.contains("type assertion failed"), "unexpected error: {err}");
     }
 
     // ============================================================================
