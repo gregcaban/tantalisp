@@ -203,7 +203,7 @@ impl<'n> AbstractInterpreter<'n> {
                     _ => None,
                 })
                 .and_then(|v| self.cs.lookup_ssa_type(v).cloned())
-                .unwrap_or(Type::BoxedLispVal);
+                .unwrap_or(Type::Any);
         }
 
         let has_any_params = f.params.iter().any(|p| p.ty == Type::Any);
@@ -299,7 +299,7 @@ impl<'n> AbstractInterpreter<'n> {
             // type_applicator will inject Unbox if downstream usage needs a refined type
             Instruction::LoadCapture { .. } => Ok(Type::Any),
             Instruction::StoreGlobal { .. } => {
-                Ok(Type::BoxedLispVal)
+                Ok(Type::Any)
             },
             Instruction::DirectCall { func, args, .. } => {
                 let arg_types: Vec<_> = args.iter()
@@ -352,7 +352,7 @@ impl<'n> AbstractInterpreter<'n> {
                     .fold(Type::Bottom, |acc, ty| acc.join(ty));
                 Ok(joined_type)
             },
-            Instruction::Box { .. } => Ok(Type::BoxedLispVal),
+            Instruction::Box { .. } => Ok(Type::Any),
             Instruction::Unbox { expected_type, .. } => Ok(expected_type.clone()),
             Instruction::Coerce { to, ..} => Ok(to.clone()),
             Instruction::TypeAssert { value, expected_type, .. } => { 

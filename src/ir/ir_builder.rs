@@ -194,7 +194,7 @@ impl<'n> IrLoweringContext<'n> {
         // Entry point must always return BoxedLispVal for REPL
         // Box everything except values that are already boxed
         match return_type {
-            Type::BoxedLispVal => {
+            Type::Any => {
                 // Already boxed, no need to box again
             }
             _ => {
@@ -213,7 +213,7 @@ impl<'n> IrLoweringContext<'n> {
             toplevel_id,
             "<toplevel>".to_string(),
             vec![],
-            Type::BoxedLispVal,  
+            Type::Any,  
             true,  
         );
         self.compilation_state.add_function(func);
@@ -345,8 +345,8 @@ impl<'n> IrLoweringContext<'n> {
                     bb.emit(Instruction::MakeMap { dest, elements });
                     Ok(dest_id)
                 },
-                SExpr::Keyword(ns, k) => self.emit_constant(Type::BoxedLispVal, Constant::Keyword(self.keyword_fqn(ns, k))),
-                SExpr::Symbol(ns, s) => self.emit_constant(Type::BoxedLispVal,
+                SExpr::Keyword(ns, k) => self.emit_constant(Type::Any, Constant::Keyword(self.keyword_fqn(ns, k))),
+                SExpr::Symbol(ns, s) => self.emit_constant(Type::Any,
                         Constant::Symbol(self.symbol_fqn(ns, s))),
                 _ => self.lower_expr(e)
             }
@@ -376,7 +376,7 @@ impl<'n> IrLoweringContext<'n> {
             SExpr::Float(f) => self.emit_constant(Type::Float, Constant::Float(*f)),
             SExpr::Bool(b) => self.emit_constant( Type::Bool, Constant::Bool(*b)),
             SExpr::String(s) =>  self.emit_constant( Type::String, Constant::String(s.clone())),
-            SExpr::Keyword(ns, k) => self.emit_constant(Type::BoxedLispVal, Constant::Keyword(self.keyword_fqn(ns, k))),
+            SExpr::Keyword(ns, k) => self.emit_constant(Type::Any, Constant::Keyword(self.keyword_fqn(ns, k))),
             e if is_nil(e) => self.emit_nil(),
             SExpr::Symbol(ns, sym) => self.lower_get_var(ns,  sym),
             SExpr::List(args) => self.lower_list(args),
@@ -474,7 +474,7 @@ impl<'n> IrLoweringContext<'n> {
         let fn_id = get_or_create_primop_wrapper(&mut self.compilation_state, op);
         let func_ty = Type::Function {
             params: vec![Type::Any, Type::Any],
-            return_type: Box::new(Type::BoxedLispVal),
+            return_type: Box::new(Type::Any),
         };
         let dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, func_ty.clone());
         let dest_id = dest.id;
@@ -513,7 +513,7 @@ impl<'n> IrLoweringContext<'n> {
         // Registering Numeric would make a later LoadGlobal try to unbox it.
         let val_type = if val_type == Type::Numeric { Type::Any } else { val_type };
 
-        let dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, Type::BoxedLispVal);
+        let dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, Type::Any);
         let dest_id = dest.id;
 
         // Register the global binding with function_id if available
@@ -749,7 +749,7 @@ impl<'n> IrLoweringContext<'n> {
          {
              result = self.emit_box(result)?;
          }
-         let return_type = Type::BoxedLispVal;
+         let return_type = Type::Any;
 
          let bb = self.current_block()?;
          bb.terminate(Terminator::Return { value: result });
@@ -818,7 +818,7 @@ impl<'n> IrLoweringContext<'n> {
         let return_type = match &func_type {
             Type::Function { return_type, .. } => return_type.as_ref().clone(),
             // Unknown/mixed callee (runtime tag dispatch), unknown boxed return
-            Type::Any | Type::BoxedLispVal | Type::Union(_) => Type::Any,
+            Type::Any | Type::Union(_) => Type::Any,
             _ => bail!("Cannot call non-function type: {}", func_type)
         };
 
@@ -880,7 +880,7 @@ impl<'n> IrLoweringContext<'n> {
     }
     
     fn emit_box(&mut self, value: SsaId) -> Result<SsaId> {
-        let dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, Type::BoxedLispVal);
+        let dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, Type::Any);
         let dest_id = dest.id;
         let bb = self.current_block()?;
         bb.emit(Instruction::Box{dest, value});
@@ -948,7 +948,7 @@ fn get_or_create_primop_wrapper(namespace: &mut CompilationState, op: Operator) 
     // Originals return BoxedLispVal (uniform ptr ABI) — box scalar results before return.
     let return_val = if Rep::canonical(&primop_result_ty) == Rep::Native {
         let box_id = SsaId(namespace.next_ssa_id); namespace.next_ssa_id += 1;
-        let box_dest = TypedValue::new(box_id, Type::BoxedLispVal);
+        let box_dest = TypedValue::new(box_id, Type::Any);
         instructions.push(Instruction::Box { dest: box_dest, value: primop_dest_id });
         box_id
     } else {
@@ -966,7 +966,7 @@ fn get_or_create_primop_wrapper(namespace: &mut CompilationState, op: Operator) 
         id: fn_id,
         name: format!("primop_{:?}", op).to_lowercase(),
         params: vec![p0, p1],
-        return_type: Type::BoxedLispVal,
+        return_type: Type::Any,
         blocks: vec![bb],
         entry_block: BlockId(0),
         entry_point: false,

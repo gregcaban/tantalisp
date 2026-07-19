@@ -250,7 +250,7 @@ mod type_inference_tests {
         let orig = ir.functions.values()
             .find(|f| f.params.is_empty() && !f.is_entry_point() && !ir.clone_origins.contains_key(&f.id))
             .expect("Couldn't find original compute");
-        assert_eq!(orig.return_type, Type::BoxedLispVal,
+        assert_eq!(orig.return_type, Type::Any,
             "Originals return BoxedLispVal for ptr ABI");
     }
 
@@ -337,7 +337,7 @@ mod type_inference_tests {
             "Original params stay Any");
         assert_eq!(original.params[1].ty, Type::Any,
             "Original params stay Any");
-        assert_eq!(original.return_type, Type::BoxedLispVal,
+        assert_eq!(original.return_type, Type::Any,
             "Originals return BoxedLispVal for ptr ABI");
 
         // No speculative concrete clone: params solve to Numeric (abstract).
@@ -373,7 +373,7 @@ mod type_inference_tests {
         assert_eq!(apply_fn.params[1].ty, Type::Any,
             "Argument type unknown without usage");
 
-        assert_eq!(apply_fn.return_type, Type::BoxedLispVal,
+        assert_eq!(apply_fn.return_type, Type::Any,
             "Return type is BoxedLispVal due to conservative boxing");
     }
 
