@@ -616,6 +616,41 @@ mod parser_tests {
     }
 
     #[test]
+    fn parse_float() {
+        assert_eq!(parse_one(&[Token::Float(3.5)]), SExpr::Float(3.5));
+        assert_eq!(parse_one(&[Token::Float(0.0)]), SExpr::Float(0.0));
+    }
+
+    #[test]
+    fn parse_negative_float() {
+        // The lexer emits Token::Float(-3.5) for `-3.5`; consume_float must
+        // round-trip the sign into the SExpr.
+        assert_eq!(parse_one(&[Token::Float(-3.5)]), SExpr::Float(-3.5));
+    }
+
+    #[test]
+    fn parse_float_in_list() {
+        // (+ 1.5 2) — a float mixes with an int inside a form
+        assert_eq!(
+            parse_one(&[
+                Token::LeftParen, Token::symbol("+"),
+                Token::Float(1.5), Token::Int(2),
+                Token::RightParen,
+            ]),
+            SExpr::List(vec![SExpr::symbol("+"), SExpr::Float(1.5), SExpr::Int(2)])
+        );
+    }
+
+    #[test]
+    fn float_display_preserves_decimal() {
+        // Display uses {:?} so whole-valued floats keep their `.0` and don't
+        // render as ints (1.0, not 1).
+        assert_eq!(format!("{}", SExpr::Float(1.0)), "1.0");
+        assert_eq!(format!("{}", SExpr::Float(3.5)), "3.5");
+        assert_eq!(format!("{}", SExpr::Float(-2.0)), "-2.0");
+    }
+
+    #[test]
     fn parse_bool() {
         assert_eq!(parse_one(&[Token::Bool(true)]), SExpr::Bool(true));
         assert_eq!(parse_one(&[Token::Bool(false)]), SExpr::Bool(false));

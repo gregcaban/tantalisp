@@ -506,6 +506,11 @@ impl<'n> IrLoweringContext<'n> {
             val_id
         };
 
+        // Numeric is an inference-side constraint; the stored value is boxed
+        // with an unknown concrete flavor, so the binding is honestly Any.
+        // Registering Numeric would make a later LoadGlobal try to unbox it.
+        let val_type = if val_type == Type::Numeric { Type::Any } else { val_type };
+
         let dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, Type::BoxedLispVal);
         let dest_id = dest.id;
 

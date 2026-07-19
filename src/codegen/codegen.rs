@@ -13,7 +13,7 @@ use crate::{
 use crate::ir::namespaces::Namespaces;
 use anyhow::{Result, anyhow, bail};
 use inkwell::{
-    AddressSpace, IntPredicate, basic_block::BasicBlock, builder::Builder, context::Context, execution_engine::{ExecutionEngine, JitFunction}, module::Module, types::{BasicMetadataTypeEnum, BasicTypeEnum, FunctionType, PointerType, StructType}, values::{BasicMetadataValueEnum, BasicValue, BasicValueEnum, FloatValue, FunctionValue, InstructionValue, IntValue, PhiValue, PointerValue}
+    AddressSpace, FloatPredicate, IntPredicate, basic_block::BasicBlock, builder::Builder, context::Context, execution_engine::{ExecutionEngine, JitFunction}, module::Module, types::{BasicMetadataTypeEnum, BasicTypeEnum, FunctionType, PointerType, StructType}, values::{BasicMetadataValueEnum, BasicValue, BasicValueEnum, FloatValue, FunctionValue, InstructionValue, IntValue, PhiValue, PointerValue}
 };
 
 #[cfg(target_pointer_width = "64")]
@@ -176,22 +176,57 @@ pub struct CodeGen<'ctx> {
     execution_engines: Vec<ExecutionEngine<'ctx>>,
 }
 
-macro_rules! emit_int_binop {
-    ($self:expr, $arg0:expr, $arg1:expr, $llvm_op: ident, $label: expr) => {{
-        let lhs = $self.get_int_operand($arg0)?;
-        let rhs = $self.get_int_operand($arg1)?;
-        let add_res = $self.builder.$llvm_op(lhs, rhs, $label)?;
-        Ok(add_res.into())
+/// Binary arithmetic op over two same-typed operands. `$get` is the operand
+/// accessor (`get_int_operand` / `get_float_operand`) that selects the int vs
+/// float path; `$llvm_op` is the matching builder method (`build_int_add`,
+/// `build_float_add`, …).
+macro_rules! emit_binop {
+    ($self:expr, $get:ident, $arg0:expr, $arg1:expr, $llvm_op:ident, $label:expr) => {{
+        let lhs = $self.$get($arg0)?;
+        let rhs = $self.$get($arg1)?;
+        Ok($self.builder.$llvm_op(lhs, rhs, $label)?.into())
     }};
 }
 
-macro_rules! emit_int_cmp_binop {
-    ($self:expr, $arg0:expr, $arg1:expr, $llvm_predicate_type: path, $label: expr) => {{
-        let lhs = $self.get_int_operand($arg0)?;
-        let rhs = $self.get_int_operand($arg1)?;
-        let add_res = $self.builder.build_int_compare($llvm_predicate_type, lhs, rhs, $label)?;
-        Ok(add_res.into())
+/// Comparison binop. `$get` selects the path, `$cmp` is the builder method
+/// (`build_int_compare` / `build_float_compare`), `$pred` its predicate — use an
+/// ordered `FloatPredicate::O*` for floats so a NaN operand yields false (IEEE).
+macro_rules! emit_cmp_binop {
+    ($self:expr, $get:ident, $arg0:expr, $arg1:expr, $cmp:ident, $pred:expr, $label:expr) => {{
+        let lhs = $self.$get($arg0)?;
+        let rhs = $self.$get($arg1)?;
+        Ok($self.builder.$cmp($pred, lhs, rhs, $label)?.into())
     }};
+}
+
+/// Compile-time dispatch table for numeric binops. Each row maps an `Operator`
+/// to its int and float implementations; the macro expands every row into the
+/// unboxed-int and unboxed-float arms (float selected by `prim_op_is_float`).
+/// This is the single source of the operator→impl mapping — the seed of the
+/// Julia-style numeric method table. Add a numeric type by adding a column here.
+///   `arith` rows: (int builder, float builder, label base) — label gets `_int`/`_float`.
+///   `cmp`   rows: (IntPredicate, ordered FloatPredicate, label).
+macro_rules! numeric_binop {
+    ($self:expr, $op:expr, $args:expr,
+        arith { $($aop:ident => ($iop:ident, $fop:ident, $lbl:literal)),* $(,)? }
+        cmp   { $($cop:ident => ($ipred:expr, $fpred:expr, $clbl:literal)),* $(,)? }
+    ) => {
+        match $op {
+            $(
+                Operator::$aop if $self.prim_op_is_float($args)? =>
+                    emit_binop!($self, get_float_operand, $args[0], $args[1], $fop, concat!($lbl, "_float")),
+                Operator::$aop =>
+                    emit_binop!($self, get_int_operand, $args[0], $args[1], $iop, concat!($lbl, "_int")),
+            )*
+            $(
+                Operator::$cop if $self.prim_op_is_float($args)? =>
+                    emit_cmp_binop!($self, get_float_operand, $args[0], $args[1], build_float_compare, $fpred, $clbl),
+                Operator::$cop =>
+                    emit_cmp_binop!($self, get_int_operand, $args[0], $args[1], build_int_compare, $ipred, $clbl),
+            )*
+            other => unreachable!("emit_numeric_binop reached with non-numeric operator {other:?}"),
+        }
+    };
 }
 
 
@@ -325,9 +360,10 @@ impl<'ctx> CodeGen<'ctx> {
             let mut clone_fn = clone_fn.clone();
             TypeApplicator::rewrite_calls(cs, &mut clone_fn, &spec_cache);
             TypeApplicator::apply_types(cs, &mut clone_fn);
-            // After apply_types (required by normalize_call_args), before
-            // RefCountOptimizer so RC sees the final instruction shape.
-            TypeApplicator::normalize_call_args(cs, &mut clone_fn);
+            // Same pass order as apply_all (two-paths rule): coercions after
+            // apply_types, then arg normalization, then RC on the final shape.
+            TypeApplicator::insert_numeric_coercions(cs, &mut clone_fn);
+            TypeApplicator::normalize_call_args(cs, &mut clone_fn)?;
             RefCountOptimizer::run(&mut clone_fn)?;
             cs.functions.insert(clone_id, clone_fn);
         }
@@ -1032,9 +1068,24 @@ impl<'ctx> CodeGen<'ctx> {
             Instruction::Unbox { dest, value, expected_type } => self.emit_unbox(dest, value, expected_type),
             Instruction::TypeAssert { .. } =>
                 unreachable!("TypeAssert must be lowered to Box/Unbox/elide by TypeApplicator::lower_type_asserts before codegen"),
+            Instruction::Coerce { dest, value, from, to } => {
+                match (from, to) {
+                    (Type::Int, Type::Float) => {
+                        self.emit_int_to_float(dest, value)
+                    }
+                    (from, to) => bail!("Instruction::Coerce {from} -> {to} reached codegen with no valid emit path.")
+                }
+            },
         }
     }
 
+    fn emit_int_to_float(&mut self, dest: &TypedValue, value: &SsaId) -> Result<()> {
+        let v = self.get_int_operand(*value)?;
+        let f = self.builder.build_signed_int_to_float(v, self.ctx.f64_type(), "i64 to f64 coercion")?;
+        self.ssa_values.insert(dest.id, (dest.ty.clone(), f.as_basic_value_enum()));
+        Ok(())
+    }
+    
     fn emit_load_capture(&mut self, dest: &TypedValue, index: u32) -> Result<()> {
         // Captures are always boxed (*mut LispValLayout), and a LoadCapture dest is
         // ALWAYS BoxedLispVal — it can't be refined to an unboxed type: the IR builder
@@ -1408,6 +1459,7 @@ impl<'ctx> CodeGen<'ctx> {
         let lisp_val_ptr = self.lookup_ssa_id(value)?.into_pointer_value();
         let unboxed = match expected_type {
             Type::Int => self.unbox_int(lisp_val_ptr)?.into(),
+            Type::Float => self.unbox_float(lisp_val_ptr)?.into(),
             Type::Bool => self.unbox_bool(lisp_val_ptr)?.into(),
             Type::String => self.unbox_string(lisp_val_ptr)?.into(),
             _ => bail!("Cannot unbox to type: {}", expected_type)
@@ -1443,6 +1495,10 @@ impl<'ctx> CodeGen<'ctx> {
             Type::Int => {
                 let int_val = val.into_int_value();
                 self.box_int(int_val)
+            }
+            Type::Float => {
+                let float_val = val.into_float_value();
+                self.box_float(float_val)
             }
             Type::Bool => {
                 let bool_val = val.into_int_value();
@@ -1510,6 +1566,17 @@ impl<'ctx> CodeGen<'ctx> {
 
         }
     }
+
+    fn get_float_operand(&mut self, op_id: SsaId) -> Result<FloatValue<'ctx>> {
+        let (ty, op_val) = self.lookup_ssa_id_with_type(&op_id)?;
+        match ty {
+            Type::Float => Ok(op_val.into_float_value()),
+            Type::BoxedLispVal | Type::Any => {
+                self.unbox_float(op_val.into_pointer_value())
+            },
+            _ => bail!("Unexpected type: {} in get_int_operand, only Int, BoxedLispVal and Any are supported!", ty)
+        }
+    }
     
     fn is_binop(&self, op:&Operator) -> bool {
         matches!(op, Operator::Add | Operator::Sub | Operator::Mul | Operator::Div | Operator::Mod
@@ -1517,14 +1584,31 @@ impl<'ctx> CodeGen<'ctx> {
             | Operator::And | Operator::Or)
     }
 
+    /// After Step 5's coercion pass a numeric binop's operands are homogeneous,
+    /// so `args[0]`'s resolved type selects the int vs float codegen path.
+    /// (Comparisons can't key off `dest.ty` — that's always `Bool`.)
+    fn prim_op_is_float(&mut self, args: &[SsaId]) -> Result<bool> {
+        // Any Float operand selects the float flavor (mirrors result_type's
+        // promotion rule): boxed operands are unboxed by get_float_operand with
+        // a tag check. Checking only args[0] would pick the int flavor for
+        // (Boxed, Float) against a Float-typed dest.
+        for a in args {
+            let (ty, _) = self.lookup_ssa_id_with_type(a)?;
+            if *ty == Type::Float {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     fn emit_equals(&mut self, args: &[SsaId], negate: bool) -> Result<BasicValueEnum<'ctx>> {
         let (ty0, _) = self.lookup_ssa_id_with_type(&args[0])?;
         let (ty1, _) = self.lookup_ssa_id_with_type(&args[1])?;
         if ty0 == &Type::Int && ty1 == &Type::Int {
             if negate {
-                emit_int_cmp_binop!(self, args[0], args[1], IntPredicate::NE, "ne")
+                emit_cmp_binop!(self, get_int_operand, args[0], args[1], build_int_compare, IntPredicate::NE, "ne")
             } else {
-                emit_int_cmp_binop!(self, args[0], args[1], IntPredicate::EQ, "eq")
+                emit_cmp_binop!(self, get_int_operand, args[0], args[1], build_int_compare, IntPredicate::EQ, "eq")
             }
             
         } else {
@@ -1551,24 +1635,38 @@ impl<'ctx> CodeGen<'ctx> {
         }       
     }
 
+    /// Dispatch a numeric arithmetic/comparison binop to its int or float
+    /// implementation via the `numeric_binop!` compile-time table.
+    fn emit_numeric_binop(&mut self, op: &Operator, args: &[SsaId]) -> Result<BasicValueEnum<'ctx>> {
+        numeric_binop! { self, op, args,
+            arith {
+                Add => (build_int_add,        build_float_add, "add"),
+                Sub => (build_int_sub,        build_float_sub, "sub"),
+                Mul => (build_int_mul,        build_float_mul, "mul"),
+                Div => (build_int_signed_div, build_float_div, "div"),
+                Mod => (build_int_signed_rem, build_float_rem, "mod"),
+            }
+            cmp {
+                Lt => (IntPredicate::SLT, FloatPredicate::OLT, "lt"),
+                Gt => (IntPredicate::SGT, FloatPredicate::OGT, "gt"),
+                Le => (IntPredicate::SLE, FloatPredicate::OLE, "le"),
+                Ge => (IntPredicate::SGE, FloatPredicate::OGE, "ge"),
+            }
+        }
+    }
+
     fn emit_prim_op(&mut self, op: &Operator, args: &[SsaId], dest: &TypedValue) -> Result<BasicValueEnum<'ctx>> {
         if self.is_binop(op) && args.len() != 2 {
             bail!("{:?} required exactly 2 arguments, got: {}", op, args.len());
         }
         match op {
-            Operator::Add => emit_int_binop!(self, args[0], args[1], build_int_add, "add_int"),
-            Operator::Sub => emit_int_binop!(self, args[0], args[1], build_int_sub, "sub_int"),
-            Operator::Mul => emit_int_binop!(self, args[0], args[1], build_int_mul, "mul_int"),
-            Operator::Div => emit_int_binop!(self, args[0], args[1], build_int_signed_div, "div_int"),
-            Operator::Mod => emit_int_binop!(self, args[0], args[1], build_int_signed_rem, "mod_int"),
-            Operator::Lt => emit_int_cmp_binop!(self, args[0], args[1], IntPredicate::SLT, "lt"),
-            Operator::Gt => emit_int_cmp_binop!(self, args[0], args[1], IntPredicate::SGT, "gt"),
+            Operator::Add | Operator::Sub | Operator::Mul | Operator::Div | Operator::Mod
+            | Operator::Lt | Operator::Gt | Operator::Le | Operator::Ge
+                => self.emit_numeric_binop(op, args),
             Operator::Eq => self.emit_equals(args, false),
-            Operator::Le => emit_int_cmp_binop!(self, args[0], args[1], IntPredicate::SLE, "le"),
-            Operator::Ge => emit_int_cmp_binop!(self, args[0], args[1], IntPredicate::SGE, "ge"),
             Operator::Ne => self.emit_equals(args, true),
-            Operator::And => emit_int_binop!(self, args[0], args[1], build_and, "and"),
-            Operator::Or => emit_int_binop!(self, args[0], args[1], build_or, "or"),
+            Operator::And => emit_binop!(self, get_int_operand, args[0], args[1], build_and, "and"),
+            Operator::Or => emit_binop!(self, get_int_operand, args[0], args[1], build_or, "or"),
             Operator::Not => {
                 let arg_val = self.lookup_ssa_id(&args[0])?;
                 let val = arg_val.into_int_value();
@@ -2641,6 +2739,10 @@ impl<'ctx> CodeGen<'ctx> {
                 let zero = t.into_int_type().const_zero();
                 self.builder.build_return(Some(&zero))?;
             }
+            Some(t) if t.is_float_type() =>  {
+                let zero = t.into_float_type().const_zero();
+                self.builder.build_return(Some(&zero))?;
+            }
             other => bail!("unexpected return type for tag-trap: {other:?}"),
         }
 
@@ -2745,6 +2847,8 @@ fn lisp_val_to_string(lisp_val_ptr: *mut LispValLayout) -> Result<String> {
     let lisp_val = unsafe { &*lisp_val_ptr };
     match lisp_val.tag {
         TAG_INT => Ok(format!("{}", lisp_val.data)), // Int (i64)
+        // {:?} keeps the float distinguishable from Int: 4.0 prints "4.0", not "4"
+        TAG_FLOAT => Ok(format!("{:?}", f64::from_bits(lisp_val.data as u64))),
         TAG_BOOL => {
             // Bool - display as true or false
             if lisp_val.data != 0 {

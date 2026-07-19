@@ -1,6 +1,7 @@
 use std::collections::HashMap;
+use anyhow::{Result, bail};
 use super::instructions::{Function, Instruction, CompilationState, SsaInfo, Terminator};
-use super::ir_types::{BlockId, FunctionId, SsaId, SpecKey, Type, TypedValue};
+use super::ir_types::{BlockId, FunctionId, Operator, SsaId, SpecKey, Type, TypedValue};
 
 // TODO: MakeClosure captures may be unboxed (e.g. refined Int params).
 // ClosureLayout.captures expects boxed pointers (*mut LispValLayout).
@@ -112,7 +113,7 @@ impl TypeApplicator {
     /// Must run AFTER `apply_types`: indirect-call result types are only finalized
     /// there, and this pass compares the final arg/param types to decide coercions
     /// (the sumf #9 bug was this running on stale types).
-    pub fn normalize_call_args(cs: &mut CompilationState, f: &mut Function) {
+    pub fn normalize_call_args(cs: &mut CompilationState, f: &mut Function) -> Result<()> {
         struct CallFixup {
             block_idx: usize,
             instr_idx: usize,
@@ -175,6 +176,27 @@ impl TypeApplicator {
                         });
                         new_args[i] = unboxed_id;
                         changed = true;
+                    } else if arg_type.needs_boxing() && arg_type != *param_type {
+                        // Both operands unboxed (boxedness already known equal) but
+                        // different types. The only legal case is a numeric widening
+                        // (Int → Float); anything else (Bool↔Int, …) is an inference
+                        // bug — bail rather than silently bit-reinterpret the value.
+                        if !arg_type.coerces_to(param_type) {
+                            bail!("normalize_call_args: illegal unboxed coercion {} → {} \
+                                   (arg {} into param #{} of the callee) — type inference \
+                                   produced an unboxed type mismatch",
+                                  arg_type, param_type, arg_ssa, i);
+                        }
+                        let coerced_id = SsaId(cs.next_ssa_id);
+                        cs.next_ssa_id += 1;
+                        cs.set_ssa_type(coerced_id, param_type.clone());
+                        coercions.push(Instruction::Coerce {
+                            dest: TypedValue { id: coerced_id, ty: param_type.clone() },
+                            value: *arg_ssa,
+                            from: arg_type,
+                            to: param_type.clone() });
+                        new_args[i] = coerced_id;
+                        changed = true;
                     }
                 }
 
@@ -188,6 +210,93 @@ impl TypeApplicator {
         for fixup in fixups.into_iter().rev() {
             match &mut f.blocks[fixup.block_idx].instructions[fixup.instr_idx] {
                 Instruction::DirectCall { args, .. } | Instruction::Call { args, .. } => {
+                    *args = fixup.new_args;
+                }
+                _ => unreachable!(),
+            }
+            let insert_pos = fixup.instr_idx;
+            for (offset, coercion) in fixup.coercions.into_iter().enumerate() {
+                f.blocks[fixup.block_idx].instructions.insert(insert_pos + offset, coercion);
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Insert `Coerce(Int → Float)` on the Int operands of a mixed-numeric
+    /// arithmetic/comparison PrimOp, so codegen sees homogeneous Float operands
+    /// and the abstract `Numeric` constraint never reaches it. Only statically
+    /// known `Int` operands are coerced; `Any`/`BoxedLispVal` operands are left
+    /// for codegen's unbox path (`get_float_operand`). Any non-mixed op (all Int,
+    /// all Float) is untouched — this is why all-Int programs' IR is unchanged.
+    ///
+    /// Ordering: runs after `apply_types` (operand types are final) and before
+    /// `normalize_call_args` (so a coerced arg's Float type is what call-boundary
+    /// logic sees). Mirrors `normalize_call_args`' collect-then-apply-in-reverse
+    /// shape to keep instruction indices valid while inserting.
+    pub fn insert_numeric_coercions(cs: &mut CompilationState, f: &mut Function) {
+        struct CoercionFixup {
+            block_idx: usize,
+            instr_idx: usize,
+            coercions: Vec<Instruction>,
+            new_args: Vec<SsaId>,
+        }
+        let mut fixups: Vec<CoercionFixup> = Vec::new();
+
+        for (block_idx, bb) in f.blocks.iter().enumerate() {
+            for (instr_idx, instr) in bb.instructions.iter().enumerate() {
+                let Instruction::PrimOp { op, args, .. } = instr else { continue };
+                if !matches!(op,
+                    Operator::Add | Operator::Sub | Operator::Mul | Operator::Div | Operator::Mod
+                    | Operator::Lt | Operator::Gt | Operator::Le | Operator::Ge)
+                {
+                    continue;
+                }
+
+                let arg_types: Vec<Type> = args.iter()
+                    .map(|a| cs.lookup_ssa_type(a).cloned().unwrap_or(Type::Any))
+                    .collect();
+
+                // Coerce only when operands actually mix a known Float with a
+                // known Int. Homogeneous ops (all Int, all Float) need nothing.
+                let has_float = arg_types.iter().any(|t| matches!(t, Type::Float));
+                let has_int = arg_types.iter().any(|t| matches!(t, Type::Int));
+                if !(has_float && has_int) {
+                    continue;
+                }
+
+                let mut coercions = Vec::new();
+                let mut new_args = args.clone();
+                let mut changed = false;
+
+                for (i, arg_ssa) in args.iter().enumerate() {
+                    // Leave Float as-is; Any/BoxedLispVal are codegen's unbox job.
+                    if !matches!(arg_types[i], Type::Int) {
+                        continue;
+                    }
+                    let coerced_id = SsaId(cs.next_ssa_id);
+                    cs.next_ssa_id += 1;
+                    cs.set_ssa_type(coerced_id, Type::Float);
+                    coercions.push(Instruction::Coerce {
+                        dest: TypedValue { id: coerced_id, ty: Type::Float },
+                        value: *arg_ssa,
+                        from: Type::Int,
+                        to: Type::Float,
+                    });
+                    new_args[i] = coerced_id;
+                    changed = true;
+                }
+
+                if changed {
+                    fixups.push(CoercionFixup { block_idx, instr_idx, coercions, new_args });
+                }
+            }
+        }
+
+        // Apply in reverse so earlier insertions don't shift later indices.
+        for fixup in fixups.into_iter().rev() {
+            match &mut f.blocks[fixup.block_idx].instructions[fixup.instr_idx] {
+                Instruction::PrimOp { args, .. } => {
                     *args = fixup.new_args;
                 }
                 _ => unreachable!(),
@@ -268,6 +377,24 @@ impl TypeApplicator {
             }
         }
 
+        // §5e: a `Numeric` that survives to here means a PrimOp ran on abstract
+        // (boxed Any) operands — e.g. `+` reached indirectly through `reduce` —
+        // so inference had no concrete type to offer. Resolve to Int, the
+        // boxed-fallback flavor: any op with a concretely-Float operand already
+        // resolved to Float via result_type, and a Float value reaching this
+        // int-flavored path hits the unbox_int tag trap gracefully. Must run
+        // before the return-type join below so f.return_type is never Numeric.
+        for bb in &mut f.blocks {
+            for i in &mut bb.instructions {
+                if let Some(dest) = i.dest_mut() {
+                    if dest.ty == Type::Numeric {
+                        dest.ty = Type::Int;
+                        ns.set_ssa_type(dest.id, Type::Int);
+                    }
+                }
+            }
+        }
+
         let has_any_params = f.params.iter().any(|p| p.ty == Type::Any);
         if !f.is_entry_point() && !has_any_params {
             for bb in &mut f.blocks {
@@ -340,7 +467,7 @@ impl TypeApplicator {
     /// Must run after `apply_types` (needs the finalized dest/value types) and after
     /// `normalize_call_args` (so call-arg coercions see the refined dest types, then
     /// get their own uses remapped here if they referenced an elided assert).
-    pub fn lower_type_asserts(ns: &mut CompilationState, f: &mut Function) {
+    pub fn lower_type_asserts(ns: &mut CompilationState, f: &mut Function) -> Result<()> {
         enum Action {
             Replace(Instruction),
             Elide { dest: SsaId, value: SsaId },
@@ -352,10 +479,22 @@ impl TypeApplicator {
                 if let Instruction::TypeAssert { dest, value, .. } = instr {
                     let vty = ns.lookup_ssa_type(value).cloned().unwrap_or(Type::Any);
                     let dty = ns.lookup_ssa_type(&dest.id).cloned().unwrap_or(dest.ty.clone());
-                    let action = if vty.needs_boxing() == dty.needs_boxing() {
+                    let action = if vty == dty || ( !vty.needs_boxing() && !dty.needs_boxing()) {
                         // No representation change → alias dest to value.
                         Action::Elide { dest: dest.id, value: *value }
-                    } else if dty.needs_boxing() {
+                    } else if vty.coerces_to(&dty) {
+                        Action::Replace(
+                            Instruction::Coerce { 
+                            dest: dest.clone(), 
+                            value: *value,  
+                            from: vty.clone(), 
+                            to: dty.clone() 
+                        })
+                    } else if vty.needs_boxing()  && dty.needs_boxing() {
+                        // both scalar value, but without legal coercion ( Float -> Int )
+                        bail!("TypeAssert {vty} -> {dty}: unboxed scalar mismatch should have been a meet contradiction");
+                    }
+                    else if dty.needs_boxing() {
                         // dest is Int/Bool, value is a pointer → checked unbox.
                         Action::Replace(Instruction::Unbox {
                             dest: dest.clone(),
@@ -375,7 +514,7 @@ impl TypeApplicator {
         }
 
         if actions.is_empty() {
-            return;
+            return Ok(());
         }
 
         // Alias map (elided dest → value), resolving chains so a use of an elided
@@ -419,6 +558,7 @@ impl TypeApplicator {
                 bb.terminator = bb.terminator.remap(&resolved, &empty_blocks);
             }
         }
+        Ok(())
     }
 
     /// Register all SSA types from a function's instruction dest types and
@@ -449,7 +589,7 @@ impl TypeApplicator {
     pub fn apply_all(
         ns: &mut CompilationState,
         spec_cache: &HashMap<SpecKey, (FunctionId, Type)>,
-    ) {
+    ) -> Result<()> {
         let func_ids: Vec<FunctionId> = ns.functions.keys().copied().collect();
 
         for func_id in func_ids {
@@ -461,8 +601,9 @@ impl TypeApplicator {
                 let mut function = ns.functions.get(&func_id).unwrap().clone();
                 Self::rewrite_calls(ns, &mut function, spec_cache);
                 Self::apply_types(ns, &mut function);
-                Self::normalize_call_args(ns, &mut function);
-                Self::lower_type_asserts(ns, &mut function);
+                Self::insert_numeric_coercions(ns, &mut function);
+                Self::normalize_call_args(ns, &mut function)?;
+                Self::lower_type_asserts(ns, &mut function)?;
                 ns.functions.insert(func_id, function);
             } else {
                 // Snapshot pristine blocks on originals before any mutation.
@@ -474,6 +615,8 @@ impl TypeApplicator {
                 Self::register_and_normalize(ns, &func_id);
             }
         }
+
+        Ok(())
     }
 }
 
@@ -520,7 +663,7 @@ mod lower_type_asserts_tests {
             SsaId(1),
         );
 
-        TypeApplicator::lower_type_asserts(&mut ns, &mut f);
+        TypeApplicator::lower_type_asserts(&mut ns, &mut f).unwrap();
 
         let instrs = &f.blocks[0].instructions;
         assert_eq!(instrs.len(), 1);
@@ -553,11 +696,216 @@ mod lower_type_asserts_tests {
             SsaId(1),
         );
 
-        TypeApplicator::lower_type_asserts(&mut ns, &mut f);
+        TypeApplicator::lower_type_asserts(&mut ns, &mut f).unwrap();
 
         // The assert is gone entirely.
         assert!(f.blocks[0].instructions.is_empty());
         // Return d1 was remapped to the aliased source v0.
         assert!(matches!(f.blocks[0].terminator, Terminator::Return { value } if value == SsaId(0)));
+    }
+
+    // ===== Numeric coercion (Step 5) =====
+
+    /// A callee `Function` with the given param types (bodies aren't inspected by
+    /// the call-arg passes — they only read `params[i].ty`).
+    fn fn_with_params(id: u32, params: Vec<Type>) -> Function {
+        Function {
+            id: FunctionId(id),
+            name: format!("f{id}"),
+            params: params.into_iter().enumerate()
+                .map(|(i, ty)| TypedValue { id: SsaId(1000 + i as u32), ty })
+                .collect(),
+            return_type: Type::Any,
+            blocks: vec![BasicBlock {
+                id: BlockId(0),
+                instructions: vec![],
+                terminator: Terminator::Return { value: SsaId(1000) },
+                predecessors: vec![],
+            }],
+            entry_block: BlockId(0),
+            entry_point: false,
+            lowered_ir: None,
+        }
+    }
+
+    #[test]
+    fn insert_numeric_coercions_coerces_int_operand_of_mixed_add() {
+        // Add(%0: Float, %1: Int) -> %2: Float. The Int operand must get a Coerce
+        // to Float inserted before the Add, with the Add's arg rewired to it.
+        let mut ns = CompilationState::new();
+        ns.set_ssa_type(SsaId(0), Type::Float);
+        ns.set_ssa_type(SsaId(1), Type::Int);
+        ns.set_ssa_type(SsaId(2), Type::Float);
+        ns.next_ssa_id = 3;
+
+        let mut f = one_block_fn(
+            vec![Instruction::PrimOp {
+                dest: tv(2, Type::Float),
+                op: Operator::Add,
+                args: vec![SsaId(0), SsaId(1)],
+            }],
+            SsaId(2),
+        );
+
+        TypeApplicator::insert_numeric_coercions(&mut ns, &mut f);
+
+        let instrs = &f.blocks[0].instructions;
+        assert_eq!(instrs.len(), 2, "expected Coerce + Add");
+        let coerced_id = match &instrs[0] {
+            Instruction::Coerce { dest, value, from, to } => {
+                assert_eq!(*value, SsaId(1));
+                assert_eq!(*from, Type::Int);
+                assert_eq!(*to, Type::Float);
+                dest.id
+            }
+            other => panic!("expected Coerce, got {other:?}"),
+        };
+        // Float operand untouched; Int operand rewired to the coerced SSA.
+        match &instrs[1] {
+            Instruction::PrimOp { op, args, .. } => {
+                assert_eq!(*op, Operator::Add);
+                assert_eq!(args, &vec![SsaId(0), coerced_id]);
+            }
+            other => panic!("expected PrimOp Add, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn insert_numeric_coercions_leaves_all_int_add_untouched() {
+        // The Step 4 invariant: all-Int programs' IR is unchanged.
+        let mut ns = CompilationState::new();
+        ns.set_ssa_type(SsaId(0), Type::Int);
+        ns.set_ssa_type(SsaId(1), Type::Int);
+        ns.set_ssa_type(SsaId(2), Type::Int);
+        ns.next_ssa_id = 3;
+
+        let mut f = one_block_fn(
+            vec![Instruction::PrimOp {
+                dest: tv(2, Type::Int),
+                op: Operator::Add,
+                args: vec![SsaId(0), SsaId(1)],
+            }],
+            SsaId(2),
+        );
+
+        TypeApplicator::insert_numeric_coercions(&mut ns, &mut f);
+
+        assert_eq!(f.blocks[0].instructions.len(), 1, "no coercion for a homogeneous op");
+        assert!(matches!(&f.blocks[0].instructions[0],
+            Instruction::PrimOp { args, .. } if args == &vec![SsaId(0), SsaId(1)]));
+    }
+
+    #[test]
+    fn normalize_call_args_coerces_int_arg_into_float_param() {
+        // call f1(%0: Int) where f1 expects Float → Coerce inserted at the boundary.
+        let mut ns = CompilationState::new();
+        ns.functions.insert(FunctionId(1), fn_with_params(1, vec![Type::Float]));
+        ns.set_ssa_type(SsaId(0), Type::Int);
+        ns.set_ssa_type(SsaId(1), Type::Any);
+        ns.next_ssa_id = 2;
+
+        let mut f = one_block_fn(
+            vec![Instruction::DirectCall {
+                dest: tv(1, Type::Any),
+                func: FunctionId(1),
+                args: vec![SsaId(0)],
+            }],
+            SsaId(1),
+        );
+
+        TypeApplicator::normalize_call_args(&mut ns, &mut f).unwrap();
+
+        let instrs = &f.blocks[0].instructions;
+        assert_eq!(instrs.len(), 2, "expected Coerce + DirectCall");
+        let coerced_id = match &instrs[0] {
+            Instruction::Coerce { dest, value, from, to } => {
+                assert_eq!(*value, SsaId(0));
+                assert_eq!(*from, Type::Int);
+                assert_eq!(*to, Type::Float);
+                dest.id
+            }
+            other => panic!("expected Coerce, got {other:?}"),
+        };
+        match &instrs[1] {
+            Instruction::DirectCall { func, args, .. } => {
+                assert_eq!(*func, FunctionId(1));
+                assert_eq!(args, &vec![coerced_id]);
+            }
+            other => panic!("expected DirectCall, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn normalize_call_args_bails_on_illegal_unboxed_mismatch() {
+        // Bool arg into an Int param: both unboxed scalars, but not a coerces_to
+        // widening → bail rather than bit-reinterpret an i1 as an i64.
+        let mut ns = CompilationState::new();
+        ns.functions.insert(FunctionId(1), fn_with_params(1, vec![Type::Int]));
+        ns.set_ssa_type(SsaId(0), Type::Bool);
+        ns.set_ssa_type(SsaId(1), Type::Any);
+        ns.next_ssa_id = 2;
+
+        let mut f = one_block_fn(
+            vec![Instruction::DirectCall {
+                dest: tv(1, Type::Any),
+                func: FunctionId(1),
+                args: vec![SsaId(0)],
+            }],
+            SsaId(1),
+        );
+
+        assert!(TypeApplicator::normalize_call_args(&mut ns, &mut f).is_err());
+    }
+
+    #[test]
+    fn widening_assert_becomes_coerce() {
+        // (@ v0 Float) where v0: Int → Coerce into dest d1: Float.
+        let mut ns = CompilationState::new();
+        ns.set_ssa_type(SsaId(0), Type::Int);
+        ns.set_ssa_type(SsaId(1), Type::Float);
+
+        let mut f = one_block_fn(
+            vec![Instruction::TypeAssert {
+                dest: tv(1, Type::Float),
+                value: SsaId(0),
+                expected_type: Type::Float,
+            }],
+            SsaId(1),
+        );
+
+        TypeApplicator::lower_type_asserts(&mut ns, &mut f).unwrap();
+
+        let instrs = &f.blocks[0].instructions;
+        assert_eq!(instrs.len(), 1);
+        match &instrs[0] {
+            Instruction::Coerce { dest, value, from, to } => {
+                assert_eq!(dest.id, SsaId(1));
+                assert_eq!(*value, SsaId(0));
+                assert_eq!(*from, Type::Int);
+                assert_eq!(*to, Type::Float);
+            }
+            other => panic!("expected Coerce, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn illegal_unboxed_scalar_assert_bails() {
+        // dest d1: Int, value v0: Float — a narrowing/illegal unboxed mismatch.
+        // Inference would catch it as a meet contradiction; lowering must not
+        // silently Unbox an unboxed scalar.
+        let mut ns = CompilationState::new();
+        ns.set_ssa_type(SsaId(0), Type::Float);
+        ns.set_ssa_type(SsaId(1), Type::Int);
+
+        let mut f = one_block_fn(
+            vec![Instruction::TypeAssert {
+                dest: tv(1, Type::Int),
+                value: SsaId(0),
+                expected_type: Type::Int,
+            }],
+            SsaId(1),
+        );
+
+        assert!(TypeApplicator::lower_type_asserts(&mut ns, &mut f).is_err());
     }
 }

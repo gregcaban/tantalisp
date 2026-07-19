@@ -68,6 +68,13 @@ pub enum Instruction {
         value: SsaId,
         expected_type: Type
     },
+    // Numeric coercion 
+    Coerce { 
+        dest: TypedValue,
+        value: SsaId,
+        from: Type,
+        to: Type
+    }, 
     // Phi node
     Phi {
         dest: TypedValue,
@@ -118,7 +125,8 @@ impl Instruction {
                     | Instruction::LoadGlobal { dest, .. }
                     | Instruction::StoreGlobal { dest, ..}
                     | Instruction::LoadCapture { dest, .. } 
-                    | Instruction::TypeAssert { dest, .. }=> Some(dest),
+                    | Instruction::TypeAssert { dest, .. } 
+                    | Instruction::Coerce { dest, ..  } => Some(dest),
             Instruction::Retain { .. } | Instruction::Release { .. }  => None
         }
     }
@@ -140,7 +148,8 @@ impl Instruction {
             | Instruction::LoadGlobal { dest, ..}
             | Instruction::StoreGlobal { dest, .. }
             | Instruction::LoadCapture { dest, .. } 
-            | Instruction::TypeAssert { dest, .. }=> Some(dest),
+            | Instruction::TypeAssert { dest, .. }
+            | Instruction::Coerce { dest, ..  } => Some(dest),
             Instruction::Retain { .. } | Instruction::Release { .. } => None,
         }
     }
@@ -304,8 +313,10 @@ impl Instruction {
 
             Instruction::Release { value } =>
                 Instruction::Release { value: remap_ssa(value) },
-            Instruction::TypeAssert { dest, value, expected_type } => 
+            Instruction::TypeAssert { dest, value, expected_type } =>
                 Instruction::TypeAssert { dest: remap_tv(dest),  value: remap_ssa(value), expected_type: expected_type.clone() },
+            Instruction::Coerce { dest, value, from, to } =>
+                Instruction::Coerce { dest: remap_tv(dest), value: remap_ssa(value), from: from.clone(), to: to.clone() },
                 
             Instruction::Phi { dest, incoming } =>
                 Instruction::Phi {
@@ -377,6 +388,7 @@ impl Instruction {
             Instruction::StoreGlobal { val_id, .. } => vec![val_id.clone()],
             Instruction::LoadCapture { .. } => vec![],
             Instruction::TypeAssert { value, .. } => vec![*value],
+            Instruction::Coerce { value, .. } => vec![*value],
         }
     }
 }
@@ -905,8 +917,10 @@ impl fmt::Display for Instruction {
                     if let Some(ty) = expected_type { format!(" as {}", ty)} else {"".to_string()}),
             Instruction::LoadCapture { dest, index } =>
                 write!(f, "  {}: {} = load_capture {}", dest.id, dest.ty, index),
-            Instruction::TypeAssert { dest, value, expected_type } => 
+            Instruction::TypeAssert { dest, value, expected_type } =>
                  write!(f, "{}: {} =  type_assert {}: {}", dest.id, dest.ty, value, expected_type),
+            Instruction::Coerce { dest, value, from, to } =>
+                 write!(f, "  {}: {} = coerce {} ({} -> {})", dest.id, dest.ty, value, from, to),
         }
     }
 }
