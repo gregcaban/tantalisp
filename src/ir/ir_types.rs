@@ -340,7 +340,9 @@ impl Type {
             (Any, ty) | (ty, Any) => ty.clone(),  // Intersection not Union of types like for .join
             (Numeric, ty @ (Int | Float | Numeric)) => ty.clone(),
             (ty @ (Int | Float), Numeric) => ty.clone(),
-            (Numeric, _) |  (_, Numeric) => Bottom, // Numeric and something non-numeric is inconsistent
+            // Numeric vs a union falls through to the union arms below
+            // (keeps the numeric members); vs anything else it's inconsistent.
+            (Numeric, ty) | (ty, Numeric) if !matches!(ty, Union(_)) => Bottom,
             // Same concrete type - consistent
             (ty1, ty2) if ty1 == ty2 => ty1.clone(),
 
@@ -378,6 +380,25 @@ impl Type {
                     intersection[0].clone()
                 } else {
                     Union(intersection)
+                }
+            }
+
+            // Union vs a single type: keep the members compatible with it.
+            // This is the honest-union payoff — an @Int annotation on an
+            // (Int | String) value narrows to Int (checked unbox at runtime)
+            // instead of reading as a contradiction.
+            (Union(types), ty) | (ty, Union(types)) => {
+                let compatible: Vec<_> = types.iter()
+                    .map(|t| t.meet(ty))
+                    .filter(|t| !matches!(t, Bottom))
+                    .collect();
+
+                if compatible.is_empty() {
+                    Bottom
+                } else if compatible.len() == 1 {
+                    compatible[0].clone()
+                } else {
+                    Union(compatible)
                 }
             }
 
@@ -1068,6 +1089,35 @@ mod ir_types_tests {
     }
 
     // ===== Float / Numeric =====
+
+    #[test]
+    fn test_union_meet_narrows_to_members() {
+        use Type::*;
+        // @Int on an (Int | String) value narrows to Int — the honest-union
+        // payoff; previously this was unrepresentable (union collapsed to the
+        // boxed unknown, whose meet with Int was Bottom).
+        assert_eq!(Int, Union(vec![Int, String]).meet(&Int));
+        assert_eq!(Int, Int.meet(&Union(vec![Int, String])));
+        // Incompatible narrowing is still a real contradiction.
+        assert_eq!(Bottom, Union(vec![Int, String]).meet(&List));
+        // Numeric constraint against a union keeps the numeric members.
+        assert_eq!(Union(vec![Int, Float]), Union(vec![Int, Float, String]).meet(&Numeric));
+    }
+
+    #[test]
+    fn test_canonical_rep_invariant() {
+        use Type::*;
+        // Unknown/abstract types have no native form (§2.1 invariant) —
+        // canonical maps them Boxed. (Numeric is the documented transitional
+        // exception: resolved to a concrete type by the apply_types sweep
+        // before rep assignment, treated as an unboxed scalar until then.)
+        for ty in [Any, Union(vec![Int, String]), Bottom, String, List, Vector, Map, Set] {
+            assert_eq!(Rep::canonical(&ty), Rep::Boxed, "{ty} must be Boxed-canonical");
+        }
+        for ty in [Int, Float, Bool, Numeric] {
+            assert_eq!(Rep::canonical(&ty), Rep::Native, "{ty} must be Native-canonical");
+        }
+    }
 
     #[test]
     fn test_numeric_meet() {

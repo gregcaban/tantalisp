@@ -817,7 +817,7 @@ impl fmt::Display for Instruction {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Instruction::Const { dest, value } => {
-                write!(f, "  {}: {} = const ", dest.id, dest.ty)?;
+                write!(f, "  {} = const ", dest)?;
                 match value {
                     Constant::Int(i) => write!(f, "{}", i),
                     Constant::Float(v) => write!(f, "{}", v),
@@ -830,7 +830,7 @@ impl fmt::Display for Instruction {
                 }
             }
             Instruction::PrimOp { dest, op, args } => {
-                write!(f, "  {}: {} = {:?}(", dest.id, dest.ty, op)?;
+                write!(f, "  {} = {:?}(", dest, op)?;
                 for (i, arg) in args.iter().enumerate() {
                     if i > 0 { write!(f, ", ")?; }
                     write!(f, "{}", arg)?;
@@ -838,7 +838,7 @@ impl fmt::Display for Instruction {
                 write!(f, ")")
             }
             Instruction::DirectCall { dest, func, args } => {
-                write!(f, "  {}: {} = directcall @f{}(", dest.id, dest.ty, func.0)?;
+                write!(f, "  {} = directcall @f{}(", dest, func.0)?;
                 for (i, arg) in args.iter().enumerate() {
                     if i > 0 { write!(f, ", ")?; }
                     write!(f, "{}", arg)?;
@@ -846,7 +846,7 @@ impl fmt::Display for Instruction {
                 write!(f, ")")
             }
             Instruction::Call { dest, func, args } => {
-                write!(f, "  {}: {} = call {}(", dest.id, dest.ty, func)?;
+                write!(f, "  {} = call {}(", dest, func)?;
                 for (i, arg) in args.iter().enumerate() {
                     if i > 0 { write!(f, ", ")?; }
                     write!(f, "{}", arg)?;
@@ -854,7 +854,7 @@ impl fmt::Display for Instruction {
                 write!(f, ")")
             }
             Instruction::MakeClosure { dest, func, captures } => {
-                write!(f, "  {}: {} = makeclosure @f{}[", dest.id, dest.ty, func.0)?;
+                write!(f, "  {} = makeclosure @f{}[", dest, func.0)?;
                 for (i, cap) in captures.iter().enumerate() {
                     if i > 0 { write!(f, ", ")?; }
                     write!(f, "{}", cap)?;
@@ -862,7 +862,7 @@ impl fmt::Display for Instruction {
                 write!(f, "]")
             }
             Instruction::MakeVector { dest, elements } => {
-                write!(f, "  {}: {} = makevector [", dest.id, dest.ty)?;
+                write!(f, "  {} = makevector [", dest)?;
                 for (i, elem) in elements.iter().enumerate() {
                     if i > 0 { write!(f, ", ")?; }
                     write!(f, "{}", elem)?;
@@ -870,7 +870,7 @@ impl fmt::Display for Instruction {
                 write!(f, "]")
             }
             Instruction::MakeMap { dest, elements } => {
-                write!(f, "  {}: {} = makemap {{", dest.id, dest.ty)?;
+                write!(f, "  {} = makemap {{", dest)?;
                 for (i, elem) in elements.iter().enumerate() {
                     if i > 0 { write!(f, ", ")?; }
                     write!(f, "{}", elem)?;
@@ -878,7 +878,7 @@ impl fmt::Display for Instruction {
                 write!(f, "}}")
             }
             Instruction::MakeSet { dest, elements } => {
-                write!(f, "  {}: {} = makeset #{{", dest.id, dest.ty)?;
+                write!(f, "  {} = makeset #{{", dest)?;
                 for (i, elem) in elements.iter().enumerate() {
                     if i > 0 { write!(f, ", ")?; }
                     write!(f, "{}", elem)?;
@@ -886,7 +886,7 @@ impl fmt::Display for Instruction {
                 write!(f, "}}")
             }
             Instruction::MakeList { dest, elements } => {
-                write!(f, "  {}: {} = makelist (", dest.id, dest.ty)?;
+                write!(f, "  {} = makelist (", dest)?;
                 for (i, elem) in elements.iter().enumerate() {
                     if i > 0 { write!(f, ", ")?; }
                     write!(f, "{}", elem)?;
@@ -900,7 +900,7 @@ impl fmt::Display for Instruction {
                 write!(f, "  release {}", value)
             }
             Instruction::Phi { dest, incoming } => {
-                write!(f, "  {}: {} = phi [", dest.id, dest.ty)?;
+                write!(f, "  {} = phi [", dest)?;
                 for (i, (val, block)) in incoming.iter().enumerate() {
                     if i > 0 { write!(f, ", ")?; }
                     write!(f, "({}, {})", val, block)?;
@@ -908,23 +908,23 @@ impl fmt::Display for Instruction {
                 write!(f, "]")
             }
             Instruction::Box { dest, value } => {
-                write!(f, "  {}: {} = box {}", dest.id, dest.ty, value)
+                write!(f, "  {} = box {}", dest, value)
             }
             Instruction::Unbox { dest, value, expected_type } => {
-                write!(f, "  {}: {} = unbox {} as {}", dest.id, dest.ty, value, expected_type)
+                write!(f, "  {} = unbox {} as {}", dest, value, expected_type)
             }
             Instruction::LoadGlobal { dest, sym_id: id, expected_type } =>
-                 write!(f, "  {}: {} = load_global {}{}", dest.id, dest.ty, *id, 
+                 write!(f, "  {} = load_global {}{}", dest, *id, 
                     if let Some(ty) = expected_type { format!(" as {}", ty)} else {"".to_string()}),
             Instruction::StoreGlobal { dest, sym_id: id, val_id: val, expected_type } =>
-                write!(f, "  {}: {} = store_global {}, {} {}", dest.id, dest.ty, *id, val,
+                write!(f, "  {} = store_global {}, {} {}", dest, *id, val,
                     if let Some(ty) = expected_type { format!(" as {}", ty)} else {"".to_string()}),
             Instruction::LoadCapture { dest, index } =>
-                write!(f, "  {}: {} = load_capture {}", dest.id, dest.ty, index),
+                write!(f, "  {} = load_capture {}", dest, index),
             Instruction::TypeAssert { dest, value, expected_type } =>
-                 write!(f, "{}: {} =  type_assert {}: {}", dest.id, dest.ty, value, expected_type),
+                 write!(f, "{} =  type_assert {}: {}", dest, value, expected_type),
             Instruction::Coerce { dest, value, from, to } =>
-                 write!(f, "  {}: {} = coerce {} ({} -> {})", dest.id, dest.ty, value, from, to),
+                 write!(f, "  {} = coerce {} ({} -> {})", dest, value, from, to),
         }
     }
 }
@@ -964,7 +964,7 @@ impl fmt::Display for Function {
         write!(f, "function @f{}(", self.id.0)?;
         for (i, param) in self.params.iter().enumerate() {
             if i > 0 { write!(f, ", ")?; }
-            write!(f, "{}: {}", param.id, param.ty)?;
+            write!(f, "{}", param)?;
         }
         writeln!(f, ") -> {} {{", self.return_type)?;
 
