@@ -1231,7 +1231,7 @@ impl<'ctx> CodeGen<'ctx> {
 
             // Indirect call: either unknown identity, or known closure with captures.
             // Uses runtime_specialize_and_call for dispatch with caching.
-            (Type::Function { .. } | Type::Any | Type::BoxedLispVal | Type::Union(_), _) => {
+            (Type::Function { .. } | Type::Any | Type::Union(_), _) => {
                 let (_, _, func_val) = self.lookup_ssa_id_with_type(func)?;
                 let lisp_val_ptr = func_val.into_pointer_value();
 
@@ -1538,7 +1538,7 @@ impl<'ctx> CodeGen<'ctx> {
         match (rep, ty) {
             (Rep::Native, Type::Int) => Ok(op_val.into_int_value()),
             // A boxed value that could hold an Int: checked unbox (tag trap).
-            (Rep::Boxed, Type::Int | Type::BoxedLispVal | Type::Any | Type::Union(_)) => {
+            (Rep::Boxed, Type::Int | Type::Any | Type::Union(_)) => {
                 self.unbox_int(op_val.into_pointer_value())
             },
             _ => bail!("Unexpected value {}{} in get_int_operand — cannot produce an i64 from it", ty, rep)
@@ -1549,7 +1549,7 @@ impl<'ctx> CodeGen<'ctx> {
         let (ty, rep, op_val) = self.lookup_ssa_id_with_type(&op_id)?;
         match (rep, ty) {
             (Rep::Native, Type::Float) => Ok(op_val.into_float_value()),
-            (Rep::Boxed, Type::Float | Type::BoxedLispVal | Type::Any | Type::Union(_)) => {
+            (Rep::Boxed, Type::Float | Type::Any | Type::Union(_)) => {
                 self.unbox_float(op_val.into_pointer_value())
             },
             _ => bail!("Unexpected value {}{} in get_float_operand — cannot produce an f64 from it", ty, rep)
@@ -1735,7 +1735,7 @@ impl<'ctx> CodeGen<'ctx> {
                     [xs_ssa_id] => {
                         let (ty, _, val) = self.lookup_ssa_id_with_type(xs_ssa_id)?;
                         match ty {
-                            Type::List | Type::BoxedLispVal | Type::Any | Type::Union(_) => {
+                            Type::List | Type::Any | Type::Union(_) => {
                                 let lst_ptr = self.unbox_list(val.into_pointer_value())?;
                                 let head_elem_ptr = self.emit_list_car(lst_ptr)?;
                                 self.call_retain(head_elem_ptr.as_basic_value_enum())?;
@@ -1768,7 +1768,7 @@ impl<'ctx> CodeGen<'ctx> {
                         let lst_val = *lst_val;
                         let lst_ty = lst_ty.clone();
                             match lst_ty {
-                                Type::List | Type::BoxedLispVal | Type::Any | Type::Union(_) => {
+                                Type::List | Type::Any | Type::Union(_) => {
                                     // box_value checks if it needs to box or not
                                     let new_elem_ptr = self.box_value(new_elem_val, &new_elem_ty, new_elem_rep)?;
 
@@ -1799,7 +1799,7 @@ impl<'ctx> CodeGen<'ctx> {
                     [xs_ssa_id] => {
                         let (ty, _, val) = self.lookup_ssa_id_with_type(xs_ssa_id)?;
                         match ty {
-                            Type::List | Type::BoxedLispVal | Type::Any | Type::Union(_) => {
+                            Type::List | Type::Any | Type::Union(_) => {
                                 let lst_ptr = self.unbox_list(val.into_pointer_value())?;
                                 let lst_tail_ptr = self.emit_list_cdr(lst_ptr)?;
                                 self.call_retain(lst_tail_ptr.as_basic_value_enum())?;
@@ -2505,7 +2505,7 @@ impl<'ctx> CodeGen<'ctx> {
             Type::Bool if rep == Rep::Native => Ok(pred_val.into_int_value()),
             // Everything boxed with a possibly-falsy runtime value (nil, false):
             Type::Bool | Type::List | Type::Vector | Type::Map | Type::Set
-            | Type::BoxedLispVal | Type::Any | Type::Union(..) =>
+            | Type::Any | Type::Union(..) =>
                 self.lisp_val_to_truthy(pred_val.into_pointer_value()),
             Type::Bottom | Type::Numeric=> unreachable!(),
         }

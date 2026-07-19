@@ -208,9 +208,9 @@ impl TypeApplicator {
                         CoerceAction::Box => {
                             let boxed_id = SsaId(cs.next_ssa_id);
                             cs.next_ssa_id += 1;
-                            cs.set_ssa_type(boxed_id, Type::BoxedLispVal);
+                            cs.set_ssa_type(boxed_id, Type::Any);
                             coercions.push(Instruction::Box {
-                                dest: TypedValue::new(boxed_id, Type::BoxedLispVal),
+                                dest: TypedValue::new(boxed_id, Type::Any),
                                 value: *arg_ssa,
                             });
                             new_args[i] = boxed_id;
@@ -388,9 +388,9 @@ impl TypeApplicator {
         for (phi_block_id, phi_instr_idx, inc_idx, old_val_id, src_block_id) in fixups {
             let boxed_id = SsaId(ns.next_ssa_id);
             ns.next_ssa_id += 1;
-            let boxed_dest = TypedValue::new(boxed_id, Type::BoxedLispVal);
+            let boxed_dest = TypedValue::new(boxed_id, Type::Any);
 
-            ns.set_ssa_type(boxed_id, Type::BoxedLispVal);
+            ns.set_ssa_type(boxed_id, Type::Any);
 
             if let Some(src_block) = f.blocks.iter_mut().find(|b| b.id == src_block_id) {
                 src_block.instructions.push(Instruction::Box {
