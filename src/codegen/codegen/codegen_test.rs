@@ -297,6 +297,19 @@ mod codegen_test {
         assert_result("(def inc (fn [x] (+ x 1)))", "#<lambda>");
     }
 
+    /// Step 3/4 gate (numeric tower): an *uncalled* two-param arithmetic def
+    /// must compile via the generic path and produce a lambda without panicking.
+    /// Both params are constrained only by `+`, so backward inference should NOT
+    /// emit a specialized clone for the uncalled def (verified via --print-ir:
+    /// `f` stays `(Any, Any) -> BoxedLispVal`, no `(Int,Int)->Int` clone).
+    /// Once `+` requires `Numeric` (Step 4), the params solve to the abstract
+    /// `Numeric`, which `is_concrete()` excludes — so the no-clone outcome is
+    /// preserved, just for the "right" reason.
+    #[test]
+    fn test_uncalled_binary_arith_def_compiles_generically() {
+        assert_result("(def f (fn [x y] (+ x y)))", "#<lambda>");
+    }
+
     #[test]
     fn test_repl_inc_fn_def_and_call_should_work_across_repl_lines_if_first_line_made_a_call() {
         let mut lisp = new_bare();
@@ -621,6 +634,60 @@ mod codegen_test {
     fn test_primop_eta_reduce_plus() {
         // Direct test: `+` flowing as a value to reduce.
         assert_eq!(new_lisp().eval("(reduce + 0 (list 1 2 3))").unwrap(), "6");
+    }
+
+    #[test]
+    fn test_float_arithmetic_and_division_split() {
+        let mut t = new_lisp();
+        assert_eq!(t.eval("(+ 1.5 2.5)").unwrap(), "4.0");
+        assert_eq!(t.eval("(/ 7 2)").unwrap(), "3");      // Int division truncates
+        assert_eq!(t.eval("(/ 7.0 2)").unwrap(), "3.5");  // Float division is true division
+        assert_eq!(t.eval("(+ 1 2.5)").unwrap(), "3.5");  // Int operand promotes (Coerce)
+        assert_eq!(t.eval("(< 1 2.5)").unwrap(), "true"); // mixed compare promotes
+    }
+
+    #[test]
+    fn test_float_equality_semantics() {
+        let mut t = new_lisp();
+        assert_eq!(t.eval("(= 2.0 2.0)").unwrap(), "true");
+        assert_eq!(t.eval("(= 2 2.0)").unwrap(), "false");        // Clojure cross-tag rule
+        assert_eq!(t.eval("(= (/ 0.0 0.0) (/ 0.0 0.0))").unwrap(), "false"); // NaN != NaN
+    }
+
+    #[test]
+    fn test_float_specialization_distinct_clones() {
+        // Same def specializes per concrete numeric type (the SpecKey free lunch).
+        let mut t = new_lisp();
+        t.eval("(def addf (fn [x y] (+ x y)))").unwrap();
+        assert_eq!(t.eval("(addf 1 2)").unwrap(), "3");
+        assert_eq!(t.eval("(addf 1.5 2.5)").unwrap(), "4.0");
+    }
+
+    #[test]
+    fn test_float_map_with_float_lambda() {
+        assert_eq!(new_lisp().eval("(map (fn [x] (* x 2.0)) (list 1.5 2.5))").unwrap(),
+            "(3.0 5.0)");
+    }
+
+    #[test]
+    fn test_float_reduce_eta_plus() {
+        // The numeric-tower roadmap target: a Float accumulator threads through
+        // reduce's specialization chain (result_type promotes [Float, Boxed] to
+        // Float; the boxed element side unboxes via tag-checked unbox_float).
+        assert_eq!(new_lisp().eval("(reduce + 0.0 (list 1.5 2.5))").unwrap(), "4.0");
+    }
+
+    #[test]
+    fn test_float_reduce_mixed_int_elements_traps_gracefully() {
+        // Documented F1 degradation (§5e of numeric-tower-implementation): the
+        // Float acc promotes the op to float flavor, and boxed *Int* elements
+        // hit the unbox_float tag trap — a graceful type error, never garbage
+        // bits or a crash. The designed exits are typed collections (compile
+        // time) and tag-typed runtime specialization (runtime); when either
+        // lands, this becomes 6.0 and the test should be inverted.
+        let err = new_lisp().eval("(reduce + 0.0 (list 1 2 3))").unwrap_err();
+        assert!(err.to_string().contains("type assertion failed"),
+            "expected graceful tag-trap error, got: {err}");
     }
 
     #[test]

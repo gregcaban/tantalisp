@@ -136,8 +136,26 @@ impl Type {
         !matches!(self, Type::Any | Type::Bottom | Type::Numeric | Type::Union(..))
     } 
 
+    /// Is this value an unboxed scalar in a register (needs a Box to cross a
+    /// ptr-ABI boundary)? `Numeric` is included: it is abstract, but every
+    /// concrete instance (Int, Float) is an unboxed scalar, so build-time
+    /// boxing decisions (return values, StoreGlobal) must treat it as one —
+    /// omitting the Box would leak a raw i64/f64 through the ptr ABI.
     pub fn needs_boxing(&self) -> bool {
-        matches!(self, Type::Int | Type::Float | Type::Bool )
+        matches!(self, Type::Int | Type::Float | Type::Bool | Type::Numeric)
+    }
+
+    /// Is there an implicit *widening* coercion from `self` to `other`?
+    /// The single source of truth for the numeric promotion lattice — every
+    /// pass that inserts a `Coerce` asks this instead of hardcoding type pairs.
+    /// Adding a numeric type (F32, BigInt, user numerics) adds an edge here and
+    /// a matching codegen emit arm; no insertion pass changes.
+    ///
+    /// Directional: widen only. `Float.coerces_to(&Int)` is `false` — narrowing
+    /// is the explicit `(int x)` cast, never inserted implicitly. `Bool` is not
+    /// numeric, so `Bool`/`Int` mismatches are (correctly) not coercible.
+    pub fn coerces_to(&self, other: &Type) -> bool {
+        matches!((self, other), (Type::Int, Type::Float))
     }
 
     pub fn needs_rc(&self) -> bool {
@@ -505,8 +523,8 @@ impl Operator {
     pub fn required_arg_types(&self) -> Vec<Type> {
         use Operator::*;
         match self {
-            Add | Sub | Mul | Div | Mod => vec![Type::Int, Type::Int],
-            Lt | Gt | Le | Ge => vec![Type::Int, Type::Int],
+            Add | Sub | Mul | Div | Mod => vec![Type::Numeric, Type::Numeric],
+            Lt | Gt | Le | Ge => vec![Type::Numeric, Type::Numeric],
             Eq | Ne => vec![Type::Any, Type::Any],
             And | Or => vec![Type::Bool, Type::Bool],
             Not => vec![Type::Bool],
@@ -606,21 +624,33 @@ impl Operator {
 
         match self {
             Add | Sub | Mul | Div | Mod => {
-                        if arg_types.iter().all(|t| matches!(t, Type::Int)) {
-                            Type::Int
-                        } else {
-                            Type::Int
-                        }
-                    },
+                // Bottom carries no type info; type the result from the known
+                // operands so it never leaks out as the abstract Numeric.
+                let known: Vec<&Type> = arg_types.iter()
+                    .filter(|t| !matches!(t, Type::Bottom))
+                    .collect();
+                // Promotion: one concrete Float operand makes the result Float,
+                // even when the other operand is abstract (boxed) — the float
+                // flavor unboxes the abstract side with a tag check. Only an
+                // all-Int set is Int; abstract operands with no Float in sight
+                // stay Numeric (resolved to the Int fallback by apply_types).
+                if known.iter().any(|t| matches!(t, Type::Float)) {
+                    Type::Float
+                } else if known.iter().all(|t| matches!(t, Type::Int)) {
+                    Type::Int
+                } else {
+                    Type::Numeric
+                }
+            },
             Lt | Gt | Eq | Le | Ge | Ne => Type::Bool,
             And | Or => Type::Bool,
             Not => {
-                        if matches!(arg_types.first(), Some(Type::Bool)) {
-                            Type::Bool
-                        } else {
-                            Type::Any
-                        }
-                    },
+                if matches!(arg_types.first(), Some(Type::Bool)) {
+                    Type::Bool
+                } else {
+                    Type::Any
+                }
+            },
             ListHead => Type::BoxedLispVal,
             ListTail => Type::BoxedLispVal,
             ListNew | ListConcat => Type::BoxedLispVal,
@@ -853,25 +883,29 @@ mod ir_types_tests {
 
     #[test]
     fn test_required_arg_types_arithmetic() {
+        // Step 4: arithmetic constrains its args to Numeric (Int | Float), not Int.
+        // The concrete rep is resolved later from the actual arg/annotation types.
         use Operator::*;
         for op in [Add, Sub, Mul, Div, Mod] {
-            assert_eq!(op.required_arg_types(), vec![Type::Int, Type::Int],
-                "{:?} should require two Ints", op);
+            assert_eq!(op.required_arg_types(), vec![Type::Numeric, Type::Numeric],
+                "{:?} should require two Numerics", op);
         }
     }
 
     #[test]
     fn test_required_arg_types_comparison() {
+        // Step 4: ordering comparisons also constrain to Numeric.
         use Operator::*;
         for op in [Lt, Gt, Le, Ge] {
-            assert_eq!(op.required_arg_types(), vec![Type::Int, Type::Int],
-                "{:?} should require two Ints", op);
+            assert_eq!(op.required_arg_types(), vec![Type::Numeric, Type::Numeric],
+                "{:?} should require two Numerics", op);
         }
+        // Eq/Ne stay fully polymorphic — they compare any two values.
         for op in [Eq, Ne] {
             assert_eq!(op.required_arg_types(), vec![Type::Any, Type::Any],
                 "{:?} should require two Any vals", op);
         }
-         
+
     }
 
     #[test]
@@ -910,18 +944,177 @@ mod ir_types_tests {
 
     #[test]
     fn test_required_vs_result_consistency() {
-        // Verify that required_arg_types and result_type are consistent:
-        // passing the required types should produce a concrete result
+        // Step 4: required_arg_types for arithmetic is now the abstract Numeric
+        // constraint, so feeding those back in yields Numeric (not a concrete
+        // rep — that's resolved downstream from real arg types). Comparisons and
+        // logical ops still produce a concrete Bool.
         use Operator::*;
         for op in [Add, Sub, Mul, Div, Mod] {
             let required = op.required_arg_types();
             let result = op.result_type(&required);
-            assert_eq!(result, Type::Int, "{:?} with required args should return Int", op);
+            assert_eq!(result, Type::Numeric,
+                "{:?} with its Numeric required args should return Numeric", op);
         }
         for op in [Lt, Gt, Le, Ge, Eq, Ne, And, Or] {
             let required = op.required_arg_types();
             let result = op.result_type(&required);
             assert_eq!(result, Type::Bool, "{:?} with required args should return Bool", op);
+        }
+    }
+
+    #[test]
+    fn test_arithmetic_result_type_promotion() {
+        // The concrete result rep is driven by the *actual* arg types:
+        //   all Int          -> Int   (all-Int programs are unchanged — the Step 4 invariant)
+        //   any Float (rest numeric) -> Float  (numeric promotion)
+        //   an abstract arg (Numeric/Any) -> Numeric  (rep not yet known)
+        use Operator::*;
+        for op in [Add, Sub, Mul, Div, Mod] {
+            assert_eq!(op.result_type(&[Type::Int, Type::Int]), Type::Int,
+                "{:?} [Int,Int] -> Int", op);
+            assert_eq!(op.result_type(&[Type::Float, Type::Float]), Type::Float,
+                "{:?} [Float,Float] -> Float", op);
+            // Mixed Int/Float promotes to Float (both operand orders).
+            assert_eq!(op.result_type(&[Type::Float, Type::Int]), Type::Float,
+                "{:?} [Float,Int] -> Float", op);
+            assert_eq!(op.result_type(&[Type::Int, Type::Float]), Type::Float,
+                "{:?} [Int,Float] -> Float", op);
+            // Still-abstract args keep the result abstract until resolution.
+            assert_eq!(op.result_type(&[Type::Numeric, Type::Numeric]), Type::Numeric,
+                "{:?} [Numeric,Numeric] -> Numeric", op);
+            assert_eq!(op.result_type(&[Type::Any, Type::Int]), Type::Numeric,
+                "{:?} [Any,Int] -> Numeric", op);
+            // One concrete Float operand promotes even when the other side is
+            // abstract (boxed): the float flavor unboxes the abstract operand
+            // with a tag check (graceful trap on non-Float), which is strictly
+            // better than the Numeric→Int fallback forcing a statically-known
+            // Float through the int flavor. This is F1.4's promotion rule;
+            // reversed 2026-07-19 (was asserted Numeric — that contract made
+            // (reduce + 0.0 …) miscompile: Float operand, Int-resolved dest).
+            assert_eq!(op.result_type(&[Type::Float, Type::Any]), Type::Float,
+                "{:?} [Float,Any] -> Float (promotion wins over abstractness)", op);
+            assert_eq!(op.result_type(&[Type::Float, Type::Numeric]), Type::Float,
+                "{:?} [Float,Numeric] -> Float (promotion wins over abstractness)", op);
+            // Bottom operands carry no type info (recursion guard / diverging
+            // subexpr) and are ignored — the result comes from the known operands,
+            // so Numeric never leaks out of a recursive arithmetic body.
+            assert_eq!(op.result_type(&[Type::Int, Type::Bottom]), Type::Int,
+                "{:?} [Int,Bottom] -> Int (Bottom ignored)", op);
+            assert_eq!(op.result_type(&[Type::Bottom, Type::Bottom]), Type::Int,
+                "{:?} [Bottom,Bottom] -> Int (all-Bottom defaults to Int)", op);
+            assert_eq!(op.result_type(&[Type::Float, Type::Bottom]), Type::Float,
+                "{:?} [Float,Bottom] -> Float", op);
+        }
+    }
+
+    // ===== Float / Numeric =====
+
+    #[test]
+    fn test_numeric_meet() {
+        use Type::*;
+        // Numeric ⊓ {Int, Float} narrows to the concrete side (both orders).
+        assert_eq!(Int,   Numeric.meet(&Int));
+        assert_eq!(Int,   Int.meet(&Numeric));
+        assert_eq!(Float, Numeric.meet(&Float));
+        assert_eq!(Float, Float.meet(&Numeric));
+        // Numeric ⊓ Numeric stays Numeric.
+        assert_eq!(Numeric, Numeric.meet(&Numeric));
+        // Any is identity for meet, so it narrows to Numeric.
+        assert_eq!(Numeric, Any.meet(&Numeric));
+        assert_eq!(Numeric, Numeric.meet(&Any));
+        // Numeric ⊓ non-numeric is inconsistent → Bottom.
+        assert_eq!(Bottom, Numeric.meet(&String));
+        assert_eq!(Bottom, String.meet(&Numeric));
+        assert_eq!(Bottom, Numeric.meet(&List));
+    }
+
+    #[test]
+    fn test_numeric_and_float_join() {
+        use Type::*;
+        // Joining Numeric with one of its members stays Numeric (it's the LUB).
+        assert_eq!(Numeric, Numeric.join(&Int));
+        assert_eq!(Numeric, Int.join(&Numeric));
+        assert_eq!(Numeric, Numeric.join(&Float));
+        assert_eq!(Numeric, Float.join(&Numeric));
+        // Same-type join is identity.
+        assert_eq!(Float, Float.join(&Float));
+        // Int ⊔ Float does NOT become Numeric: a phi merging unboxed i64 and f64
+        // has no shared native rep, so it collapses to the boxed representation.
+        assert_eq!(BoxedLispVal, Int.join(&Float));
+        assert_eq!(BoxedLispVal, Float.join(&Int));
+    }
+
+    #[test]
+    fn test_coerces_to_is_widening_only() {
+        use Type::*;
+        // The one implicit widening edge today.
+        assert!(Int.coerces_to(&Float));
+        // Narrowing is never implicit (explicit `(int x)` cast only).
+        assert!(!Float.coerces_to(&Int));
+        // Bool is not numeric — its i1/i64 mismatch with Int must NOT coerce.
+        assert!(!Bool.coerces_to(&Int));
+        assert!(!Int.coerces_to(&Bool));
+        // Same type / unrelated types don't coerce.
+        assert!(!Int.coerces_to(&Int));
+        assert!(!Int.coerces_to(&String));
+        assert!(!Float.coerces_to(&Float));
+    }
+
+    #[test]
+    fn coerces_to_domain_is_exactly_int_to_float() {
+        // Tripwire enforcing the directional sync invariant: coerces_to's true-domain
+        // ⊆ codegen-emittable. If you add a widening edge here, add the matching arm in
+        // codegen's `emit_instruction` Coerce case, THEN update this expected list.
+        use Type::*;
+        let types = [
+            Int, Float, Bool, String, List, Vector, Map, Set,
+            BoxedLispVal, Numeric, Any, Bottom,
+        ];
+        let edges: Vec<(&Type, &Type)> = types.iter()
+            .flat_map(|a| types.iter().map(move |b| (a, b)))
+            .filter(|(a, b)| a.coerces_to(b))
+            .collect();
+        assert_eq!(edges, vec![(&Int, &Float)],
+            "coerces_to grew a new edge — add a codegen emit arm and update this test");
+    }
+
+    #[test]
+    fn test_float_numeric_subtype() {
+        use Type::*;
+        // Int and Float are subtypes of Numeric...
+        assert!(Int.is_subtype_of(&Numeric));
+        assert!(Float.is_subtype_of(&Numeric));
+        // ...and of Any / BoxedLispVal.
+        assert!(Numeric.is_subtype_of(&Any));
+        assert!(Float.is_subtype_of(&BoxedLispVal));
+        assert!(Float.is_subtype_of(&Float));
+        // But Numeric is NOT a subtype of a concrete numeric type, and
+        // non-numeric types are not subtypes of Numeric.
+        assert!(!Numeric.is_subtype_of(&Int));
+        assert!(!Int.is_subtype_of(&Float));
+        assert!(!String.is_subtype_of(&Numeric));
+    }
+
+    #[test]
+    fn test_ord_matches_partial_ord() {
+        use Type::*;
+        // Regression guard (finding #1): `Type` derives PartialOrd (declaration
+        // order) but hand-implements Ord. The two MUST agree, or sort()+dedup()
+        // on union members — the only consumer of Ord — is unsound. This fails
+        // if Numeric/Float are declared in a different position than the manual
+        // Ord cascade places them.
+        let types = [
+            Int, Float, Bool, String, List, Vector, Map, Set, BoxedLispVal,
+            Function { params: vec![Int], return_type: Box::new(Int) },
+            Numeric, Any, Union(vec![Int, String]), Bottom,
+        ];
+        for a in &types {
+            for b in &types {
+                assert_eq!(
+                    a.partial_cmp(b), Some(a.cmp(b)),
+                    "PartialOrd and Ord disagree for {a} vs {b}"
+                );
+            }
         }
     }
 }

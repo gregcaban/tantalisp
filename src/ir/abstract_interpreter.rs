@@ -41,7 +41,10 @@ impl<'n> AbstractInterpreter<'n> {
         // It can appear when a recursion guard's return value flows into a callee's arg.
         // Replace with Any so the clone stays generic for that param.
         let param_types: Vec<Type> = param_types.iter()
-            .map(|t| if *t == Type::Bottom { Type::Any } else { t.clone() })
+            .map(|t| match t {
+                Type::Bottom | Type::Numeric => Type::Any,
+                t => t.clone()
+            })
             .collect();
         let param_types = &param_types;
 
@@ -350,8 +353,12 @@ impl<'n> AbstractInterpreter<'n> {
             },
             Instruction::Box { .. } => Ok(Type::BoxedLispVal),
             Instruction::Unbox { expected_type, .. } => Ok(expected_type.clone()),
+            Instruction::Coerce { to, ..} => Ok(to.clone()),
             Instruction::TypeAssert { value, expected_type, .. } => { 
                 let current = self.cs.lookup_ssa_type(value).cloned().unwrap_or(Type::Any);
+                if current.coerces_to(expected_type) {
+                    return Ok(expected_type.clone())
+                }
                 let narrowed_ty = current.meet(expected_type);
                 if narrowed_ty == Type::Bottom  {
                       bail!("Type assertion conflict: value has type {current}, asserted {expected_type}");

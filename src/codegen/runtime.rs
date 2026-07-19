@@ -945,6 +945,8 @@ fn lisp_val_equal(a: *mut LispValLayout, b: *mut LispValLayout) -> bool {
             (TAG_NIL, TAG_NIL) => true,
             (TAG_INT, TAG_INT) => (*a).data == (*b).data,
             (TAG_BOOL, TAG_BOOL) => (*a).data == (*b).data,
+            // Value comparison via from_bits, NOT raw bits: IEEE gives
+            // NaN != NaN and 0.0 == -0.0, which bit equality would invert.
             (TAG_FLOAT, TAG_FLOAT) => f64::from_bits((*a).data as u64) == f64::from_bits((*b).data as u64),
             (TAG_SYMBOL, TAG_SYMBOL) =>  lisp_val_data_as_string(a) == lisp_val_data_as_string(b),
             (TAG_KEYWORD, TAG_KEYWORD) =>  lisp_val_data_as_string(a) == lisp_val_data_as_string(b),
@@ -1603,7 +1605,7 @@ pub fn lisp_val_to_display_string(val: *mut LispValLayout) -> String {
     unsafe {
         match (*val).tag {
             TAG_INT => format!("{}", (*val).data),
-            TAG_FLOAT => format!("{}", (*val).data),
+            TAG_FLOAT => format!("{:?}", f64::from_bits((*val).data as u64)),
             TAG_BOOL => if (*val).data != 0 { "true".to_string() } else { "false".to_string() },
             TAG_STRING => {
                 let str_ptr = (*val).data as *const i8;
