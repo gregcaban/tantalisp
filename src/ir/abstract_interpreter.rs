@@ -295,9 +295,9 @@ impl<'n> AbstractInterpreter<'n> {
                     Ok(expected_type.clone().unwrap_or(Type::Any))
                 }
             },
-            // Captured vals are always boxed at runtime => Type::BoxedLispVal
+            // Captured vals are always boxed at runtime: (Any, Boxed).
             // type_applicator will inject Unbox if downstream usage needs a refined type
-            Instruction::LoadCapture { .. } => Ok(Type::BoxedLispVal),
+            Instruction::LoadCapture { .. } => Ok(Type::Any),
             Instruction::StoreGlobal { .. } => {
                 Ok(Type::BoxedLispVal)
             },

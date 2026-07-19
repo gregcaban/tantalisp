@@ -320,18 +320,22 @@ impl Type {
         }
     }
 
-    /// If a union contains types with incompatible LLVM representations
-    /// (some need boxing like Int/Bool, some are already pointers like List/String/BoxedLispVal),
-    /// collapse to BoxedLispVal since everything can be represented as a boxed pointer.
-    /// Even Int + Bool collapses because they have different LLVM bit widths (i32 vs i1).
+    /// Normalize a deduped, sorted member list into a union type. A
+    /// single-member "union" is just that member. Multi-member unions KEEP
+    /// their member types (they used to collapse to `BoxedLispVal`, burning
+    /// the type information) — the *representation* question ("a phi over
+    /// mixed members must be a pointer") is answered by `Rep::Boxed` at the
+    /// phi/return site, not by the lattice. Members containing `BoxedLispVal`
+    /// or `Any` still absorb to the unknown (a union with "anything" is
+    /// "anything").
     fn collapse_union(types: Vec<Type>) -> Type {
         if types.len() == 1 {
             return types.into_iter().next().unwrap();
         }
-
-        // All unions collapse to BoxedLispVal — they all share ptr representation
-        // and codegen doesn't handle Union types in most places
-        Type::BoxedLispVal
+        if types.iter().any(|t| matches!(t, Type::BoxedLispVal | Type::Any)) {
+            return Type::BoxedLispVal;
+        }
+        Type::Union(types)
     }
 
 
@@ -830,24 +834,22 @@ mod ir_types_tests {
         // Any always dominates
         assert_eq!(Any, Any.join(&Vector));
 
-        // All unions collapse to BoxedLispVal (same ptr representation)
-        assert_eq!(BoxedLispVal, List.join(&String));
-        assert_eq!(BoxedLispVal, String.join(&List));
-        assert_eq!(BoxedLispVal, BoxedLispVal.join(&Vector));
+        // Joins of distinct concrete types keep their members as a Union
+        // (sorted by the Ord order); the REP of such a value is Boxed —
+        // decided at the phi/return site, not by the lattice.
+        assert_eq!(Union(vec![String, List]), List.join(&String));
+        assert_eq!(Union(vec![String, List]), String.join(&List));
+        assert_eq!(Union(vec![Bool, String]), Bool.join(&String));
+        assert_eq!(Union(vec![Int, List]), Int.join(&List));
+        assert_eq!(Union(vec![Int, Bool]), Int.join(&Bool));
+        assert_eq!(Union(vec![Int, Bool]), Bool.join(&Int));
+        assert_eq!(Union(vec![Int, String, List]), Union(vec![String, List]).join(&Int));
+        assert_eq!(Union(vec![Int, String, List]), Int.join(&Union(vec![String, List])));
 
-        // Mixed boxed/unboxed collapses to BoxedLispVal
-        assert_eq!(BoxedLispVal, Bool.join(&String));
-        assert_eq!(BoxedLispVal, Int.join(&List));
+        // A union member that is the boxed-unknown absorbs the whole union.
+        assert_eq!(BoxedLispVal, BoxedLispVal.join(&Vector));
         assert_eq!(BoxedLispVal, Bool.join(&BoxedLispVal));
         assert_eq!(BoxedLispVal, Int.join(&BoxedLispVal));
-
-        // Even Int + Bool collapses (different LLVM bit widths: i32 vs i1)
-        assert_eq!(BoxedLispVal, Int.join(&Bool));
-        assert_eq!(BoxedLispVal, Bool.join(&Int));
-
-        // Union + incompatible type collapses
-        assert_eq!(BoxedLispVal, Union(vec![String, List]).join(&Int));
-        assert_eq!(BoxedLispVal, Int.join(&Union(vec![String, List])));
 
         // Any dominates union
         assert_eq!(Any, Union(vec![String, List]).join(&Any));
@@ -1116,9 +1118,10 @@ mod ir_types_tests {
         // Same-type join is identity.
         assert_eq!(Float, Float.join(&Float));
         // Int ⊔ Float does NOT become Numeric: a phi merging unboxed i64 and f64
-        // has no shared native rep, so it collapses to the boxed representation.
-        assert_eq!(BoxedLispVal, Int.join(&Float));
-        assert_eq!(BoxedLispVal, Float.join(&Int));
+        // has no shared native rep. The union keeps both member types; the
+        // shared representation (Boxed) is a rep decision at the phi site.
+        assert_eq!(Union(vec![Int, Float]), Int.join(&Float));
+        assert_eq!(Union(vec![Int, Float]), Float.join(&Int));
     }
 
     #[test]
