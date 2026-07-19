@@ -113,6 +113,7 @@ impl<'n> AbstractInterpreter<'n> {
                     // if arg type and declared type are not compatible
                     bail!("TypeError: FunctionId: {original_id} with param types: {param_types:?} cannot be called with {param_ty} as {i} argument");
                 }
+                cloned.params[i].rep = Rep::canonical(&clone_ty);
                 cloned.params[i].ty = clone_ty.clone();
                 if let Some(&orig_ssa) = original_param_ssas.get(i) {
                     let new_ssa = ssa_remap[&orig_ssa];

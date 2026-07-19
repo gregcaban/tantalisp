@@ -201,13 +201,21 @@ impl Type {
         matches!((self, other), (Type::Int, Type::Float))
     }
 
-    pub fn needs_rc(&self) -> bool {
-        match self {
-            Type::String | Type::List | Type::Vector | Type::Function { .. } 
-                | Type::BoxedLispVal
-                | Type::Any => true,
-            Type::Union(types) => types.iter().all(|t| !t.needs_boxing()),
-            _ => false
+    /// Is a value of this `(Type, Rep)` refcount-managed? Native scalars live
+    /// in registers — never RC'd. Boxed values are heap LispVals — RC'd, with
+    /// two carried-over exclusions (Map/Set never got RC treatment; Bottom is
+    /// uninhabited).
+    pub fn needs_rc(&self, rep: Rep) -> bool {
+        match rep {
+            Rep::Native => false,
+            Rep::Boxed => match self {
+                Type::String | Type::List | Type::Vector | Type::Function { .. }
+                    | Type::BoxedLispVal
+                    | Type::Union(_)
+                    | Type::Int | Type::Float | Type::Bool // boxed scalars are heap values
+                    | Type::Any => true,
+                Type::Map | Type::Set | Type::Bottom | Type::Numeric => false,
+            }
         }
     }
 

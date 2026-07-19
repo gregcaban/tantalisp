@@ -1,12 +1,12 @@
 use std::collections::HashMap;
 
-use super::{instructions::{Function, Instruction, Terminator, CompilationState}, ir_types::{BlockId, SsaId, Type, TypedValue}};
+use super::{instructions::{Function, Instruction, Terminator, CompilationState}, ir_types::{BlockId, Rep, SsaId, Type, TypedValue}};
 use anyhow::Result;
 
 pub struct RefCountOptimizer {
     // keep track of the last use each SSA value has in each block (like a simple lifetime?)
     last_uses: HashMap<(BlockId, SsaId), usize>, 
-    type_map: HashMap<SsaId, Type>
+    type_map: HashMap<SsaId, (Type, Rep)>
 }
 
 impl RefCountOptimizer {
@@ -28,14 +28,14 @@ impl RefCountOptimizer {
     fn build_type_map(&mut self, f:&Function) {
         for bb in &f.blocks {
             for i in &bb.instructions {
-                if let Some(TypedValue { id, ty, .. }) = i.dest() {
-                    self.type_map.insert(*id, ty.clone());
+                if let Some(TypedValue { id, ty, rep }) = i.dest() {
+                    self.type_map.insert(*id, (ty.clone(), *rep));
                 }
             }
         }
         //don't forget params
         for p in &f.params {
-            self.type_map.insert(p.id, p.ty.clone());
+            self.type_map.insert(p.id, (p.ty.clone(), p.rep));
         }
     }
     
@@ -178,7 +178,7 @@ impl RefCountOptimizer {
         // points. Phi predecessors here always end in an unconditional jump
         // (the IR builder emits if-merge blocks that way), so retaining at the
         // predecessor's end runs only on that edge.
-        let needs_rc = |id: &SsaId| self.type_map.get(id).is_some_and(|t| t.needs_rc());
+        let needs_rc = |id: &SsaId| self.type_map.get(id).is_some_and(|(t, r)| t.needs_rc(*r));
         let mut retain_at_block_end: HashMap<BlockId, Vec<SsaId>> = HashMap::new();
         for bb in &f.blocks {
             for i in &bb.instructions {
@@ -212,8 +212,8 @@ impl RefCountOptimizer {
 
                 let consumed = i.consumes();
                 for consumed in consumed.iter() {
-                    if let Some(ty) = self.type_map.get(consumed) {
-                        if ty.needs_rc() {
+                    if let Some((ty, rep)) = self.type_map.get(consumed) {
+                        if ty.needs_rc(*rep) {
                             new_instr.push(Instruction::Retain { value: consumed.clone() });
                         }
                     }
@@ -227,9 +227,9 @@ impl RefCountOptimizer {
                     if borrowed_ids.contains(&used) {
                         continue;
                     }
-                    if let Some(ty) = self.type_map.get(&used) {
+                    if let Some((ty, rep)) = self.type_map.get(&used) {
                         // if the used value is heap allocated
-                        if ty.needs_rc() {
+                        if ty.needs_rc(*rep) {
                             if self.last_uses.get(&(bb.id, used)) == Some(&idx) {
                                 // Check if ANY reachable block uses this SSA id
                                 if !self.is_used_in_reachable_blocks_with_cfg(&cfg, bb.id, used) {
