@@ -7,7 +7,7 @@ use crate::{
     Backend, Tantalisp, codegen::runtime::{
         self, DispatchCache, JitCompilerHandle, TAG_FLOAT, TAG_KEYWORD, TAG_LIST, TAG_SYMBOL, alloc_closure, alloc_cons_cell, alloc_lisp_val, alloc_string, lisp_val_decref, lisp_val_incref, lisp_val_print_refcount, runtime_equals, runtime_get_var, runtime_list_concat, runtime_lookup_fn, runtime_map_assoc, runtime_map_contains, runtime_map_dissoc, runtime_map_get, runtime_map_keys, runtime_map_len, runtime_map_merge, runtime_map_new, runtime_map_vals, runtime_poly_assoc, runtime_poly_conj, runtime_poly_contains, runtime_poly_count, runtime_poly_empty_q, runtime_poly_first, runtime_poly_get, runtime_poly_nth, runtime_poly_rest, runtime_poly_seq, runtime_println, runtime_register_fn, runtime_require, runtime_set_add, runtime_set_contains, runtime_set_difference, runtime_set_intersection, runtime_set_len, runtime_set_new, runtime_set_remove, runtime_set_union, runtime_set_var, runtime_specialize_and_call, runtime_vector_get, runtime_vector_len, runtime_vector_new, runtime_vector_push, runtime_vector_set, type_assert_error_handler, value_not_a_function_error_handler
     }, ir::{
-        abstract_interpreter::AbstractInterpreter, instructions::{self, CompilationState, Function, Instruction, Terminator}, ir_types::{BlockId, Constant, FunctionId, FunctionSpecializationInterner, Operator, SpecializationKey, SsaId, SymbolId, Type::self, TypedValue}, lower_to_ir, ref_count_optimizer::RefCountOptimizer, type_applicator::TypeApplicator
+        abstract_interpreter::AbstractInterpreter, instructions::{self, CompilationState, Function, Instruction, Terminator}, ir_types::{BlockId, Constant, FunctionId, FunctionSpecializationInterner, Operator, Rep, SpecializationKey, SsaId, SymbolId, Type::self, TypedValue}, lower_to_ir, ref_count_optimizer::RefCountOptimizer, type_applicator::{TypeApplicator, coerce, CoerceAction}
     }, parser::SExpr
 };
 use crate::ir::namespaces::Namespaces;
@@ -1420,13 +1420,15 @@ impl<'ctx> CodeGen<'ctx> {
 
             let capture_val_ptr = self.closure_slot_ptr(closure_obj, i as u32)?;
             // TODO: properly fix in type_applicator (normalize_closure_captures)
-            // Defensively box unboxed values — closure captures are always ptrs
+            // Defensively box unboxed values — closure capture slots are always
+            // boxed LispVal ptrs.
             let (cap_ty, _) = self.lookup_ssa_id_with_type(captured)?;
-            let storable = if cap_ty.needs_boxing() {
-                let cap_ty = cap_ty.clone();
-                self.box_value(captured_val, &cap_ty)?.into()
-            } else {
-                captured_val
+            let cap_ty = cap_ty.clone();
+            let storable = match coerce(
+                (&cap_ty, Rep::canonical(&cap_ty)), (&Type::Any, Rep::Boxed))?
+            {
+                CoerceAction::Box => self.box_value(captured_val, &cap_ty)?.into(),
+                _ => captured_val,
             };
             self.builder.build_store(capture_val_ptr, storable.into_pointer_value())?;
         }
@@ -1515,7 +1517,7 @@ impl<'ctx> CodeGen<'ctx> {
                 Ok(val.into_pointer_value())
             }
             Type::Union(types) => {
-                let all_pointer_types = types.iter().all(|ty| !ty.needs_boxing());
+                let all_pointer_types = types.iter().all(|ty| Rep::canonical(ty) == Rep::Boxed);
                 if all_pointer_types {
                     self.call_retain(val)?;
                     Ok(val.into_pointer_value())
