@@ -28,7 +28,7 @@ impl RefCountOptimizer {
     fn build_type_map(&mut self, f:&Function) {
         for bb in &f.blocks {
             for i in &bb.instructions {
-                if let Some(TypedValue { id, ty}) = i.dest() {
+                if let Some(TypedValue { id, ty, .. }) = i.dest() {
                     self.type_map.insert(*id, ty.clone());
                 }
             }

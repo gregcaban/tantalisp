@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use super::ir_types::{BlockId, Constant, FunctionId, Operator, SsaId, SymbolId, Type, TypedValue};
+use super::ir_types::{BlockId, Constant, FunctionId, Operator, Rep, SsaId, SymbolId, Type, TypedValue};
 
 
 #[derive(Debug, Clone)]
@@ -249,7 +249,7 @@ impl Instruction {
     ) -> Instruction {
         let remap_ssa = |id: &SsaId| -> SsaId { ssa.get(id).copied().unwrap_or(*id) };
         let remap_tv = |tv: &TypedValue| -> TypedValue {
-            TypedValue { id: remap_ssa(&tv.id), ty: tv.ty.clone() }
+            TypedValue { id: remap_ssa(&tv.id), ty: tv.ty.clone(), rep: tv.rep }
         };
 
         match self {
@@ -581,6 +581,7 @@ pub struct GlobalBinding {
 #[derive(Clone, Debug)]
 pub struct SsaInfo {
     pub ty: Type,
+    pub rep: Rep,
     pub function_id: Option<FunctionId>
 }
 
@@ -646,7 +647,7 @@ impl CompilationState {
 
     /// Add a global variable definition
     pub(crate) fn add_def(&mut self, sym_id: SymbolId, name: &str, ssa_id: SsaId, val_type: Type) {
-        self.ssa_types.insert(ssa_id, SsaInfo { ty: val_type.clone(), function_id: None });
+        self.ssa_types.insert(ssa_id, SsaInfo { rep: Rep::canonical(&val_type), ty: val_type.clone(), function_id: None });
         self.globals.insert(sym_id, GlobalBinding { 
                 name: name.to_string(), 
                 ty: val_type, 
@@ -660,14 +661,17 @@ impl CompilationState {
     }
 
     pub(crate) fn add_ssa_info(&mut self, id: SsaId, ty: Type, function_id: Option<FunctionId>) {
-        self.ssa_types.insert(id, SsaInfo { ty , function_id });
+        self.ssa_types.insert(id, SsaInfo { rep: Rep::canonical(&ty), ty, function_id });
     }
 
     pub(crate) fn set_ssa_type(&mut self, id: SsaId, ty: Type) {
         self.ssa_types
             .entry(id)
-            .and_modify(|e| e.ty = ty.clone())
-            .or_insert(SsaInfo { ty , function_id: None });
+            .and_modify(|e| {
+                e.rep = Rep::canonical(&ty);
+                e.ty = ty.clone();
+            })
+            .or_insert_with(|| SsaInfo { rep: Rep::canonical(&ty), ty, function_id: None });
     }
 
     pub(crate) fn add_lambda_creator(&mut self, lambda_id: FunctionId, creator_id: FunctionId) {
@@ -751,7 +755,7 @@ impl CompilationState {
 
         // Build cloned function with remapped SSA IDs, same Block IDs
         let new_params: Vec<TypedValue> = original.params.iter().map(|p| {
-            TypedValue { id: ssa_remap[&p.id], ty: p.ty.clone() }
+            TypedValue { id: ssa_remap[&p.id], ty: p.ty.clone(), rep: p.rep }
         }).collect();
 
         let new_blocks: Vec<BasicBlock> = source_blocks.iter().map(|bb| {
@@ -1032,7 +1036,7 @@ use super::*;
 
 
     fn int_val(id: SsaId) -> TypedValue {
-        TypedValue { id, ty: Type::Int }
+        TypedValue::new(id, Type::Int)
     }
 
     #[test]
