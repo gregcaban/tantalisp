@@ -371,6 +371,7 @@ impl<'n> IrLoweringContext<'n> {
     pub fn lower_expr(&mut self, expr: &SExpr) -> Result<SsaId> {
         match expr {
             SExpr::Int(i)  =>  self.emit_constant(Type::Int, Constant::Int(*i)),
+            SExpr::Float(f) => self.emit_constant(Type::Float, Constant::Float(*f)),
             SExpr::Bool(b) => self.emit_constant( Type::Bool, Constant::Bool(*b)),
             SExpr::String(s) =>  self.emit_constant( Type::String, Constant::String(s.clone())),
             SExpr::Keyword(ns, k) => self.emit_constant(Type::BoxedLispVal, Constant::Keyword(self.keyword_fqn(ns, k))),

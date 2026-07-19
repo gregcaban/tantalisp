@@ -325,6 +325,7 @@ impl Interpreter {
     pub fn eval_expr(&mut self, ns: &mut Namespaces, locals: &mut Locals, expr: SExpr) -> Result<SExpr> {
         match expr {
             SExpr::Int(n) => Ok(SExpr::Int(n)),
+            SExpr::Float(f) => Ok(SExpr::Float(f)),
             SExpr::Bool(b) => Ok(SExpr::Bool(b)),
             SExpr::String(s) => Ok(SExpr::String(s)),
             SExpr::Keyword(ns, s) => Ok(SExpr::Keyword(ns, s)),

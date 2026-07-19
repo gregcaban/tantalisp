@@ -10,18 +10,6 @@ pub fn parse<'a>(tokens: &'a [Token], namespaces: &'a Namespaces) -> Result<Vec<
 
 }
 
-/// Walk an SExpr and qualify bare symbols to the given namespace.
-/// Used by quasiquote (`syntax-quote`) to bake current_ns into template
-/// symbols at parse time, achieving Clojure-style hygiene without any
-/// post-eval qualification of user code. Args passed via `~unquote` are
-/// parsed via the regular path and stay bare; only template symbols
-/// (the bare arm of `next_quoted`) flow through here.
-///
-/// Skipped (stay bare):
-/// - Special forms (`if`, `fn`, `def`, `let`, `do`, `defmacro`, `nil`)
-/// - Primops (`+`, `-`, `*`, `list`, `concat`, `count`, etc.)
-/// - Symbols already qualified (non-empty ns)
-/// - Quoted contents — `'foo` is an explicit symbol-as-data literal.
 fn qualify_template_sexpr(expr: SExpr, current_ns: &str) -> SExpr {
     match expr {
         SExpr::Symbol(ns, name)
@@ -54,6 +42,7 @@ fn qualify_template_sexpr(expr: SExpr, current_ns: &str) -> SExpr {
 #[derive(Clone)]
 pub enum SExpr {
     Int(i64),
+    Float(f64),
     Bool(bool),
     String(String), 
     Symbol(String, String),
@@ -106,10 +95,6 @@ impl SExpr {
 pub struct Parser<'a> {
     tokens: &'a [Token],
     pos: usize,
-    /// Read-only reference for resolving the current namespace name when
-    /// qualifying quasiquote template symbols. Read on demand so that if
-    /// callers ever switch ns mid-program (e.g., via `(ns ...)` between
-    /// parse calls), the next parse picks up the new value.
     namespaces: &'a Namespaces,
 }
 
@@ -159,7 +144,8 @@ impl<'a> Parser<'a> {
         self.peek()
             .map(|e| {
                 match e {
-                    Token::Int(_) => self.consume_int(), 
+                    Token::Int(_) => self.consume_int(),
+                    Token::Float(_) => self.consume_float(), 
                     Token::Bool(_) => self.consume_bool(),
                     Token::String(_) => self.consume_string(),
                     Token::Symbol(_) => self.consume_symbol(),
@@ -195,8 +181,6 @@ impl<'a> Parser<'a> {
         &self.namespaces.current_name
     }
 
-    /// Parse a quasiquoted list body: elements between ( and ), desugared to (concat ...).
-    /// Caller must consume the opening '(' before calling. Consumes the closing ')'.
     fn consume_qq_list(&mut self) -> Result<SExpr> {
         let mut parts = vec![SExpr::symbol("concat")];
         while self.peek() != Some(&Token::RightParen) {
@@ -210,17 +194,6 @@ impl<'a> Parser<'a> {
         Ok(SExpr::List(parts))
     }
 
-    /// Parse a quasiquoted vector body: elements between [ and ], desugared to
-    /// (vec ...). Caller consumes the opening '['; this consumes the closing ']'.
-    /// Unlike a list (built via concat of `(list ...)` parts), a vector is built
-    /// by `vec`, a variadic vector constructor, so each element is a *direct*
-    /// positional arg:
-    ///   bare expr => 'expr   — template symbol; qualified to current_ns for hygiene.
-    ///   ~expr     => expr    — unquoted; embedded as-is.
-    ///   (...)     => (concat ...)   — nested qq list; evaluates to a list value.
-    ///   [...]     => (vec ...)      — nested qq vector.
-    /// `~@` splice is unsupported here: `vec` takes positional args, not a spliced
-    /// sequence. The common case (binding vectors like `[t# ~a]`) needs no splice.
     fn consume_qq_vector(&mut self) -> Result<SExpr> {
         let mut parts = vec![SExpr::symbol("vec")];
         loop {
@@ -256,15 +229,6 @@ impl<'a> Parser<'a> {
         Ok(SExpr::List(parts))
     }
 
-    /// Parse the next element inside a quasiquoted list.
-    /// Wraps result for use as an arg to (concat ...):
-    ///   bare expr => (list 'expr)   — template symbol; qualified to current_ns
-    ///                                 here to bake in macro hygiene at parse time.
-    ///   ~expr     => (list expr)    — unquoted; embedded as-is, no qualification.
-    ///   ~@expr    => expr           — unquote-splice; same.
-    ///   (...)     => (list (concat ...))   — recursive qq; symbols inside its
-    ///                                        bare arms get qualified by recursion.
-    ///   [...]     => (list (vec ...))      — recursive qq vector.
     fn next_quoted(&mut self) -> Option<Result<SExpr>> {
         Some(match self.peek()? {
             Token::Unquote => {
@@ -287,9 +251,6 @@ impl<'a> Parser<'a> {
                     .map(|vec_form| SExpr::list_of(&[SExpr::symbol("list"), vec_form]))
             }
             Token::QuasiQuote => {
-                // Nested quasiquote — the inner `\`` already applied its own
-                // hygiene (qualified its template symbols). Don't re-qualify
-                // the result here, just embed it as a literal.
                 self.next()?.map(|inner|
                     SExpr::list_of(&[SExpr::symbol("list"), SExpr::quoted(inner)])
                 )
@@ -425,6 +386,14 @@ impl<'a> Parser<'a> {
             bail!("Failed to parse IntToken, expected int.")
         }
     }
+
+    fn consume_float(&mut self) -> Result<SExpr> {
+        if let Some(Token::Float(f)) = self.consume() {
+            Ok(SExpr::Float(*f))
+        } else {
+            bail!("Failed to parse FloatToken, expected Float")
+        }
+    }
     
     fn consume_string(&mut self) -> Result<SExpr> {
         if let Some(Token::String(s)) =  self.consume() {
@@ -451,10 +420,6 @@ impl<'a> Parser<'a> {
 
     fn consume_keyword(&mut self) -> Result<SExpr> {
         if let Some(Token::Keyword(body)) = self.consume() {
-            // The lexer strips only the FIRST `:`. A `::`-prefixed keyword
-            // therefore arrives with a leading `:` still on `body` — these are
-            // auto-resolved: `::name` → current ns, `::alias/name` → the ns the
-            // alias points to (resolved here, at read time).
             if let Some(rest) = body.strip_prefix(':') {
                 return match rest.split_once('/') {
                     Some((alias, name)) if !alias.is_empty() && !name.is_empty() => {
@@ -468,10 +433,6 @@ impl<'a> Parser<'a> {
                     _ => bail!("malformed auto-resolved keyword `::{}`", rest),
                 };
             }
-
-            // Literal keyword. Only treat `/` as a ns separator when both sides
-            // are non-empty; otherwise it's a bare keyword (e.g. `:/`). The ns of
-            // a literal `:ns/name` is kept verbatim — not resolved or validated.
             match body.split_once('/') {
                 Some((ns, name)) if !ns.is_empty() && !name.is_empty() =>
                     Ok(SExpr::qualified_keyword(ns, name)),
@@ -546,7 +507,8 @@ impl std::fmt::Debug for SExpr {
             SExpr::Map(pairs) => write!(f, "Map({:?})", pairs),
             SExpr::Set(elems) => write!(f, "Set({:?})", elems),
             SExpr::BuiltinFn(name, _) => write!(f, "BuiltinFn({})", name),
-            SExpr::Keyword(ns, k) => if ns.is_empty() { write!(f, "Keyword({})", k) } else { write!(f, "Keyword({}/{})", ns, k)} 
+            SExpr::Keyword(ns, k) => if ns.is_empty() { write!(f, "Keyword({})", k) } else { write!(f, "Keyword({}/{})", ns, k)}
+            SExpr::Float(v) => write!(f, "Float({})", v),
         }
     }
 }
@@ -555,6 +517,7 @@ impl PartialEq for SExpr {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (SExpr::Int(a), SExpr::Int(b)) => a == b,
+            (SExpr::Float(a), SExpr::Float(b)) => a == b,
             (SExpr::Bool(a), SExpr::Bool(b)) => a == b,
             (SExpr::String(a), SExpr::String(b)) => a == b,
             (SExpr::Symbol(ns_a, a), SExpr::Symbol(ns_b, b)) => ns_a == ns_b && a == b,
@@ -578,6 +541,7 @@ impl std::fmt::Display for SExpr {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             SExpr::Int(n) => write!(f, "{}", n),
+            SExpr::Float(n) => write!(f, "{:?}", n),
             SExpr::Bool(b) => write!(f, "{}", if *b { "true" } else { "false" }),
             SExpr::String(s) => write!(f, "\"{}\"", s),
             SExpr::Symbol(ns, s) => if ns.is_empty() { write!(f, "{}", s) } else {  write!(f, "{}/{}", ns, s) },
