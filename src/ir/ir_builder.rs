@@ -32,7 +32,7 @@ impl FunctionIrBuilder {
         let id = SsaId(*global_ssa_counter);
         *global_ssa_counter += 1;
 
-        TypedValue { id, ty }
+        TypedValue::new(id, ty)
     }
 
     pub fn fresh_bloc(&mut self) -> BlockId {
@@ -933,12 +933,12 @@ fn get_or_create_primop_wrapper(namespace: &mut CompilationState, op: Operator) 
 
     let p0_id = SsaId(namespace.next_ssa_id); namespace.next_ssa_id += 1;
     let p1_id = SsaId(namespace.next_ssa_id); namespace.next_ssa_id += 1;
-    let p0 = TypedValue { id: p0_id, ty: Type::Any };
-    let p1 = TypedValue { id: p1_id, ty: Type::Any };
+    let p0 = TypedValue::new(p0_id, Type::Any);
+    let p1 = TypedValue::new(p1_id, Type::Any);
 
     let primop_result_ty = op.result_type(&[Type::Any, Type::Any]);
     let primop_dest_id = SsaId(namespace.next_ssa_id); namespace.next_ssa_id += 1;
-    let primop_dest = TypedValue { id: primop_dest_id, ty: primop_result_ty.clone() };
+    let primop_dest = TypedValue::new(primop_dest_id, primop_result_ty.clone());
 
     let mut instructions = vec![
         Instruction::PrimOp { dest: primop_dest, op, args: vec![p0_id, p1_id] },
@@ -947,7 +947,7 @@ fn get_or_create_primop_wrapper(namespace: &mut CompilationState, op: Operator) 
     // Originals return BoxedLispVal (uniform ptr ABI) — box scalar results before return.
     let return_val = if primop_result_ty.needs_boxing() {
         let box_id = SsaId(namespace.next_ssa_id); namespace.next_ssa_id += 1;
-        let box_dest = TypedValue { id: box_id, ty: Type::BoxedLispVal };
+        let box_dest = TypedValue::new(box_id, Type::BoxedLispVal);
         instructions.push(Instruction::Box { dest: box_dest, value: primop_dest_id });
         box_id
     } else {

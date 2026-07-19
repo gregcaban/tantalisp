@@ -115,6 +115,43 @@ pub enum Type {
     Bottom,
 }
 
+/// How a value is materialized in an SSA register, orthogonal to its semantic
+/// `Type` (see `proposals/type-vs-representation.md`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Rep {
+    /// The type's native form: i64 for Int, f64 for Float, i1 for Bool,
+    /// payload ptr for String/List/Vector/Map/Set, closure ptr for Function.
+    Native,
+    /// *mut LispValLayout — tag + data. Valid for any type; required when the
+    /// static type is Any/Union (unknown type has no native form).
+    Boxed,
+}
+
+impl Rep {
+    /// The default rep for a type: Native when concrete, Boxed otherwise.
+    /// `(Any | Union | Bottom | Numeric, Native)` is illegal — an unknown type
+    /// has no native form (`Numeric` abstracts over two different native
+    /// forms, i64 and f64, which is the same problem).
+    pub fn canonical(ty: &Type) -> Rep {
+        match ty {
+            Type::Int | Type::Float | Type::Bool
+            | Type::String | Type::List | Type::Vector | Type::Map | Type::Set
+            | Type::Function { .. } => Rep::Native,
+            Type::BoxedLispVal | Type::Any | Type::Union(_)
+            | Type::Bottom | Type::Numeric => Rep::Boxed,
+        }
+    }
+}
+
+impl fmt::Display for Rep {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Rep::Native => Ok(()),          // Native is unmarked in IR dumps
+            Rep::Boxed => write!(f, "^boxed"),
+        }
+    }
+}
+
 /// Ground types pre-registered in every `core` namespace at creation. Stored
 /// inline in `Namespace::types` (no interning / `TypeId` indirection), so
 /// registration needs nothing but the namespace itself. Reintroduce interning
@@ -700,11 +737,37 @@ impl Operator {
 }
 
 
-/// A value with type annotation
+/// A value with type annotation and representation.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TypedValue {
     pub id: SsaId,
     pub ty: Type,
+    pub rep: Rep,
+}
+
+impl TypedValue {
+    /// A value in its type's canonical representation.
+    pub fn new(id: SsaId, ty: Type) -> TypedValue {
+        let rep = Rep::canonical(&ty);
+        TypedValue { id, ty, rep }
+    }
+
+    /// A value of the given type in the boxed representation
+    /// (*mut LispValLayout), regardless of the type's canonical rep.
+    pub fn boxed(id: SsaId, ty: Type) -> TypedValue {
+        TypedValue { id, ty, rep: Rep::Boxed }
+    }
+}
+
+impl fmt::Display for TypedValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Only the non-canonical states are interesting: `%3: Int^boxed`.
+        if self.rep == Rep::canonical(&self.ty) {
+            write!(f, "{}: {}", self.id, self.ty)
+        } else {
+            write!(f, "{}: {}{}", self.id, self.ty, self.rep)
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

@@ -74,7 +74,7 @@ mod constraint_solver_tests {
     use super::super::ir_types::{BlockId, FunctionId, SsaId, TypedValue};
 
     fn tv(id: u32, ty: Type) -> TypedValue {
-        TypedValue { id: SsaId(id), ty }
+        TypedValue::new(SsaId(id), ty)
     }
 
     fn fn_with(params: Vec<TypedValue>, instrs: Vec<Instruction>, ret: SsaId) -> Function {

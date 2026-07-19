@@ -159,7 +159,7 @@ impl TypeApplicator {
                         cs.next_ssa_id += 1;
                         cs.set_ssa_type(boxed_id, Type::BoxedLispVal);
                         coercions.push(Instruction::Box {
-                            dest: TypedValue { id: boxed_id, ty: Type::BoxedLispVal },
+                            dest: TypedValue::new(boxed_id, Type::BoxedLispVal),
                             value: *arg_ssa,
                         });
                         new_args[i] = boxed_id;
@@ -170,7 +170,7 @@ impl TypeApplicator {
                         cs.next_ssa_id += 1;
                         cs.set_ssa_type(unboxed_id, param_type.clone());
                         coercions.push(Instruction::Unbox {
-                            dest: TypedValue { id: unboxed_id, ty: param_type.clone() },
+                            dest: TypedValue::new(unboxed_id, param_type.clone()),
                             value: *arg_ssa,
                             expected_type: param_type.clone(),
                         });
@@ -191,7 +191,7 @@ impl TypeApplicator {
                         cs.next_ssa_id += 1;
                         cs.set_ssa_type(coerced_id, param_type.clone());
                         coercions.push(Instruction::Coerce {
-                            dest: TypedValue { id: coerced_id, ty: param_type.clone() },
+                            dest: TypedValue::new(coerced_id, param_type.clone()),
                             value: *arg_ssa,
                             from: arg_type,
                             to: param_type.clone() });
@@ -278,7 +278,7 @@ impl TypeApplicator {
                     cs.next_ssa_id += 1;
                     cs.set_ssa_type(coerced_id, Type::Float);
                     coercions.push(Instruction::Coerce {
-                        dest: TypedValue { id: coerced_id, ty: Type::Float },
+                        dest: TypedValue::new(coerced_id, Type::Float),
                         value: *arg_ssa,
                         from: Type::Int,
                         to: Type::Float,
@@ -337,7 +337,7 @@ impl TypeApplicator {
         for (phi_block_id, phi_instr_idx, inc_idx, old_val_id, src_block_id) in fixups {
             let boxed_id = SsaId(ns.next_ssa_id);
             ns.next_ssa_id += 1;
-            let boxed_dest = TypedValue { id: boxed_id, ty: Type::BoxedLispVal };
+            let boxed_dest = TypedValue::new(boxed_id, Type::BoxedLispVal);
 
             ns.set_ssa_type(boxed_id, Type::BoxedLispVal);
 
@@ -626,7 +626,7 @@ mod lower_type_asserts_tests {
     use super::super::instructions::{BasicBlock, Instruction, Terminator};
 
     fn tv(id: u32, ty: Type) -> TypedValue {
-        TypedValue { id: SsaId(id), ty }
+        TypedValue::new(SsaId(id), ty)
     }
 
     fn one_block_fn(instrs: Vec<Instruction>, ret: SsaId) -> Function {
@@ -713,7 +713,7 @@ mod lower_type_asserts_tests {
             id: FunctionId(id),
             name: format!("f{id}"),
             params: params.into_iter().enumerate()
-                .map(|(i, ty)| TypedValue { id: SsaId(1000 + i as u32), ty })
+                .map(|(i, ty)| TypedValue::new(SsaId(1000 + i as u32), ty))
                 .collect(),
             return_type: Type::Any,
             blocks: vec![BasicBlock {
