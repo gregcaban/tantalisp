@@ -1081,12 +1081,12 @@ impl<'ctx> CodeGen<'ctx> {
     }
     
     fn emit_load_capture(&mut self, dest: &TypedValue, index: u32) -> Result<()> {
-        // Captures are always boxed (*mut LispValLayout), and a LoadCapture dest is
-        // ALWAYS BoxedLispVal — it can't be refined to an unboxed type: the IR builder
-        // creates it BoxedLispVal, the abstract interpreter hardcodes its type to
-        // BoxedLispVal, and backward refinement only narrows parameters (a capture dest
-        // is never a param). Consumers unbox as needed (get_int_operand for arithmetic,
-        // normalize_call_args for call args), so no Unbox is needed here.
+        // Captures are always boxed (*mut LispValLayout): a LoadCapture dest is
+        // (Any, Boxed) — the IR builder creates it that way, the abstract
+        // interpreter hardcodes it, and backward refinement only narrows
+        // parameters (a capture dest is never a param). Consumers unbox as
+        // needed (get_int_operand for arithmetic, normalize_call_args for call
+        // args), so no Unbox is needed here.
         // calling convention is that captured_env ptr is always the first parameter
         let captured_env = self.current_function
                             .map(|f| f.get_first_param())
@@ -1231,7 +1231,7 @@ impl<'ctx> CodeGen<'ctx> {
 
             // Indirect call: either unknown identity, or known closure with captures.
             // Uses runtime_specialize_and_call for dispatch with caching.
-            (Type::Function { .. } | Type::Any | Type::BoxedLispVal, _) => {
+            (Type::Function { .. } | Type::Any | Type::BoxedLispVal | Type::Union(_), _) => {
                 let (_, _, func_val) = self.lookup_ssa_id_with_type(func)?;
                 let lisp_val_ptr = func_val.into_pointer_value();
 

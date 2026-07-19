@@ -720,9 +720,10 @@ impl<'n> IrLoweringContext<'n> {
              .cloned()
              .collect();
 
-        // Populate env with LoadCapture SSAs for captured vars
+        // Populate env with LoadCapture SSAs for captured vars.
+        // A capture is (Any, Boxed): unknown type, boxed representation.
         for (i, var_name) in captured_free_variables.iter().enumerate() {
-            let dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, Type::BoxedLispVal);
+            let dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, Type::Any);
             let dest_id = dest.id;
             let bb = self.current_block()?;
             bb.emit(Instruction::LoadCapture { dest, index: i as u32 });
@@ -816,7 +817,8 @@ impl<'n> IrLoweringContext<'n> {
         // Extract return type from function signature
         let return_type = match &func_type {
             Type::Function { return_type, .. } => return_type.as_ref().clone(),
-            Type::Any | Type::BoxedLispVal => Type::Any,  // Unknown return function, assume boxed
+            // Unknown/mixed callee (runtime tag dispatch), unknown boxed return
+            Type::Any | Type::BoxedLispVal | Type::Union(_) => Type::Any,
             _ => bail!("Cannot call non-function type: {}", func_type)
         };
 
