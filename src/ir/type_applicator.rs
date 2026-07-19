@@ -418,11 +418,13 @@ impl TypeApplicator {
                 if let Instruction::Call { dest, func, .. } = i {
                     if let Some(Type::Function { return_type, .. }) = ns.lookup_ssa_type(func) {
                         dest.ty = (**return_type).clone();
-                        ns.set_ssa_type(dest.id, (**return_type).clone());
+                        dest.rep = Rep::canonical(&dest.ty);
+                        ns.set_ssa_type(dest.id, dest.ty.clone());
                     }
                 } else if let Some(dest) = i.dest_mut() {
-                    if let Some(ty) = ns.lookup_ssa_type(&dest.id) {
-                        dest.ty = ty.clone();
+                    if let Some(info) = ns.lookup_ssa_info(&dest.id) {
+                        dest.ty = info.ty.clone();
+                        dest.rep = info.rep;
                     }
                 }
             }
@@ -440,6 +442,7 @@ impl TypeApplicator {
                 if let Some(dest) = i.dest_mut() {
                     if dest.ty == Type::Numeric {
                         dest.ty = Type::Int;
+                        dest.rep = Rep::canonical(&Type::Int);
                         ns.set_ssa_type(dest.id, Type::Int);
                     }
                 }
@@ -496,6 +499,7 @@ impl TypeApplicator {
                             if *func == f.id {
                                 ns.set_ssa_type(dest.id, return_type.clone());
                                 dest.ty = return_type.clone();
+                                dest.rep = Rep::canonical(&dest.ty);
                             }
                         }
                     }
@@ -505,10 +509,10 @@ impl TypeApplicator {
     }
 
     /// Lower every `TypeAssert` into a concrete instruction so it never reaches
-    /// codegen (§7.3 of the type-annotations proposal). `needs_boxing()` is the
-    /// representation discriminator — true only for `Int`/`Bool` (unboxed
-    /// scalars), false for every pointer type (`Any`, `String`, `List`, …). A
-    /// representation change happens iff `value` and `dest` disagree on it:
+    /// codegen (§7.3 of the type-annotations proposal). `Rep::canonical` is the
+    /// representation discriminator — `Native` for unboxed scalars, `Boxed` for
+    /// every pointer type (`Any`, `String`, `List`, …). A representation change
+    /// happens iff `value` and `dest` disagree on it (resolved via `coerce`):
     ///
     ///   - dest scalar, value pointer  → checked `Unbox` (narrowing, e.g. `Any`→`Int`)
     ///   - dest pointer, value scalar  → `Box` (widening, e.g. `Int`→`Any`)
