@@ -277,6 +277,14 @@ impl DispatchCache {
     pub fn insert(&mut self, function_id: u32, arg_tags: Vec<u8>, fn_ptr: *const u8) {
         self.cache.insert((function_id, arg_tags), fn_ptr);
     }
+
+    /// Drop negative entries (null fn_ptrs cached after a failed
+    /// specialization) so the next eval line gets a fresh attempt — e.g. a
+    /// failure caused by a not-yet-defined global stops being permanent once
+    /// the user defines it.
+    pub fn purge_failures(&mut self) {
+        self.cache.retain(|_, fn_ptr| !fn_ptr.is_null());
+    }
 }
 
 /// Opaque handle to the JIT compiler, passed to runtime_specialize_and_call.
@@ -339,10 +347,11 @@ pub extern "C" fn runtime_specialize_and_call(
                 // No compiler handle, fall back to all-Any from function table
                 runtime_lookup_fn(fn_table_ptr, function_id)
             };
-            // Cache the result for future calls with the same type signature
-            if !new_fn_ptr.is_null() {
-                dispatch_cache.insert(function_id, arg_tags, new_fn_ptr);
-            }
+            // Cache the result for future calls with the same type signature —
+            // including a null (failure): without the negative entry, a hot
+            // loop re-runs the entire specialization pipeline on every call.
+            // Negative entries are purged at the start of each REPL eval.
+            dispatch_cache.insert(function_id, arg_tags, new_fn_ptr);
             new_fn_ptr
         };
 

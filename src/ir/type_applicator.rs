@@ -93,22 +93,29 @@ impl TypeApplicator {
                                         .any(|instr| matches!(instr, Instruction::LoadCapture { .. })))
                                     .unwrap_or(false);
                                 if !has_captures {
-                                    let arg_types: Vec<Type> = args.iter()
-                                        .map(|a| ns.lookup_ssa_type(a).cloned().unwrap_or(Type::Any))
-                                        .collect();
-                                    let arg_fn_ids: Vec<Option<FunctionId>> = args.iter()
-                                        .map(|a| ns.lookup_ssa_info(a).and_then(|i| i.function_id))
-                                        .collect();
-                                    let spec_key = (original, arg_types, arg_fn_ids, SpecAbi::Canonical);
-                                    if let Some((clone_id, _)) = spec_cache.get(&spec_key) {
-                                        let dead_ssa = *func;
-                                        *i = Instruction::DirectCall {
-                                            dest: dest.clone(),
-                                            func: *clone_id,
-                                            args: args.clone(),
-                                        };
-                                        dead_func_ssas.push(dead_ssa);
+                                    // rewrite to DirectCall only
+                                    // when EVERY arg type is concrete 
+                                    let arg_types = args.iter()
+                                        .map(|a| ns.lookup_ssa_type(a)
+                                            .cloned()
+                                            .filter(|t| t.is_concrete()))
+                                        .collect::<Option<Vec<Type>>>();
+                                    if let Some(arg_types) = arg_types {
+                                        let arg_fn_ids: Vec<Option<FunctionId>> = args.iter()
+                                            .map(|a| ns.lookup_ssa_info(a).and_then(|i| i.function_id))
+                                            .collect();
+                                        let spec_key = (original, arg_types, arg_fn_ids, SpecAbi::Canonical);
+                                        if let Some((clone_id, _)) = spec_cache.get(&spec_key) {
+                                            let dead_ssa = *func;
+                                            *i = Instruction::DirectCall {
+                                                dest: dest.clone(),
+                                                func: *clone_id,
+                                                args: args.clone(),
+                                            };
+                                            dead_func_ssas.push(dead_ssa);
+                                        }
                                     }
+
                                 }
                             }
                         }
@@ -622,14 +629,12 @@ impl TypeApplicator {
         Ok(())
     }
 
-    /// Enforce the AllBoxed return contract: the universal indirect-call site
-    /// transmutes to `fn(ptr,…) -> ptr`, so an AllBoxed clone must return a
-    /// boxed LispVal no matter what its body computes. The builder only boxes
-    /// what was scalar AT BUILD time — specialization can turn an Any-typed
-    /// call result into a native scalar afterwards (e.g. a body call rewritten
-    /// to a DirectCall of a native `(Int)->Int` clone). Insert the missing Box
-    /// on Native-rep return values, and pin the signature-level return type to
-    /// the boxed unknown (the semantic return type lives in the spec_cache).
+    /// Enforce the AllBoxed return contract: the indirect-call site calls
+    /// through `fn(ptr,…) -> ptr`, so an AllBoxed clone must return a boxed
+    /// LispVal no matter what its body computes. The builder only boxes what
+    /// was scalar at build time, and specialization can make a return value
+    /// native afterwards — so insert the missing Box on Native-rep return
+    /// values and pin the signature-level return type to the boxed unknown.
     pub fn normalize_boxed_return(cs: &mut CompilationState, f: &mut Function) {
         for bb in &mut f.blocks {
             if let Terminator::Return { value } = &mut bb.terminator {
@@ -647,10 +652,9 @@ impl TypeApplicator {
                 }
             }
         }
-        // Even an already-boxed return value may carry a scalar semantic type
-        // (e.g. an identity fn returning its (Int, Boxed) param) — the
-        // signature must still be ptr, so the Function-level return type is
-        // the boxed unknown unconditionally.
+        // An already-boxed return value may still carry a scalar semantic type
+        // (identity fn returning its (Int, Boxed) param) — the signature must
+        // be ptr regardless.
         f.return_type = Type::Any;
     }
 

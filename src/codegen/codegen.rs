@@ -7,7 +7,7 @@ use crate::{
     Backend, Tantalisp, codegen::runtime::{
         self, DispatchCache, JitCompilerHandle, TAG_FLOAT, TAG_KEYWORD, TAG_LIST, TAG_SYMBOL, alloc_closure, alloc_cons_cell, alloc_lisp_val, alloc_string, lisp_val_decref, lisp_val_incref, lisp_val_print_refcount, runtime_equals, runtime_get_var, runtime_list_concat, runtime_lookup_fn, runtime_map_assoc, runtime_map_contains, runtime_map_dissoc, runtime_map_get, runtime_map_keys, runtime_map_len, runtime_map_merge, runtime_map_new, runtime_map_vals, runtime_poly_assoc, runtime_poly_conj, runtime_poly_contains, runtime_poly_count, runtime_poly_empty_q, runtime_poly_first, runtime_poly_get, runtime_poly_nth, runtime_poly_rest, runtime_poly_seq, runtime_println, runtime_register_fn, runtime_require, runtime_set_add, runtime_set_contains, runtime_set_difference, runtime_set_intersection, runtime_set_len, runtime_set_new, runtime_set_remove, runtime_set_union, runtime_set_var, runtime_specialize_and_call, runtime_vector_get, runtime_vector_len, runtime_vector_new, runtime_vector_push, runtime_vector_set, type_assert_error_handler, value_not_a_function_error_handler
     }, ir::{
-        abstract_interpreter::AbstractInterpreter, instructions::{self, CompilationState, Function, Instruction, Terminator}, ir_types::{BlockId, Constant, FunctionId, FunctionSpecializationInterner, Operator, Rep, SpecAbi, SpecializationKey, SsaId, SymbolId, Type::{self, Bool}, TypedValue}, lower_to_ir, ref_count_optimizer::RefCountOptimizer, type_applicator::{CoerceAction, TypeApplicator, coerce}
+        abstract_interpreter::AbstractInterpreter, instructions::{self, CompilationState, Function, Instruction, Terminator}, ir_types::{BlockId, Constant, FunctionId, FunctionSpecializationInterner, Operator, Rep, SpecAbi, SpecializationKey, SsaId, SymbolId, Type::self, TypedValue}, lower_to_ir, ref_count_optimizer::RefCountOptimizer, type_applicator::{CoerceAction, TypeApplicator, coerce}
     }, parser::SExpr
 };
 use crate::ir::namespaces::Namespaces;
@@ -233,6 +233,10 @@ macro_rules! numeric_binop {
 impl<'ctx> CodeGen<'ctx> {
     pub fn repl_compile(&mut self, cs: &mut CompilationState, tantalisp_ptr: *mut std::ffi::c_void) -> Result<String> {
 
+        // A new eval line may define globals a previously-failed runtime
+        // specialization was missing — give those tag tuples a fresh attempt.
+        unsafe { (*self.dispatch_cache).purge_failures(); }
+
         // Delete old entry function from LLVM module and our tracking maps
         if let Some(entry_fn) = cs.get_entry_fn() {
             if let Some(llvm_fn) = self.module.get_function(&entry_fn.name) {
@@ -351,10 +355,9 @@ impl<'ctx> CodeGen<'ctx> {
     fn runtime_specialize_inner(&mut self, cs: &mut CompilationState,  function_id: u32, arg_tags: &[u8]) -> Result<usize> {
         let func_id = FunctionId(function_id);
 
-        // For indirect calls, always use all-Any params. The function body
-        // gets Unbox/Box from apply_types for the all-ptr ABI used by indirect callers.
-        // arg_tags are the cache key — the compiled version is the same all-Any function
-        // regardless of arg types, but future work could compile type-specific versions.
+        // Tag-typed specialization: the runtime tags become the clone's param
+        // types, with the AllBoxed ABI (every param (T, Boxed), boxed return)
+        // required by the universal indirect call site.
         let param_count = arg_tags.len();
         let param_types: Vec<Type> = arg_tags.iter()
             .map(|&tag| CodeGen::lisp_val_tag_to_type(tag))
@@ -372,13 +375,11 @@ impl<'ctx> CodeGen<'ctx> {
         let cache_key = (func_id, param_types.clone(), no_fn_ids, SpecAbi::AllBoxed);
         let &(clone_id, _) = spec_cache.get(&cache_key).ok_or(anyhow!("runtime_specialise: Empty spec_cache for {:?}", cache_key))?;
 
-        // The analysis may have created MORE clones than the requested one:
-        // callees reached from the AllBoxed body get their own Canonical
-        // clones, and rewrite_calls points DirectCalls at them. Every clone
-        // not yet through codegen must be compiled alongside the requested
-        // one, or its callers fail LLVM lookup at emit time. Each clone's abi
-        // is recovered from its spec-cache key (the requested clone is
-        // AllBoxed; analysis-created nested clones are Canonical).
+        // The analysis may create more clones than the requested one (callees
+        // reached from the body get their own Canonical clones, DirectCalled
+        // by rewrite_calls) — every clone not yet through codegen must be
+        // compiled here, or its callers fail LLVM lookup. Each clone's abi
+        // comes from its spec-cache key.
         let mut to_compile: Vec<(FunctionId, SpecAbi)> = Vec::new();
         let mut seen: HashSet<FunctionId> = HashSet::new();
         for (key, (id, _)) in &spec_cache {
@@ -393,10 +394,9 @@ impl<'ctx> CodeGen<'ctx> {
             to_compile.push((*id, key.3));
         }
 
-        // Pass pipeline per clone, same order as apply_all (two-paths rule):
-        // coercions after apply_types, arg normalization, then RC on the
-        // final shape. Must run for ALL clones before any signature is
-        // declared — apply_types finalizes the return type the signature uses.
+        // Pass pipeline per clone, same order as apply_all. Must run for ALL
+        // clones before any signature is declared — apply_types finalizes the
+        // return type the signature uses.
         for (id, abi) in &to_compile {
             let mut clone_fn = cs.functions.get(id)
                 .ok_or(anyhow!("runtime_specialise: Function not found for clone_id: {id}"))?
@@ -889,9 +889,8 @@ impl<'ctx> CodeGen<'ctx> {
     }
 
     /// Declare a function's LLVM signature from its IR params/return and
-    /// register it for lookup. Shared by BOTH compilation paths — `emit_ns`
-    /// pass 1 and `runtime_specialize_inner` — so their ABI logic can't drift
-    /// (env param for captures / closure-target clones, (Type, Rep) pairs).
+    /// register it for lookup. Shared by both compilation paths (`emit_ns`
+    /// pass 1 and `runtime_specialize_inner`) so their ABI logic can't drift.
     fn declare_function(&mut self, ns: &CompilationState, fid: FunctionId) -> Result<()> {
         let f = ns.functions.get(&fid)
             .ok_or(anyhow!("declare_function: FunctionId {fid} not found"))?;
@@ -1454,13 +1453,10 @@ impl<'ctx> CodeGen<'ctx> {
             let captured_val = captured_val.clone();
 
             let capture_val_ptr = self.closure_slot_ptr(closure_obj, i as u32)?;
-            // TODO: properly fix in type_applicator (normalize_closure_captures)
-            // Defensively box unboxed values — closure capture slots are always
-            // boxed LispVal ptrs.
-            let (cap_ty, _, _) = self.lookup_ssa_id_with_type(captured)?;
-            let cap_ty = cap_ty.clone();
+            let (cap_ty, cap_rep, _) = self.lookup_ssa_id_with_type(captured)?;
+            let (cap_ty, cap_rep) = (cap_ty.clone(), *cap_rep);
             let storable = match coerce(
-                (&cap_ty, Rep::canonical(&cap_ty)), (&Type::Any, Rep::Boxed))?
+                (&cap_ty, cap_rep), (&Type::Any, Rep::Boxed))?
             {
                 CoerceAction::Box => self.box_value(captured_val, &cap_ty, Rep::Native)?.into(),
                 _ => captured_val,
