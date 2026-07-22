@@ -7,7 +7,7 @@ use crate::{
     Backend, Tantalisp, codegen::runtime::{
         self, DispatchCache, JitCompilerHandle, TAG_FLOAT, TAG_KEYWORD, TAG_LIST, TAG_SYMBOL, alloc_closure, alloc_cons_cell, alloc_lisp_val, alloc_string, lisp_val_decref, lisp_val_incref, lisp_val_print_refcount, runtime_equals, runtime_get_var, runtime_list_concat, runtime_lookup_fn, runtime_map_assoc, runtime_map_contains, runtime_map_dissoc, runtime_map_get, runtime_map_keys, runtime_map_len, runtime_map_merge, runtime_map_new, runtime_map_vals, runtime_poly_assoc, runtime_poly_conj, runtime_poly_contains, runtime_poly_count, runtime_poly_empty_q, runtime_poly_first, runtime_poly_get, runtime_poly_nth, runtime_poly_rest, runtime_poly_seq, runtime_println, runtime_register_fn, runtime_require, runtime_set_add, runtime_set_contains, runtime_set_difference, runtime_set_intersection, runtime_set_len, runtime_set_new, runtime_set_remove, runtime_set_union, runtime_set_var, runtime_specialize_and_call, runtime_vector_get, runtime_vector_len, runtime_vector_new, runtime_vector_push, runtime_vector_set, type_assert_error_handler, value_not_a_function_error_handler
     }, ir::{
-        abstract_interpreter::AbstractInterpreter, instructions::{self, CompilationState, Function, Instruction, Terminator}, ir_types::{BlockId, Constant, FunctionId, FunctionSpecializationInterner, Operator, Rep, SpecializationKey, SsaId, SymbolId, Type::self, TypedValue}, lower_to_ir, ref_count_optimizer::RefCountOptimizer, type_applicator::{TypeApplicator, coerce, CoerceAction}
+        abstract_interpreter::AbstractInterpreter, instructions::{self, CompilationState, Function, Instruction, Terminator}, ir_types::{BlockId, Constant, FunctionId, FunctionSpecializationInterner, Operator, Rep, SpecAbi, SpecializationKey, SsaId, SymbolId, Type::{self, Bool}, TypedValue}, lower_to_ir, ref_count_optimizer::RefCountOptimizer, type_applicator::{CoerceAction, TypeApplicator, coerce}
     }, parser::SExpr
 };
 use crate::ir::namespaces::Namespaces;
@@ -332,6 +332,22 @@ impl<'ctx> CodeGen<'ctx> {
         }
     }
 
+    fn lisp_val_tag_to_type(tag: u8) -> Result<Type> {
+        match tag {
+            TAG_INT => Ok(Type::Int),
+            TAG_FLOAT => Ok(Type::Float),
+            TAG_BOOL => Ok(Type::Bool),
+            TAG_STRING => Ok(Type::String),
+            TAG_NIL => Ok(Type::Any),
+            TAG_LAMBDA => Ok(Type::Any),  //Ok(Type::Function { params: (), return_type: () }), Would be ideal, but how can we get function signature here?
+            TAG_LIST => Ok(Type::List),
+            TAG_VECTOR => Ok(Type::Vector),
+            TAG_MAP => Ok(Type::Map),
+            TAG_SET => Ok(Type::Set),
+            _ => Ok(Type::Any),
+        }
+    }
+
     fn runtime_specialize_inner(&mut self, cs: &mut CompilationState,  function_id: u32, arg_tags: &[u8]) -> Result<usize> {
         let func_id = FunctionId(function_id);
 
@@ -340,66 +356,77 @@ impl<'ctx> CodeGen<'ctx> {
         // arg_tags are the cache key — the compiled version is the same all-Any function
         // regardless of arg types, but future work could compile type-specific versions.
         let param_count = arg_tags.len();
-        let param_types: Vec<Type> = vec![Type::Any; param_count];
+        let param_types: Vec<Type> = arg_tags.iter()
+            .map(|&tag| CodeGen::lisp_val_tag_to_type(tag))
+            .collect::<Result<Vec<Type>>>()?;
         let no_fn_ids: Vec<Option<FunctionId>> = vec![None; param_count];
 
         // Create specialized clone and analyze
         let mut ai = AbstractInterpreter::new(cs);
-        ai.analyze_function(func_id, &param_types, &no_fn_ids)?;
+        ai.analyze_function(func_id, &param_types, &no_fn_ids, SpecAbi::AllBoxed)?;
 
 
         let spec_cache = ai.take_spec_cache();
 
-        // Find the clone that was created
-        let cache_key = (func_id, param_types.clone(), no_fn_ids);
+        // Find the clone that was created for the requested (fn, tags)
+        let cache_key = (func_id, param_types.clone(), no_fn_ids, SpecAbi::AllBoxed);
         let &(clone_id, _) = spec_cache.get(&cache_key).ok_or(anyhow!("runtime_specialise: Empty spec_cache for {:?}", cache_key))?;
 
-        // Apply types to the clone
-        {
-            let clone_fn = cs.functions.get(&clone_id).ok_or(anyhow!("runtime_specialise: Function not found for clone_id: {} ", clone_id))?;
-            let mut clone_fn = clone_fn.clone();
+        // The analysis may have created MORE clones than the requested one:
+        // callees reached from the AllBoxed body get their own Canonical
+        // clones, and rewrite_calls points DirectCalls at them. Every clone
+        // not yet through codegen must be compiled alongside the requested
+        // one, or its callers fail LLVM lookup at emit time. Each clone's abi
+        // is recovered from its spec-cache key (the requested clone is
+        // AllBoxed; analysis-created nested clones are Canonical).
+        let mut to_compile: Vec<(FunctionId, SpecAbi)> = Vec::new();
+        let mut seen: HashSet<FunctionId> = HashSet::new();
+        for (key, (id, _)) in &spec_cache {
+            if self.emitted_functions.contains(id) || !seen.insert(*id) {
+                continue;
+            }
+            // The entry function is memoized by analysis too but is never
+            // (re)compiled from the runtime path.
+            if cs.functions.get(id).map(|f| f.is_entry_point()).unwrap_or(true) {
+                continue;
+            }
+            to_compile.push((*id, key.3));
+        }
+
+        // Pass pipeline per clone, same order as apply_all (two-paths rule):
+        // coercions after apply_types, arg normalization, then RC on the
+        // final shape. Must run for ALL clones before any signature is
+        // declared — apply_types finalizes the return type the signature uses.
+        for (id, abi) in &to_compile {
+            let mut clone_fn = cs.functions.get(id)
+                .ok_or(anyhow!("runtime_specialise: Function not found for clone_id: {id}"))?
+                .clone();
             TypeApplicator::rewrite_calls(cs, &mut clone_fn, &spec_cache);
-            TypeApplicator::apply_types(cs, &mut clone_fn);
-            // Same pass order as apply_all (two-paths rule): coercions after
-            // apply_types, then arg normalization, then RC on the final shape.
+            TypeApplicator::apply_types(cs, &mut clone_fn, *abi);
+            if *abi == SpecAbi::AllBoxed {
+                // The indirect-call ABI needs a boxed return even when the
+                // body now computes a native scalar (see normalize_boxed_return).
+                TypeApplicator::normalize_boxed_return(cs, &mut clone_fn);
+            }
             TypeApplicator::insert_numeric_coercions(cs, &mut clone_fn);
             TypeApplicator::normalize_call_args(cs, &mut clone_fn)?;
             RefCountOptimizer::run(&mut clone_fn)?;
-            cs.functions.insert(clone_id, clone_fn);
+            cs.functions.insert(*id, clone_fn);
         }
 
-        // Declare the LLVM function
-        let (fn_name, _clone_param_types) = {
-            let f = &cs.functions[&clone_id];
-            let has_captures = f.blocks.iter()
-                .flat_map(|bb| bb.instructions.iter())
-                .any(|i| matches!(i, Instruction::LoadCapture { .. }));
-            let is_closure_target_clone = cs.clone_origins.get(&clone_id)
-                .map(|orig| cs.closure_targets.contains(orig))
-                .unwrap_or(false);
-            let clone_param_types: Vec<Type> = f.params.iter().map(|p| p.ty.clone()).collect();
-            let clone_param_pairs: Vec<(Type, Rep)> = f.params.iter().map(|p| (p.ty.clone(), p.rep)).collect();
-            let needs_env = has_captures || is_closure_target_clone;
-            let llvm_param_types = if needs_env {
-                let mut with_env = vec![(Type::Any, Rep::Boxed)];
-                with_env.extend(clone_param_pairs.iter().cloned());
-                with_env
-            } else {
-                clone_param_pairs.clone()
-            };
-
-            let fn_type =  self.compute_fn_signature(&llvm_param_types, &f.return_type)?;
-            let fn_val = self.module.add_function(&f.name, fn_type, None);
-            self.add_function(clone_id, &clone_param_types, fn_val);
-            (f.name.clone(), clone_param_types)
-        };
-
-        // Emit function body
-        {
-            let f = &cs.functions[&clone_id];
+        // Two-pass, mirroring emit_ns: declare ALL signatures first (a clone
+        // body may DirectCall a sibling from this batch), then emit bodies.
+        for (id, _) in &to_compile {
+            self.declare_function(cs, *id)?;
+        }
+        for (id, _) in &to_compile {
+            let f = &cs.functions[id];
             self.emit_fn_body(f, cs)?;
-
         }
+
+        let fn_name = cs.functions.get(&clone_id)
+            .map(|f| f.name.clone())
+            .ok_or(anyhow!("runtime_specialise: requested clone {clone_id} missing after emission"))?;
 
         // Create a new execution engine from the updated module
         self.create_execution_engine_for_repl().and_then(|engine| {
@@ -839,30 +866,7 @@ impl<'ctx> CodeGen<'ctx> {
             if is_original {
                 continue;
             }
-            let has_captures = f.blocks.iter()
-                .flat_map(|bb| bb.instructions.iter())
-                .any(|i| matches!(i, Instruction::LoadCapture { .. }));
-            let param_types: Vec<_> = f.params.iter().map(|p| p.ty.clone()).collect();
-            let param_pairs: Vec<(Type, Rep)> = f.params.iter().map(|p| (p.ty.clone(), p.rep)).collect();
-            // Functions with captures need env as first LLVM param for LoadCapture.
-            // All-Any clones of closure targets also need it for uniform indirect call ABI.
-            let is_closure_target_clone = ns.clone_origins.get(fid)
-                .map(|orig| ns.closure_targets.contains(orig))
-                .unwrap_or(false);
-            let needs_env = has_captures || is_closure_target_clone;
-            let llvm_param_types = if needs_env {
-                let mut with_env = vec![(Type::Any, Rep::Boxed)]; // env ptr
-                with_env.extend(param_pairs.iter().cloned());
-                with_env
-            } else {
-                param_pairs.clone()
-            };
-            if self.debug {
-                eprintln!("  Registering: f.id={:?}, f.name={}, params={:?}, llvm_params={:?}", f.id, f.name, param_types, llvm_param_types);
-            }
-            let fn_type = self.compute_fn_signature(&llvm_param_types, &f.return_type)?;
-            let fn_val = self.module.add_function(&f.name, fn_type, None);
-            self.add_function(f.id, &param_types, fn_val);
+            self.declare_function(ns, *fid)?;
         }
 
         // Pass 2: Emit bodies for new functions (originals are skipped)
@@ -882,6 +886,40 @@ impl<'ctx> CodeGen<'ctx> {
         let entry_fn_name = entry_fn.name.clone();
 
         Ok(entry_fn_name)
+    }
+
+    /// Declare a function's LLVM signature from its IR params/return and
+    /// register it for lookup. Shared by BOTH compilation paths — `emit_ns`
+    /// pass 1 and `runtime_specialize_inner` — so their ABI logic can't drift
+    /// (env param for captures / closure-target clones, (Type, Rep) pairs).
+    fn declare_function(&mut self, ns: &CompilationState, fid: FunctionId) -> Result<()> {
+        let f = ns.functions.get(&fid)
+            .ok_or(anyhow!("declare_function: FunctionId {fid} not found"))?;
+        let has_captures = f.blocks.iter()
+            .flat_map(|bb| bb.instructions.iter())
+            .any(|i| matches!(i, Instruction::LoadCapture { .. }));
+        let param_types: Vec<_> = f.params.iter().map(|p| p.ty.clone()).collect();
+        let param_pairs: Vec<(Type, Rep)> = f.params.iter().map(|p| (p.ty.clone(), p.rep)).collect();
+        // Functions with captures need env as first LLVM param for LoadCapture.
+        // Clones of closure targets also need it for uniform indirect call ABI.
+        let is_closure_target_clone = ns.clone_origins.get(&fid)
+            .map(|orig| ns.closure_targets.contains(orig))
+            .unwrap_or(false);
+        let needs_env = has_captures || is_closure_target_clone;
+        let llvm_param_types = if needs_env {
+            let mut with_env = vec![(Type::Any, Rep::Boxed)]; // env ptr
+            with_env.extend(param_pairs.iter().cloned());
+            with_env
+        } else {
+            param_pairs
+        };
+        if self.debug {
+            eprintln!("  Registering: f.id={:?}, f.name={}, params={:?}, llvm_params={:?}", f.id, f.name, param_types, llvm_param_types);
+        }
+        let fn_type = self.compute_fn_signature(&llvm_param_types, &f.return_type)?;
+        let fn_val = self.module.add_function(&f.name, fn_type, None);
+        self.add_function(fid, &param_types, fn_val);
+        Ok(())
     }
 
     fn emit_fn_body(&mut self, f: &Function, ns: &CompilationState) -> Result<()> {
@@ -1282,6 +1320,9 @@ impl<'ctx> CodeGen<'ctx> {
                         } else {
                             Type::Int
                         };
+                        self.box_value(val, &ty, Rep::Native)?
+                    } else if val.is_float_value() {
+                        let ty = Type::Float;
                         self.box_value(val, &ty, Rep::Native)?
                     } else {
                         val.into_pointer_value()
