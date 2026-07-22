@@ -324,13 +324,23 @@ impl<'n> AbstractInterpreter<'n> {
             },
             Instruction::Call { func, args, .. } => {
                 if let Some(SsaInfo { function_id: Some(f_id), .. }) = self.cs.lookup_ssa_info(func).cloned() {
-                    let arg_types: Vec<_> = args.iter()
+                    let arg_types: Vec<Type> = args.iter()
                         .map(|a| self.cs.lookup_ssa_type(a).cloned().unwrap_or(Type::Any))
                         .collect();
-                    let arg_fn_ids: Vec<_> = args.iter()
-                        .map(|a| self.cs.lookup_ssa_info(a).and_then(|i| i.function_id))
-                        .collect();
-                    self.analyze_function(f_id, &arg_types, &arg_fn_ids, SpecAbi::Canonical)
+                    // Monomorphize only when EVERY arg type is concrete;
+                    // abstract-arg sites stay indirect and get tag-typed at
+                    // runtime. Must mirror rewrite_calls' gate exactly, or the
+                    // rewrite looks up spec-cache keys analysis never created.
+                    if arg_types.iter().all(|t| t.is_concrete()) {
+                        let arg_fn_ids: Vec<_> = args.iter()
+                            .map(|a| self.cs.lookup_ssa_info(a).and_then(|i| i.function_id))
+                            .collect();
+                        self.analyze_function(f_id, &arg_types, &arg_fn_ids, SpecAbi::Canonical)
+                    } else {
+                        // Unknown/abstract call: boxed unknown result, like the
+                        // no-identity case below.
+                        Ok(Type::Any)
+                    }
                 } else if let Some(Type::Function { return_type, .. }) = self.cs.lookup_ssa_type(func) {
                     Ok((**return_type).clone())
                 } else {
