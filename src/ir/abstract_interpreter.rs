@@ -1,5 +1,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use anyhow::{anyhow, bail, Result};
+use crate::ir::ir_types::SpecAbi;
+
 use super::instructions::{BasicBlock, Function, Instruction, CompilationState, SsaInfo, Terminator};
 use super::ir_types::{BlockId, FunctionId, Rep, SsaId, SpecKey, Type};
 
@@ -36,6 +38,7 @@ impl<'n> AbstractInterpreter<'n> {
         func_id: FunctionId,
         param_types: &[Type],
         param_fn_ids: &[Option<FunctionId>],
+        abi: SpecAbi,
     ) -> Result<Type> {
         // Bottom as a param type is meaningless (no value inhabits Bottom).
         // It can appear when a recursion guard's return value flows into a callee's arg.
@@ -49,7 +52,7 @@ impl<'n> AbstractInterpreter<'n> {
         let param_types = &param_types;
 
         let original_id = self.cs.clone_origins.get(&func_id).copied().unwrap_or(func_id);
-        let spec_key = (original_id, param_types.to_vec(), param_fn_ids.to_vec());
+        let spec_key = (original_id, param_types.to_vec(), param_fn_ids.to_vec(), abi);
 
         // Cache hit
         if let Some((_, ret_type)) = self.spec_cache.get(&spec_key) {
@@ -68,10 +71,10 @@ impl<'n> AbstractInterpreter<'n> {
         let analyze_id = if is_entry {
             func_id
         } else {
-            self.get_or_create_clone(original_id, param_types, param_fn_ids)?
+            self.get_or_create_clone(original_id, param_types, param_fn_ids, abi)?
         };
 
-        let return_type = self.process_function(&analyze_id)?;
+        let return_type = self.process_function(&analyze_id, abi)?;
 
         self.in_progress.remove(&spec_key);
         self.spec_cache.insert(spec_key, (analyze_id, return_type.clone()));
@@ -86,9 +89,10 @@ impl<'n> AbstractInterpreter<'n> {
         original_id: FunctionId,
         param_types: &[Type],
         param_fn_ids: &[Option<FunctionId>],
+        abi: SpecAbi
     ) -> Result<FunctionId> {
         // Check cross-REPL specialization cache first
-        let cache_key = (original_id, param_types.to_vec(), param_fn_ids.to_vec());
+        let cache_key = (original_id, param_types.to_vec(), param_fn_ids.to_vec(), abi);
         if let Some(&clone_id) = self.cs.specialization_cache.get(&cache_key) {
             return Ok(clone_id);
         }
@@ -113,14 +117,20 @@ impl<'n> AbstractInterpreter<'n> {
                     // if arg type and declared type are not compatible
                     bail!("TypeError: FunctionId: {original_id} with param types: {param_types:?} cannot be called with {param_ty} as {i} argument");
                 }
-                cloned.params[i].rep = Rep::canonical(&clone_ty);
+                let param_rep = match abi {
+                    SpecAbi::Canonical => Rep::canonical(&clone_ty),
+                    SpecAbi::AllBoxed => Rep::Boxed
+                };
+                cloned.params[i].rep = param_rep;
                 cloned.params[i].ty = clone_ty.clone();
+                // SsaInfo must carry the same rep as the param — passes that
+                // read stored reps (normalize_call_args) depend on it.
                 if let Some(&orig_ssa) = original_param_ssas.get(i) {
                     let new_ssa = ssa_remap[&orig_ssa];
                     if let Some(fn_id) = param_fn_ids.get(i).copied().flatten() {
-                        self.cs.add_ssa_info(new_ssa, param_ty.clone(), Some(fn_id));
+                        self.cs.add_ssa_info_with_rep(new_ssa, param_ty.clone(), param_rep, Some(fn_id));
                     } else {
-                        self.cs.set_ssa_type(new_ssa, param_ty.clone());
+                        self.cs.set_ssa_type_and_rep(new_ssa, param_ty.clone(), param_rep);
                     }
                 }
             }
@@ -158,7 +168,7 @@ impl<'n> AbstractInterpreter<'n> {
 
     /// Run worklist-based type inference on a single function (analysis only).
     /// Returns the predicted return type without mutating the function's IR.
-    pub fn process_function(&mut self, func_id: &FunctionId) -> Result<Type> {
+    pub fn process_function(&mut self, func_id: &FunctionId, abi: SpecAbi) -> Result<Type> {
         let mut function = self.cs.functions.get(func_id)
             .ok_or(anyhow!("process_function: FunctionId: {} not found!", func_id))?
             .clone();
@@ -189,12 +199,12 @@ impl<'n> AbstractInterpreter<'n> {
             }
         }
 
-        Ok(self.compute_return_type(&function))
+        Ok(self.compute_return_type(&function, abi))
     }
 
     /// Predict the return type after box removal, without mutating IR.
     /// This mirrors what apply_types would compute.
-    fn compute_return_type(&self, f: &Function) -> Type {
+    fn compute_return_type(&self, f: &Function, abi: SpecAbi) -> Type {
         if f.is_entry_point() {
             // Entry functions return from JIT boundary — always boxed
             return f.blocks.iter()
@@ -216,7 +226,7 @@ impl<'n> AbstractInterpreter<'n> {
 
                 // Predict box removal: if the return value is a Box whose input
                 // is a concrete scalar (Int/Bool), apply_types will remove the box
-                if !has_any_params {
+                if !has_any_params && abi == SpecAbi::Canonical {
                     if let Some(Instruction::Box { value: unboxed_id, .. }) =
                         bb.instructions.iter().find(|i| {
                             matches!(i, Instruction::Box { dest, .. } if dest.id == *return_value)
@@ -239,7 +249,9 @@ impl<'n> AbstractInterpreter<'n> {
 
     fn initialize_types(&mut self, f: &Function) {
         for param in &f.params {
-            self.cs.set_ssa_type(param.id, param.ty.clone());
+            // Preserve the param's declared rep — set_ssa_type would stamp the
+            // canonical one, wiping an AllBoxed clone's (T, Boxed) params.
+            self.cs.set_ssa_type_and_rep(param.id, param.ty.clone(), param.rep);
         }
 
         for bb in &f.blocks {
@@ -308,7 +320,7 @@ impl<'n> AbstractInterpreter<'n> {
                 let arg_fn_ids: Vec<_> = args.iter()
                     .map(|a| self.cs.lookup_ssa_info(a).and_then(|i| i.function_id))
                     .collect();
-                self.analyze_function(*func, &arg_types, &arg_fn_ids)
+                self.analyze_function(*func, &arg_types, &arg_fn_ids, SpecAbi::Canonical)
             },
             Instruction::Call { func, args, .. } => {
                 if let Some(SsaInfo { function_id: Some(f_id), .. }) = self.cs.lookup_ssa_info(func).cloned() {
@@ -318,7 +330,7 @@ impl<'n> AbstractInterpreter<'n> {
                     let arg_fn_ids: Vec<_> = args.iter()
                         .map(|a| self.cs.lookup_ssa_info(a).and_then(|i| i.function_id))
                         .collect();
-                    self.analyze_function(f_id, &arg_types, &arg_fn_ids)
+                    self.analyze_function(f_id, &arg_types, &arg_fn_ids, SpecAbi::Canonical)
                 } else if let Some(Type::Function { return_type, .. }) = self.cs.lookup_ssa_type(func) {
                     Ok((**return_type).clone())
                 } else {

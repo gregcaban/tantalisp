@@ -2,8 +2,16 @@ use std::{cmp::Ordering, collections::HashMap, fmt::{self, Display}};
 
 use crate::ir::namespaces::CORE_NAMESPACE_NAME;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SpecAbi {
+    // Parameters use their types canonical representations (compile-time DirectCall clones)
+    Canonical,
+    // Every param is (T, Boxed) representation and a Boxed return - universal indirect Call ABI
+    AllBoxed
+}
+
 /// Key for specialization cache: (original FunctionId, param types, param fn_ids)
-pub type SpecKey = (FunctionId, Vec<Type>, Vec<Option<FunctionId>>);
+pub type SpecKey = (FunctionId, Vec<Type>, Vec<Option<FunctionId>>, SpecAbi);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SsaId(pub u32);

@@ -1,5 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
+use crate::ir::ir_types::SpecKey;
+
 use super::ir_types::{BlockId, Constant, FunctionId, Operator, Rep, SsaId, SymbolId, Type, TypedValue};
 
 
@@ -603,8 +605,8 @@ pub struct CompilationState {
     /// Maps cloned FunctionIds to their original FunctionId (persists across REPL lines)
     pub clone_origins: HashMap<FunctionId, FunctionId>,
 
-    /// Type specialization cache: (original_fn_id, refined_param_types, param_fn_ids) → clone_id
-    pub specialization_cache: HashMap<(FunctionId, Vec<Type>, Vec<Option<FunctionId>>), FunctionId>,
+    /// Type specialization cache: SpecKey → clone_id
+    pub specialization_cache: HashMap<SpecKey, FunctionId>,
 
     /// Eta-expansion cache for primops referenced in value position:
     /// `Operator::Add` → a `(fn [a b] (+ a b))` wrapper's FunctionId.
@@ -662,6 +664,25 @@ impl CompilationState {
 
     pub(crate) fn add_ssa_info(&mut self, id: SsaId, ty: Type, function_id: Option<FunctionId>) {
         self.ssa_types.insert(id, SsaInfo { rep: Rep::canonical(&ty), ty, function_id });
+    }
+
+    /// Like `add_ssa_info`, but with an explicit (possibly non-canonical) rep —
+    /// e.g. an AllBoxed clone's `(Int, Boxed)` param.
+    pub(crate) fn add_ssa_info_with_rep(&mut self, id: SsaId, ty: Type, rep: Rep, function_id: Option<FunctionId>) {
+        self.ssa_types.insert(id, SsaInfo { rep, ty, function_id });
+    }
+
+    /// Like `set_ssa_type`, but with an explicit rep instead of the type's
+    /// canonical one. Preserves any existing `function_id` (same contract as
+    /// `set_ssa_type`).
+    pub(crate) fn set_ssa_type_and_rep(&mut self, id: SsaId, ty: Type, rep: Rep) {
+        self.ssa_types
+            .entry(id)
+            .and_modify(|e| {
+                e.rep = rep;
+                e.ty = ty.clone();
+            })
+            .or_insert_with(|| SsaInfo { rep, ty, function_id: None });
     }
 
     pub(crate) fn set_ssa_type(&mut self, id: SsaId, ty: Type) {

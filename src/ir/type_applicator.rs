@@ -1,5 +1,7 @@
 use std::collections::HashMap;
 use anyhow::{Context, Result, bail};
+use crate::ir::ir_types::SpecAbi;
+
 use super::instructions::{Function, Instruction, CompilationState, SsaInfo, Terminator};
 use super::ir_types::{BlockId, FunctionId, Operator, Rep, SsaId, SpecKey, Type, TypedValue};
 
@@ -97,7 +99,7 @@ impl TypeApplicator {
                                     let arg_fn_ids: Vec<Option<FunctionId>> = args.iter()
                                         .map(|a| ns.lookup_ssa_info(a).and_then(|i| i.function_id))
                                         .collect();
-                                    let spec_key = (original, arg_types, arg_fn_ids);
+                                    let spec_key = (original, arg_types, arg_fn_ids, SpecAbi::Canonical);
                                     if let Some((clone_id, _)) = spec_cache.get(&spec_key) {
                                         let dead_ssa = *func;
                                         *i = Instruction::DirectCall {
@@ -120,7 +122,7 @@ impl TypeApplicator {
                             let arg_fn_ids: Vec<Option<FunctionId>> = args.iter()
                                 .map(|a| ns.lookup_ssa_info(a).and_then(|i| i.function_id))
                                 .collect();
-                            let spec_key = (callee_original, arg_types, arg_fn_ids);
+                            let spec_key = (callee_original, arg_types, arg_fn_ids, SpecAbi::Canonical);
                             if let Some((clone_id, _)) = spec_cache.get(&spec_key) {
                                 if *clone_id != *func {
                                     *func = *clone_id;
@@ -181,8 +183,11 @@ impl TypeApplicator {
                     _ => continue,
                 };
 
-                let param_types: Vec<Type> = match cs.functions.get(&target_func_id) {
-                    Some(target_fn) => target_fn.params.iter().map(|p| p.ty.clone()).collect(),
+                let param_types: Vec<(Type, Rep)> = match cs.functions.get(&target_func_id) {
+                    Some(target_fn) => target_fn.params
+                        .iter()
+                        .map(|p| (p.ty.clone(), p.rep))
+                        .collect(),
                     None => continue,
                 };
 
@@ -194,11 +199,14 @@ impl TypeApplicator {
                     let Some(arg_type) = cs.lookup_ssa_type(arg_ssa).cloned() else {
                         continue;
                     };
-                    let Some(param_type) = param_types.get(i) else { continue };
+                    let Some((param_type, param_rep)) = param_types.get(i) else { continue };
+                    let arg_rep = cs.lookup_ssa_info(arg_ssa)
+                        .map(|i| i.rep)
+                        .unwrap_or_else(|| Rep::canonical(&arg_type));
 
                     let action = coerce(
-                        (&arg_type, Rep::canonical(&arg_type)),
-                        (param_type, Rep::canonical(param_type)),
+                        (&arg_type, arg_rep),
+                        (param_type, *param_rep),
                     ).with_context(|| format!(
                         "normalize_call_args: arg {} into param #{} of the callee — \
                          type inference produced an unboxed type mismatch", arg_ssa, i))?;
@@ -409,7 +417,7 @@ impl TypeApplicator {
 
     /// Apply inferred types to IR: update dest types, remove redundant boxes,
     /// compute return types, fix up self-recursive call return types.
-    pub fn apply_types(ns: &mut CompilationState, f: &mut Function) {
+    pub fn apply_types(ns: &mut CompilationState, f: &mut Function, abi: SpecAbi) {
         // First: normalize phi inputs (insert Box for unboxed incoming values)
         Self::normalize_phi_inputs(ns, f);
 
@@ -450,7 +458,7 @@ impl TypeApplicator {
         }
 
         let has_any_params = f.params.iter().any(|p| p.ty == Type::Any);
-        if !f.is_entry_point() && !has_any_params {
+        if !f.is_entry_point() && !has_any_params && abi == SpecAbi::Canonical {
             for bb in &mut f.blocks {
                 if let Terminator::Return { value: return_value } = &mut bb.terminator {
                     let box_instr = bb.instructions
@@ -614,6 +622,38 @@ impl TypeApplicator {
         Ok(())
     }
 
+    /// Enforce the AllBoxed return contract: the universal indirect-call site
+    /// transmutes to `fn(ptr,…) -> ptr`, so an AllBoxed clone must return a
+    /// boxed LispVal no matter what its body computes. The builder only boxes
+    /// what was scalar AT BUILD time — specialization can turn an Any-typed
+    /// call result into a native scalar afterwards (e.g. a body call rewritten
+    /// to a DirectCall of a native `(Int)->Int` clone). Insert the missing Box
+    /// on Native-rep return values, and pin the signature-level return type to
+    /// the boxed unknown (the semantic return type lives in the spec_cache).
+    pub fn normalize_boxed_return(cs: &mut CompilationState, f: &mut Function) {
+        for bb in &mut f.blocks {
+            if let Terminator::Return { value } = &mut bb.terminator {
+                let Some(info) = cs.lookup_ssa_info(value) else { continue };
+                let (ty, rep) = (info.ty.clone(), info.rep);
+                if let Ok(CoerceAction::Box) = coerce((&ty, rep), (&Type::Any, Rep::Boxed)) {
+                    let boxed_id = SsaId(cs.next_ssa_id);
+                    cs.next_ssa_id += 1;
+                    cs.set_ssa_type(boxed_id, Type::Any);
+                    bb.instructions.push(Instruction::Box {
+                        dest: TypedValue::new(boxed_id, Type::Any),
+                        value: *value,
+                    });
+                    *value = boxed_id;
+                }
+            }
+        }
+        // Even an already-boxed return value may carry a scalar semantic type
+        // (e.g. an identity fn returning its (Int, Boxed) param) — the
+        // signature must still be ptr, so the Function-level return type is
+        // the boxed unknown unconditionally.
+        f.return_type = Type::Any;
+    }
+
     /// Register all SSA types from a function's instruction dest types and
     /// normalize phi inputs. Used for originals that skip full type inference
     /// but still need consistent SSA types for codegen.
@@ -653,7 +693,7 @@ impl TypeApplicator {
             if is_entry || is_clone {
                 let mut function = ns.functions.get(&func_id).unwrap().clone();
                 Self::rewrite_calls(ns, &mut function, spec_cache);
-                Self::apply_types(ns, &mut function);
+                Self::apply_types(ns, &mut function, SpecAbi::Canonical);
                 Self::insert_numeric_coercions(ns, &mut function);
                 Self::normalize_call_args(ns, &mut function)?;
                 Self::lower_type_asserts(ns, &mut function)?;

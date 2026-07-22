@@ -1424,6 +1424,57 @@ mod codegen_test {
     }
 
     // ============================================================================
+    // Tag-typed runtime specialization (M2) — indirect calls where function
+    // identity is lost (phi-selected) dispatch through runtime_specialize with
+    // real arg tags, producing AllBoxed clones: (T, Boxed) params, boxed return.
+    // ============================================================================
+
+    #[test]
+    fn test_indirect_dispatch_tag_typed_int() {
+        // Phi-selected callee, UNANNOTATED defs: the Int param type comes from
+        // the runtime tag alone (hints stay optional — the north star).
+        let mut lisp = new_bare();
+        lisp.eval("(def inc (fn [x] (+ x 1)))").unwrap();
+        lisp.eval("(def dec (fn [x] (- x 1)))").unwrap();
+        assert_eq!(lisp.eval("((if true inc dec) 5)").unwrap(), "6");
+        assert_eq!(lisp.eval("((if false inc dec) 5)").unwrap(), "4");
+    }
+
+    #[test]
+    fn test_indirect_dispatch_tag_typed_float() {
+        // A (Float, Boxed) param must select the float flavor end-to-end.
+        let mut lisp = new_bare();
+        lisp.eval("(def finc (fn [x] (+ x 1.0)))").unwrap();
+        assert_eq!(lisp.eval("((if true finc finc) 1.5)").unwrap(), "2.5");
+    }
+
+    #[test]
+    fn test_indirect_dispatch_nested_callee_clone_emitted() {
+        // The "M2.5" emission gap: specializing wrap's AllBoxed clone creates
+        // a NEW Canonical (Int)->Int clone of inc that rewrite_calls
+        // DirectCalls — runtime_specialize_inner must declare+emit it too
+        // (declare-all-then-emit-all), or codegen fails and the fn-table
+        // fallback is empty. Also covers normalize_boxed_return: the body's
+        // return value BECOMES native after the DirectCall rewrite, so the
+        // AllBoxed clone must re-box it (a raw i64 through the ptr ABI was a
+        // misaligned-deref crash).
+        let mut lisp = new_bare();
+        lisp.eval("(def inc (fn [x] (+ x 1)))").unwrap();
+        lisp.eval("(def wrap (fn [x] (inc x)))").unwrap();
+        assert_eq!(lisp.eval("((if true wrap wrap) 5)").unwrap(), "6");
+    }
+
+    #[test]
+    fn test_indirect_dispatch_identity_boxed_scalar_return() {
+        // Identity: the AllBoxed clone's return value is its own (Int, Boxed)
+        // param — already boxed, but scalar-TYPED. normalize_boxed_return must
+        // still pin the signature return to ptr (no Box inserted, no i64 leak).
+        let mut lisp = new_bare();
+        lisp.eval("(def id (fn [x] x))").unwrap();
+        assert_eq!(lisp.eval("((if true id id) 7)").unwrap(), "7");
+    }
+
+    // ============================================================================
     // Session recovery after compile errors (the old `compilation_state`
     // take/restore poisoning — now structurally impossible: `cs` lives in
     // `Backend::Jit`, never `mem::take`n. See proposals/compiler-state-ownership.md)
