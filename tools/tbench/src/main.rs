@@ -1,6 +1,7 @@
 mod compare;
 mod discover;
 mod html;
+mod impls;
 mod protocol;
 mod report;
 mod results;
@@ -26,8 +27,12 @@ enum Commands {
         bench: Option<Vec<String>>,
         #[arg(long)]
         suite: Option<String>,
-        #[arg(long, default_value = "tantalisp")]
-        r#impl: String,
+        /// Comma-separated implementation names to run, in order. Known
+        /// names: tantalisp, clojure, racket. An implementation whose
+        /// binary isn't on PATH (or, for tantalisp, not built) is skipped
+        /// with a note, not an error.
+        #[arg(long, value_delimiter = ',', default_value = "tantalisp")]
+        r#impl: Vec<String>,
         #[arg(long)]
         warmup: Option<u32>,
         #[arg(long)]
@@ -157,31 +162,14 @@ fn cmd_list() -> Result<()> {
 fn cmd_run(
     bench_filter: Option<Vec<String>>,
     suite_tag: Option<String>,
-    impl_name: String,
+    impl_names: Vec<String>,
     warmup_override: Option<u32>,
     iters_override: Option<u32>,
     save: bool,
     label: Option<String>,
 ) -> Result<()> {
-    if impl_name != "tantalisp" {
-        bail!("only --impl tantalisp is supported in this version");
-    }
-
     let repo_root = discover::find_repo_root()?;
-    let binary = repo_root.join("target/release/tantalisp");
-    if !binary.is_file() {
-        bail!("run: cargo build --release");
-    }
-    let driver_path = repo_root
-        .join("benchmarks")
-        .join("drivers")
-        .join("driver.tlsp");
-    if !driver_path.is_file() {
-        bail!(
-            "missing driver at {} — run: cargo run -p tbench -- list",
-            driver_path.display()
-        );
-    }
+    let impl_specs = impls::parse_impl_list(&impl_names)?;
 
     let all = discover::discover(&repo_root, bench_filter.as_deref(), suite_tag.as_deref())?;
     let runnable: Vec<&Discovered> = all.iter().filter(|b| !b.toml.is_broken()).collect();
@@ -194,70 +182,107 @@ fn cmd_run(
     let mut rows = Vec::new();
     let mut bench_results = Vec::new();
     let mut any_failed = false;
+    let mut any_impl_available = false;
 
-    for b in &runnable {
-        let warmup = warmup_override.unwrap_or(b.toml.warmup);
-        let iters = iters_override.unwrap_or(b.toml.iters);
+    for spec in &impl_specs {
+        let driver_path = match impls::check(&repo_root, spec) {
+            impls::Availability::Ready { driver_path } => driver_path,
+            impls::Availability::Unavailable { reason } => {
+                println!("impl {}: SKIPPED ({reason})", spec.name);
+                continue;
+            }
+        };
+        any_impl_available = true;
 
-        print!("running {} ... ", b.toml.name);
-        use std::io::Write;
-        std::io::stdout().flush().ok();
+        for b in &runnable {
+            let bench_src = impls::source_path(&b.dir, &b.toml.name, spec);
+            if !bench_src.is_file() {
+                println!("{} [{}]: SKIP (no {} source)", b.toml.name, spec.name, spec.source_ext);
+                rows.push(RowDisplay {
+                    name: b.toml.name.clone(),
+                    impl_name: spec.name.to_string(),
+                    stats: None,
+                    warmup_ratio: None,
+                    ok: true, // a skip isn't a failure
+                    timeout: false,
+                    skipped: true,
+                });
+                continue;
+            }
 
-        let run_out = runner::run(
-            &binary,
-            &b.tlsp_path(),
-            &driver_path,
-            warmup,
-            iters,
-            b.toml.timeout_secs,
-        )
-        .with_context(|| format!("running benchmark {}", b.toml.name))?;
+            let warmup = warmup_override.unwrap_or(b.toml.warmup);
+            let iters = iters_override.unwrap_or(b.toml.iters);
 
-        let parsed = protocol::parse(&run_out.stdout);
-        let ok = !run_out.timed_out
-            && parsed.result.as_deref() == Some(b.toml.expected.as_str());
+            print!("running {} [{}] ... ", b.toml.name, spec.name);
+            use std::io::Write;
+            std::io::stdout().flush().ok();
 
-        if run_out.timed_out {
-            println!("TIMEOUT after {}s", b.toml.timeout_secs);
-        } else if ok {
-            println!("ok");
-        } else {
-            println!(
-                "FAILED (expected {:?}, got {:?})",
-                b.toml.expected, parsed.result
-            );
+            let run_out = runner::run(
+                &repo_root,
+                spec,
+                &driver_path,
+                &bench_src,
+                warmup,
+                iters,
+                b.toml.timeout_secs,
+            )
+            .with_context(|| format!("running benchmark {} [{}]", b.toml.name, spec.name))?;
+
+            let parsed = protocol::parse(&run_out.stdout);
+            let ok = !run_out.timed_out
+                && parsed.result.as_deref() == Some(b.toml.expected.as_str());
+
+            if run_out.timed_out {
+                println!("TIMEOUT after {}s", b.toml.timeout_secs);
+            } else if ok {
+                println!("ok");
+            } else {
+                println!(
+                    "FAILED (expected {:?}, got {:?})",
+                    b.toml.expected, parsed.result
+                );
+            }
+            if !ok {
+                any_failed = true;
+            }
+
+            let iter_stats = stats::compute(&parsed.iters_ns);
+            let wr = stats::warmup_ratio(&parsed.warmup_ns, iter_stats.map(|s| s.min));
+
+            rows.push(RowDisplay {
+                name: b.toml.name.clone(),
+                impl_name: spec.name.to_string(),
+                stats: iter_stats,
+                warmup_ratio: wr,
+                ok,
+                timeout: run_out.timed_out,
+                skipped: false,
+            });
+
+            bench_results.push(results::BenchmarkResult {
+                name: b.toml.name.clone(),
+                impl_name: spec.name.to_string(),
+                params: results::BenchParams { warmup, iters },
+                warmup_ns: parsed.warmup_ns,
+                iters_ns: parsed.iters_ns,
+                result: parsed.result,
+                expected: b.toml.expected.clone(),
+                ok,
+                process_wall_ms: run_out.process_wall_ms,
+                timeout: run_out.timed_out,
+            });
         }
-        if !ok {
-            any_failed = true;
-        }
+    }
 
-        let iter_stats = stats::compute(&parsed.iters_ns);
-        let wr = stats::warmup_ratio(&parsed.warmup_ns, iter_stats.map(|s| s.min));
-
-        rows.push(RowDisplay {
-            name: b.toml.name.clone(),
-            impl_name: impl_name.clone(),
-            stats: iter_stats,
-            warmup_ratio: wr,
-            ok,
-            timeout: run_out.timed_out,
-        });
-
-        bench_results.push(results::BenchmarkResult {
-            name: b.toml.name.clone(),
-            impl_name: impl_name.clone(),
-            params: results::BenchParams { warmup, iters },
-            warmup_ns: parsed.warmup_ns,
-            iters_ns: parsed.iters_ns,
-            result: parsed.result,
-            expected: b.toml.expected.clone(),
-            ok,
-            process_wall_ms: run_out.process_wall_ms,
-            timeout: run_out.timed_out,
-        });
+    if !any_impl_available {
+        bail!("no implementation in --impl {:?} is available", impl_names);
     }
 
     print_table(&rows);
+
+    if impl_specs.len() >= 2 {
+        print_geomean_summary(&bench_results, &impl_specs);
+    }
 
     if save {
         let file = results::ResultsFile {
@@ -283,6 +308,46 @@ fn cmd_run(
     Ok(())
 }
 
+/// Per-impl geomean of (tantalisp min / impl min), benchmark-matched pairs
+/// only — i.e. how much faster/slower tantalisp is than each rival, across
+/// only the benchmarks both actually ran and passed. >1.0 means tantalisp is
+/// faster; <1.0 means the rival is faster.
+fn print_geomean_summary(bench_results: &[results::BenchmarkResult], impl_specs: &[impls::ImplSpec]) {
+    let tantalisp_mins: std::collections::HashMap<&str, i64> = bench_results
+        .iter()
+        .filter(|b| b.impl_name == "tantalisp" && b.ok)
+        .filter_map(|b| stats::compute(&b.iters_ns).map(|s| (b.name.as_str(), s.min)))
+        .collect();
+
+    if tantalisp_mins.is_empty() {
+        return;
+    }
+
+    // Ratio is tantalisp_time / rival_time, so >1.0 means tantalisp is slower.
+    println!("\ntantalisp runtime relative to rival (geomean of min-time ratios; <1.0 = tantalisp faster):");
+    for spec in impl_specs {
+        if spec.name == "tantalisp" {
+            continue;
+        }
+        let ratios: Vec<f64> = bench_results
+            .iter()
+            .filter(|b| b.impl_name == spec.name && b.ok)
+            .filter_map(|b| {
+                let rival_min = stats::compute(&b.iters_ns)?.min;
+                let tanta_min = *tantalisp_mins.get(b.name.as_str())?;
+                if rival_min <= 0 {
+                    return None;
+                }
+                Some(tanta_min as f64 / rival_min as f64)
+            })
+            .collect();
+        match stats::geomean(&ratios) {
+            Some(g) => println!("  vs {:<10} {:>6.2}x  (n={})", spec.name, g, ratios.len()),
+            None => println!("  vs {:<10} (no matched benchmarks)", spec.name),
+        }
+    }
+}
+
 struct RowDisplay {
     name: String,
     impl_name: String,
@@ -290,6 +355,7 @@ struct RowDisplay {
     warmup_ratio: Option<f64>,
     ok: bool,
     timeout: bool,
+    skipped: bool,
 }
 
 fn print_table(rows: &[RowDisplay]) {
@@ -314,7 +380,9 @@ fn print_table(rows: &[RowDisplay]) {
             .warmup_ratio
             .map(|w| format!("{w:.2}x"))
             .unwrap_or_else(|| "-".into());
-        let status = if r.timeout {
+        let status = if r.skipped {
+            "SKIP"
+        } else if r.timeout {
             "TIMEOUT"
         } else if r.ok {
             "ok"

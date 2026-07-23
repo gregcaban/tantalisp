@@ -1,9 +1,8 @@
-#!/usr/bin/env racket
-#lang racket
+;;; TRIANG benchmark for Chez Scheme.
 
 (define (tri n)
   (if (= n 0)
       0
       (+ n (tri (- n 1)))))
 
-(displayln (tri 100))
+(define (main) (tri 100))

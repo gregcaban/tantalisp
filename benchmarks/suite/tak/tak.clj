@@ -1,4 +1,4 @@
-;;; TAK benchmark for Clojure
+;;; TAK benchmark for Clojure.
 
 (defn tak [^long x ^long y ^long z]
   (if (< y x)
@@ -7,4 +7,4 @@
          (tak (dec z) x y))
     z))
 
-(println (tak 18 12 6))
+(defn main [] (tak 18 12 6))

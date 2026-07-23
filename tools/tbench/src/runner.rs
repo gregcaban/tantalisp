@@ -1,10 +1,14 @@
-//! Concatenates a benchmark file with the timing driver, runs the tantalisp
-//! binary against it with a timeout, and returns raw stdout + wall time.
+//! Concatenates a benchmark file with the timing driver, runs the target
+//! implementation's command against it with a timeout, and returns raw
+//! stdout + wall time. Implementation-specific bits (which binary, which
+//! driver, how to invoke it) live in `impls`; this module only knows the
+//! generic concatenate-temp-file-and-run-with-timeout shape.
 
+use crate::impls::ImplSpec;
 use anyhow::{Context, Result, bail};
 use std::io::Read;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 pub struct RunResult {
@@ -26,8 +30,16 @@ fn strip_line_comments(src: &str) -> String {
 }
 
 /// Substitute `%WARMUP%` / `%ITERS%` in the driver template, concatenate it
-/// after the benchmark source, write to a temp file, and return its path.
-fn build_temp_file(bench_src: &Path, driver_path: &Path, warmup: u32, iters: u32) -> Result<std::path::PathBuf> {
+/// after the benchmark source, write to a temp file (named with the impl's
+/// own source extension, since e.g. Racket needs a `.rkt` file to accept its
+/// leading `#lang racket` line), and return its path.
+fn build_temp_file(
+    bench_src: &Path,
+    driver_path: &Path,
+    ext: &str,
+    warmup: u32,
+    iters: u32,
+) -> Result<std::path::PathBuf> {
     let bench_code = std::fs::read_to_string(bench_src)
         .with_context(|| format!("reading {}", bench_src.display()))?;
     let driver_template = std::fs::read_to_string(driver_path)
@@ -44,34 +56,34 @@ fn build_temp_file(bench_src: &Path, driver_path: &Path, warmup: u32, iters: u32
 
     let pid = std::process::id();
     let nanos = Instant::now().elapsed().as_nanos(); // monotonic-ish disambiguator
-    let tmp_path = std::env::temp_dir().join(format!("tbench_{pid}_{nanos}.tlsp"));
+    let tmp_path = std::env::temp_dir().join(format!("tbench_{pid}_{nanos}.{ext}"));
     std::fs::write(&tmp_path, combined)
         .with_context(|| format!("writing {}", tmp_path.display()))?;
     Ok(tmp_path)
 }
 
-/// Runs `binary --file <concatenated bench+driver>`, enforcing `timeout_secs`.
-/// Returns stdout captured so far even on timeout (killed process' partial
-/// output, if any — typically empty since our driver only reaches
-/// `bench:result` at the very end).
+/// Runs the given implementation against a concatenated bench+driver temp
+/// file, enforcing `timeout_secs`. Returns stdout captured so far even on
+/// timeout (killed process' partial output, if any — typically empty since
+/// our drivers only reach `bench:result` at the very end).
 pub fn run(
-    binary: &Path,
-    bench_src: &Path,
+    repo_root: &Path,
+    spec: &ImplSpec,
     driver_path: &Path,
+    bench_src: &Path,
     warmup: u32,
     iters: u32,
     timeout_secs: u64,
 ) -> Result<RunResult> {
-    let tmp_path = build_temp_file(bench_src, driver_path, warmup, iters)?;
+    let tmp_path = build_temp_file(bench_src, driver_path, spec.source_ext, warmup, iters)?;
 
     let start = Instant::now();
-    let mut child = Command::new(binary)
-        .arg("--file")
-        .arg(&tmp_path)
+    let mut cmd = crate::impls::build_command(repo_root, spec, &tmp_path)?;
+    let mut child = cmd
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .with_context(|| format!("spawning {}", binary.display()))?;
+        .with_context(|| format!("spawning impl {}", spec.name))?;
 
     let timeout = Duration::from_secs(timeout_secs);
     let mut timed_out = false;

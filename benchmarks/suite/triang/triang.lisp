@@ -1,4 +1,5 @@
-;;; TRIANG benchmark for Common Lisp (SBCL, CCL)
+;;; TRIANG benchmark for SBCL. `main` is the zero-arg workload thunk the
+;;; tbench driver (driver.lisp, appended after this file) calls in a loop.
 
 (defun tri (n)
   (declare (fixnum n))
@@ -6,4 +7,4 @@
       0
       (+ n (tri (1- n)))))
 
-(print (tri 100))
+(defun main () (tri 100))
