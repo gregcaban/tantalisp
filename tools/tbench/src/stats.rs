@@ -75,6 +75,28 @@ pub fn range(samples: &[i64]) -> Option<(i64, i64)> {
     Some((min, max))
 }
 
+/// Linear-interpolation quantile (numpy's default `"linear"` method) over an
+/// already-sorted sample set. `q` is clamped to `[0, 1]`. `None` for empty
+/// input. A single-element input returns that element for any `q`.
+pub fn quantile(sorted: &[i64], q: f64) -> Option<f64> {
+    if sorted.is_empty() {
+        return None;
+    }
+    let n = sorted.len();
+    if n == 1 {
+        return Some(sorted[0] as f64);
+    }
+    let q = q.clamp(0.0, 1.0);
+    let pos = q * (n - 1) as f64;
+    let lo = pos.floor() as usize;
+    let hi = pos.ceil() as usize;
+    if lo == hi {
+        return Some(sorted[lo] as f64);
+    }
+    let frac = pos - lo as f64;
+    Some(sorted[lo] as f64 + frac * (sorted[hi] as f64 - sorted[lo] as f64))
+}
+
 /// Geometric mean of positive ratios (e.g. per-benchmark speedups). `None`
 /// for empty input or any non-positive ratio (a ratio of times is only
 /// meaningful when both sides are positive).
@@ -185,6 +207,46 @@ mod tests {
     fn geomean_rejects_non_positive() {
         assert!(geomean(&[1.0, 0.0]).is_none());
         assert!(geomean(&[1.0, -2.0]).is_none());
+    }
+
+    #[test]
+    fn quantile_empty_is_none() {
+        assert!(quantile(&[], 0.5).is_none());
+    }
+
+    #[test]
+    fn quantile_single_sample_any_q() {
+        assert_eq!(quantile(&[42], 0.0), Some(42.0));
+        assert_eq!(quantile(&[42], 0.5), Some(42.0));
+        assert_eq!(quantile(&[42], 1.0), Some(42.0));
+    }
+
+    #[test]
+    fn quantile_odd_count() {
+        let s = [1, 2, 3, 4, 5];
+        assert_eq!(quantile(&s, 0.0), Some(1.0));
+        assert_eq!(quantile(&s, 0.5), Some(3.0));
+        assert_eq!(quantile(&s, 1.0), Some(5.0));
+        // p25 of [1..5]: pos = 0.25*4 = 1.0 -> exact index 1
+        assert_eq!(quantile(&s, 0.25), Some(2.0));
+    }
+
+    #[test]
+    fn quantile_even_count() {
+        let s = [1, 2, 3, 4];
+        assert_eq!(quantile(&s, 0.0), Some(1.0));
+        // pos = 0.5*3 = 1.5 -> interpolate between index 1 (2) and 2 (3)
+        assert_eq!(quantile(&s, 0.5), Some(2.5));
+        assert_eq!(quantile(&s, 1.0), Some(4.0));
+        // p25: pos = 0.25*3 = 0.75 -> interpolate between index 0 (1) and 1 (2)
+        assert_eq!(quantile(&s, 0.25), Some(1.75));
+    }
+
+    #[test]
+    fn quantile_clamps_out_of_range_q() {
+        let s = [1, 2, 3];
+        assert_eq!(quantile(&s, -1.0), Some(1.0));
+        assert_eq!(quantile(&s, 2.0), Some(3.0));
     }
 
     #[test]

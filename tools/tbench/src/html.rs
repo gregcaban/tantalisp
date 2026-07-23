@@ -141,6 +141,9 @@ fn wrap_page(body: &str) -> String {
   .guide {{ stroke: var(--muted); stroke-width: 1; stroke-dasharray: 4 3; }}
   .note {{ color: var(--text-secondary); font-size: 13px; }}
   .dir {{ color: var(--text-secondary); font-size: 12px; font-weight: 400; white-space: nowrap; }}
+  .legend {{ margin: 0 0 10px; }}
+  .legend-item {{ display: inline-flex; align-items: center; gap: 5px; margin-right: 14px; font-size: 12.5px; color: var(--text-secondary); }}
+  .legend-swatch {{ width: 10px; height: 10px; border-radius: 2px; display: inline-block; }}
   .headline {{ max-width: 860px; margin: 0 auto 24px; }}
   .headline h2 {{ font-size: 18px; }}
   .headline .dir {{ display: block; margin-top: 2px; }}
@@ -222,6 +225,9 @@ fn render_body(runs: &[Run]) -> String {
 
     out.push_str("<h2>Cross-implementation (newest run)</h2>\n");
     out.push_str(&cross_impl_view(runs));
+
+    out.push_str("<h2>Distributions (per benchmark)</h2>\n");
+    out.push_str(&distributions_view(runs));
 
     out
 }
@@ -839,4 +845,362 @@ fn cross_impl_table(
     }
 
     format!("<table class=\"data-table\"><thead>{header}</thead><tbody>{rows}</tbody></table>")
+}
+
+// ---------------------------------------------------------------------
+// View 3: distributions (per benchmark, box plot of pooled iters_ns)
+// ---------------------------------------------------------------------
+
+/// One box-plot's worth of summary stats over a pooled, filtered
+/// (samples > 0) set of `iters_ns` values.
+struct BoxStat {
+    impl_name: String,
+    n: usize,
+    min: i64,
+    p25: f64,
+    median: f64,
+    p75: f64,
+    max: i64,
+}
+
+/// Renders one panel per benchmark, each a box plot (one box per
+/// implementation) over samples pooled across the selected `runs`.
+///
+/// Pooling rule (deliberately asymmetric): rival implementations don't
+/// change between runs, so history only ever *adds* samples for them —
+/// pool across every selected run. tantalisp's own compiler DOES change
+/// commit to commit, so pooling its samples across commits would smear
+/// together distributions produced by different compilers (this morning's
+/// div2 can be 22x tonight's) — pool only the runs that share the newest
+/// run's commit.
+fn distributions_view(runs: &[Run]) -> String {
+    let Some(newest) = runs.last() else {
+        return "<p class=\"note\">no results loaded.</p>".to_string();
+    };
+    let newest_commit = newest.file.commit.clone();
+
+    let mut impls: BTreeSet<String> = BTreeSet::new();
+    let mut bench_names: BTreeSet<String> = BTreeSet::new();
+    for r in runs {
+        for b in &r.file.benchmarks {
+            impls.insert(b.impl_name.clone());
+            bench_names.insert(b.name.clone());
+        }
+    }
+    if impls.is_empty() || bench_names.is_empty() {
+        return "<p class=\"note\">no results loaded.</p>".to_string();
+    }
+
+    // Ordered impl list: tantalisp (baseline) first, rest alphabetical —
+    // same rule as the cross-implementation view, so a given impl gets the
+    // same categorical color slot in both sections.
+    let mut impl_list: Vec<String> = impls.into_iter().collect();
+    impl_list.sort_by_key(|i| (i != "tantalisp", i.clone()));
+
+    let mut out = String::new();
+    out.push_str(
+        "<p class=\"note\">box = interquartile range (p25\u{2013}p75) \u{b7} line = median \u{b7} \
+         whiskers = min/max of pooled samples (no outlier culling \u{2014} with pooled history \
+         this grows meaningful) \u{b7} quartiles via linear interpolation. \
+         <strong>Pooling:</strong> rival implementations pool samples across every selected run \
+         (their behavior doesn't change run to run, so history only adds samples); tantalisp \
+         pools only the runs sharing the newest run's commit (the compiler itself changes across \
+         commits, so pooling across commits would smear distributions from different compilers \
+         together).</p>\n",
+    );
+    out.push_str(&legend_html(&impl_list));
+
+    out.push_str("<div class=\"grid\">\n");
+    for bench in &bench_names {
+        out.push_str(&distribution_panel(runs, bench, &impl_list, &newest_commit));
+    }
+    out.push_str("</div>\n");
+    out
+}
+
+fn legend_html(impl_list: &[String]) -> String {
+    let mut items = String::new();
+    for (i, name) in impl_list.iter().enumerate() {
+        let color = format!("var(--series-{})", (i % CATEGORICAL_LIGHT.len()) + 1);
+        items.push_str(&format!(
+            "<span class=\"legend-item\"><span class=\"legend-swatch\" style=\"background:{color}\"></span>{}</span>",
+            escape_html(name)
+        ));
+    }
+    format!("<p class=\"legend\">{items}</p>\n")
+}
+
+fn distribution_panel(runs: &[Run], bench: &str, impl_list: &[String], newest_commit: &str) -> String {
+    // Pool raw (unfiltered) samples per impl under the asymmetric rule above.
+    let mut pooled: Vec<(String, Vec<i64>)> = Vec::new();
+    for impl_name in impl_list {
+        let mut samples: Vec<i64> = Vec::new();
+        let mut found = false;
+        for r in runs {
+            if impl_name == "tantalisp" && r.file.commit != newest_commit {
+                continue;
+            }
+            for b in &r.file.benchmarks {
+                if b.name == bench && &b.impl_name == impl_name {
+                    found = true;
+                    samples.extend(b.iters_ns.iter().copied());
+                }
+            }
+        }
+        if found {
+            pooled.push((impl_name.clone(), samples));
+        }
+    }
+    if pooled.is_empty() {
+        return String::new();
+    }
+
+    // A 0ns (or negative) sample is below timer resolution, not data — same
+    // exclusion rule as cross_impl_view. Excluded from n; an impl left with
+    // zero valid samples gets no box, just a "< timer res" table note.
+    let mut boxes: Vec<BoxStat> = Vec::new();
+    let mut empties: Vec<String> = Vec::new();
+    for (impl_name, samples) in &pooled {
+        let mut filtered: Vec<i64> = samples.iter().copied().filter(|&x| x > 0).collect();
+        if filtered.is_empty() {
+            empties.push(impl_name.clone());
+            continue;
+        }
+        filtered.sort_unstable();
+        let n = filtered.len();
+        let min = filtered[0];
+        let max = filtered[n - 1];
+        let p25 = stats::quantile(&filtered, 0.25).unwrap_or(min as f64);
+        let median = stats::quantile(&filtered, 0.5).unwrap_or(min as f64);
+        let p75 = stats::quantile(&filtered, 0.75).unwrap_or(max as f64);
+        boxes.push(BoxStat {
+            impl_name: impl_name.clone(),
+            n,
+            min,
+            p25,
+            median,
+            p75,
+            max,
+        });
+    }
+
+    let table = distribution_table(impl_list, &boxes, &empties);
+
+    if boxes.is_empty() {
+        return panel_wrap(
+            &format!("{} (n/a)", escape_html(bench)),
+            "\u{2193} lower = faster",
+            "<p class=\"note\">all samples for this benchmark are below timer resolution.</p>",
+            Some(&table),
+        );
+    }
+
+    let max_ns = boxes.iter().map(|b| b.max as f64).fold(f64::MIN, f64::max);
+    let min_ns = boxes.iter().map(|b| b.min as f64).fold(f64::MAX, f64::min).max(1e-9);
+    let (divisor, unit) = pick_unit(max_ns);
+    let use_log = max_ns / min_ns.max(1e-9) > 10.0;
+
+    let svg = render_box_svg(impl_list, &boxes, divisor, unit, use_log);
+    let scale_note = if use_log {
+        " \u{b7} log scale (spread exceeds 10x)"
+    } else {
+        ""
+    };
+    let n_note: Vec<String> = boxes.iter().map(|b| format!("{}: n={}", b.impl_name, b.n)).collect();
+
+    let body = format!(
+        "<p class=\"note\">{}{scale_note}</p>{svg}",
+        escape_html(&n_note.join(" \u{b7} "))
+    );
+
+    panel_wrap(
+        &format!("{} ({unit})", escape_html(bench)),
+        "\u{2193} lower = faster",
+        &body,
+        Some(&table),
+    )
+}
+
+fn distribution_table(impl_list: &[String], boxes: &[BoxStat], empties: &[String]) -> String {
+    let mut rows = String::new();
+    for impl_name in impl_list {
+        if let Some(b) = boxes.iter().find(|b| &b.impl_name == impl_name) {
+            rows.push_str(&format!(
+                "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                escape_html(impl_name),
+                b.n,
+                stats::format_duration_ns(b.min as f64),
+                stats::format_duration_ns(b.p25),
+                stats::format_duration_ns(b.median),
+                stats::format_duration_ns(b.p75),
+                stats::format_duration_ns(b.max as f64),
+            ));
+        } else if empties.iter().any(|e| e == impl_name) {
+            rows.push_str(&format!(
+                "<tr><td>{}</td><td>0</td><td colspan=\"5\">&lt; timer res</td></tr>",
+                escape_html(impl_name)
+            ));
+        }
+        // impls with no data at all for this benchmark are omitted entirely.
+    }
+    format!(
+        "<table class=\"data-table\"><thead><tr><th>impl</th><th>n</th><th>min</th><th>p25</th>\
+         <th>median</th><th>p75</th><th>max</th></tr></thead><tbody>{rows}</tbody></table>"
+    )
+}
+
+/// Vertical box-and-whisker plot: one box per impl (in `order`, skipping
+/// impls with no valid samples), y-axis is time (adaptively scaled to
+/// `unit`/`divisor` by the caller), linear or log10 per `use_log` — mirrors
+/// the log-scale threshold rule in `cross_impl_view`.
+fn render_box_svg(order: &[String], boxes: &[BoxStat], divisor: f64, unit: &str, use_log: bool) -> String {
+    let w = 620.0_f64;
+    let h = 200.0_f64;
+    let pad_l = 48.0_f64;
+    let pad_r = 12.0_f64;
+    let pad_t = 12.0_f64;
+    let pad_b = 30.0_f64;
+    let plot_w = w - pad_l - pad_r;
+    let plot_h = h - pad_t - pad_b;
+
+    let present: Vec<&BoxStat> = order
+        .iter()
+        .filter_map(|name| boxes.iter().find(|b| &b.impl_name == name))
+        .collect();
+    if present.is_empty() {
+        return format!(
+            "<svg viewBox=\"0 0 {w} {h}\" role=\"img\" aria-label=\"no data\"><text x=\"{}\" y=\"{}\" class=\"axis-label\" text-anchor=\"middle\">no data</text></svg>",
+            w / 2.0, h / 2.0
+        );
+    }
+
+    let to_disp = |ns: f64| ns / divisor;
+    let max_v = present.iter().map(|b| to_disp(b.max as f64)).fold(f64::MIN, f64::max);
+    let min_v = present
+        .iter()
+        .map(|b| to_disp(b.min as f64))
+        .fold(f64::MAX, f64::min)
+        .max(1e-9);
+
+    // Explicit lo/hi (in the scale's own space) so gridlines can be labeled
+    // with their inverse value, same spirit as render_line_panel.
+    let (lo, hi) = if use_log {
+        ((min_v * 0.8).max(1e-9).log10(), (max_v * 1.15).log10())
+    } else {
+        let span = (max_v - min_v).max(max_v.abs() * 0.05).max(1e-9);
+        (((min_v - span * 0.1).max(0.0)), max_v + span * 0.1)
+    };
+    let to_frac = |v: f64| -> f64 {
+        let v = if use_log { v.max(1e-9).log10() } else { v };
+        ((v - lo) / (hi - lo)).clamp(0.0, 1.0)
+    };
+    let value_at_frac = |frac: f64| -> f64 {
+        let v = lo + frac * (hi - lo);
+        if use_log { 10f64.powf(v) } else { v }
+    };
+
+    let mut svg = String::new();
+    svg.push_str(&format!(
+        "<svg viewBox=\"0 0 {w} {h}\" role=\"img\" aria-label=\"box plot\">"
+    ));
+    svg.push_str(&format!(
+        "<rect x=\"0\" y=\"0\" width=\"{w}\" height=\"{h}\" fill=\"var(--surface-1)\"/>"
+    ));
+
+    // 3 horizontal gridlines with y-axis labels (top/mid/bottom of scale).
+    for step in 0..=2 {
+        let frac = step as f64 / 2.0;
+        let y = pad_t + plot_h * frac;
+        svg.push_str(&format!(
+            "<line class=\"tick-line\" x1=\"{pad_l}\" y1=\"{y:.1}\" x2=\"{}\" y2=\"{y:.1}\"/>",
+            w - pad_r
+        ));
+        svg.push_str(&format!(
+            "<text class=\"axis-label\" x=\"{}\" y=\"{:.1}\" text-anchor=\"end\">{:.2}{unit}</text>",
+            pad_l - 4.0,
+            y + 3.0,
+            value_at_frac(1.0 - frac),
+        ));
+    }
+
+    // Baseline (x-axis).
+    svg.push_str(&format!(
+        "<line class=\"baseline\" x1=\"{pad_l}\" y1=\"{}\" x2=\"{}\" y2=\"{}\"/>",
+        pad_t + plot_h,
+        w - pad_r,
+        pad_t + plot_h
+    ));
+
+    let n_boxes = present.len();
+    let slot_w = plot_w / n_boxes as f64;
+    let box_w = (slot_w * 0.45).clamp(10.0, 48.0);
+
+    for (i, b) in present.iter().enumerate() {
+        let color_idx = order.iter().position(|n| n == &b.impl_name).unwrap_or(i);
+        let color = format!("var(--series-{})", (color_idx % CATEGORICAL_LIGHT.len()) + 1);
+        let cx = pad_l + slot_w * (i as f64 + 0.5);
+
+        let y_min = pad_t + plot_h * (1.0 - to_frac(to_disp(b.min as f64)));
+        let y_p25 = pad_t + plot_h * (1.0 - to_frac(to_disp(b.p25)));
+        let y_med = pad_t + plot_h * (1.0 - to_frac(to_disp(b.median)));
+        let y_p75 = pad_t + plot_h * (1.0 - to_frac(to_disp(b.p75)));
+        let y_max = pad_t + plot_h * (1.0 - to_frac(to_disp(b.max as f64)));
+
+        let tooltip = format!(
+            "{} [{}]\nn={}\nmax {}\np75 {}\nmedian {}\np25 {}\nmin {}",
+            b.impl_name,
+            b.impl_name,
+            b.n,
+            stats::format_duration_ns(b.max as f64),
+            stats::format_duration_ns(b.p75),
+            stats::format_duration_ns(b.median),
+            stats::format_duration_ns(b.p25),
+            stats::format_duration_ns(b.min as f64),
+        );
+        let tooltip_esc = escape_html(&tooltip);
+
+        // Whisker: vertical line min->max, with small horizontal caps.
+        svg.push_str(&format!(
+            "<line class=\"baseline\" x1=\"{cx:.1}\" y1=\"{y_min:.1}\" x2=\"{cx:.1}\" y2=\"{y_max:.1}\"/>"
+        ));
+        let cap_half = box_w * 0.2;
+        svg.push_str(&format!(
+            "<line class=\"baseline\" x1=\"{:.1}\" y1=\"{y_min:.1}\" x2=\"{:.1}\" y2=\"{y_min:.1}\"/>",
+            cx - cap_half,
+            cx + cap_half,
+        ));
+        svg.push_str(&format!(
+            "<line class=\"baseline\" x1=\"{:.1}\" y1=\"{y_max:.1}\" x2=\"{:.1}\" y2=\"{y_max:.1}\"/>",
+            cx - cap_half,
+            cx + cap_half,
+        ));
+
+        // Box: p25..p75, filled at low opacity, solid stroke.
+        let box_x = cx - box_w / 2.0;
+        let box_top = y_p75.min(y_p25);
+        let box_h = (y_p25 - y_p75).abs().max(1.0);
+        svg.push_str(&format!(
+            "<rect class=\"pt\" x=\"{box_x:.1}\" y=\"{box_top:.1}\" width=\"{box_w:.1}\" height=\"{box_h:.1}\" \
+             fill=\"{color}\" fill-opacity=\"0.18\" stroke=\"{color}\" stroke-width=\"1.5\" rx=\"2\" \
+             data-tooltip=\"{tooltip_esc}\"><title>{tooltip_esc}</title></rect>"
+        ));
+
+        // Median line.
+        svg.push_str(&format!(
+            "<line x1=\"{:.1}\" y1=\"{y_med:.1}\" x2=\"{:.1}\" y2=\"{y_med:.1}\" stroke=\"{color}\" stroke-width=\"2\"/>",
+            box_x,
+            box_x + box_w,
+        ));
+
+        // X-axis label: impl name + n, small.
+        svg.push_str(&format!(
+            "<text class=\"axis-label\" x=\"{cx:.1}\" y=\"{}\" text-anchor=\"middle\">{} (n={})</text>",
+            h - 6.0,
+            escape_html(&b.impl_name),
+            b.n,
+        ));
+    }
+
+    svg.push_str("</svg>");
+    svg
 }
