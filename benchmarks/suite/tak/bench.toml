@@ -1,0 +1,7 @@
+name = "tak"
+tags = ["gabriel"]
+expected = "7"
+warmup = 3
+iters = 10
+timeout_secs = 120
+status = "ok"

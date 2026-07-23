@@ -1,3 +1,6 @@
+[workspace]
+members = ["tools/tbench"]
+
 [package]
 name = "tantalisp"
 version = "0.1.0"

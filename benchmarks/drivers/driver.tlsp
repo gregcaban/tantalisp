@@ -1,0 +1,18 @@
+;; tbench timing driver — appended after the benchmark file by the harness.
+;; %WARMUP% / %ITERS% are substituted textually. Protocol: marker lines
+;; bench:warmup / bench:iters / bench:result, then bare values one per line.
+(def bench-loop (fn [n]
+  (if (<= n 0)
+    nil
+    (do
+      (let [t0 (nano-time)
+            r (main)
+            t1 (nano-time)]
+        (println (- t1 t0)))
+      (bench-loop (- n 1))))))
+(println "bench:warmup")
+(bench-loop %WARMUP%)
+(println "bench:iters")
+(bench-loop %ITERS%)
+(println "bench:result")
+(println (main))

@@ -13,3 +13,6 @@ gc_debug.log
 perf_test*.tlsp
 test_*.lisp
 test_*.sh
+
+# tbench: regenerable from benchmarks/results/*.json
+benchmarks/results/report.html

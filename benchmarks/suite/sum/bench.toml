@@ -1,0 +1,7 @@
+name = "sum"
+tags = ["gabriel"]
+expected = "125000250000"
+warmup = 3
+iters = 10
+timeout_secs = 120
+status = "ok"

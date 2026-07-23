@@ -1,0 +1,4 @@
+(def sum-to (fn [n acc]
+  (if (< n 0) acc (sum-to (- n 1) (+ n acc)))))
+
+(sum-to 500000 0)
