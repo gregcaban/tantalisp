@@ -141,6 +141,9 @@ fn wrap_page(body: &str) -> String {
   .guide {{ stroke: var(--muted); stroke-width: 1; stroke-dasharray: 4 3; }}
   .note {{ color: var(--text-secondary); font-size: 13px; }}
   .dir {{ color: var(--text-secondary); font-size: 12px; font-weight: 400; white-space: nowrap; }}
+  .headline {{ max-width: 860px; margin: 0 auto 24px; }}
+  .headline h2 {{ font-size: 18px; }}
+  .headline .dir {{ display: block; margin-top: 2px; }}
   table {{ border-collapse: collapse; font-size: 12.5px; width: 100%; }}
   table.data-table {{ margin-top: 8px; }}
   th, td {{ text-align: right; padding: 3px 8px; border-bottom: 1px solid var(--gridline); }}
@@ -238,9 +241,11 @@ fn history_view(runs: &[Run]) -> String {
     let first = &runs[0];
 
     let mut out = String::new();
-    out.push_str("<div class=\"grid\">\n");
 
-    // Headline: geomean speedup vs first run.
+    // Headline: the whole-suite summary. Rendered OUTSIDE the per-benchmark
+    // grid, centered and larger — it aggregates the panels below and means
+    // something different (unitless ratio, not a time), so it must not look
+    // like just another benchmark.
     {
         // Inverted from geomean_speedup so this panel reads the same way as
         // every raw-time panel around it: down = faster. (1.0 = first run;
@@ -254,7 +259,8 @@ fn history_view(runs: &[Run]) -> String {
                 }
             }
         }
-        out.push_str(&panel_wrap(
+        out.push_str(&panel_wrap_class(
+            "panel headline",
             "whole-suite summary: geomean runtime relative to first run",
             "↓ lower = faster · unitless: each benchmark ÷ its own first-run time, combined by geometric mean (0.5 = suite runs in half its original time)",
             &render_line_panel(
@@ -270,6 +276,7 @@ fn history_view(runs: &[Run]) -> String {
     }
 
     // One panel per benchmark.
+    out.push_str("<div class=\"grid\">\n");
     for (bi, name) in names.iter().enumerate() {
         let raw: Vec<(usize, i64)> = runs
             .iter()
@@ -304,11 +311,15 @@ fn history_view(runs: &[Run]) -> String {
 }
 
 fn panel_wrap(title: &str, direction: &str, svg: &str, table: Option<&str>) -> String {
+    panel_wrap_class("panel", title, direction, svg, table)
+}
+
+fn panel_wrap_class(class: &str, title: &str, direction: &str, svg: &str, table: Option<&str>) -> String {
     let table_html = table
         .map(|t| format!("<details><summary>table</summary>{t}</details>"))
         .unwrap_or_default();
     format!(
-        "<div class=\"panel\"><h2>{title} <span class=\"dir\">{direction}</span></h2>{svg}{table_html}</div>\n"
+        "<div class=\"{class}\"><h2>{title} <span class=\"dir\">{direction}</span></h2>{svg}{table_html}</div>\n"
     )
 }
 
@@ -522,6 +533,7 @@ fn cross_impl_view(runs: &[Run]) -> String {
 
     let mut bars: Vec<Bar> = Vec::new();
     let mut group_names: Vec<String> = Vec::new();
+    let mut sub_resolution: Vec<(String, String)> = Vec::new();
 
     for bench in &bench_names {
         let baseline = newest
@@ -543,6 +555,14 @@ fn cross_impl_view(runs: &[Run]) -> String {
                 .find(|b| b.name == *bench && b.impl_name == *impl_name)
             {
                 if let (Some(s), Some(range)) = (stats::compute(&b.iters_ns), stats::range(&b.iters_ns)) {
+                    // A 0ns min is a below-timer-resolution reading, not data:
+                    // a zero bar would annihilate the geomean (it multiplies)
+                    // and draw as a lying empty slot. Excluded here; the table
+                    // marks it "< timer res" and the geomean reports its n.
+                    if s.min <= 0 {
+                        sub_resolution.push((bench.clone(), impl_name.clone()));
+                        continue;
+                    }
                     bars.push(Bar {
                         bench: bench.clone(),
                         impl_name: impl_name.clone(),
@@ -560,8 +580,12 @@ fn cross_impl_view(runs: &[Run]) -> String {
         return "<p class=\"note\">no comparable benchmark+tantalisp baseline pairs in the newest run.</p>".to_string();
     }
 
-    // geomean group, per impl, across group_names
-    let mut geo_bars: Vec<(String, f64)> = Vec::new();
+    // geomean group, per impl, across the benchmarks that impl has VALID
+    // (above-resolution) measurements for. Standard practice: invalid pairs
+    // are excluded rather than zeroing the whole geomean, and n is reported
+    // whenever it's less than the full benchmark count so a partial geomean
+    // can't masquerade as a complete one.
+    let mut geo_bars: Vec<(String, f64, usize)> = Vec::new();
     for impl_name in &impl_list {
         let norms: Vec<f64> = bars
             .iter()
@@ -569,7 +593,7 @@ fn cross_impl_view(runs: &[Run]) -> String {
             .map(|b| b.norm)
             .collect();
         if let Some(g) = stats::geomean(&norms) {
-            geo_bars.push((impl_name.clone(), g));
+            geo_bars.push((impl_name.clone(), g, norms.len()));
         }
     }
 
@@ -579,7 +603,7 @@ fn cross_impl_view(runs: &[Run]) -> String {
 
     let svg = render_bar_chart(&group_names, &impl_list, &bars, &geo_bars, use_log);
 
-    let table = cross_impl_table(&group_names, &impl_list, &bars, &geo_bars);
+    let table = cross_impl_table(&group_names, &impl_list, &bars, &geo_bars, &sub_resolution);
 
     let scale_note = if use_log {
         " (log y-axis — spread exceeds 10x)"
@@ -603,7 +627,7 @@ fn render_bar_chart(
     group_names: &[String],
     impl_list: &[String],
     bars: &[Bar],
-    geo_bars: &[(String, f64)],
+    geo_bars: &[(String, f64, usize)],
     use_log: bool,
 ) -> String {
     let w = 720.0_f64;
@@ -623,12 +647,12 @@ fn render_bar_chart(
     let max_v = bars
         .iter()
         .map(|b| b.norm_hi)
-        .chain(geo_bars.iter().map(|(_, g)| *g))
+        .chain(geo_bars.iter().map(|(_, g, _)| *g))
         .fold(1.0_f64, f64::max);
     let min_v = bars
         .iter()
         .map(|b| b.norm_lo)
-        .chain(geo_bars.iter().map(|(_, g)| *g))
+        .chain(geo_bars.iter().map(|(_, g, _)| *g))
         .fold(1.0_f64, f64::min)
         .max(1e-6);
 
@@ -754,8 +778,8 @@ fn render_bar_chart(
             .filter_map(|(ii, impl_name)| {
                 geo_bars
                     .iter()
-                    .find(|(n, _)| n == impl_name)
-                    .map(|(_, g)| (ii, *g, None, format!("geomean [{impl_name}]\n{g:.2}x")))
+                    .find(|(n, _, _)| n == impl_name)
+                    .map(|(_, g, n_ok)| (ii, *g, None, format!("geomean [{impl_name}]\n{g:.2}x (n={n_ok})")))
             })
             .collect();
         draw_group(&mut svg, group_x0, "geomean", &values);
@@ -769,7 +793,8 @@ fn cross_impl_table(
     group_names: &[String],
     impl_list: &[String],
     bars: &[Bar],
-    geo_bars: &[(String, f64)],
+    geo_bars: &[(String, f64, usize)],
+    sub_resolution: &[(String, String)],
 ) -> String {
     let mut header = String::from("<tr><th>benchmark</th>");
     for impl_name in impl_list {
@@ -787,7 +812,13 @@ fn cross_impl_table(
                     stats::format_duration_ns(b.abs_min as f64),
                     b.norm
                 )),
-                None => rows.push_str("<td>-</td>"),
+                None => {
+                    if sub_resolution.iter().any(|(b, i)| b == name && i == impl_name) {
+                        rows.push_str("<td>&lt; timer res</td>");
+                    } else {
+                        rows.push_str("<td>-</td>");
+                    }
+                }
             }
         }
         rows.push_str("</tr>");
@@ -796,8 +827,11 @@ fn cross_impl_table(
     if !geo_bars.is_empty() {
         rows.push_str("<tr><td>geomean</td>");
         for impl_name in impl_list {
-            match geo_bars.iter().find(|(n, _)| n == impl_name) {
-                Some((_, g)) => rows.push_str(&format!("<td>{g:.2}x</td>")),
+            match geo_bars.iter().find(|(n, _, _)| n == impl_name) {
+                Some((_, g, n_ok)) if *n_ok < group_names.len() => {
+                    rows.push_str(&format!("<td>{g:.2}x (n={n_ok})</td>"))
+                }
+                Some((_, g, _)) => rows.push_str(&format!("<td>{g:.2}x</td>")),
                 None => rows.push_str("<td>-</td>"),
             }
         }
