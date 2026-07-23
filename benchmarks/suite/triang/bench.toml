@@ -1,0 +1,7 @@
+name = "triang"
+tags = ["gabriel"]
+expected = "5050"
+warmup = 3
+iters = 10
+timeout_secs = 120
+status = "ok"

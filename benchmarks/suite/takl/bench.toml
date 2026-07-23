@@ -1,0 +1,11 @@
+name = "takl"
+tags = ["gabriel"]
+expected = "(7 6 5 4 3 2 1)"
+warmup = 3
+iters = 10
+timeout_secs = 120
+status = "ok"
+# 2026-07-23: porting to the driver protocol exposed a runtime_println bug —
+# lisp_val_to_display_string had no TAG_LIST arm, printing "<unknown tag=3>".
+# Fixed same day (list/symbol/keyword arms added; regression test
+# test_println_formats_lists_symbols_keywords in codegen_test.rs).

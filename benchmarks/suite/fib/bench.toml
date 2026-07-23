@@ -1,0 +1,7 @@
+name = "fib"
+tags = ["gabriel"]
+expected = "1346269"
+warmup = 3
+iters = 10
+timeout_secs = 120
+status = "ok"

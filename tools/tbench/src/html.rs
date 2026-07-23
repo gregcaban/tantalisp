@@ -1,0 +1,796 @@
+//! Self-contained HTML report renderer (`tbench report --html`).
+//!
+//! Two views, per proposals/benchmark-harness.md §3.4:
+//!   1. History view (always) — one line-chart panel per benchmark, tracking
+//!      tantalisp's own min time across saved runs, plus a headline
+//!      geomean-speedup-vs-first-run panel.
+//!   2. Cross-implementation view — grouped bars normalized to tantalisp=1.0
+//!      with min/max whiskers, only when the newest run has >=2 impls;
+//!      otherwise a placeholder note.
+//!
+//! Colors, mark specs (thin lines, rounded data-ends, 2px gaps, hover
+//! tooltips) and the light/dark chart chrome follow the dataviz skill's
+//! reference palette.
+
+use anyhow::{Context, Result};
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+use crate::report::{self, Run};
+use crate::stats;
+
+const CATEGORICAL_LIGHT: [&str; 8] = [
+    "#2a78d6", "#008300", "#e87ba4", "#eda100", "#1baf7a", "#eb6834", "#4a3aa7", "#e34948",
+];
+const CATEGORICAL_DARK: [&str; 8] = [
+    "#3987e5", "#008300", "#d55181", "#c98500", "#199e70", "#d95926", "#9085e9", "#e66767",
+];
+
+/// Renders the full report and writes `benchmarks/results/report.html`.
+/// Returns the written path.
+pub fn write_report(repo_root: &Path, runs: &[Run]) -> Result<PathBuf> {
+    let body = render_body(runs);
+    let html = wrap_page(&body);
+
+    let out_path = repo_root
+        .join("benchmarks")
+        .join("results")
+        .join("report.html");
+    if let Some(parent) = out_path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating {}", parent.display()))?;
+    }
+    std::fs::write(&out_path, html).with_context(|| format!("writing {}", out_path.display()))?;
+    Ok(out_path)
+}
+
+fn escape_html(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+fn pick_unit(max_val: f64) -> (f64, &'static str) {
+    if max_val < 1_000.0 {
+        (1.0, "ns")
+    } else if max_val < 1_000_000.0 {
+        (1_000.0, "\u{b5}s")
+    } else if max_val < 1_000_000_000.0 {
+        (1_000_000.0, "ms")
+    } else {
+        (1_000_000_000.0, "s")
+    }
+}
+
+fn run_x_label(r: &Run) -> String {
+    let date = r.file.timestamp_utc.get(0..10).unwrap_or("?");
+    format!("{date} {}", report::commit_label(r))
+}
+
+// ---------------------------------------------------------------------
+// Page shell
+// ---------------------------------------------------------------------
+
+fn wrap_page(body: &str) -> String {
+    format!(
+        r##"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>tbench report</title>
+<style>
+  :root {{
+    color-scheme: light;
+    --surface-1: #fcfcfb;
+    --page: #f9f9f7;
+    --text-primary: #0b0b0b;
+    --text-secondary: #52514e;
+    --muted: #898781;
+    --gridline: #e1e0d9;
+    --baseline: #c3c2b7;
+    --border: rgba(11,11,11,0.10);
+    --good: #0ca30c;
+    --series-1: {s1l}; --series-2: {s2l}; --series-3: {s3l}; --series-4: {s4l};
+    --series-5: {s5l}; --series-6: {s6l}; --series-7: {s7l}; --series-8: {s8l};
+  }}
+  @media (prefers-color-scheme: dark) {{
+    :root {{
+      color-scheme: dark;
+      --surface-1: #1a1a19;
+      --page: #0d0d0d;
+      --text-primary: #ffffff;
+      --text-secondary: #c3c2b7;
+      --muted: #898781;
+      --gridline: #2c2c2a;
+      --baseline: #383835;
+      --border: rgba(255,255,255,0.10);
+      --good: #0ca30c;
+      --series-1: {s1d}; --series-2: {s2d}; --series-3: {s3d}; --series-4: {s4d};
+      --series-5: {s5d}; --series-6: {s6d}; --series-7: {s7d}; --series-8: {s8d};
+    }}
+  }}
+  * {{ box-sizing: border-box; }}
+  body {{
+    margin: 0;
+    padding: 24px;
+    background: var(--page);
+    color: var(--text-primary);
+    font: 14px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif;
+  }}
+  h1 {{ font-size: 20px; margin: 0 0 4px; }}
+  h2 {{ font-size: 15px; margin: 0 0 8px; color: var(--text-primary); }}
+  .sub {{ color: var(--text-secondary); margin: 0 0 24px; font-size: 13px; }}
+  .panel {{
+    background: var(--surface-1);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 16px;
+    margin-bottom: 16px;
+    overflow-x: auto;
+  }}
+  .grid {{
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
+    gap: 16px;
+  }}
+  svg {{ display: block; max-width: 100%; height: auto; }}
+  .axis-label {{ fill: var(--muted); font-size: 10px; }}
+  .tick-line {{ stroke: var(--gridline); stroke-width: 1; }}
+  .baseline {{ stroke: var(--baseline); stroke-width: 1; }}
+  .guide {{ stroke: var(--muted); stroke-width: 1; stroke-dasharray: 4 3; }}
+  .note {{ color: var(--text-secondary); font-size: 13px; }}
+  table {{ border-collapse: collapse; font-size: 12.5px; width: 100%; }}
+  table.data-table {{ margin-top: 8px; }}
+  th, td {{ text-align: right; padding: 3px 8px; border-bottom: 1px solid var(--gridline); }}
+  th:first-child, td:first-child {{ text-align: left; }}
+  th {{ color: var(--text-secondary); font-weight: 600; }}
+  details summary {{ cursor: pointer; color: var(--text-secondary); font-size: 12.5px; margin-top: 6px; }}
+  .pt {{ cursor: pointer; }}
+  .tbench-tooltip {{
+    position: fixed;
+    display: none;
+    background: var(--surface-1);
+    color: var(--text-primary);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 4px 8px;
+    font-size: 12px;
+    pointer-events: none;
+    z-index: 1000;
+    box-shadow: 0 2px 8px rgba(0,0,0,0.15);
+    white-space: pre;
+  }}
+</style>
+</head>
+<body>
+{body}
+<script>
+(function() {{
+  var tip = document.createElement('div');
+  tip.className = 'tbench-tooltip';
+  document.body.appendChild(tip);
+  document.addEventListener('mouseover', function(e) {{
+    var t = e.target.closest ? e.target.closest('.pt') : null;
+    if (!t) return;
+    tip.textContent = t.getAttribute('data-tooltip') || '';
+    tip.style.display = 'block';
+  }});
+  document.addEventListener('mousemove', function(e) {{
+    if (tip.style.display === 'block') {{
+      tip.style.left = (e.clientX + 12) + 'px';
+      tip.style.top = (e.clientY + 12) + 'px';
+    }}
+  }});
+  document.addEventListener('mouseout', function(e) {{
+    var t = e.target.closest ? e.target.closest('.pt') : null;
+    if (t) tip.style.display = 'none';
+  }});
+}})();
+</script>
+</body>
+</html>
+"##,
+        body = body,
+        s1l = CATEGORICAL_LIGHT[0], s2l = CATEGORICAL_LIGHT[1], s3l = CATEGORICAL_LIGHT[2], s4l = CATEGORICAL_LIGHT[3],
+        s5l = CATEGORICAL_LIGHT[4], s6l = CATEGORICAL_LIGHT[5], s7l = CATEGORICAL_LIGHT[6], s8l = CATEGORICAL_LIGHT[7],
+        s1d = CATEGORICAL_DARK[0], s2d = CATEGORICAL_DARK[1], s3d = CATEGORICAL_DARK[2], s4d = CATEGORICAL_DARK[3],
+        s5d = CATEGORICAL_DARK[4], s6d = CATEGORICAL_DARK[5], s7d = CATEGORICAL_DARK[6], s8d = CATEGORICAL_DARK[7],
+    )
+}
+
+fn render_body(runs: &[Run]) -> String {
+    if runs.is_empty() {
+        return "<h1>tbench report</h1><p class=\"note\">no results to report (try --include-dirty or --machine-any).</p>".to_string();
+    }
+
+    let mut out = String::new();
+    out.push_str("<h1>tbench report</h1>\n");
+    out.push_str(&format!(
+        "<p class=\"sub\">{} run(s), {} .. {}</p>\n",
+        runs.len(),
+        escape_html(&run_x_label(&runs[0])),
+        escape_html(&run_x_label(&runs[runs.len() - 1])),
+    ));
+
+    out.push_str("<h2>History</h2>\n");
+    out.push_str(&history_view(runs));
+
+    out.push_str("<h2>Cross-implementation (newest run)</h2>\n");
+    out.push_str(&cross_impl_view(runs));
+
+    out
+}
+
+// ---------------------------------------------------------------------
+// View 1: history (per-benchmark trend + geomean headline)
+// ---------------------------------------------------------------------
+
+fn history_view(runs: &[Run]) -> String {
+    let names = report::benchmark_names(runs, "tantalisp");
+    if names.is_empty() {
+        return "<p class=\"note\">no tantalisp results found in the selected runs.</p>".to_string();
+    }
+
+    let n_runs = runs.len();
+    let x_labels: Vec<String> = runs.iter().map(run_x_label).collect();
+    let first = &runs[0];
+
+    let mut out = String::new();
+    out.push_str("<div class=\"grid\">\n");
+
+    // Headline: geomean speedup vs first run.
+    {
+        let mut points: Vec<(usize, f64, String)> = Vec::new();
+        for (i, r) in runs.iter().enumerate() {
+            if let Some(g) = report::geomean_speedup(&names, first, r, "tantalisp") {
+                points.push((i, g, format!("{}\nspeedup: {:.2}x", run_x_label(r), g)));
+            }
+        }
+        out.push_str(&panel_wrap(
+            "geomean speedup vs. first run",
+            &render_line_panel(
+                &points,
+                n_runs,
+                &x_labels,
+                "x",
+                Some((1.0, "1.0")),
+                0,
+            ),
+            None,
+        ));
+    }
+
+    // One panel per benchmark.
+    for (bi, name) in names.iter().enumerate() {
+        let raw: Vec<(usize, i64)> = runs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, r)| report::min_for(r, name, "tantalisp").map(|v| (i, v)))
+            .collect();
+        if raw.is_empty() {
+            continue;
+        }
+        let max_ns = raw.iter().map(|(_, v)| *v as f64).fold(f64::MIN, f64::max);
+        let (divisor, unit) = pick_unit(max_ns);
+        let points: Vec<(usize, f64, String)> = raw
+            .iter()
+            .map(|(i, v)| {
+                let display = *v as f64 / divisor;
+                let tooltip = format!("{}\n{}", x_labels[*i], stats::format_duration_ns(*v as f64));
+                (*i, display, tooltip)
+            })
+            .collect();
+
+        let table = data_table(&x_labels, &raw);
+        out.push_str(&panel_wrap(
+            &format!("{} (min, {})", escape_html(name), unit),
+            &render_line_panel(&points, n_runs, &x_labels, unit, None, (bi + 1) % CATEGORICAL_LIGHT.len()),
+            Some(&table),
+        ));
+    }
+
+    out.push_str("</div>\n");
+    out
+}
+
+fn panel_wrap(title: &str, svg: &str, table: Option<&str>) -> String {
+    let table_html = table
+        .map(|t| format!("<details><summary>table</summary>{t}</details>"))
+        .unwrap_or_default();
+    format!("<div class=\"panel\"><h2>{title}</h2>{svg}{table_html}</div>\n")
+}
+
+fn data_table(x_labels: &[String], raw: &[(usize, i64)]) -> String {
+    let mut rows = String::new();
+    for (i, v) in raw {
+        rows.push_str(&format!(
+            "<tr><td>{}</td><td>{}</td></tr>",
+            escape_html(&x_labels[*i]),
+            stats::format_duration_ns(*v as f64),
+        ));
+    }
+    format!("<table class=\"data-table\"><thead><tr><th>run</th><th>min</th></tr></thead><tbody>{rows}</tbody></table>")
+}
+
+/// Renders one line-chart panel. `points`: (run_index in `[0, n_runs)`,
+/// already-scaled display value, tooltip text). Handles 0/1/2-point series
+/// gracefully (points only, no degenerate line).
+fn render_line_panel(
+    points: &[(usize, f64, String)],
+    n_runs: usize,
+    x_labels: &[String],
+    unit_suffix: &str,
+    guide: Option<(f64, &str)>,
+    color_idx: usize,
+) -> String {
+    let w = 620.0_f64;
+    let h = 200.0_f64;
+    let pad_l = 44.0_f64;
+    let pad_r = 12.0_f64;
+    let pad_t = 12.0_f64;
+    let pad_b = 26.0_f64;
+    let plot_w = w - pad_l - pad_r;
+    let plot_h = h - pad_t - pad_b;
+
+    if points.is_empty() {
+        return format!(
+            "<svg viewBox=\"0 0 {w} {h}\" role=\"img\" aria-label=\"no data\"><text x=\"{}\" y=\"{}\" class=\"axis-label\" text-anchor=\"middle\">no data</text></svg>",
+            w / 2.0, h / 2.0
+        );
+    }
+
+    let mut values: Vec<f64> = points.iter().map(|(_, v, _)| *v).collect();
+    if let Some((g, _)) = guide {
+        values.push(g);
+    }
+    let max_v = values.iter().cloned().fold(f64::MIN, f64::max);
+    let min_v = values.iter().cloned().fold(f64::MAX, f64::min);
+    let span = (max_v - min_v).max(max_v.abs() * 0.05).max(1e-9);
+    let lo = min_v - span * 0.15;
+    let hi = max_v + span * 0.15;
+
+    let x_of = |i: usize| -> f64 {
+        if n_runs <= 1 {
+            pad_l + plot_w / 2.0
+        } else {
+            pad_l + plot_w * (i as f64) / ((n_runs - 1) as f64)
+        }
+    };
+    let y_of = |v: f64| -> f64 { pad_t + plot_h * (1.0 - (v - lo) / (hi - lo)) };
+
+    let mut svg = String::new();
+    svg.push_str(&format!(
+        "<svg viewBox=\"0 0 {w} {h}\" role=\"img\" aria-label=\"line chart\">"
+    ));
+    svg.push_str(&format!(
+        "<rect x=\"0\" y=\"0\" width=\"{w}\" height=\"{h}\" fill=\"var(--surface-1)\"/>"
+    ));
+
+    // 3 horizontal gridlines with y-axis labels.
+    for step in 0..=2 {
+        let frac = step as f64 / 2.0;
+        let v = hi - frac * (hi - lo);
+        let y = pad_t + plot_h * frac;
+        svg.push_str(&format!(
+            "<line class=\"tick-line\" x1=\"{pad_l}\" y1=\"{y:.1}\" x2=\"{}\" y2=\"{y:.1}\"/>",
+            w - pad_r
+        ));
+        svg.push_str(&format!(
+            "<text class=\"axis-label\" x=\"{}\" y=\"{:.1}\" text-anchor=\"end\">{:.2}{unit_suffix}</text>",
+            pad_l - 4.0,
+            y + 3.0,
+            v
+        ));
+    }
+
+    // Guide line (e.g. 1.0x baseline).
+    if let Some((g, label)) = guide {
+        if g >= lo && g <= hi {
+            let y = y_of(g);
+            svg.push_str(&format!(
+                "<line class=\"guide\" x1=\"{pad_l}\" y1=\"{y:.1}\" x2=\"{}\" y2=\"{y:.1}\"/>",
+                w - pad_r
+            ));
+            svg.push_str(&format!(
+                "<text class=\"axis-label\" x=\"{}\" y=\"{:.1}\">{label}</text>",
+                w - pad_r - 20.0,
+                y - 4.0
+            ));
+        }
+    }
+
+    // Baseline (x-axis).
+    svg.push_str(&format!(
+        "<line class=\"baseline\" x1=\"{pad_l}\" y1=\"{}\" x2=\"{}\" y2=\"{}\"/>",
+        pad_t + plot_h,
+        w - pad_r,
+        pad_t + plot_h
+    ));
+
+    let color_var = format!("var(--series-{})", color_idx + 1);
+
+    // Polyline (only when >=2 points).
+    if points.len() >= 2 {
+        let mut d = String::from("M");
+        for (i, (idx, v, _)) in points.iter().enumerate() {
+            let x = x_of(*idx);
+            let y = y_of(*v);
+            if i == 0 {
+                d.push_str(&format!(" {x:.1} {y:.1}"));
+            } else {
+                d.push_str(&format!(" L {x:.1} {y:.1}"));
+            }
+        }
+        svg.push_str(&format!(
+            "<path d=\"{d}\" fill=\"none\" stroke=\"{color_var}\" stroke-width=\"2\" stroke-linecap=\"round\"/>"
+        ));
+    }
+
+    // Points.
+    for (idx, v, tooltip) in points {
+        let x = x_of(*idx);
+        let y = y_of(*v);
+        svg.push_str(&format!(
+            "<circle class=\"pt\" cx=\"{x:.1}\" cy=\"{y:.1}\" r=\"4.5\" fill=\"{color_var}\" stroke=\"var(--surface-1)\" stroke-width=\"1.5\" data-tooltip=\"{}\"><title>{}</title></circle>",
+            escape_html(tooltip),
+            escape_html(tooltip),
+        ));
+    }
+
+    // X-axis labels: first, last, and up to 4 evenly spaced in between.
+    let label_indices = pick_x_label_indices(n_runs);
+    for i in label_indices {
+        let x = x_of(i);
+        svg.push_str(&format!(
+            "<text class=\"axis-label\" x=\"{x:.1}\" y=\"{}\" text-anchor=\"middle\">{}</text>",
+            h - 6.0,
+            escape_html(x_labels.get(i).map(|s| s.as_str()).unwrap_or("")),
+        ));
+    }
+
+    svg.push_str("</svg>");
+    svg
+}
+
+fn pick_x_label_indices(n_runs: usize) -> Vec<usize> {
+    if n_runs == 0 {
+        return vec![];
+    }
+    if n_runs <= 6 {
+        return (0..n_runs).collect();
+    }
+    let mut idxs = BTreeSet::new();
+    idxs.insert(0);
+    idxs.insert(n_runs - 1);
+    for step in 1..5 {
+        idxs.insert(step * (n_runs - 1) / 5);
+    }
+    idxs.into_iter().collect()
+}
+
+// ---------------------------------------------------------------------
+// View 2: cross-implementation (newest run only)
+// ---------------------------------------------------------------------
+
+struct Bar {
+    bench: String,
+    impl_name: String,
+    norm: f64,
+    norm_lo: f64,
+    norm_hi: f64,
+    abs_min: i64,
+}
+
+fn cross_impl_view(runs: &[Run]) -> String {
+    let Some(newest) = runs.last() else {
+        return "<p class=\"note\">no results loaded.</p>".to_string();
+    };
+
+    let impls: BTreeSet<String> = newest
+        .file
+        .benchmarks
+        .iter()
+        .map(|b| b.impl_name.clone())
+        .collect();
+
+    if impls.len() < 2 {
+        return format!(
+            "<p class=\"note\">only tantalisp data exists so far (run {}) — cross-implementation \
+             comparisons will appear here once a rival driver (Clojure/SBCL/Racket) is run and \
+             saved alongside it.</p>",
+            escape_html(&run_x_label(newest))
+        );
+    }
+
+    // Ordered impl list: tantalisp (baseline) first, rest alphabetical.
+    let mut impl_list: Vec<String> = impls.into_iter().collect();
+    impl_list.sort_by_key(|i| (i != "tantalisp", i.clone()));
+
+    let bench_names: BTreeSet<String> = newest.file.benchmarks.iter().map(|b| b.name.clone()).collect();
+
+    let mut bars: Vec<Bar> = Vec::new();
+    let mut group_names: Vec<String> = Vec::new();
+
+    for bench in &bench_names {
+        let baseline = newest
+            .file
+            .benchmarks
+            .iter()
+            .find(|b| b.name == *bench && b.impl_name == "tantalisp")
+            .and_then(|b| stats::compute(&b.iters_ns));
+        let Some(baseline) = baseline else { continue };
+        if baseline.min <= 0 {
+            continue;
+        }
+        group_names.push(bench.clone());
+        for impl_name in &impl_list {
+            if let Some(b) = newest
+                .file
+                .benchmarks
+                .iter()
+                .find(|b| b.name == *bench && b.impl_name == *impl_name)
+            {
+                if let (Some(s), Some(range)) = (stats::compute(&b.iters_ns), stats::range(&b.iters_ns)) {
+                    bars.push(Bar {
+                        bench: bench.clone(),
+                        impl_name: impl_name.clone(),
+                        norm: s.min as f64 / baseline.min as f64,
+                        norm_lo: range.0 as f64 / baseline.min as f64,
+                        norm_hi: range.1 as f64 / baseline.min as f64,
+                        abs_min: s.min,
+                    });
+                }
+            }
+        }
+    }
+
+    if bars.is_empty() {
+        return "<p class=\"note\">no comparable benchmark+tantalisp baseline pairs in the newest run.</p>".to_string();
+    }
+
+    // geomean group, per impl, across group_names
+    let mut geo_bars: Vec<(String, f64)> = Vec::new();
+    for impl_name in &impl_list {
+        let norms: Vec<f64> = bars
+            .iter()
+            .filter(|b| b.impl_name == *impl_name)
+            .map(|b| b.norm)
+            .collect();
+        if let Some(g) = stats::geomean(&norms) {
+            geo_bars.push((impl_name.clone(), g));
+        }
+    }
+
+    let max_norm = bars.iter().map(|b| b.norm_hi).fold(f64::MIN, f64::max).max(1.0);
+    let min_norm = bars.iter().map(|b| b.norm_lo).fold(f64::MAX, f64::min).min(1.0).max(1e-6);
+    let use_log = max_norm / min_norm.max(1e-9) > 10.0;
+
+    let svg = render_bar_chart(&group_names, &impl_list, &bars, &geo_bars, use_log);
+
+    let table = cross_impl_table(&group_names, &impl_list, &bars, &geo_bars);
+
+    let scale_note = if use_log {
+        " (log y-axis — spread exceeds 10x)"
+    } else {
+        ""
+    };
+
+    format!(
+        "<div class=\"panel\"><h2>relative time, normalized to tantalisp = 1.0{scale_note}</h2>{svg}\
+         <details><summary>absolute times</summary>{table}</details></div>\n"
+    )
+}
+
+/// Grouped bar chart: one group per benchmark (plus a trailing "geomean"
+/// group), one bar per impl within a group, colored by categorical slot
+/// (tantalisp always slot 1 / blue, since it's the normalization baseline).
+/// Min-max whiskers come from the raw iteration samples; y-axis switches to
+/// log scale when the value spread exceeds 10x.
+fn render_bar_chart(
+    group_names: &[String],
+    impl_list: &[String],
+    bars: &[Bar],
+    geo_bars: &[(String, f64)],
+    use_log: bool,
+) -> String {
+    let w = 720.0_f64;
+    let h = 260.0_f64;
+    let pad_l = 48.0_f64;
+    let pad_r = 12.0_f64;
+    let pad_t = 12.0_f64;
+    let pad_b = 34.0_f64;
+    let plot_w = w - pad_l - pad_r;
+    let plot_h = h - pad_t - pad_b;
+
+    let n_groups = group_names.len() + if geo_bars.is_empty() { 0 } else { 1 };
+    if n_groups == 0 {
+        return String::new();
+    }
+
+    let max_v = bars
+        .iter()
+        .map(|b| b.norm_hi)
+        .chain(geo_bars.iter().map(|(_, g)| *g))
+        .fold(1.0_f64, f64::max);
+    let min_v = bars
+        .iter()
+        .map(|b| b.norm_lo)
+        .chain(geo_bars.iter().map(|(_, g)| *g))
+        .fold(1.0_f64, f64::min)
+        .max(1e-6);
+
+    // Value -> plot-height fraction, linear or log10.
+    let to_frac = |v: f64| -> f64 {
+        if use_log {
+            let lo = (min_v.min(1.0) * 0.8).max(1e-6).log10();
+            let hi = (max_v.max(1.0) * 1.15).log10();
+            ((v.max(1e-6).log10() - lo) / (hi - lo)).clamp(0.0, 1.0)
+        } else {
+            let hi = max_v * 1.15;
+            (v / hi).clamp(0.0, 1.0)
+        }
+    };
+
+    let group_w = plot_w / n_groups as f64;
+    let bar_gap = 3.0_f64;
+    let bar_w = ((group_w - bar_gap * (impl_list.len() as f64 + 1.0)) / impl_list.len() as f64).max(4.0);
+
+    let mut svg = String::new();
+    svg.push_str(&format!(
+        "<svg viewBox=\"0 0 {w} {h}\" role=\"img\" aria-label=\"grouped bar chart\">"
+    ));
+    svg.push_str(&format!(
+        "<rect x=\"0\" y=\"0\" width=\"{w}\" height=\"{h}\" fill=\"var(--surface-1)\"/>"
+    ));
+
+    // Gridlines at 0.5x/1x/2x (linear) or decades (log) — keep simple: 3 lines
+    // at 25/50/75% of plot height, labeled by their value.
+    for step in 0..=2 {
+        let frac = step as f64 / 2.0;
+        let y = pad_t + plot_h * frac;
+        svg.push_str(&format!(
+            "<line class=\"tick-line\" x1=\"{pad_l}\" y1=\"{y:.1}\" x2=\"{}\" y2=\"{y:.1}\"/>",
+            w - pad_r
+        ));
+    }
+    // 1.0x baseline guide.
+    let base_y = pad_t + plot_h * (1.0 - to_frac(1.0));
+    svg.push_str(&format!(
+        "<line class=\"guide\" x1=\"{pad_l}\" y1=\"{base_y:.1}\" x2=\"{}\" y2=\"{base_y:.1}\"/>",
+        w - pad_r
+    ));
+    svg.push_str(&format!(
+        "<text class=\"axis-label\" x=\"{}\" y=\"{:.1}\">1.0x</text>",
+        w - pad_r - 24.0,
+        base_y - 4.0
+    ));
+
+    // Baseline (x-axis).
+    svg.push_str(&format!(
+        "<line class=\"baseline\" x1=\"{pad_l}\" y1=\"{}\" x2=\"{}\" y2=\"{}\"/>",
+        pad_t + plot_h,
+        w - pad_r,
+        pad_t + plot_h
+    ));
+
+    let color_of = |impl_idx: usize| -> String { format!("var(--series-{})", (impl_idx % 8) + 1) };
+
+    let draw_group = |svg: &mut String, group_x0: f64, label: &str, values: &[(usize, f64, Option<(f64, f64)>, String)]| {
+        for (impl_idx, norm, whisker, tooltip) in values {
+            let x = group_x0 + bar_gap + (*impl_idx as f64) * (bar_w + bar_gap);
+            let y_top = pad_t + plot_h * (1.0 - to_frac(*norm));
+            let y_base = pad_t + plot_h;
+            let color = color_of(*impl_idx);
+            svg.push_str(&format!(
+                "<rect class=\"pt\" x=\"{x:.1}\" y=\"{y_top:.1}\" width=\"{bar_w:.1}\" height=\"{:.1}\" \
+                 fill=\"{color}\" rx=\"2\" data-tooltip=\"{}\"><title>{}</title></rect>",
+                (y_base - y_top).max(0.0),
+                escape_html(tooltip),
+                escape_html(tooltip),
+            ));
+            if let Some((lo, hi)) = whisker {
+                let y_lo = pad_t + plot_h * (1.0 - to_frac(*lo));
+                let y_hi = pad_t + plot_h * (1.0 - to_frac(*hi));
+                let cx = x + bar_w / 2.0;
+                svg.push_str(&format!(
+                    "<line class=\"baseline\" x1=\"{cx:.1}\" y1=\"{y_lo:.1}\" x2=\"{cx:.1}\" y2=\"{y_hi:.1}\"/>"
+                ));
+            }
+        }
+        svg.push_str(&format!(
+            "<text class=\"axis-label\" x=\"{:.1}\" y=\"{}\" text-anchor=\"middle\">{}</text>",
+            group_x0 + group_w / 2.0,
+            h - 8.0,
+            escape_html(label),
+        ));
+    };
+
+    for (gi, name) in group_names.iter().enumerate() {
+        let group_x0 = pad_l + gi as f64 * group_w;
+        let values: Vec<(usize, f64, Option<(f64, f64)>, String)> = impl_list
+            .iter()
+            .enumerate()
+            .filter_map(|(ii, impl_name)| {
+                bars.iter()
+                    .find(|b| b.bench == *name && b.impl_name == *impl_name)
+                    .map(|b| {
+                        (
+                            ii,
+                            b.norm,
+                            Some((b.norm_lo, b.norm_hi)),
+                            format!(
+                                "{} [{}]\n{:.2}x ({})",
+                                name,
+                                impl_name,
+                                b.norm,
+                                stats::format_duration_ns(b.abs_min as f64)
+                            ),
+                        )
+                    })
+            })
+            .collect();
+        draw_group(&mut svg, group_x0, name, &values);
+    }
+
+    if !geo_bars.is_empty() {
+        let gi = group_names.len();
+        let group_x0 = pad_l + gi as f64 * group_w;
+        let values: Vec<(usize, f64, Option<(f64, f64)>, String)> = impl_list
+            .iter()
+            .enumerate()
+            .filter_map(|(ii, impl_name)| {
+                geo_bars
+                    .iter()
+                    .find(|(n, _)| n == impl_name)
+                    .map(|(_, g)| (ii, *g, None, format!("geomean [{impl_name}]\n{g:.2}x")))
+            })
+            .collect();
+        draw_group(&mut svg, group_x0, "geomean", &values);
+    }
+
+    svg.push_str("</svg>");
+    svg
+}
+
+fn cross_impl_table(
+    group_names: &[String],
+    impl_list: &[String],
+    bars: &[Bar],
+    geo_bars: &[(String, f64)],
+) -> String {
+    let mut header = String::from("<tr><th>benchmark</th>");
+    for impl_name in impl_list {
+        header.push_str(&format!("<th>{}</th>", escape_html(impl_name)));
+    }
+    header.push_str("</tr>");
+
+    let mut rows = String::new();
+    for name in group_names {
+        rows.push_str(&format!("<tr><td>{}</td>", escape_html(name)));
+        for impl_name in impl_list {
+            match bars.iter().find(|b| b.bench == *name && b.impl_name == *impl_name) {
+                Some(b) => rows.push_str(&format!(
+                    "<td>{} ({:.2}x)</td>",
+                    stats::format_duration_ns(b.abs_min as f64),
+                    b.norm
+                )),
+                None => rows.push_str("<td>-</td>"),
+            }
+        }
+        rows.push_str("</tr>");
+    }
+
+    if !geo_bars.is_empty() {
+        rows.push_str("<tr><td>geomean</td>");
+        for impl_name in impl_list {
+            match geo_bars.iter().find(|(n, _)| n == impl_name) {
+                Some((_, g)) => rows.push_str(&format!("<td>{g:.2}x</td>")),
+                None => rows.push_str("<td>-</td>"),
+            }
+        }
+        rows.push_str("</tr>");
+    }
+
+    format!("<table class=\"data-table\"><thead>{header}</thead><tbody>{rows}</tbody></table>")
+}
