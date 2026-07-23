@@ -131,6 +131,13 @@ fn builtin_print(args: &[SExpr]) -> Result<SExpr> {
     Ok(SExpr::Int(0)) // Return dummy value
 }
 
+fn builtin_nano_time(args: &[SExpr]) -> Result<SExpr> {
+    if !args.is_empty() {
+        bail!("nano-time expects no arguments");
+    }
+    Ok(SExpr::Int(crate::codegen::runtime_nano_time()))
+}
+
 // ===== Comparison Functions =====
 
 fn builtin_eq(args: &[SExpr]) -> Result<SExpr> {
@@ -305,6 +312,9 @@ impl Interpreter {
             ("car", builtin_first),
             ("cdr", builtin_rest),
             ("print", builtin_print),
+            // parity with the JIT's PrimOps (see backend-parity TODO)
+            ("println", builtin_print),
+            ("nano-time", builtin_nano_time),
         ] {
             self.define_global(ns, core, name, SExpr::BuiltinFn(name.to_string(), func));
         }
