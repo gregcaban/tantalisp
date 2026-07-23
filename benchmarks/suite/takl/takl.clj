@@ -1,4 +1,4 @@
-;;; TAKL benchmark for Clojure
+;;; TAKL benchmark for Clojure.
 
 (defn listn [^long n]
   (if (= n 0)
@@ -19,7 +19,8 @@
          (mas (rest z) x y))
     z))
 
-(let [l18 (listn 18)
-      l12 (listn 12)
-      l6 (listn 6)]
-  (println (mas l18 l12 l6)))
+(def l18 (listn 18))
+(def l12 (listn 12))
+(def l6 (listn 6))
+
+(defn main [] (mas l18 l12 l6))

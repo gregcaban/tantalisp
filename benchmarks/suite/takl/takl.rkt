@@ -1,5 +1,5 @@
-#!/usr/bin/env racket
 #lang racket
+;;; TAKL (Takeuchi with Lists) benchmark for Racket.
 
 (define (listn n)
   (if (= n 0)
@@ -10,8 +10,8 @@
   (if (pair? y)
       (if (pair? x)
           (shorterp (cdr x) (cdr y))
-          #t)
-      #f))
+          true)
+      false))
 
 (define (mas x y z)
   (if (shorterp y x)
@@ -24,4 +24,4 @@
 (define l12 (listn 12))
 (define l6 (listn 6))
 
-(displayln (mas l18 l12 l6))
+(define (main) (mas l18 l12 l6))

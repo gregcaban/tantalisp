@@ -34,12 +34,6 @@ pub struct Discovered {
     pub toml: BenchToml,
 }
 
-impl Discovered {
-    pub fn tlsp_path(&self) -> PathBuf {
-        self.dir.join(format!("{}.tlsp", self.toml.name))
-    }
-}
-
 /// `git rev-parse --show-toplevel`, falling back to walking up from `cwd`
 /// looking for a `Cargo.toml` containing a `[workspace]` section.
 pub fn find_repo_root() -> Result<PathBuf> {
