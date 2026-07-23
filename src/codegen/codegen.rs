@@ -500,6 +500,17 @@ impl<'ctx> CodeGen<'ctx> {
             )
             .expect("failed to create native target machine");
 
+        // Stamp the module with the real target triple + datalayout. Without
+        // this the module has NO datalayout, and any pass that computes type
+        // layouts (instcombine's GEP→byte-offset canonicalization, notably)
+        // uses default struct layout — LispValLayout's i64 data field lands at
+        // offset 4 instead of the ABI-correct 8, disagreeing with the Rust
+        // #[repr(C)] structs in runtime.rs → miscompile/segfault (bug #13).
+        // The execution engine used to stamp this implicitly, but only at
+        // engine creation — too late for the pass pipeline, which runs first.
+        module.set_triple(&triple);
+        module.set_data_layout(&target_machine.get_target_data().get_data_layout());
+
         // Ptr type
         let ptr_type = ctx.ptr_type(AddressSpace::default());
 
@@ -799,7 +810,7 @@ impl<'ctx> CodeGen<'ctx> {
         // proposals/benchmark-driven-optimization.md.
         let pipeline = match std::env::var("TANTALISP_LLVM_PASSES") {
             Ok(p) if !p.trim().is_empty() => p,
-            _ => "function(simplifycfg,tailcallelim)".to_string(),
+            _ => "function(simplifycfg,instcombine,tailcallelim)".to_string(),
         };
         module_clone
             .run_passes(&pipeline, &self.target_machine, PassBuilderOptions::create())
