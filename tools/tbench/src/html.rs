@@ -140,6 +140,7 @@ fn wrap_page(body: &str) -> String {
   .baseline {{ stroke: var(--baseline); stroke-width: 1; }}
   .guide {{ stroke: var(--muted); stroke-width: 1; stroke-dasharray: 4 3; }}
   .note {{ color: var(--text-secondary); font-size: 13px; }}
+  .dir {{ color: var(--text-secondary); font-size: 12px; font-weight: 400; white-space: nowrap; }}
   table {{ border-collapse: collapse; font-size: 12.5px; width: 100%; }}
   table.data-table {{ margin-top: 8px; }}
   th, td {{ text-align: right; padding: 3px 8px; border-bottom: 1px solid var(--gridline); }}
@@ -241,14 +242,21 @@ fn history_view(runs: &[Run]) -> String {
 
     // Headline: geomean speedup vs first run.
     {
+        // Inverted from geomean_speedup so this panel reads the same way as
+        // every raw-time panel around it: down = faster. (1.0 = first run;
+        // 0.5 = on average twice as fast as when tracking began.)
         let mut points: Vec<(usize, f64, String)> = Vec::new();
         for (i, r) in runs.iter().enumerate() {
             if let Some(g) = report::geomean_speedup(&names, first, r, "tantalisp") {
-                points.push((i, g, format!("{}\nspeedup: {:.2}x", run_x_label(r), g)));
+                if g > 0.0 {
+                    let rel = 1.0 / g;
+                    points.push((i, rel, format!("{}\nrelative runtime: {:.2}x ({:.2}x speedup)", run_x_label(r), rel, g)));
+                }
             }
         }
         out.push_str(&panel_wrap(
-            "geomean speedup vs. first run",
+            "geomean runtime relative to first run",
+            "↓ lower = faster",
             &render_line_panel(
                 &points,
                 n_runs,
@@ -285,6 +293,7 @@ fn history_view(runs: &[Run]) -> String {
         let table = data_table(&x_labels, &raw);
         out.push_str(&panel_wrap(
             &format!("{} (min, {})", escape_html(name), unit),
+            "↓ lower = faster",
             &render_line_panel(&points, n_runs, &x_labels, unit, None, (bi + 1) % CATEGORICAL_LIGHT.len()),
             Some(&table),
         ));
@@ -294,11 +303,13 @@ fn history_view(runs: &[Run]) -> String {
     out
 }
 
-fn panel_wrap(title: &str, svg: &str, table: Option<&str>) -> String {
+fn panel_wrap(title: &str, direction: &str, svg: &str, table: Option<&str>) -> String {
     let table_html = table
         .map(|t| format!("<details><summary>table</summary>{t}</details>"))
         .unwrap_or_default();
-    format!("<div class=\"panel\"><h2>{title}</h2>{svg}{table_html}</div>\n")
+    format!(
+        "<div class=\"panel\"><h2>{title} <span class=\"dir\">{direction}</span></h2>{svg}{table_html}</div>\n"
+    )
 }
 
 fn data_table(x_labels: &[String], raw: &[(usize, i64)]) -> String {
@@ -577,7 +588,8 @@ fn cross_impl_view(runs: &[Run]) -> String {
     };
 
     format!(
-        "<div class=\"panel\"><h2>relative time, normalized to tantalisp = 1.0{scale_note}</h2>{svg}\
+        "<div class=\"panel\"><h2>relative time, normalized to tantalisp = 1.0{scale_note} \
+         <span class=\"dir\">↓ shorter bar = faster</span></h2>{svg}\
          <details><summary>absolute times</summary>{table}</details></div>\n"
     )
 }
