@@ -13,7 +13,7 @@ use crate::{
 use crate::ir::namespaces::Namespaces;
 use anyhow::{Result, anyhow, bail};
 use inkwell::{
-    AddressSpace, FloatPredicate, IntPredicate, basic_block::BasicBlock, builder::Builder, context::Context, execution_engine::{ExecutionEngine, JitFunction}, module::Module, types::{BasicMetadataTypeEnum, BasicTypeEnum, FunctionType, PointerType, StructType}, values::{BasicMetadataValueEnum, BasicValue, BasicValueEnum, FloatValue, FunctionValue, InstructionValue, IntValue, PhiValue, PointerValue}
+    AddressSpace, FloatPredicate, IntPredicate, basic_block::BasicBlock, builder::Builder, context::Context, execution_engine::{ExecutionEngine, JitFunction}, module::Module, passes::PassBuilderOptions, targets::{CodeModel, InitializationConfig, RelocMode, Target, TargetMachine}, types::{BasicMetadataTypeEnum, BasicTypeEnum, FunctionType, PointerType, StructType}, values::{BasicMetadataValueEnum, BasicValue, BasicValueEnum, FloatValue, FunctionValue, InstructionValue, IntValue, PhiValue, PointerValue}
 };
 
 #[cfg(target_pointer_width = "64")]
@@ -68,6 +68,9 @@ pub struct CodeGen<'ctx> {
     ctx: &'ctx Context,
     module: Module<'ctx>,
     builder: Builder<'ctx>,
+    // Middle-end pass target — LLVM runs no IR passes without one (the engine's
+    // OptimizationLevel only tunes backend codegen).
+    target_machine: TargetMachine,
 
     //the boxed type LispVal
     lisp_val_type: StructType<'ctx>,
@@ -480,6 +483,23 @@ impl<'ctx> CodeGen<'ctx> {
         let module = ctx.create_module("tantalisp_main");
         let builder = ctx.create_builder();
 
+        // TargetMachine for the middle-end pass pipeline (run_passes needs one).
+        // Failure here means the JIT couldn't work at all, so expect() is fine.
+        Target::initialize_native(&InitializationConfig::default())
+            .expect("failed to initialize native LLVM target");
+        let triple = TargetMachine::get_default_triple();
+        let target_machine = Target::from_triple(&triple)
+            .expect("failed to resolve native target triple")
+            .create_target_machine(
+                &triple,
+                &TargetMachine::get_host_cpu_name().to_string(),
+                &TargetMachine::get_host_cpu_features().to_string(),
+                inkwell::OptimizationLevel::Aggressive,
+                RelocMode::Default,
+                CodeModel::JITDefault,
+            )
+            .expect("failed to create native target machine");
+
         // Ptr type
         let ptr_type = ctx.ptr_type(AddressSpace::default());
 
@@ -740,6 +760,7 @@ impl<'ctx> CodeGen<'ctx> {
             runtime_poly_assoc_fn,
             runtime_poly_contains_fn,
             runtime_poly_empty_q_fn,
+            target_machine,
             current_function: None,
             current_block_id: None,
             runtime_env: Box::into_raw(Box::new(Vec::new())),
@@ -764,6 +785,21 @@ impl<'ctx> CodeGen<'ctx> {
     fn create_execution_engine_for_repl(&mut self) -> Result<&ExecutionEngine<'ctx>> {
         // Clone the module so the original isn't consumed
         let module_clone = self.module.clone();
+
+        // Middle-end IR passes. Without this NOTHING optimizes our IR — the
+        // engine's OptimizationLevel below is backend-only. simplifycfg first:
+        // our if-emission always merges through a phi block, so calls are never
+        // in literal tail position until the CFG is normalized; tailcallelim
+        // then turns direct recursive tail calls (div2/sum shape) into loops.
+        // Run on the clone: the source module stays as emitted (debug dumps
+        // show honest pre-pass IR, and repeated optimization can't compound).
+        module_clone
+            .run_passes(
+                "function(simplifycfg,tailcallelim)",
+                &self.target_machine,
+                PassBuilderOptions::create(),
+            )
+            .map_err(|e| anyhow!("LLVM pass pipeline failed: {}", e))?;
 
         // Create execution engine from the clone
         let engine = module_clone
