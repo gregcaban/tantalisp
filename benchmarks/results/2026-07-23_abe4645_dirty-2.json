@@ -1,0 +1,920 @@
+{
+  "schema": 1,
+  "timestamp_utc": "2026-07-23T12:51:19Z",
+  "commit": "abe46453979d25e5677ecb9aaf3a725c1eae9979",
+  "dirty": true,
+  "label": "llvm-pass-full-matrix",
+  "machine": {
+    "host": "GMCMac.local",
+    "os": "macos",
+    "arch": "x86_64",
+    "cpu": "Intel(R) Core(TM) i9-9980HK CPU @ 2.40GHz",
+    "cores": 16
+  },
+  "defaults": {
+    "warmup": 3,
+    "iters": 10
+  },
+  "benchmarks": [
+    {
+      "name": "div2",
+      "impl": "tantalisp",
+      "params": {
+        "warmup": 3,
+        "iters": 10
+      },
+      "warmup_ns": [
+        139451,
+        139294,
+        139309
+      ],
+      "iters_ns": [
+        147645,
+        147502,
+        147494,
+        147472,
+        150792,
+        147495,
+        147465,
+        147487,
+        147503,
+        147463
+      ],
+      "result": "500000",
+      "expected": "500000",
+      "ok": true,
+      "process_wall_ms": 524.70642,
+      "timeout": false
+    },
+    {
+      "name": "fib",
+      "impl": "tantalisp",
+      "params": {
+        "warmup": 3,
+        "iters": 10
+      },
+      "warmup_ns": [
+        3352792,
+        3305906,
+        3335307
+      ],
+      "iters_ns": [
+        3312433,
+        3340466,
+        3373227,
+        3310114,
+        3318271,
+        3365196,
+        3332666,
+        3312723,
+        3314661,
+        3313805
+      ],
+      "result": "1346269",
+      "expected": "1346269",
+      "ok": true,
+      "process_wall_ms": 684.348353,
+      "timeout": false
+    },
+    {
+      "name": "sum",
+      "impl": "tantalisp",
+      "params": {
+        "warmup": 3,
+        "iters": 10
+      },
+      "warmup_ns": [
+        135690,
+        135534,
+        135673
+      ],
+      "iters_ns": [
+        135643,
+        135535,
+        135781,
+        135796,
+        135818,
+        136969,
+        137980,
+        140596,
+        137732,
+        136621
+      ],
+      "result": "125000250000",
+      "expected": "125000250000",
+      "ok": true,
+      "process_wall_ms": 577.447113,
+      "timeout": false
+    },
+    {
+      "name": "tak",
+      "impl": "tantalisp",
+      "params": {
+        "warmup": 3,
+        "iters": 10
+      },
+      "warmup_ns": [
+        3186232,
+        3122470,
+        3024342
+      ],
+      "iters_ns": [
+        3058617,
+        3073605,
+        3119449,
+        3155954,
+        3208000,
+        3205035,
+        3060963,
+        2844891,
+        2683580,
+        3008055
+      ],
+      "result": "7",
+      "expected": "7",
+      "ok": true,
+      "process_wall_ms": 569.55951,
+      "timeout": false
+    },
+    {
+      "name": "takl",
+      "impl": "tantalisp",
+      "params": {
+        "warmup": 3,
+        "iters": 10
+      },
+      "warmup_ns": [
+        24335538,
+        7165955,
+        6951315
+      ],
+      "iters_ns": [
+        6840421,
+        6129173,
+        6432986,
+        6788388,
+        6224904,
+        7443834,
+        7390984,
+        7175869,
+        7190280,
+        7092410
+      ],
+      "result": "(7 6 5 4 3 2 1)",
+      "expected": "(7 6 5 4 3 2 1)",
+      "ok": true,
+      "process_wall_ms": 720.066295,
+      "timeout": false
+    },
+    {
+      "name": "triang",
+      "impl": "tantalisp",
+      "params": {
+        "warmup": 3,
+        "iters": 10
+      },
+      "warmup_ns": [
+        224,
+        81,
+        83
+      ],
+      "iters_ns": [
+        244,
+        87,
+        82,
+        82,
+        84,
+        83,
+        83,
+        82,
+        83,
+        84
+      ],
+      "result": "5050",
+      "expected": "5050",
+      "ok": true,
+      "process_wall_ms": 510.635688,
+      "timeout": false
+    },
+    {
+      "name": "div2",
+      "impl": "clojure",
+      "params": {
+        "warmup": 3,
+        "iters": 10
+      },
+      "warmup_ns": [
+        5369034,
+        2581538,
+        1278092
+      ],
+      "iters_ns": [
+        354096,
+        344539,
+        344224,
+        344232,
+        344235,
+        344143,
+        344228,
+        344205,
+        344650,
+        353202
+      ],
+      "result": "500000",
+      "expected": "500000",
+      "ok": true,
+      "process_wall_ms": 1092.053802,
+      "timeout": false
+    },
+    {
+      "name": "fib",
+      "impl": "clojure",
+      "params": {
+        "warmup": 3,
+        "iters": 10
+      },
+      "warmup_ns": [
+        14033761,
+        7380489,
+        7427775
+      ],
+      "iters_ns": [
+        7327565,
+        7234994,
+        7207923,
+        7248079,
+        6661410,
+        6862885,
+        6467711,
+        6653030,
+        7240066,
+        6259746
+      ],
+      "result": "1346269",
+      "expected": "1346269",
+      "ok": true,
+      "process_wall_ms": 1092.025893,
+      "timeout": false
+    },
+    {
+      "name": "sum",
+      "impl": "clojure",
+      "params": {
+        "warmup": 3,
+        "iters": 10
+      },
+      "warmup_ns": [
+        5064583,
+        2607689,
+        1167565
+      ],
+      "iters_ns": [
+        430808,
+        410546,
+        403449,
+        403480,
+        448725,
+        406463,
+        403575,
+        403399,
+        414084,
+        403335
+      ],
+      "result": "125000250000",
+      "expected": "125000250000",
+      "ok": true,
+      "process_wall_ms": 1004.297391,
+      "timeout": false
+    },
+    {
+      "name": "tak",
+      "impl": "clojure",
+      "params": {
+        "warmup": 3,
+        "iters": 10
+      },
+      "warmup_ns": [
+        2225526,
+        1257269,
+        1156172
+      ],
+      "iters_ns": [
+        1277872,
+        1180002,
+        1179404,
+        1177647,
+        1165814,
+        1156194,
+        1313943,
+        1158631,
+        1189029,
+        1154019
+      ],
+      "result": "7",
+      "expected": "7",
+      "ok": true,
+      "process_wall_ms": 1017.142232,
+      "timeout": false
+    },
+    {
+      "name": "takl",
+      "impl": "clojure",
+      "params": {
+        "warmup": 3,
+        "iters": 10
+      },
+      "warmup_ns": [
+        22608856,
+        6644345,
+        6553153
+      ],
+      "iters_ns": [
+        6689666,
+        6675686,
+        6864946,
+        6749894,
+        6816304,
+        6722474,
+        6991739,
+        6701732,
+        6721235,
+        6822628
+      ],
+      "result": "(7 6 5 4 3 2 1)",
+      "expected": "(7 6 5 4 3 2 1)",
+      "ok": true,
+      "process_wall_ms": 1334.0196660000001,
+      "timeout": false
+    },
+    {
+      "name": "triang",
+      "impl": "clojure",
+      "params": {
+        "warmup": 3,
+        "iters": 10
+      },
+      "warmup_ns": [
+        77170,
+        66056,
+        228844
+      ],
+      "iters_ns": [
+        51388,
+        27519,
+        8296,
+        8216,
+        8114,
+        27715,
+        21524,
+        8255,
+        8241,
+        19649
+      ],
+      "result": "5050",
+      "expected": "5050",
+      "ok": true,
+      "process_wall_ms": 999.264147,
+      "timeout": false
+    },
+    {
+      "name": "div2",
+      "impl": "racket",
+      "params": {
+        "warmup": 3,
+        "iters": 10
+      },
+      "warmup_ns": [
+        1248047,
+        1207031,
+        1199951
+      ],
+      "iters_ns": [
+        1197998,
+        1201172,
+        1201904,
+        1322021,
+        1207031,
+        1208984,
+        1206055,
+        1208008,
+        1200928,
+        1197998
+      ],
+      "result": "500000",
+      "expected": "500000",
+      "ok": true,
+      "process_wall_ms": 481.17157399999996,
+      "timeout": false
+    },
+    {
+      "name": "fib",
+      "impl": "racket",
+      "params": {
+        "warmup": 3,
+        "iters": 10
+      },
+      "warmup_ns": [
+        8903076,
+        8825928,
+        8780029
+      ],
+      "iters_ns": [
+        8128906,
+        7982910,
+        7395020,
+        8104980,
+        7527100,
+        8312012,
+        7423096,
+        8052002,
+        7614990,
+        9381104
+      ],
+      "result": "1346269",
+      "expected": "1346269",
+      "ok": true,
+      "process_wall_ms": 541.5738690000001,
+      "timeout": false
+    },
+    {
+      "name": "sum",
+      "impl": "racket",
+      "params": {
+        "warmup": 3,
+        "iters": 10
+      },
+      "warmup_ns": [
+        1367920,
+        1271973,
+        1314941
+      ],
+      "iters_ns": [
+        1341064,
+        1358154,
+        1375977,
+        1322021,
+        1257080,
+        1392822,
+        1379883,
+        1406006,
+        1307861,
+        1412109
+      ],
+      "result": "125000250000",
+      "expected": "125000250000",
+      "ok": true,
+      "process_wall_ms": 443.78992900000003,
+      "timeout": false
+    },
+    {
+      "name": "tak",
+      "impl": "racket",
+      "params": {
+        "warmup": 3,
+        "iters": 10
+      },
+      "warmup_ns": [
+        390869,
+        218018,
+        221191
+      ],
+      "iters_ns": [
+        217041,
+        217041,
+        220947,
+        218994,
+        219971,
+        220947,
+        220215,
+        220947,
+        219971,
+        219971
+      ],
+      "result": "7",
+      "expected": "7",
+      "ok": true,
+      "process_wall_ms": 435.522025,
+      "timeout": false
+    },
+    {
+      "name": "takl",
+      "impl": "racket",
+      "params": {
+        "warmup": 3,
+        "iters": 10
+      },
+      "warmup_ns": [
+        1543945,
+        1330078,
+        1342773
+      ],
+      "iters_ns": [
+        1330078,
+        1335938,
+        1331055,
+        1321045,
+        1339111,
+        1337891,
+        1309082,
+        1390869,
+        1388916,
+        1354980
+      ],
+      "result": "(7 6 5 4 3 2 1)",
+      "expected": "(7 6 5 4 3 2 1)",
+      "ok": true,
+      "process_wall_ms": 430.59407799999997,
+      "timeout": false
+    },
+    {
+      "name": "triang",
+      "impl": "racket",
+      "params": {
+        "warmup": 3,
+        "iters": 10
+      },
+      "warmup_ns": [
+        50049,
+        1221,
+        0
+      ],
+      "iters_ns": [
+        977,
+        977,
+        1221,
+        977,
+        0,
+        0,
+        977,
+        977,
+        977,
+        977
+      ],
+      "result": "5050",
+      "expected": "5050",
+      "ok": true,
+      "process_wall_ms": 428.644152,
+      "timeout": false
+    },
+    {
+      "name": "div2",
+      "impl": "sbcl",
+      "params": {
+        "warmup": 3,
+        "iters": 10
+      },
+      "warmup_ns": [
+        1050000,
+        1054000,
+        1045000
+      ],
+      "iters_ns": [
+        1047000,
+        1054000,
+        1057000,
+        1096000,
+        1049000,
+        1009000,
+        1024000,
+        1009000,
+        1008000,
+        1016000
+      ],
+      "result": "500000",
+      "expected": "500000",
+      "ok": true,
+      "process_wall_ms": 72.17725999999999,
+      "timeout": false
+    },
+    {
+      "name": "fib",
+      "impl": "sbcl",
+      "params": {
+        "warmup": 3,
+        "iters": 10
+      },
+      "warmup_ns": [
+        7629000,
+        7638000,
+        7553000
+      ],
+      "iters_ns": [
+        7588000,
+        7579000,
+        7601000,
+        7569000,
+        7655000,
+        7601000,
+        7265000,
+        7335000,
+        7344000,
+        7434000
+      ],
+      "result": "1346269",
+      "expected": "1346269",
+      "ok": true,
+      "process_wall_ms": 142.093169,
+      "timeout": false
+    },
+    {
+      "name": "sum",
+      "impl": "sbcl",
+      "params": {
+        "warmup": 3,
+        "iters": 10
+      },
+      "warmup_ns": [
+        1113000,
+        1114000,
+        1116000
+      ],
+      "iters_ns": [
+        1114000,
+        1116000,
+        1116000,
+        1114000,
+        1114000,
+        1114000,
+        1115000,
+        1149000,
+        1121000,
+        1128000
+      ],
+      "result": "125000250000",
+      "expected": "125000250000",
+      "ok": true,
+      "process_wall_ms": 44.965030000000006,
+      "timeout": false
+    },
+    {
+      "name": "tak",
+      "impl": "sbcl",
+      "params": {
+        "warmup": 3,
+        "iters": 10
+      },
+      "warmup_ns": [
+        181000,
+        174000,
+        174000
+      ],
+      "iters_ns": [
+        179000,
+        174000,
+        174000,
+        174000,
+        175000,
+        174000,
+        174000,
+        174000,
+        174000,
+        174000
+      ],
+      "result": "7",
+      "expected": "7",
+      "ok": true,
+      "process_wall_ms": 44.821092,
+      "timeout": false
+    },
+    {
+      "name": "takl",
+      "impl": "sbcl",
+      "params": {
+        "warmup": 3,
+        "iters": 10
+      },
+      "warmup_ns": [
+        1227000,
+        1248000,
+        1211000
+      ],
+      "iters_ns": [
+        1216000,
+        1214000,
+        1223000,
+        1218000,
+        1216000,
+        1219000,
+        1221000,
+        1182000,
+        1181000,
+        1182000
+      ],
+      "result": "(7 6 5 4 3 2 1)",
+      "expected": "(7 6 5 4 3 2 1)",
+      "ok": true,
+      "process_wall_ms": 48.794053,
+      "timeout": false
+    },
+    {
+      "name": "triang",
+      "impl": "sbcl",
+      "params": {
+        "warmup": 3,
+        "iters": 10
+      },
+      "warmup_ns": [
+        2000,
+        1000,
+        1000
+      ],
+      "iters_ns": [
+        1000,
+        1000,
+        1000,
+        1000,
+        1000,
+        1000,
+        1000,
+        1000,
+        1000,
+        1000
+      ],
+      "result": "5050",
+      "expected": "5050",
+      "ok": true,
+      "process_wall_ms": 24.380269,
+      "timeout": false
+    },
+    {
+      "name": "div2",
+      "impl": "chez",
+      "params": {
+        "warmup": 3,
+        "iters": 10
+      },
+      "warmup_ns": [
+        841000,
+        841000,
+        839000
+      ],
+      "iters_ns": [
+        842000,
+        839000,
+        849000,
+        816000,
+        817000,
+        817000,
+        816000,
+        820000,
+        817000,
+        817000
+      ],
+      "result": "500000",
+      "expected": "500000",
+      "ok": true,
+      "process_wall_ms": 92.062211,
+      "timeout": false
+    },
+    {
+      "name": "fib",
+      "impl": "chez",
+      "params": {
+        "warmup": 3,
+        "iters": 10
+      },
+      "warmup_ns": [
+        9301000,
+        9109000,
+        8962000
+      ],
+      "iters_ns": [
+        8724000,
+        8940000,
+        9039000,
+        9027000,
+        9124000,
+        9289000,
+        9443000,
+        9351000,
+        9313000,
+        8762000
+      ],
+      "result": "1346269",
+      "expected": "1346269",
+      "ok": true,
+      "process_wall_ms": 203.276783,
+      "timeout": false
+    },
+    {
+      "name": "sum",
+      "impl": "chez",
+      "params": {
+        "warmup": 3,
+        "iters": 10
+      },
+      "warmup_ns": [
+        906000,
+        865000,
+        865000
+      ],
+      "iters_ns": [
+        842000,
+        841000,
+        843000,
+        841000,
+        841000,
+        899000,
+        844000,
+        842000,
+        841000,
+        840000
+      ],
+      "result": "125000250000",
+      "expected": "125000250000",
+      "ok": true,
+      "process_wall_ms": 96.487068,
+      "timeout": false
+    },
+    {
+      "name": "tak",
+      "impl": "chez",
+      "params": {
+        "warmup": 3,
+        "iters": 10
+      },
+      "warmup_ns": [
+        263000,
+        259000,
+        258000
+      ],
+      "iters_ns": [
+        264000,
+        260000,
+        261000,
+        260000,
+        259000,
+        258000,
+        268000,
+        259000,
+        259000,
+        259000
+      ],
+      "result": "7",
+      "expected": "7",
+      "ok": true,
+      "process_wall_ms": 94.442623,
+      "timeout": false
+    },
+    {
+      "name": "takl",
+      "impl": "chez",
+      "params": {
+        "warmup": 3,
+        "iters": 10
+      },
+      "warmup_ns": [
+        864000,
+        958000,
+        837000
+      ],
+      "iters_ns": [
+        1052000,
+        840000,
+        834000,
+        834000,
+        833000,
+        834000,
+        832000,
+        832000,
+        828000,
+        830000
+      ],
+      "result": "(7 6 5 4 3 2 1)",
+      "expected": "(7 6 5 4 3 2 1)",
+      "ok": true,
+      "process_wall_ms": 91.010341,
+      "timeout": false
+    },
+    {
+      "name": "triang",
+      "impl": "chez",
+      "params": {
+        "warmup": 3,
+        "iters": 10
+      },
+      "warmup_ns": [
+        2000,
+        1000,
+        0
+      ],
+      "iters_ns": [
+        1000,
+        1000,
+        0,
+        0,
+        0,
+        1000,
+        1000,
+        1000,
+        0,
+        0
+      ],
+      "result": "5050",
+      "expected": "5050",
+      "ok": true,
+      "process_wall_ms": 90.99545400000001,
+      "timeout": false
+    }
+  ]
+}
