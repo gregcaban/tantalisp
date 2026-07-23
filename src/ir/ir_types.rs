@@ -577,6 +577,8 @@ pub enum Operator {
         Nth,         // nth: by index (list + vector only)
         // I/O
         Println,
+        // Monotonic clock in nanoseconds (benchmarking/timing)
+        NanoTime,
         // require ns
         Require,
 }
@@ -626,6 +628,7 @@ impl Operator {
             Get | ContainsQ | Nth => vec![Type::Any, Type::Any],
             Assoc => vec![Type::Any, Type::Any, Type::Any],
             Println => vec![Type::Any],
+            NanoTime => vec![],
             Require => vec![Type::Any],
         }
     }
@@ -662,6 +665,7 @@ impl Operator {
             "empty?" => Some(Operator::EmptyQ),
             // I/O
             "println" => Some(Operator::Println),
+            "nano-time" => Some(Operator::NanoTime),
             // require ns
             "require" => Some(Operator::Require),
             // Collection constructors (list/cons already matched above)
@@ -759,6 +763,7 @@ impl Operator {
                 _ => Type::Any,
             },
             Println => Type::Any, // returns nil
+            NanoTime => Type::Int,
             Require => Type::Any, // returns nil
         }
     }

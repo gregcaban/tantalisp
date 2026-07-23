@@ -1569,6 +1569,17 @@ fn build_list_from_elements(elements: &[*mut LispValLayout]) -> *mut LispValLayo
     tail
 }
 
+/// Monotonic nanoseconds since the first call in this process. Backs the
+/// `(nano-time)` primitive — only differences between two readings are
+/// meaningful. Shared by both backends (JIT via FFI, evaluator directly).
+#[unsafe(no_mangle)]
+pub extern "C" fn runtime_nano_time() -> i64 {
+    use std::sync::OnceLock;
+    use std::time::Instant;
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    EPOCH.get_or_init(Instant::now).elapsed().as_nanos() as i64
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn runtime_println(val: *mut LispValLayout) -> *mut LispValLayout {
     let s = lisp_val_to_display_string(val);
@@ -1622,8 +1633,29 @@ pub fn lisp_val_to_display_string(val: *mut LispValLayout) -> String {
                 let c_str = std::ffi::CStr::from_ptr(str_ptr);
                 c_str.to_string_lossy().into_owned()
             }
+            TAG_SYMBOL => {
+                let str_ptr = (*val).data as *const i8;
+                if str_ptr.is_null() { return "".to_string(); }
+                std::ffi::CStr::from_ptr(str_ptr).to_string_lossy().into_owned()
+            }
+            TAG_KEYWORD => {
+                let str_ptr = (*val).data as *const i8;
+                if str_ptr.is_null() { return ":".to_string(); }
+                format!(":{}", std::ffi::CStr::from_ptr(str_ptr).to_string_lossy())
+            }
             TAG_NIL => "nil".to_string(),
             TAG_LAMBDA => "#<lambda>".to_string(),
+            TAG_LIST => {
+                let mut parts = Vec::new();
+                let mut cur = val;
+                while !cur.is_null() && (*cur).tag == TAG_LIST {
+                    let cell = (*cur).data as *mut ConsCellLayout;
+                    if cell.is_null() { break; }
+                    parts.push(lisp_val_to_display_string((*cell).head));
+                    cur = (*cell).tail;
+                }
+                format!("({})", parts.join(" "))
+            }
             TAG_VECTOR => {
                 let tl_vec = &*((*val).data as *const TlVector);
                 let contents: Vec<String> = tl_vec.0.iter().map(|e| lisp_val_to_display_string(e.ptr())).collect();

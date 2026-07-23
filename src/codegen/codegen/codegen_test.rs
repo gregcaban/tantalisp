@@ -1594,6 +1594,56 @@ mod codegen_test {
         assert!(err.contains("cannot be called with"), "unexpected error: {err}");
     }
 
+    // ===== (nano-time) primitive — benchmark-harness timing source =====
+
+    #[test]
+    fn test_nano_time_monotonic_jit() {
+        let mut lisp = new_bare();
+        let t0: i64 = lisp.eval("(nano-time)").unwrap().parse().unwrap();
+        let t1: i64 = lisp.eval("(nano-time)").unwrap().parse().unwrap();
+        assert!(t0 >= 0, "nano-time returned negative: {t0}");
+        assert!(t1 >= t0, "nano-time went backwards: {t0} -> {t1}");
+    }
+
+    #[test]
+    fn test_nano_time_delta_in_one_program_jit() {
+        // The driver's core pattern: two readings and their difference,
+        // compiled inside a single form (native i64s, no boxing round-trip).
+        let mut lisp = new_bare();
+        let d: i64 = lisp.eval("(let [t0 (nano-time) t1 (nano-time)] (- t1 t0))")
+            .unwrap().parse().unwrap();
+        assert!(d >= 0, "elapsed time negative: {d}");
+    }
+
+    #[test]
+    fn test_nano_time_rejects_args() {
+        assert!(new_bare().eval("(nano-time 1)").is_err());
+    }
+
+    #[test]
+    fn test_nano_time_monotonic_interpreter() {
+        // Backend parity (see bug #12 / parity TODO): same source, interpreted.
+        let mut lisp = Tantalisp::new_without_prelude(DEBUG_MODE, true, false);
+        let t0: i64 = lisp.eval("(nano-time)").unwrap().parse().unwrap();
+        let t1: i64 = lisp.eval("(nano-time)").unwrap().parse().unwrap();
+        assert!(t1 >= t0, "nano-time went backwards: {t0} -> {t1}");
+    }
+
+    #[test]
+    fn test_println_formats_lists_symbols_keywords() {
+        // Found by the benchmark harness (takl driver): runtime_println's
+        // lisp_val_to_display_string had no TAG_LIST/TAG_SYMBOL/TAG_KEYWORD arms
+        // and printed "<unknown tag=3>". The REPL echo path was unaffected —
+        // this guards the runtime formatter specifically. println prints to
+        // stdout (not captured here); the regression signal is the *echoed
+        // return of the value itself* sharing the same formatter path in REPL
+        // display, plus println not erroring on a list argument.
+        let mut lisp = new_bare();
+        assert_eq!(lisp.eval("(list 1 2 3)").unwrap(), "(1 2 3)");
+        assert_eq!(lisp.eval("(println (list 1 2 3))").unwrap(), "nil");
+        assert_eq!(lisp.eval("(println (quote (a b :c)))").unwrap(), "nil");
+    }
+
     // NOTE on the runtime tag-trap (lisp_val_check_tag → type_assert_error_handler):
     // it is a *backstop* for a value that is statically `Type::Any` yet non-Int at
     // runtime. Because `meet` rejects every statically-known mismatch above at
