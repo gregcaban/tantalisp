@@ -1,0 +1,656 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>tbench report</title>
+<style>
+  :root {
+    color-scheme: light;
+    --surface-1: #fcfcfb;
+    --page: #f9f9f7;
+    --text-primary: #0b0b0b;
+    --text-secondary: #52514e;
+    --muted: #898781;
+    --gridline: #e1e0d9;
+    --baseline: #c3c2b7;
+    --border: rgba(11,11,11,0.10);
+    --good: #0ca30c;
+    --series-1: #2a78d6; --series-2: #008300; --series-3: #e87ba4; --series-4: #eda100;
+    --series-5: #1baf7a; --series-6: #eb6834; --series-7: #4a3aa7; --series-8: #e34948;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      color-scheme: dark;
+      --surface-1: #1a1a19;
+      --page: #0d0d0d;
+      --text-primary: #ffffff;
+      --text-secondary: #c3c2b7;
+      --muted: #898781;
+      --gridline: #2c2c2a;
+      --baseline: #383835;
+      --border: rgba(255,255,255,0.10);
+      --good: #0ca30c;
+      --series-1: #3987e5; --series-2: #008300; --series-3: #d55181; --series-4: #c98500;
+      --series-5: #199e70; --series-6: #d95926; --series-7: #9085e9; --series-8: #e66767;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 24px;
+    background: var(--page);
+    color: var(--text-primary);
+    font: 14px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  h2 { font-size: 15px; margin: 0 0 8px; color: var(--text-primary); }
+  .sub { color: var(--text-secondary); margin: 0 0 24px; font-size: 13px; }
+  .panel {
+    background: var(--surface-1);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 16px;
+    margin-bottom: 16px;
+    overflow-x: auto;
+  }
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
+    gap: 16px;
+  }
+  svg { display: block; max-width: 100%; height: auto; }
+  .axis-label { fill: var(--muted); font-size: 10px; }
+  .tick-line { stroke: var(--gridline); stroke-width: 1; }
+  .baseline { stroke: var(--baseline); stroke-width: 1; }
+  .guide { stroke: var(--muted); stroke-width: 1; stroke-dasharray: 4 3; }
+  .note { color: var(--text-secondary); font-size: 13px; }
+  .dir { color: var(--text-secondary); font-size: 12px; font-weight: 400; white-space: nowrap; }
+  .legend { margin: 0 0 10px; }
+  .legend-item { display: inline-flex; align-items: center; gap: 5px; margin-right: 14px; font-size: 12.5px; color: var(--text-secondary); }
+  .legend-swatch { width: 10px; height: 10px; border-radius: 2px; display: inline-block; }
+  .headline { max-width: 860px; margin: 0 auto 24px; }
+  .headline h2 { font-size: 18px; }
+  .headline .dir { display: block; margin-top: 2px; }
+  table { border-collapse: collapse; font-size: 12.5px; width: 100%; }
+  table.data-table { margin-top: 8px; }
+  th, td { text-align: right; padding: 3px 8px; border-bottom: 1px solid var(--gridline); }
+  th:first-child, td:first-child { text-align: left; }
+  th { color: var(--text-secondary); font-weight: 600; }
+  details summary { cursor: pointer; color: var(--text-secondary); font-size: 12.5px; margin-top: 6px; }
+  .pt { cursor: pointer; }
+  .tbench-tooltip {
+    position: fixed;
+    display: none;
+    background: var(--surface-1);
+    color: var(--text-primary);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 4px 8px;
+    font-size: 12px;
+    pointer-events: none;
+    z-index: 1000;
+    box-shadow: 0 2px 8px rgba(0,0,0,0.15);
+    white-space: pre;
+  }
+</style>
+</head>
+<body>
+<h1>tbench report</h1>
+<p class="sub">6 run(s), 2026-07-23 4e6c736 .. 2026-07-23 abe4645</p>
+<h2>History</h2>
+<div class="panel headline"><h2>whole-suite summary: geomean runtime relative to first run <span class="dir">↓ lower = faster · unitless: each benchmark ÷ its own first-run time, combined by geometric mean (0.5 = suite runs in half its original time)</span></h2><svg viewBox="0 0 620 200" role="img" aria-label="line chart"><rect x="0" y="0" width="620" height="200" fill="var(--surface-1)"/><line class="tick-line" x1="44" y1="12.0" x2="608" y2="12.0"/><text class="axis-label" x="40" y="15.0" text-anchor="end">1.28x</text><line class="tick-line" x1="44" y1="93.0" x2="608" y2="93.0"/><text class="axis-label" x="40" y="96.0" text-anchor="end">0.67x</text><line class="tick-line" x1="44" y1="174.0" x2="608" y2="174.0"/><text class="axis-label" x="40" y="177.0" text-anchor="end">0.06x</text><line class="guide" x1="44" y1="48.8" x2="608" y2="48.8"/><text class="axis-label" x="588" y="44.8">1.0</text><line class="baseline" x1="44" y1="174" x2="608" y2="174"/><path d="M 44.0 48.8 L 156.8 48.9 L 269.6 34.6 L 382.4 30.7 L 495.2 155.3 L 608.0 153.4" fill="none" stroke="var(--series-1)" stroke-width="2" stroke-linecap="round"/><circle class="pt" cx="44.0" cy="48.8" r="4.5" fill="var(--series-1)" stroke="var(--surface-1)" stroke-width="1.5" data-tooltip="2026-07-23 4e6c736
+relative runtime: 1.00x (1.00x speedup)"><title>2026-07-23 4e6c736
+relative runtime: 1.00x (1.00x speedup)</title></circle><circle class="pt" cx="156.8" cy="48.9" r="4.5" fill="var(--series-1)" stroke="var(--surface-1)" stroke-width="1.5" data-tooltip="2026-07-23 4e6c736
+relative runtime: 1.00x (1.00x speedup)"><title>2026-07-23 4e6c736
+relative runtime: 1.00x (1.00x speedup)</title></circle><circle class="pt" cx="269.6" cy="34.6" r="4.5" fill="var(--series-1)" stroke="var(--surface-1)" stroke-width="1.5" data-tooltip="2026-07-23 655be7b
+relative runtime: 1.11x (0.90x speedup)"><title>2026-07-23 655be7b
+relative runtime: 1.11x (0.90x speedup)</title></circle><circle class="pt" cx="382.4" cy="30.7" r="4.5" fill="var(--series-1)" stroke="var(--surface-1)" stroke-width="1.5" data-tooltip="2026-07-23 655be7b
+relative runtime: 1.14x (0.88x speedup)"><title>2026-07-23 655be7b
+relative runtime: 1.14x (0.88x speedup)</title></circle><circle class="pt" cx="495.2" cy="155.3" r="4.5" fill="var(--series-1)" stroke="var(--surface-1)" stroke-width="1.5" data-tooltip="2026-07-23 abe4645
+relative runtime: 0.20x (4.97x speedup)"><title>2026-07-23 abe4645
+relative runtime: 0.20x (4.97x speedup)</title></circle><circle class="pt" cx="608.0" cy="153.4" r="4.5" fill="var(--series-1)" stroke="var(--surface-1)" stroke-width="1.5" data-tooltip="2026-07-23 abe4645
+relative runtime: 0.22x (4.65x speedup)"><title>2026-07-23 abe4645
+relative runtime: 0.22x (4.65x speedup)</title></circle><text class="axis-label" x="44.0" y="194" text-anchor="middle">2026-07-23 4e6c736</text><text class="axis-label" x="156.8" y="194" text-anchor="middle">2026-07-23 4e6c736</text><text class="axis-label" x="269.6" y="194" text-anchor="middle">2026-07-23 655be7b</text><text class="axis-label" x="382.4" y="194" text-anchor="middle">2026-07-23 655be7b</text><text class="axis-label" x="495.2" y="194" text-anchor="middle">2026-07-23 abe4645</text><text class="axis-label" x="608.0" y="194" text-anchor="middle">2026-07-23 abe4645</text></svg></div>
+<div class="grid">
+<div class="panel"><h2>div2 (min, ms) <span class="dir">↓ lower = faster</span></h2><svg viewBox="0 0 620 200" role="img" aria-label="line chart"><rect x="0" y="0" width="620" height="200" fill="var(--surface-1)"/><line class="tick-line" x1="44" y1="12.0" x2="608" y2="12.0"/><text class="axis-label" x="40" y="15.0" text-anchor="end">3.42ms</text><line class="tick-line" x1="44" y1="93.0" x2="608" y2="93.0"/><text class="axis-label" x="40" y="96.0" text-anchor="end">1.56ms</text><line class="tick-line" x1="44" y1="174.0" x2="608" y2="174.0"/><text class="axis-label" x="40" y="177.0" text-anchor="end">-0.29ms</text><line class="baseline" x1="44" y1="174" x2="608" y2="174"/><path d="M 44.0 60.8 L 156.8 53.8 L 269.6 32.6 L 382.4 30.7 L 495.2 155.3 L 608.0 154.8" fill="none" stroke="var(--series-2)" stroke-width="2" stroke-linecap="round"/><circle class="pt" cx="44.0" cy="60.8" r="4.5" fill="var(--series-2)" stroke="var(--surface-1)" stroke-width="1.5" data-tooltip="2026-07-23 4e6c736
+2.30ms"><title>2026-07-23 4e6c736
+2.30ms</title></circle><circle class="pt" cx="156.8" cy="53.8" r="4.5" fill="var(--series-2)" stroke="var(--surface-1)" stroke-width="1.5" data-tooltip="2026-07-23 4e6c736
+2.46ms"><title>2026-07-23 4e6c736
+2.46ms</title></circle><circle class="pt" cx="269.6" cy="32.6" r="4.5" fill="var(--series-2)" stroke="var(--surface-1)" stroke-width="1.5" data-tooltip="2026-07-23 655be7b
+2.95ms"><title>2026-07-23 655be7b
+2.95ms</title></circle><circle class="pt" cx="382.4" cy="30.7" r="4.5" fill="var(--series-2)" stroke="var(--surface-1)" stroke-width="1.5" data-tooltip="2026-07-23 655be7b
+2.99ms"><title>2026-07-23 655be7b
+2.99ms</title></circle><circle class="pt" cx="495.2" cy="155.3" r="4.5" fill="var(--series-2)" stroke="var(--surface-1)" stroke-width="1.5" data-tooltip="2026-07-23 abe4645
+135.5µs"><title>2026-07-23 abe4645
+135.5µs</title></circle><circle class="pt" cx="608.0" cy="154.8" r="4.5" fill="var(--series-2)" stroke="var(--surface-1)" stroke-width="1.5" data-tooltip="2026-07-23 abe4645
+147.5µs"><title>2026-07-23 abe4645
+147.5µs</title></circle><text class="axis-label" x="44.0" y="194" text-anchor="middle">2026-07-23 4e6c736</text><text class="axis-label" x="156.8" y="194" text-anchor="middle">2026-07-23 4e6c736</text><text class="axis-label" x="269.6" y="194" text-anchor="middle">2026-07-23 655be7b</text><text class="axis-label" x="382.4" y="194" text-anchor="middle">2026-07-23 655be7b</text><text class="axis-label" x="495.2" y="194" text-anchor="middle">2026-07-23 abe4645</text><text class="axis-label" x="608.0" y="194" text-anchor="middle">2026-07-23 abe4645</text></svg><details><summary>table</summary><table class="data-table"><thead><tr><th>run</th><th>min</th></tr></thead><tbody><tr><td>2026-07-23 4e6c736</td><td>2.30ms</td></tr><tr><td>2026-07-23 4e6c736</td><td>2.46ms</td></tr><tr><td>2026-07-23 655be7b</td><td>2.95ms</td></tr><tr><td>2026-07-23 655be7b</td><td>2.99ms</td></tr><tr><td>2026-07-23 abe4645</td><td>135.5µs</td></tr><tr><td>2026-07-23 abe4645</td><td>147.5µs</td></tr></tbody></table></details></div>
+<div class="panel"><h2>fib (min, ms) <span class="dir">↓ lower = faster</span></h2><svg viewBox="0 0 620 200" role="img" aria-label="line chart"><rect x="0" y="0" width="620" height="200" fill="var(--surface-1)"/><line class="tick-line" x1="44" y1="12.0" x2="608" y2="12.0"/><text class="axis-label" x="40" y="15.0" text-anchor="end">4.69ms</text><line class="tick-line" x1="44" y1="93.0" x2="608" y2="93.0"/><text class="axis-label" x="40" y="96.0" text-anchor="end">3.56ms</text><line class="tick-line" x1="44" y1="174.0" x2="608" y2="174.0"/><text class="axis-label" x="40" y="177.0" text-anchor="end">2.42ms</text><line class="baseline" x1="44" y1="174" x2="608" y2="174"/><path d="M 44.0 68.8 L 156.8 68.8 L 269.6 83.6 L 382.4 30.7 L 495.2 155.3 L 608.0 110.6" fill="none" stroke="var(--series-3)" stroke-width="2" stroke-linecap="round"/><circle class="pt" cx="44.0" cy="68.8" r="4.5" fill="var(--series-3)" stroke="var(--surface-1)" stroke-width="1.5" data-tooltip="2026-07-23 4e6c736
+3.90ms"><title>2026-07-23 4e6c736
+3.90ms</title></circle><circle class="pt" cx="156.8" cy="68.8" r="4.5" fill="var(--series-3)" stroke="var(--surface-1)" stroke-width="1.5" data-tooltip="2026-07-23 4e6c736
+3.90ms"><title>2026-07-23 4e6c736
+3.90ms</title></circle><circle class="pt" cx="269.6" cy="83.6" r="4.5" fill="var(--series-3)" stroke="var(--surface-1)" stroke-width="1.5" data-tooltip="2026-07-23 655be7b
+3.69ms"><title>2026-07-23 655be7b
+3.69ms</title></circle><circle class="pt" cx="382.4" cy="30.7" r="4.5" fill="var(--series-3)" stroke="var(--surface-1)" stroke-width="1.5" data-tooltip="2026-07-23 655be7b
+4.43ms"><title>2026-07-23 655be7b
+4.43ms</title></circle><circle class="pt" cx="495.2" cy="155.3" r="4.5" fill="var(--series-3)" stroke="var(--surface-1)" stroke-width="1.5" data-tooltip="2026-07-23 abe4645
+2.68ms"><title>2026-07-23 abe4645
+2.68ms</title></circle><circle class="pt" cx="608.0" cy="110.6" r="4.5" fill="var(--series-3)" stroke="var(--surface-1)" stroke-width="1.5" data-tooltip="2026-07-23 abe4645
+3.31ms"><title>2026-07-23 abe4645
+3.31ms</title></circle><text class="axis-label" x="44.0" y="194" text-anchor="middle">2026-07-23 4e6c736</text><text class="axis-label" x="156.8" y="194" text-anchor="middle">2026-07-23 4e6c736</text><text class="axis-label" x="269.6" y="194" text-anchor="middle">2026-07-23 655be7b</text><text class="axis-label" x="382.4" y="194" text-anchor="middle">2026-07-23 655be7b</text><text class="axis-label" x="495.2" y="194" text-anchor="middle">2026-07-23 abe4645</text><text class="axis-label" x="608.0" y="194" text-anchor="middle">2026-07-23 abe4645</text></svg><details><summary>table</summary><table class="data-table"><thead><tr><th>run</th><th>min</th></tr></thead><tbody><tr><td>2026-07-23 4e6c736</td><td>3.90ms</td></tr><tr><td>2026-07-23 4e6c736</td><td>3.90ms</td></tr><tr><td>2026-07-23 655be7b</td><td>3.69ms</td></tr><tr><td>2026-07-23 655be7b</td><td>4.43ms</td></tr><tr><td>2026-07-23 abe4645</td><td>2.68ms</td></tr><tr><td>2026-07-23 abe4645</td><td>3.31ms</td></tr></tbody></table></details></div>
+<div class="panel"><h2>sum (min, ms) <span class="dir">↓ lower = faster</span></h2><svg viewBox="0 0 620 200" role="img" aria-label="line chart"><rect x="0" y="0" width="620" height="200" fill="var(--surface-1)"/><line class="tick-line" x1="44" y1="12.0" x2="608" y2="12.0"/><text class="axis-label" x="40" y="15.0" text-anchor="end">3.60ms</text><line class="tick-line" x1="44" y1="93.0" x2="608" y2="93.0"/><text class="axis-label" x="40" y="96.0" text-anchor="end">1.63ms</text><line class="tick-line" x1="44" y1="174.0" x2="608" y2="174.0"/><text class="axis-label" x="40" y="177.0" text-anchor="end">-0.34ms</text><line class="baseline" x1="44" y1="174" x2="608" y2="174"/><path d="M 44.0 64.5 L 156.8 60.3 L 269.6 30.7 L 382.4 63.2 L 495.2 155.3 L 608.0 154.4" fill="none" stroke="var(--series-4)" stroke-width="2" stroke-linecap="round"/><circle class="pt" cx="44.0" cy="64.5" r="4.5" fill="var(--series-4)" stroke="var(--surface-1)" stroke-width="1.5" data-tooltip="2026-07-23 4e6c736
+2.32ms"><title>2026-07-23 4e6c736
+2.32ms</title></circle><circle class="pt" cx="156.8" cy="60.3" r="4.5" fill="var(--series-4)" stroke="var(--surface-1)" stroke-width="1.5" data-tooltip="2026-07-23 4e6c736
+2.42ms"><title>2026-07-23 4e6c736
+2.42ms</title></circle><circle class="pt" cx="269.6" cy="30.7" r="4.5" fill="var(--series-4)" stroke="var(--surface-1)" stroke-width="1.5" data-tooltip="2026-07-23 655be7b
+3.14ms"><title>2026-07-23 655be7b
+3.14ms</title></circle><circle class="pt" cx="382.4" cy="63.2" r="4.5" fill="var(--series-4)" stroke="var(--surface-1)" stroke-width="1.5" data-tooltip="2026-07-23 655be7b
+2.35ms"><title>2026-07-23 655be7b
+2.35ms</title></circle><circle class="pt" cx="495.2" cy="155.3" r="4.5" fill="var(--series-4)" stroke="var(--surface-1)" stroke-width="1.5" data-tooltip="2026-07-23 abe4645
+113.9µs"><title>2026-07-23 abe4645
+113.9µs</title></circle><circle class="pt" cx="608.0" cy="154.4" r="4.5" fill="var(--series-4)" stroke="var(--surface-1)" stroke-width="1.5" data-tooltip="2026-07-23 abe4645
+135.5µs"><title>2026-07-23 abe4645
+135.5µs</title></circle><text class="axis-label" x="44.0" y="194" text-anchor="middle">2026-07-23 4e6c736</text><text class="axis-label" x="156.8" y="194" text-anchor="middle">2026-07-23 4e6c736</text><text class="axis-label" x="269.6" y="194" text-anchor="middle">2026-07-23 655be7b</text><text class="axis-label" x="382.4" y="194" text-anchor="middle">2026-07-23 655be7b</text><text class="axis-label" x="495.2" y="194" text-anchor="middle">2026-07-23 abe4645</text><text class="axis-label" x="608.0" y="194" text-anchor="middle">2026-07-23 abe4645</text></svg><details><summary>table</summary><table class="data-table"><thead><tr><th>run</th><th>min</th></tr></thead><tbody><tr><td>2026-07-23 4e6c736</td><td>2.32ms</td></tr><tr><td>2026-07-23 4e6c736</td><td>2.42ms</td></tr><tr><td>2026-07-23 655be7b</td><td>3.14ms</td></tr><tr><td>2026-07-23 655be7b</td><td>2.35ms</td></tr><tr><td>2026-07-23 abe4645</td><td>113.9µs</td></tr><tr><td>2026-07-23 abe4645</td><td>135.5µs</td></tr></tbody></table></details></div>
+<div class="panel"><h2>tak (min, ms) <span class="dir">↓ lower = faster</span></h2><svg viewBox="0 0 620 200" role="img" aria-label="line chart"><rect x="0" y="0" width="620" height="200" fill="var(--surface-1)"/><line class="tick-line" x1="44" y1="12.0" x2="608" y2="12.0"/><text class="axis-label" x="40" y="15.0" text-anchor="end">3.26ms</text><line class="tick-line" x1="44" y1="93.0" x2="608" y2="93.0"/><text class="axis-label" x="40" y="96.0" text-anchor="end">2.91ms</text><line class="tick-line" x1="44" y1="174.0" x2="608" y2="174.0"/><text class="axis-label" x="40" y="177.0" text-anchor="end">2.56ms</text><line class="baseline" x1="44" y1="174" x2="608" y2="174"/><path d="M 44.0 39.8 L 156.8 141.8 L 269.6 155.3 L 382.4 143.7 L 495.2 30.7 L 608.0 145.4" fill="none" stroke="var(--series-5)" stroke-width="2" stroke-linecap="round"/><circle class="pt" cx="44.0" cy="39.8" r="4.5" fill="var(--series-5)" stroke="var(--surface-1)" stroke-width="1.5" data-tooltip="2026-07-23 4e6c736
+3.14ms"><title>2026-07-23 4e6c736
+3.14ms</title></circle><circle class="pt" cx="156.8" cy="141.8" r="4.5" fill="var(--series-5)" stroke="var(--surface-1)" stroke-width="1.5" data-tooltip="2026-07-23 4e6c736
+2.70ms"><title>2026-07-23 4e6c736
+2.70ms</title></circle><circle class="pt" cx="269.6" cy="155.3" r="4.5" fill="var(--series-5)" stroke="var(--surface-1)" stroke-width="1.5" data-tooltip="2026-07-23 655be7b
+2.64ms"><title>2026-07-23 655be7b
+2.64ms</title></circle><circle class="pt" cx="382.4" cy="143.7" r="4.5" fill="var(--series-5)" stroke="var(--surface-1)" stroke-width="1.5" data-tooltip="2026-07-23 655be7b
+2.69ms"><title>2026-07-23 655be7b
+2.69ms</title></circle><circle class="pt" cx="495.2" cy="30.7" r="4.5" fill="var(--series-5)" stroke="var(--surface-1)" stroke-width="1.5" data-tooltip="2026-07-23 abe4645
+3.18ms"><title>2026-07-23 abe4645
+3.18ms</title></circle><circle class="pt" cx="608.0" cy="145.4" r="4.5" fill="var(--series-5)" stroke="var(--surface-1)" stroke-width="1.5" data-tooltip="2026-07-23 abe4645
+2.68ms"><title>2026-07-23 abe4645
+2.68ms</title></circle><text class="axis-label" x="44.0" y="194" text-anchor="middle">2026-07-23 4e6c736</text><text class="axis-label" x="156.8" y="194" text-anchor="middle">2026-07-23 4e6c736</text><text class="axis-label" x="269.6" y="194" text-anchor="middle">2026-07-23 655be7b</text><text class="axis-label" x="382.4" y="194" text-anchor="middle">2026-07-23 655be7b</text><text class="axis-label" x="495.2" y="194" text-anchor="middle">2026-07-23 abe4645</text><text class="axis-label" x="608.0" y="194" text-anchor="middle">2026-07-23 abe4645</text></svg><details><summary>table</summary><table class="data-table"><thead><tr><th>run</th><th>min</th></tr></thead><tbody><tr><td>2026-07-23 4e6c736</td><td>3.14ms</td></tr><tr><td>2026-07-23 4e6c736</td><td>2.70ms</td></tr><tr><td>2026-07-23 655be7b</td><td>2.64ms</td></tr><tr><td>2026-07-23 655be7b</td><td>2.69ms</td></tr><tr><td>2026-07-23 abe4645</td><td>3.18ms</td></tr><tr><td>2026-07-23 abe4645</td><td>2.68ms</td></tr></tbody></table></details></div>
+<div class="panel"><h2>triang (min, ns) <span class="dir">↓ lower = faster</span></h2><svg viewBox="0 0 620 200" role="img" aria-label="line chart"><rect x="0" y="0" width="620" height="200" fill="var(--surface-1)"/><line class="tick-line" x1="44" y1="12.0" x2="608" y2="12.0"/><text class="axis-label" x="40" y="15.0" text-anchor="end">804.65ns</text><line class="tick-line" x1="44" y1="93.0" x2="608" y2="93.0"/><text class="axis-label" x="40" y="96.0" text-anchor="end">394.50ns</text><line class="tick-line" x1="44" y1="174.0" x2="608" y2="174.0"/><text class="axis-label" x="40" y="177.0" text-anchor="end">-15.65ns</text><line class="baseline" x1="44" y1="174" x2="608" y2="174"/><path d="M 44.0 75.7 L 156.8 72.0 L 269.6 56.4 L 382.4 30.7 L 495.2 155.3 L 608.0 154.7" fill="none" stroke="var(--series-6)" stroke-width="2" stroke-linecap="round"/><circle class="pt" cx="44.0" cy="75.7" r="4.5" fill="var(--series-6)" stroke="var(--surface-1)" stroke-width="1.5" data-tooltip="2026-07-23 4e6c736
+482ns"><title>2026-07-23 4e6c736
+482ns</title></circle><circle class="pt" cx="156.8" cy="72.0" r="4.5" fill="var(--series-6)" stroke="var(--surface-1)" stroke-width="1.5" data-tooltip="2026-07-23 4e6c736
+501ns"><title>2026-07-23 4e6c736
+501ns</title></circle><circle class="pt" cx="269.6" cy="56.4" r="4.5" fill="var(--series-6)" stroke="var(--surface-1)" stroke-width="1.5" data-tooltip="2026-07-23 655be7b
+580ns"><title>2026-07-23 655be7b
+580ns</title></circle><circle class="pt" cx="382.4" cy="30.7" r="4.5" fill="var(--series-6)" stroke="var(--surface-1)" stroke-width="1.5" data-tooltip="2026-07-23 655be7b
+710ns"><title>2026-07-23 655be7b
+710ns</title></circle><circle class="pt" cx="495.2" cy="155.3" r="4.5" fill="var(--series-6)" stroke="var(--surface-1)" stroke-width="1.5" data-tooltip="2026-07-23 abe4645
+79ns"><title>2026-07-23 abe4645
+79ns</title></circle><circle class="pt" cx="608.0" cy="154.7" r="4.5" fill="var(--series-6)" stroke="var(--surface-1)" stroke-width="1.5" data-tooltip="2026-07-23 abe4645
+82ns"><title>2026-07-23 abe4645
+82ns</title></circle><text class="axis-label" x="44.0" y="194" text-anchor="middle">2026-07-23 4e6c736</text><text class="axis-label" x="156.8" y="194" text-anchor="middle">2026-07-23 4e6c736</text><text class="axis-label" x="269.6" y="194" text-anchor="middle">2026-07-23 655be7b</text><text class="axis-label" x="382.4" y="194" text-anchor="middle">2026-07-23 655be7b</text><text class="axis-label" x="495.2" y="194" text-anchor="middle">2026-07-23 abe4645</text><text class="axis-label" x="608.0" y="194" text-anchor="middle">2026-07-23 abe4645</text></svg><details><summary>table</summary><table class="data-table"><thead><tr><th>run</th><th>min</th></tr></thead><tbody><tr><td>2026-07-23 4e6c736</td><td>482ns</td></tr><tr><td>2026-07-23 4e6c736</td><td>501ns</td></tr><tr><td>2026-07-23 655be7b</td><td>580ns</td></tr><tr><td>2026-07-23 655be7b</td><td>710ns</td></tr><tr><td>2026-07-23 abe4645</td><td>79ns</td></tr><tr><td>2026-07-23 abe4645</td><td>82ns</td></tr></tbody></table></details></div>
+<div class="panel"><h2>takl (min, ms) <span class="dir">↓ lower = faster</span></h2><svg viewBox="0 0 620 200" role="img" aria-label="line chart"><rect x="0" y="0" width="620" height="200" fill="var(--surface-1)"/><line class="tick-line" x1="44" y1="12.0" x2="608" y2="12.0"/><text class="axis-label" x="40" y="15.0" text-anchor="end">6.93ms</text><line class="tick-line" x1="44" y1="93.0" x2="608" y2="93.0"/><text class="axis-label" x="40" y="96.0" text-anchor="end">6.48ms</text><line class="tick-line" x1="44" y1="174.0" x2="608" y2="174.0"/><text class="axis-label" x="40" y="177.0" text-anchor="end">6.02ms</text><line class="baseline" x1="44" y1="174" x2="608" y2="174"/><path d="M 156.8 104.3 L 269.6 107.0 L 382.4 30.7 L 495.2 50.4 L 608.0 155.3" fill="none" stroke="var(--series-7)" stroke-width="2" stroke-linecap="round"/><circle class="pt" cx="156.8" cy="104.3" r="4.5" fill="var(--series-7)" stroke="var(--surface-1)" stroke-width="1.5" data-tooltip="2026-07-23 4e6c736
+6.41ms"><title>2026-07-23 4e6c736
+6.41ms</title></circle><circle class="pt" cx="269.6" cy="107.0" r="4.5" fill="var(--series-7)" stroke="var(--surface-1)" stroke-width="1.5" data-tooltip="2026-07-23 655be7b
+6.40ms"><title>2026-07-23 655be7b
+6.40ms</title></circle><circle class="pt" cx="382.4" cy="30.7" r="4.5" fill="var(--series-7)" stroke="var(--surface-1)" stroke-width="1.5" data-tooltip="2026-07-23 655be7b
+6.83ms"><title>2026-07-23 655be7b
+6.83ms</title></circle><circle class="pt" cx="495.2" cy="50.4" r="4.5" fill="var(--series-7)" stroke="var(--surface-1)" stroke-width="1.5" data-tooltip="2026-07-23 abe4645
+6.72ms"><title>2026-07-23 abe4645
+6.72ms</title></circle><circle class="pt" cx="608.0" cy="155.3" r="4.5" fill="var(--series-7)" stroke="var(--surface-1)" stroke-width="1.5" data-tooltip="2026-07-23 abe4645
+6.13ms"><title>2026-07-23 abe4645
+6.13ms</title></circle><text class="axis-label" x="44.0" y="194" text-anchor="middle">2026-07-23 4e6c736</text><text class="axis-label" x="156.8" y="194" text-anchor="middle">2026-07-23 4e6c736</text><text class="axis-label" x="269.6" y="194" text-anchor="middle">2026-07-23 655be7b</text><text class="axis-label" x="382.4" y="194" text-anchor="middle">2026-07-23 655be7b</text><text class="axis-label" x="495.2" y="194" text-anchor="middle">2026-07-23 abe4645</text><text class="axis-label" x="608.0" y="194" text-anchor="middle">2026-07-23 abe4645</text></svg><details><summary>table</summary><table class="data-table"><thead><tr><th>run</th><th>min</th></tr></thead><tbody><tr><td>2026-07-23 4e6c736</td><td>6.41ms</td></tr><tr><td>2026-07-23 655be7b</td><td>6.40ms</td></tr><tr><td>2026-07-23 655be7b</td><td>6.83ms</td></tr><tr><td>2026-07-23 abe4645</td><td>6.72ms</td></tr><tr><td>2026-07-23 abe4645</td><td>6.13ms</td></tr></tbody></table></details></div>
+</div>
+<h2>Cross-implementation (newest run)</h2>
+<div class="panel"><h2>relative time, normalized to tantalisp = 1.0 (log y-axis — spread exceeds 10x) <span class="dir">↓ shorter bar = faster</span></h2><svg viewBox="0 0 720 260" role="img" aria-label="grouped bar chart"><rect x="0" y="0" width="720" height="260" fill="var(--surface-1)"/><line class="tick-line" x1="48" y1="12.0" x2="708" y2="12.0"/><line class="tick-line" x1="48" y1="119.0" x2="708" y2="119.0"/><line class="tick-line" x1="48" y1="226.0" x2="708" y2="226.0"/><line class="guide" x1="48" y1="159.6" x2="708" y2="159.6"/><text class="axis-label" x="684" y="155.6">1.0x</text><line class="baseline" x1="48" y1="226" x2="708" y2="226"/><rect class="pt" x="51.0" y="159.6" width="15.3" height="66.4" fill="var(--series-1)" rx="2" data-tooltip="div2 [tantalisp]
+1.00x (147.5µs)"><title>div2 [tantalisp]
+1.00x (147.5µs)</title></rect><line class="baseline" x1="58.6" y1="159.6" x2="58.6" y2="159.1"/><rect class="pt" x="69.3" y="121.2" width="15.3" height="104.8" fill="var(--series-2)" rx="2" data-tooltip="div2 [chez]
+5.53x (816.0µs)"><title>div2 [chez]
+5.53x (816.0µs)</title></rect><line class="baseline" x1="76.9" y1="121.2" x2="76.9" y2="120.3"/><rect class="pt" x="87.5" y="140.6" width="15.3" height="85.4" fill="var(--series-3)" rx="2" data-tooltip="div2 [clojure]
+2.33x (344.1µs)"><title>div2 [clojure]
+2.33x (344.1µs)</title></rect><line class="baseline" x1="95.1" y1="140.6" x2="95.1" y2="140.0"/><rect class="pt" x="105.8" y="112.6" width="15.3" height="113.4" fill="var(--series-4)" rx="2" data-tooltip="div2 [racket]
+8.12x (1.20ms)"><title>div2 [racket]
+8.12x (1.20ms)</title></rect><line class="baseline" x1="113.4" y1="112.6" x2="113.4" y2="110.4"/><rect class="pt" x="124.0" y="116.5" width="15.3" height="109.5" fill="var(--series-5)" rx="2" data-tooltip="div2 [sbcl]
+6.84x (1.01ms)"><title>div2 [sbcl]
+6.84x (1.01ms)</title></rect><line class="baseline" x1="131.7" y1="116.5" x2="131.7" y2="114.6"/><text class="axis-label" x="95.1" y="252" text-anchor="middle">div2</text><rect class="pt" x="145.3" y="159.6" width="15.3" height="66.4" fill="var(--series-1)" rx="2" data-tooltip="fib [tantalisp]
+1.00x (3.31ms)"><title>fib [tantalisp]
+1.00x (3.31ms)</title></rect><line class="baseline" x1="152.9" y1="159.6" x2="152.9" y2="159.2"/><rect class="pt" x="163.5" y="137.9" width="15.3" height="88.1" fill="var(--series-2)" rx="2" data-tooltip="fib [chez]
+2.64x (8.72ms)"><title>fib [chez]
+2.64x (8.72ms)</title></rect><line class="baseline" x1="171.2" y1="137.9" x2="171.2" y2="136.1"/><rect class="pt" x="181.8" y="145.3" width="15.3" height="80.7" fill="var(--series-3)" rx="2" data-tooltip="fib [clojure]
+1.89x (6.26ms)"><title>fib [clojure]
+1.89x (6.26ms)</title></rect><line class="baseline" x1="189.4" y1="145.3" x2="189.4" y2="141.8"/><rect class="pt" x="200.1" y="141.6" width="15.3" height="84.4" fill="var(--series-4)" rx="2" data-tooltip="fib [racket]
+2.23x (7.40ms)"><title>fib [racket]
+2.23x (7.40ms)</title></rect><line class="baseline" x1="207.7" y1="141.6" x2="207.7" y2="136.2"/><rect class="pt" x="218.3" y="142.0" width="15.3" height="84.0" fill="var(--series-5)" rx="2" data-tooltip="fib [sbcl]
+2.19x (7.26ms)"><title>fib [sbcl]
+2.19x (7.26ms)</title></rect><line class="baseline" x1="225.9" y1="142.0" x2="225.9" y2="140.8"/><text class="axis-label" x="189.4" y="252" text-anchor="middle">fib</text><rect class="pt" x="239.6" y="159.6" width="15.3" height="66.4" fill="var(--series-1)" rx="2" data-tooltip="sum [tantalisp]
+1.00x (135.5µs)"><title>sum [tantalisp]
+1.00x (135.5µs)</title></rect><line class="baseline" x1="247.2" y1="159.6" x2="247.2" y2="158.8"/><rect class="pt" x="257.8" y="118.7" width="15.3" height="107.3" fill="var(--series-2)" rx="2" data-tooltip="sum [chez]
+6.20x (840.0µs)"><title>sum [chez]
+6.20x (840.0µs)</title></rect><line class="baseline" x1="265.5" y1="118.7" x2="265.5" y2="117.2"/><rect class="pt" x="276.1" y="135.2" width="15.3" height="90.8" fill="var(--series-3)" rx="2" data-tooltip="sum [clojure]
+2.98x (403.3µs)"><title>sum [clojure]
+2.98x (403.3µs)</title></rect><line class="baseline" x1="283.7" y1="135.2" x2="283.7" y2="132.8"/><rect class="pt" x="294.3" y="109.7" width="15.3" height="116.3" fill="var(--series-4)" rx="2" data-tooltip="sum [racket]
+9.27x (1.26ms)"><title>sum [racket]
+9.27x (1.26ms)</title></rect><line class="baseline" x1="302.0" y1="109.7" x2="302.0" y2="107.0"/><rect class="pt" x="312.6" y="112.4" width="15.3" height="113.6" fill="var(--series-5)" rx="2" data-tooltip="sum [sbcl]
+8.22x (1.11ms)"><title>sum [sbcl]
+8.22x (1.11ms)</title></rect><line class="baseline" x1="320.2" y1="112.4" x2="320.2" y2="111.7"/><text class="axis-label" x="283.7" y="252" text-anchor="middle">sum</text><rect class="pt" x="333.9" y="159.6" width="15.3" height="66.4" fill="var(--series-1)" rx="2" data-tooltip="tak [tantalisp]
+1.00x (2.68ms)"><title>tak [tantalisp]
+1.00x (2.68ms)</title></rect><line class="baseline" x1="341.5" y1="159.6" x2="341.5" y2="155.6"/><rect class="pt" x="352.1" y="212.2" width="15.3" height="13.8" fill="var(--series-2)" rx="2" data-tooltip="tak [chez]
+0.10x (258.0µs)"><title>tak [chez]
+0.10x (258.0µs)</title></rect><line class="baseline" x1="359.7" y1="212.2" x2="359.7" y2="211.3"/><rect class="pt" x="370.4" y="178.6" width="15.3" height="47.4" fill="var(--series-3)" rx="2" data-tooltip="tak [clojure]
+0.43x (1.15ms)"><title>tak [clojure]
+0.43x (1.15ms)</title></rect><line class="baseline" x1="378.0" y1="178.6" x2="378.0" y2="175.6"/><rect class="pt" x="388.6" y="216.0" width="15.3" height="10.0" fill="var(--series-4)" rx="2" data-tooltip="tak [racket]
+0.08x (217.0µs)"><title>tak [racket]
+0.08x (217.0µs)</title></rect><line class="baseline" x1="396.3" y1="216.0" x2="396.3" y2="215.6"/><rect class="pt" x="406.9" y="221.0" width="15.3" height="5.0" fill="var(--series-5)" rx="2" data-tooltip="tak [sbcl]
+0.06x (174.0µs)"><title>tak [sbcl]
+0.06x (174.0µs)</title></rect><line class="baseline" x1="414.5" y1="221.0" x2="414.5" y2="220.4"/><text class="axis-label" x="378.0" y="252" text-anchor="middle">tak</text><rect class="pt" x="428.1" y="159.6" width="15.3" height="66.4" fill="var(--series-1)" rx="2" data-tooltip="takl [tantalisp]
+1.00x (6.13ms)"><title>takl [tantalisp]
+1.00x (6.13ms)</title></rect><line class="baseline" x1="435.8" y1="159.6" x2="435.8" y2="155.3"/><rect class="pt" x="446.4" y="204.5" width="15.3" height="21.5" fill="var(--series-2)" rx="2" data-tooltip="takl [chez]
+0.14x (828.0µs)"><title>takl [chez]
+0.14x (828.0µs)</title></rect><line class="baseline" x1="454.0" y1="204.5" x2="454.0" y2="199.2"/><rect class="pt" x="464.7" y="157.7" width="15.3" height="68.3" fill="var(--series-3)" rx="2" data-tooltip="takl [clojure]
+1.09x (6.68ms)"><title>takl [clojure]
+1.09x (6.68ms)</title></rect><line class="baseline" x1="472.3" y1="157.7" x2="472.3" y2="156.7"/><rect class="pt" x="482.9" y="194.3" width="15.3" height="31.7" fill="var(--series-4)" rx="2" data-tooltip="takl [racket]
+0.21x (1.31ms)"><title>takl [racket]
+0.21x (1.31ms)</title></rect><line class="baseline" x1="490.5" y1="194.3" x2="490.5" y2="192.9"/><rect class="pt" x="501.2" y="196.6" width="15.3" height="29.4" fill="var(--series-5)" rx="2" data-tooltip="takl [sbcl]
+0.19x (1.18ms)"><title>takl [sbcl]
+0.19x (1.18ms)</title></rect><line class="baseline" x1="508.8" y1="196.6" x2="508.8" y2="195.8"/><text class="axis-label" x="472.3" y="252" text-anchor="middle">takl</text><rect class="pt" x="522.4" y="159.6" width="15.3" height="66.4" fill="var(--series-1)" rx="2" data-tooltip="triang [tantalisp]
+1.00x (82ns)"><title>triang [tantalisp]
+1.00x (82ns)</title></rect><line class="baseline" x1="530.1" y1="159.6" x2="530.1" y2="135.2"/><rect class="pt" x="558.9" y="56.5" width="15.3" height="169.5" fill="var(--series-3)" rx="2" data-tooltip="triang [clojure]
+98.95x (8.1µs)"><title>triang [clojure]
+98.95x (8.1µs)</title></rect><line class="baseline" x1="566.6" y1="56.5" x2="566.6" y2="15.1"/><rect class="pt" x="595.5" y="103.5" width="15.3" height="122.5" fill="var(--series-5)" rx="2" data-tooltip="triang [sbcl]
+12.20x (1.0µs)"><title>triang [sbcl]
+12.20x (1.0µs)</title></rect><line class="baseline" x1="603.1" y1="103.5" x2="603.1" y2="103.5"/><text class="axis-label" x="566.6" y="252" text-anchor="middle">triang</text><rect class="pt" x="616.7" y="159.6" width="15.3" height="66.4" fill="var(--series-1)" rx="2" data-tooltip="geomean [tantalisp]
+1.00x (n=6)"><title>geomean [tantalisp]
+1.00x (n=6)</title></rect><rect class="pt" x="635.0" y="158.9" width="15.3" height="67.1" fill="var(--series-2)" rx="2" data-tooltip="geomean [chez]
+1.03x (n=5)"><title>geomean [chez]
+1.03x (n=5)</title></rect><rect class="pt" x="653.2" y="135.6" width="15.3" height="90.4" fill="var(--series-3)" rx="2" data-tooltip="geomean [clojure]
+2.91x (n=6)"><title>geomean [clojure]
+2.91x (n=6)</title></rect><rect class="pt" x="671.5" y="154.8" width="15.3" height="71.2" fill="var(--series-4)" rx="2" data-tooltip="geomean [racket]
+1.24x (n=5)"><title>geomean [racket]
+1.24x (n=5)</title></rect><rect class="pt" x="689.7" y="148.7" width="15.3" height="77.3" fill="var(--series-5)" rx="2" data-tooltip="geomean [sbcl]
+1.63x (n=6)"><title>geomean [sbcl]
+1.63x (n=6)</title></rect><text class="axis-label" x="660.9" y="252" text-anchor="middle">geomean</text></svg><details><summary>absolute times</summary><table class="data-table"><thead><tr><th>benchmark</th><th>tantalisp</th><th>chez</th><th>clojure</th><th>racket</th><th>sbcl</th></tr></thead><tbody><tr><td>div2</td><td>147.5µs (1.00x)</td><td>816.0µs (5.53x)</td><td>344.1µs (2.33x)</td><td>1.20ms (8.12x)</td><td>1.01ms (6.84x)</td></tr><tr><td>fib</td><td>3.31ms (1.00x)</td><td>8.72ms (2.64x)</td><td>6.26ms (1.89x)</td><td>7.40ms (2.23x)</td><td>7.26ms (2.19x)</td></tr><tr><td>sum</td><td>135.5µs (1.00x)</td><td>840.0µs (6.20x)</td><td>403.3µs (2.98x)</td><td>1.26ms (9.27x)</td><td>1.11ms (8.22x)</td></tr><tr><td>tak</td><td>2.68ms (1.00x)</td><td>258.0µs (0.10x)</td><td>1.15ms (0.43x)</td><td>217.0µs (0.08x)</td><td>174.0µs (0.06x)</td></tr><tr><td>takl</td><td>6.13ms (1.00x)</td><td>828.0µs (0.14x)</td><td>6.68ms (1.09x)</td><td>1.31ms (0.21x)</td><td>1.18ms (0.19x)</td></tr><tr><td>triang</td><td>82ns (1.00x)</td><td>&lt; timer res</td><td>8.1µs (98.95x)</td><td>&lt; timer res</td><td>1.0µs (12.20x)</td></tr><tr><td>geomean</td><td>1.00x</td><td>1.03x (n=5)</td><td>2.91x</td><td>1.24x (n=5)</td><td>1.63x</td></tr></tbody></table></details></div>
+<h2>Distributions (per benchmark)</h2>
+<p class="note">box = interquartile range (p25–p75) · line = median · whiskers = min/max of pooled samples (no outlier culling — with pooled history this grows meaningful) · quartiles via linear interpolation. <strong>Pooling:</strong> rival implementations pool samples across every selected run (their behavior doesn't change run to run, so history only adds samples); tantalisp pools only the runs sharing the newest run's commit (the compiler itself changes across commits, so pooling across commits would smear distributions from different compilers together).</p>
+<p class="legend"><span class="legend-item"><span class="legend-swatch" style="background:var(--series-1)"></span>tantalisp</span><span class="legend-item"><span class="legend-swatch" style="background:var(--series-2)"></span>chez</span><span class="legend-item"><span class="legend-swatch" style="background:var(--series-3)"></span>clojure</span><span class="legend-item"><span class="legend-swatch" style="background:var(--series-4)"></span>racket</span><span class="legend-item"><span class="legend-swatch" style="background:var(--series-5)"></span>sbcl</span></p>
+<div class="grid">
+<div class="panel"><h2>div2 (ms) <span class="dir">↓ lower = faster</span></h2><p class="note">tantalisp: n=20 · chez: n=20 · clojure: n=30 · racket: n=30 · sbcl: n=20</p><svg viewBox="0 0 620 200" role="img" aria-label="box plot"><rect x="0" y="0" width="620" height="200" fill="var(--surface-1)"/><line class="tick-line" x1="48" y1="12.0" x2="608" y2="12.0"/><text class="axis-label" x="44" y="15.0" text-anchor="end">1.44ms</text><line class="tick-line" x1="48" y1="91.0" x2="608" y2="91.0"/><text class="axis-label" x="44" y="94.0" text-anchor="end">0.73ms</text><line class="tick-line" x1="48" y1="170.0" x2="608" y2="170.0"/><text class="axis-label" x="44" y="173.0" text-anchor="end">0.02ms</text><line class="baseline" x1="48" y1="170" x2="608" y2="170"/><line class="baseline" x1="104.0" y1="156.8" x2="104.0" y2="155.1"/><line class="baseline" x1="94.4" y1="156.8" x2="113.6" y2="156.8"/><line class="baseline" x1="94.4" y1="155.1" x2="113.6" y2="155.1"/><rect class="pt" x="80.0" y="155.5" width="48.0" height="1.3" fill="var(--series-1)" fill-opacity="0.18" stroke="var(--series-1)" stroke-width="1.5" rx="2" data-tooltip="tantalisp [tantalisp]
+n=20
+max 150.8µs
+p75 147.5µs
+median 141.6µs
+p25 135.5µs
+min 135.5µs"><title>tantalisp [tantalisp]
+n=20
+max 150.8µs
+p75 147.5µs
+median 141.6µs
+p25 135.5µs
+min 135.5µs</title></rect><line x1="80.0" y1="156.2" x2="128.0" y2="156.2" stroke="var(--series-1)" stroke-width="2"/><text class="axis-label" x="104.0" y="194" text-anchor="middle">tantalisp (n=20)</text><line class="baseline" x1="216.0" y1="81.3" x2="216.0" y2="77.2"/><line class="baseline" x1="206.4" y1="81.3" x2="225.6" y2="81.3"/><line class="baseline" x1="206.4" y1="77.2" x2="225.6" y2="77.2"/><rect class="pt" x="192.0" y="78.6" width="48.0" height="2.6" fill="var(--series-2)" fill-opacity="0.18" stroke="var(--series-2)" stroke-width="1.5" rx="2" data-tooltip="chez [chez]
+n=20
+max 853.0µs
+p75 840.2µs
+median 839.5µs
+p25 817.0µs
+min 816.0µs"><title>chez [chez]
+n=20
+max 853.0µs
+p75 840.2µs
+median 839.5µs
+p25 817.0µs
+min 816.0µs</title></rect><line x1="192.0" y1="78.7" x2="240.0" y2="78.7" stroke="var(--series-2)" stroke-width="2"/><text class="axis-label" x="216.0" y="194" text-anchor="middle">chez (n=20)</text><line class="baseline" x1="328.0" y1="138.2" x2="328.0" y2="131.6"/><line class="baseline" x1="318.4" y1="138.2" x2="337.6" y2="138.2"/><line class="baseline" x1="318.4" y1="131.6" x2="337.6" y2="131.6"/><rect class="pt" x="304.0" y="133.6" width="48.0" height="4.6" fill="var(--series-3)" fill-opacity="0.18" stroke="var(--series-3)" stroke-width="1.5" rx="2" data-tooltip="clojure [clojure]
+n=30
+max 363.2µs
+p75 344.5µs
+median 308.0µs
+p25 303.3µs
+min 303.2µs"><title>clojure [clojure]
+n=30
+max 363.2µs
+p75 344.5µs
+median 308.0µs
+p25 303.3µs
+min 303.2µs</title></rect><line x1="304.0" y1="137.7" x2="352.0" y2="137.7" stroke="var(--series-3)" stroke-width="2"/><text class="axis-label" x="328.0" y="194" text-anchor="middle">clojure (n=30)</text><line class="baseline" x1="440.0" y1="45.7" x2="440.0" y2="25.2"/><line class="baseline" x1="430.4" y1="45.7" x2="449.6" y2="45.7"/><line class="baseline" x1="430.4" y1="25.2" x2="449.6" y2="25.2"/><rect class="pt" x="416.0" y="38.5" width="48.0" height="4.4" fill="var(--series-4)" fill-opacity="0.18" stroke="var(--series-4)" stroke-width="1.5" rx="2" data-tooltip="racket [racket]
+n=30
+max 1.32ms
+p75 1.20ms
+median 1.17ms
+p25 1.16ms
+min 1.14ms"><title>racket [racket]
+n=30
+max 1.32ms
+p75 1.20ms
+median 1.17ms
+p25 1.16ms
+min 1.14ms</title></rect><line x1="416.0" y1="41.6" x2="464.0" y2="41.6" stroke="var(--series-4)" stroke-width="2"/><text class="axis-label" x="440.0" y="194" text-anchor="middle">racket (n=30)</text><line class="baseline" x1="552.0" y1="60.0" x2="552.0" y2="50.2"/><line class="baseline" x1="542.4" y1="60.0" x2="561.6" y2="60.0"/><line class="baseline" x1="542.4" y1="50.2" x2="561.6" y2="50.2"/><rect class="pt" x="528.0" y="55.4" width="48.0" height="4.4" fill="var(--series-5)" fill-opacity="0.18" stroke="var(--series-5)" stroke-width="1.5" rx="2" data-tooltip="sbcl [sbcl]
+n=20
+max 1.10ms
+p75 1.05ms
+median 1.02ms
+p25 1.01ms
+min 1.01ms"><title>sbcl [sbcl]
+n=20
+max 1.10ms
+p75 1.05ms
+median 1.02ms
+p25 1.01ms
+min 1.01ms</title></rect><line x1="528.0" y1="58.6" x2="576.0" y2="58.6" stroke="var(--series-5)" stroke-width="2"/><text class="axis-label" x="552.0" y="194" text-anchor="middle">sbcl (n=20)</text></svg><details><summary>table</summary><table class="data-table"><thead><tr><th>impl</th><th>n</th><th>min</th><th>p25</th><th>median</th><th>p75</th><th>max</th></tr></thead><tbody><tr><td>tantalisp</td><td>20</td><td>135.5µs</td><td>135.5µs</td><td>141.6µs</td><td>147.5µs</td><td>150.8µs</td></tr><tr><td>chez</td><td>20</td><td>816.0µs</td><td>817.0µs</td><td>839.5µs</td><td>840.2µs</td><td>853.0µs</td></tr><tr><td>clojure</td><td>30</td><td>303.2µs</td><td>303.3µs</td><td>308.0µs</td><td>344.5µs</td><td>363.2µs</td></tr><tr><td>racket</td><td>30</td><td>1.14ms</td><td>1.16ms</td><td>1.17ms</td><td>1.20ms</td><td>1.32ms</td></tr><tr><td>sbcl</td><td>20</td><td>1.01ms</td><td>1.01ms</td><td>1.02ms</td><td>1.05ms</td><td>1.10ms</td></tr></tbody></table></details></div>
+<div class="panel"><h2>fib (ms) <span class="dir">↓ lower = faster</span></h2><p class="note">tantalisp: n=20 · chez: n=20 · clojure: n=30 · racket: n=30 · sbcl: n=20</p><svg viewBox="0 0 620 200" role="img" aria-label="box plot"><rect x="0" y="0" width="620" height="200" fill="var(--surface-1)"/><line class="tick-line" x1="48" y1="12.0" x2="608" y2="12.0"/><text class="axis-label" x="44" y="15.0" text-anchor="end">11.73ms</text><line class="tick-line" x1="48" y1="91.0" x2="608" y2="91.0"/><text class="axis-label" x="44" y="94.0" text-anchor="end">6.79ms</text><line class="tick-line" x1="48" y1="170.0" x2="608" y2="170.0"/><text class="axis-label" x="44" y="173.0" text-anchor="end">1.86ms</text><line class="baseline" x1="48" y1="170" x2="608" y2="170"/><line class="baseline" x1="104.0" y1="156.8" x2="104.0" y2="145.8"/><line class="baseline" x1="94.4" y1="156.8" x2="113.6" y2="156.8"/><line class="baseline" x1="94.4" y1="145.8" x2="113.6" y2="145.8"/><rect class="pt" x="80.0" y="146.7" width="48.0" height="10.1" fill="var(--series-1)" fill-opacity="0.18" stroke="var(--series-1)" stroke-width="1.5" rx="2" data-tooltip="tantalisp [tantalisp]
+n=20
+max 3.37ms
+p75 3.32ms
+median 3.01ms
+p25 2.69ms
+min 2.68ms"><title>tantalisp [tantalisp]
+n=20
+max 3.37ms
+p75 3.32ms
+median 3.01ms
+p25 2.69ms
+min 2.68ms</title></rect><line x1="80.0" y1="151.6" x2="128.0" y2="151.6" stroke="var(--series-1)" stroke-width="2"/><text class="axis-label" x="104.0" y="194" text-anchor="middle">tantalisp (n=20)</text><line class="baseline" x1="216.0" y1="60.1" x2="216.0" y2="47.4"/><line class="baseline" x1="206.4" y1="60.1" x2="225.6" y2="60.1"/><line class="baseline" x1="206.4" y1="47.4" x2="225.6" y2="47.4"/><rect class="pt" x="192.0" y="50.9" width="48.0" height="5.9" fill="var(--series-2)" fill-opacity="0.18" stroke="var(--series-2)" stroke-width="1.5" rx="2" data-tooltip="chez [chez]
+n=20
+max 9.52ms
+p75 9.29ms
+median 9.06ms
+p25 8.93ms
+min 8.72ms"><title>chez [chez]
+n=20
+max 9.52ms
+p75 9.29ms
+median 9.06ms
+p25 8.93ms
+min 8.72ms</title></rect><line x1="192.0" y1="54.7" x2="240.0" y2="54.7" stroke="var(--series-2)" stroke-width="2"/><text class="axis-label" x="216.0" y="194" text-anchor="middle">chez (n=20)</text><line class="baseline" x1="328.0" y1="99.6" x2="328.0" y2="80.7"/><line class="baseline" x1="318.4" y1="99.6" x2="337.6" y2="99.6"/><line class="baseline" x1="318.4" y1="80.7" x2="337.6" y2="80.7"/><rect class="pt" x="304.0" y="82.7" width="48.0" height="9.5" fill="var(--series-3)" fill-opacity="0.18" stroke="var(--series-3)" stroke-width="1.5" rx="2" data-tooltip="clojure [clojure]
+n=30
+max 7.44ms
+p75 7.31ms
+median 7.21ms
+p25 6.72ms
+min 6.26ms"><title>clojure [clojure]
+n=30
+max 7.44ms
+p75 7.31ms
+median 7.21ms
+p25 6.72ms
+min 6.26ms</title></rect><line x1="304.0" y1="84.3" x2="352.0" y2="84.3" stroke="var(--series-3)" stroke-width="2"/><text class="axis-label" x="328.0" y="194" text-anchor="middle">clojure (n=30)</text><line class="baseline" x1="440.0" y1="81.4" x2="440.0" y2="25.2"/><line class="baseline" x1="430.4" y1="81.4" x2="449.6" y2="81.4"/><line class="baseline" x1="430.4" y1="25.2" x2="449.6" y2="25.2"/><rect class="pt" x="416.0" y="26.1" width="48.0" height="47.3" fill="var(--series-4)" fill-opacity="0.18" stroke="var(--series-4)" stroke-width="1.5" rx="2" data-tooltip="racket [racket]
+n=30
+max 10.91ms
+p75 10.85ms
+median 8.16ms
+p25 7.89ms
+min 7.40ms"><title>racket [racket]
+n=30
+max 10.91ms
+p75 10.85ms
+median 8.16ms
+p25 7.89ms
+min 7.40ms</title></rect><line x1="416.0" y1="69.2" x2="464.0" y2="69.2" stroke="var(--series-4)" stroke-width="2"/><text class="axis-label" x="440.0" y="194" text-anchor="middle">racket (n=30)</text><line class="baseline" x1="552.0" y1="85.9" x2="552.0" y2="77.2"/><line class="baseline" x1="542.4" y1="85.9" x2="561.6" y2="85.9"/><line class="baseline" x1="542.4" y1="77.2" x2="561.6" y2="77.2"/><rect class="pt" x="528.0" y="78.1" width="48.0" height="3.5" fill="var(--series-5)" fill-opacity="0.18" stroke="var(--series-5)" stroke-width="1.5" rx="2" data-tooltip="sbcl [sbcl]
+n=20
+max 7.66ms
+p75 7.60ms
+median 7.57ms
+p25 7.38ms
+min 7.11ms"><title>sbcl [sbcl]
+n=20
+max 7.66ms
+p75 7.60ms
+median 7.57ms
+p25 7.38ms
+min 7.11ms</title></rect><line x1="528.0" y1="78.6" x2="576.0" y2="78.6" stroke="var(--series-5)" stroke-width="2"/><text class="axis-label" x="552.0" y="194" text-anchor="middle">sbcl (n=20)</text></svg><details><summary>table</summary><table class="data-table"><thead><tr><th>impl</th><th>n</th><th>min</th><th>p25</th><th>median</th><th>p75</th><th>max</th></tr></thead><tbody><tr><td>tantalisp</td><td>20</td><td>2.68ms</td><td>2.69ms</td><td>3.01ms</td><td>3.32ms</td><td>3.37ms</td></tr><tr><td>chez</td><td>20</td><td>8.72ms</td><td>8.93ms</td><td>9.06ms</td><td>9.29ms</td><td>9.52ms</td></tr><tr><td>clojure</td><td>30</td><td>6.26ms</td><td>6.72ms</td><td>7.21ms</td><td>7.31ms</td><td>7.44ms</td></tr><tr><td>racket</td><td>30</td><td>7.40ms</td><td>7.89ms</td><td>8.16ms</td><td>10.85ms</td><td>10.91ms</td></tr><tr><td>sbcl</td><td>20</td><td>7.11ms</td><td>7.38ms</td><td>7.57ms</td><td>7.60ms</td><td>7.66ms</td></tr></tbody></table></details></div>
+<div class="panel"><h2>sum (ms) <span class="dir">↓ lower = faster</span></h2><p class="note">tantalisp: n=20 · chez: n=20 · clojure: n=30 · racket: n=30 · sbcl: n=20 · log scale (spread exceeds 10x)</p><svg viewBox="0 0 620 200" role="img" aria-label="box plot"><rect x="0" y="0" width="620" height="200" fill="var(--surface-1)"/><line class="tick-line" x1="48" y1="12.0" x2="608" y2="12.0"/><text class="axis-label" x="44" y="15.0" text-anchor="end">1.97ms</text><line class="tick-line" x1="48" y1="91.0" x2="608" y2="91.0"/><text class="axis-label" x="44" y="94.0" text-anchor="end">0.42ms</text><line class="tick-line" x1="48" y1="170.0" x2="608" y2="170.0"/><text class="axis-label" x="44" y="173.0" text-anchor="end">0.09ms</text><line class="baseline" x1="48" y1="170" x2="608" y2="170"/><line class="baseline" x1="104.0" y1="158.5" x2="104.0" y2="147.7"/><line class="baseline" x1="94.4" y1="158.5" x2="113.6" y2="158.5"/><line class="baseline" x1="94.4" y1="147.7" x2="113.6" y2="147.7"/><rect class="pt" x="80.0" y="149.4" width="48.0" height="9.1" fill="var(--series-1)" fill-opacity="0.18" stroke="var(--series-1)" stroke-width="1.5" rx="2" data-tooltip="tantalisp [tantalisp]
+n=20
+max 140.6µs
+p75 136.0µs
+median 124.8µs
+p25 114.0µs
+min 113.9µs"><title>tantalisp [tantalisp]
+n=20
+max 140.6µs
+p75 136.0µs
+median 124.8µs
+p25 114.0µs
+min 113.9µs</title></rect><line x1="80.0" y1="153.8" x2="128.0" y2="153.8" stroke="var(--series-1)" stroke-width="2"/><text class="axis-label" x="104.0" y="194" text-anchor="middle">tantalisp (n=20)</text><line class="baseline" x1="216.0" y1="57.1" x2="216.0" y2="52.2"/><line class="baseline" x1="206.4" y1="57.1" x2="225.6" y2="57.1"/><line class="baseline" x1="206.4" y1="52.2" x2="225.6" y2="52.2"/><rect class="pt" x="192.0" y="55.6" width="48.0" height="1.5" fill="var(--series-2)" fill-opacity="0.18" stroke="var(--series-2)" stroke-width="1.5" rx="2" data-tooltip="chez [chez]
+n=20
+max 899.0µs
+p75 842.0µs
+median 841.0µs
+p25 818.0µs
+min 818.0µs"><title>chez [chez]
+n=20
+max 899.0µs
+p75 842.0µs
+median 841.0µs
+p25 818.0µs
+min 818.0µs</title></rect><line x1="192.0" y1="55.7" x2="240.0" y2="55.7" stroke="var(--series-2)" stroke-width="2"/><text class="axis-label" x="216.0" y="194" text-anchor="middle">chez (n=20)</text><line class="baseline" x1="328.0" y1="100.0" x2="328.0" y2="80.3"/><line class="baseline" x1="318.4" y1="100.0" x2="337.6" y2="100.0"/><line class="baseline" x1="318.4" y1="80.3" x2="337.6" y2="80.3"/><rect class="pt" x="304.0" y="92.4" width="48.0" height="1.1" fill="var(--series-3)" fill-opacity="0.18" stroke="var(--series-3)" stroke-width="1.5" rx="2" data-tooltip="clojure [clojure]
+n=30
+max 520.7µs
+p75 412.1µs
+median 403.5µs
+p25 403.3µs
+min 355.3µs"><title>clojure [clojure]
+n=30
+max 520.7µs
+p75 412.1µs
+median 403.5µs
+p25 403.3µs
+min 355.3µs</title></rect><line x1="304.0" y1="93.5" x2="352.0" y2="93.5" stroke="var(--series-3)" stroke-width="2"/><text class="axis-label" x="328.0" y="194" text-anchor="middle">clojure (n=30)</text><line class="baseline" x1="440.0" y1="36.4" x2="440.0" y2="19.2"/><line class="baseline" x1="430.4" y1="36.4" x2="449.6" y2="36.4"/><line class="baseline" x1="430.4" y1="19.2" x2="449.6" y2="19.2"/><rect class="pt" x="416.0" y="22.9" width="48.0" height="11.0" fill="var(--series-4)" fill-opacity="0.18" stroke="var(--series-4)" stroke-width="1.5" rx="2" data-tooltip="racket [racket]
+n=30
+max 1.71ms
+p75 1.59ms
+median 1.37ms
+p25 1.28ms
+min 1.22ms"><title>racket [racket]
+n=30
+max 1.71ms
+p75 1.59ms
+median 1.37ms
+p25 1.28ms
+min 1.22ms</title></rect><line x1="416.0" y1="30.7" x2="464.0" y2="30.7" stroke="var(--series-4)" stroke-width="2"/><text class="axis-label" x="440.0" y="194" text-anchor="middle">racket (n=30)</text><line class="baseline" x1="552.0" y1="42.6" x2="552.0" y2="39.6"/><line class="baseline" x1="542.4" y1="42.6" x2="561.6" y2="42.6"/><line class="baseline" x1="542.4" y1="39.6" x2="561.6" y2="39.6"/><rect class="pt" x="528.0" y="41.2" width="48.0" height="1.4" fill="var(--series-5)" fill-opacity="0.18" stroke="var(--series-5)" stroke-width="1.5" rx="2" data-tooltip="sbcl [sbcl]
+n=20
+max 1.15ms
+p75 1.12ms
+median 1.10ms
+p25 1.08ms
+min 1.08ms"><title>sbcl [sbcl]
+n=20
+max 1.15ms
+p75 1.12ms
+median 1.10ms
+p25 1.08ms
+min 1.08ms</title></rect><line x1="528.0" y1="41.8" x2="576.0" y2="41.8" stroke="var(--series-5)" stroke-width="2"/><text class="axis-label" x="552.0" y="194" text-anchor="middle">sbcl (n=20)</text></svg><details><summary>table</summary><table class="data-table"><thead><tr><th>impl</th><th>n</th><th>min</th><th>p25</th><th>median</th><th>p75</th><th>max</th></tr></thead><tbody><tr><td>tantalisp</td><td>20</td><td>113.9µs</td><td>114.0µs</td><td>124.8µs</td><td>136.0µs</td><td>140.6µs</td></tr><tr><td>chez</td><td>20</td><td>818.0µs</td><td>818.0µs</td><td>841.0µs</td><td>842.0µs</td><td>899.0µs</td></tr><tr><td>clojure</td><td>30</td><td>355.3µs</td><td>403.3µs</td><td>403.5µs</td><td>412.1µs</td><td>520.7µs</td></tr><tr><td>racket</td><td>30</td><td>1.22ms</td><td>1.28ms</td><td>1.37ms</td><td>1.59ms</td><td>1.71ms</td></tr><tr><td>sbcl</td><td>20</td><td>1.08ms</td><td>1.08ms</td><td>1.10ms</td><td>1.12ms</td><td>1.15ms</td></tr></tbody></table></details></div>
+<div class="panel"><h2>tak (ms) <span class="dir">↓ lower = faster</span></h2><p class="note">tantalisp: n=20 · chez: n=20 · clojure: n=30 · racket: n=30 · sbcl: n=20 · log scale (spread exceeds 10x)</p><svg viewBox="0 0 620 200" role="img" aria-label="box plot"><rect x="0" y="0" width="620" height="200" fill="var(--surface-1)"/><line class="tick-line" x1="48" y1="12.0" x2="608" y2="12.0"/><text class="axis-label" x="44" y="15.0" text-anchor="end">3.75ms</text><line class="tick-line" x1="48" y1="91.0" x2="608" y2="91.0"/><text class="axis-label" x="44" y="94.0" text-anchor="end">0.72ms</text><line class="tick-line" x1="48" y1="170.0" x2="608" y2="170.0"/><text class="axis-label" x="44" y="173.0" text-anchor="end">0.14ms</text><line class="baseline" x1="48" y1="170" x2="608" y2="170"/><line class="baseline" x1="104.0" y1="28.0" x2="104.0" y2="18.7"/><line class="baseline" x1="94.4" y1="28.0" x2="113.6" y2="28.0"/><line class="baseline" x1="94.4" y1="18.7" x2="113.6" y2="18.7"/><rect class="pt" x="80.0" y="19.4" width="48.0" height="2.1" fill="var(--series-1)" fill-opacity="0.18" stroke="var(--series-1)" stroke-width="1.5" rx="2" data-tooltip="tantalisp [tantalisp]
+n=20
+max 3.26ms
+p75 3.21ms
+median 3.20ms
+p25 3.07ms
+min 2.68ms"><title>tantalisp [tantalisp]
+n=20
+max 3.26ms
+p75 3.21ms
+median 3.20ms
+p25 3.07ms
+min 2.68ms</title></rect><line x1="80.0" y1="19.6" x2="128.0" y2="19.6" stroke="var(--series-1)" stroke-width="2"/><text class="axis-label" x="104.0" y="194" text-anchor="middle">tantalisp (n=20)</text><line class="baseline" x1="216.0" y1="148.9" x2="216.0" y2="138.3"/><line class="baseline" x1="206.4" y1="148.9" x2="225.6" y2="148.9"/><line class="baseline" x1="206.4" y1="138.3" x2="225.6" y2="138.3"/><rect class="pt" x="192.0" y="139.9" width="48.0" height="8.8" fill="var(--series-2)" fill-opacity="0.18" stroke="var(--series-2)" stroke-width="1.5" rx="2" data-tooltip="chez [chez]
+n=20
+max 268.0µs
+p75 259.2µs
+median 238.5µs
+p25 215.8µs
+min 215.0µs"><title>chez [chez]
+n=20
+max 268.0µs
+p75 259.2µs
+median 238.5µs
+p25 215.8µs
+min 215.0µs</title></rect><line x1="192.0" y1="143.9" x2="240.0" y2="143.9" stroke="var(--series-2)" stroke-width="2"/><text class="axis-label" x="216.0" y="194" text-anchor="middle">chez (n=20)</text><line class="baseline" x1="328.0" y1="69.8" x2="328.0" y2="62.2"/><line class="baseline" x1="318.4" y1="69.8" x2="337.6" y2="69.8"/><line class="baseline" x1="318.4" y1="62.2" x2="337.6" y2="62.2"/><rect class="pt" x="304.0" y="67.4" width="48.0" height="1.1" fill="var(--series-3)" fill-opacity="0.18" stroke="var(--series-3)" stroke-width="1.5" rx="2" data-tooltip="clojure [clojure]
+n=30
+max 1.31ms
+p75 1.18ms
+median 1.16ms
+p25 1.15ms
+min 1.12ms"><title>clojure [clojure]
+n=30
+max 1.31ms
+p75 1.18ms
+median 1.16ms
+p25 1.15ms
+min 1.12ms</title></rect><line x1="304.0" y1="68.2" x2="352.0" y2="68.2" stroke="var(--series-3)" stroke-width="2"/><text class="axis-label" x="328.0" y="194" text-anchor="middle">clojure (n=30)</text><line class="baseline" x1="440.0" y1="148.7" x2="440.0" y2="146.3"/><line class="baseline" x1="430.4" y1="148.7" x2="449.6" y2="148.7"/><line class="baseline" x1="430.4" y1="146.3" x2="449.6" y2="146.3"/><rect class="pt" x="416.0" y="146.5" width="48.0" height="1.3" fill="var(--series-4)" fill-opacity="0.18" stroke="var(--series-4)" stroke-width="1.5" rx="2" data-tooltip="racket [racket]
+n=30
+max 227.1µs
+p75 225.8µs
+median 220.9µs
+p25 220.0µs
+min 216.1µs"><title>racket [racket]
+n=30
+max 227.1µs
+p75 225.8µs
+median 220.9µs
+p25 220.0µs
+min 216.1µs</title></rect><line x1="416.0" y1="147.6" x2="464.0" y2="147.6" stroke="var(--series-4)" stroke-width="2"/><text class="axis-label" x="440.0" y="194" text-anchor="middle">racket (n=30)</text><line class="baseline" x1="552.0" y1="159.3" x2="552.0" y2="157.7"/><line class="baseline" x1="542.4" y1="159.3" x2="561.6" y2="159.3"/><line class="baseline" x1="542.4" y1="157.7" x2="561.6" y2="157.7"/><rect class="pt" x="528.0" y="159.0" width="48.0" height="1.0" fill="var(--series-5)" fill-opacity="0.18" stroke="var(--series-5)" stroke-width="1.5" rx="2" data-tooltip="sbcl [sbcl]
+n=20
+max 179.0µs
+p75 174.0µs
+median 174.0µs
+p25 173.8µs
+min 173.0µs"><title>sbcl [sbcl]
+n=20
+max 179.0µs
+p75 174.0µs
+median 174.0µs
+p25 173.8µs
+min 173.0µs</title></rect><line x1="528.0" y1="159.0" x2="576.0" y2="159.0" stroke="var(--series-5)" stroke-width="2"/><text class="axis-label" x="552.0" y="194" text-anchor="middle">sbcl (n=20)</text></svg><details><summary>table</summary><table class="data-table"><thead><tr><th>impl</th><th>n</th><th>min</th><th>p25</th><th>median</th><th>p75</th><th>max</th></tr></thead><tbody><tr><td>tantalisp</td><td>20</td><td>2.68ms</td><td>3.07ms</td><td>3.20ms</td><td>3.21ms</td><td>3.26ms</td></tr><tr><td>chez</td><td>20</td><td>215.0µs</td><td>215.8µs</td><td>238.5µs</td><td>259.2µs</td><td>268.0µs</td></tr><tr><td>clojure</td><td>30</td><td>1.12ms</td><td>1.15ms</td><td>1.16ms</td><td>1.18ms</td><td>1.31ms</td></tr><tr><td>racket</td><td>30</td><td>216.1µs</td><td>220.0µs</td><td>220.9µs</td><td>225.8µs</td><td>227.1µs</td></tr><tr><td>sbcl</td><td>20</td><td>173.0µs</td><td>173.8µs</td><td>174.0µs</td><td>174.0µs</td><td>179.0µs</td></tr></tbody></table></details></div>
+<div class="panel"><h2>takl (ms) <span class="dir">↓ lower = faster</span></h2><p class="note">tantalisp: n=20 · chez: n=20 · clojure: n=30 · racket: n=30 · sbcl: n=20 · log scale (spread exceeds 10x)</p><svg viewBox="0 0 620 200" role="img" aria-label="box plot"><rect x="0" y="0" width="620" height="200" fill="var(--surface-1)"/><line class="tick-line" x1="48" y1="12.0" x2="608" y2="12.0"/><text class="axis-label" x="44" y="15.0" text-anchor="end">9.65ms</text><line class="tick-line" x1="48" y1="91.0" x2="608" y2="91.0"/><text class="axis-label" x="44" y="94.0" text-anchor="end">2.50ms</text><line class="tick-line" x1="48" y1="170.0" x2="608" y2="170.0"/><text class="axis-label" x="44" y="173.0" text-anchor="end">0.65ms</text><line class="baseline" x1="48" y1="170" x2="608" y2="170"/><line class="baseline" x1="104.0" y1="38.5" x2="104.0" y2="27.1"/><line class="baseline" x1="94.4" y1="38.5" x2="113.6" y2="38.5"/><line class="baseline" x1="94.4" y1="27.1" x2="113.6" y2="27.1"/><rect class="pt" x="80.0" y="29.1" width="48.0" height="3.1" fill="var(--series-1)" fill-opacity="0.18" stroke="var(--series-1)" stroke-width="1.5" rx="2" data-tooltip="tantalisp [tantalisp]
+n=20
+max 7.44ms
+p75 7.20ms
+median 7.11ms
+p25 6.83ms
+min 6.13ms"><title>tantalisp [tantalisp]
+n=20
+max 7.44ms
+p75 7.20ms
+median 7.11ms
+p25 6.83ms
+min 6.13ms</title></rect><line x1="80.0" y1="29.8" x2="128.0" y2="29.8" stroke="var(--series-1)" stroke-width="2"/><text class="axis-label" x="104.0" y="194" text-anchor="middle">tantalisp (n=20)</text><line class="baseline" x1="216.0" y1="157.0" x2="216.0" y2="134.5"/><line class="baseline" x1="206.4" y1="157.0" x2="225.6" y2="157.0"/><line class="baseline" x1="206.4" y1="134.5" x2="225.6" y2="134.5"/><rect class="pt" x="192.0" y="154.0" width="48.0" height="1.3" fill="var(--series-2)" fill-opacity="0.18" stroke="var(--series-2)" stroke-width="1.5" rx="2" data-tooltip="chez [chez]
+n=20
+max 1.19ms
+p75 849.0µs
+median 834.0µs
+p25 830.8µs
+min 807.0µs"><title>chez [chez]
+n=20
+max 1.19ms
+p75 849.0µs
+median 834.0µs
+p25 830.8µs
+min 807.0µs</title></rect><line x1="192.0" y1="155.0" x2="240.0" y2="155.0" stroke="var(--series-2)" stroke-width="2"/><text class="axis-label" x="216.0" y="194" text-anchor="middle">chez (n=20)</text><line class="baseline" x1="328.0" y1="38.4" x2="328.0" y2="20.2"/><line class="baseline" x1="318.4" y1="38.4" x2="337.6" y2="38.4"/><line class="baseline" x1="318.4" y1="20.2" x2="337.6" y2="20.2"/><rect class="pt" x="304.0" y="31.1" width="48.0" height="4.4" fill="var(--series-3)" fill-opacity="0.18" stroke="var(--series-3)" stroke-width="1.5" rx="2" data-tooltip="clojure [clojure]
+n=30
+max 8.39ms
+p75 6.96ms
+median 6.70ms
+p25 6.45ms
+min 6.14ms"><title>clojure [clojure]
+n=30
+max 8.39ms
+p75 6.96ms
+median 6.70ms
+p25 6.45ms
+min 6.14ms</title></rect><line x1="304.0" y1="33.3" x2="352.0" y2="33.3" stroke="var(--series-3)" stroke-width="2"/><text class="axis-label" x="328.0" y="194" text-anchor="middle">clojure (n=30)</text><line class="baseline" x1="440.0" y1="135.7" x2="440.0" y2="121.4"/><line class="baseline" x1="430.4" y1="135.7" x2="449.6" y2="135.7"/><line class="baseline" x1="430.4" y1="121.4" x2="449.6" y2="121.4"/><rect class="pt" x="416.0" y="125.3" width="48.0" height="3.2" fill="var(--series-4)" fill-opacity="0.18" stroke="var(--series-4)" stroke-width="1.5" rx="2" data-tooltip="racket [racket]
+n=30
+max 1.48ms
+p75 1.39ms
+median 1.34ms
+p25 1.31ms
+min 1.16ms"><title>racket [racket]
+n=30
+max 1.48ms
+p75 1.39ms
+median 1.34ms
+p25 1.31ms
+min 1.16ms</title></rect><line x1="416.0" y1="127.5" x2="464.0" y2="127.5" stroke="var(--series-4)" stroke-width="2"/><text class="axis-label" x="440.0" y="194" text-anchor="middle">racket (n=30)</text><line class="baseline" x1="552.0" y1="134.7" x2="552.0" y2="132.1"/><line class="baseline" x1="542.4" y1="134.7" x2="561.6" y2="134.7"/><line class="baseline" x1="542.4" y1="132.1" x2="561.6" y2="132.1"/><rect class="pt" x="528.0" y="132.8" width="48.0" height="1.0" fill="var(--series-5)" fill-opacity="0.18" stroke="var(--series-5)" stroke-width="1.5" rx="2" data-tooltip="sbcl [sbcl]
+n=20
+max 1.23ms
+p75 1.22ms
+median 1.22ms
+p25 1.21ms
+min 1.18ms"><title>sbcl [sbcl]
+n=20
+max 1.23ms
+p75 1.22ms
+median 1.22ms
+p25 1.21ms
+min 1.18ms</title></rect><line x1="528.0" y1="133.0" x2="576.0" y2="133.0" stroke="var(--series-5)" stroke-width="2"/><text class="axis-label" x="552.0" y="194" text-anchor="middle">sbcl (n=20)</text></svg><details><summary>table</summary><table class="data-table"><thead><tr><th>impl</th><th>n</th><th>min</th><th>p25</th><th>median</th><th>p75</th><th>max</th></tr></thead><tbody><tr><td>tantalisp</td><td>20</td><td>6.13ms</td><td>6.83ms</td><td>7.11ms</td><td>7.20ms</td><td>7.44ms</td></tr><tr><td>chez</td><td>20</td><td>807.0µs</td><td>830.8µs</td><td>834.0µs</td><td>849.0µs</td><td>1.19ms</td></tr><tr><td>clojure</td><td>30</td><td>6.14ms</td><td>6.45ms</td><td>6.70ms</td><td>6.96ms</td><td>8.39ms</td></tr><tr><td>racket</td><td>30</td><td>1.16ms</td><td>1.31ms</td><td>1.34ms</td><td>1.39ms</td><td>1.48ms</td></tr><tr><td>sbcl</td><td>20</td><td>1.18ms</td><td>1.21ms</td><td>1.22ms</td><td>1.22ms</td><td>1.23ms</td></tr></tbody></table></details></div>
+<div class="panel"><h2>triang (µs) <span class="dir">↓ lower = faster</span></h2><p class="note">tantalisp: n=20 · chez: n=7 · clojure: n=30 · racket: n=23 · sbcl: n=20 · log scale (spread exceeds 10x)</p><svg viewBox="0 0 620 200" role="img" aria-label="box plot"><rect x="0" y="0" width="620" height="200" fill="var(--surface-1)"/><line class="tick-line" x1="48" y1="12.0" x2="608" y2="12.0"/><text class="axis-label" x="44" y="15.0" text-anchor="end">77.38µs</text><line class="tick-line" x1="48" y1="91.0" x2="608" y2="91.0"/><text class="axis-label" x="44" y="94.0" text-anchor="end">2.21µs</text><line class="tick-line" x1="48" y1="170.0" x2="608" y2="170.0"/><text class="axis-label" x="44" y="173.0" text-anchor="end">0.06µs</text><line class="baseline" x1="48" y1="170" x2="608" y2="170"/><line class="baseline" x1="104.0" y1="165.0" x2="104.0" y2="140.0"/><line class="baseline" x1="94.4" y1="165.0" x2="113.6" y2="165.0"/><line class="baseline" x1="94.4" y1="140.0" x2="113.6" y2="140.0"/><rect class="pt" x="80.0" y="163.7" width="48.0" height="1.1" fill="var(--series-1)" fill-opacity="0.18" stroke="var(--series-1)" stroke-width="1.5" rx="2" data-tooltip="tantalisp [tantalisp]
+n=20
+max 244ns
+p75 84ns
+median 82ns
+p25 80ns
+min 79ns"><title>tantalisp [tantalisp]
+n=20
+max 244ns
+p75 84ns
+median 82ns
+p25 80ns
+min 79ns</title></rect><line x1="80.0" y1="164.2" x2="128.0" y2="164.2" stroke="var(--series-1)" stroke-width="2"/><text class="axis-label" x="104.0" y="194" text-anchor="middle">tantalisp (n=20)</text><line class="baseline" x1="216.0" y1="108.6" x2="216.0" y2="108.6"/><line class="baseline" x1="206.4" y1="108.6" x2="225.6" y2="108.6"/><line class="baseline" x1="206.4" y1="108.6" x2="225.6" y2="108.6"/><rect class="pt" x="192.0" y="108.6" width="48.0" height="1.0" fill="var(--series-2)" fill-opacity="0.18" stroke="var(--series-2)" stroke-width="1.5" rx="2" data-tooltip="chez [chez]
+n=7
+max 1.0µs
+p75 1.0µs
+median 1.0µs
+p25 1.0µs
+min 1.0µs"><title>chez [chez]
+n=7
+max 1.0µs
+p75 1.0µs
+median 1.0µs
+p25 1.0µs
+min 1.0µs</title></rect><line x1="192.0" y1="108.6" x2="240.0" y2="108.6" stroke="var(--series-2)" stroke-width="2"/><text class="axis-label" x="216.0" y="194" text-anchor="middle">chez (n=7)</text><line class="baseline" x1="328.0" y1="62.8" x2="328.0" y2="15.1"/><line class="baseline" x1="318.4" y1="62.8" x2="337.6" y2="62.8"/><line class="baseline" x1="318.4" y1="15.1" x2="337.6" y2="15.1"/><rect class="pt" x="304.0" y="34.9" width="48.0" height="26.8" fill="var(--series-3)" fill-opacity="0.18" stroke="var(--series-3)" stroke-width="1.5" rx="2" data-tooltip="clojure [clojure]
+n=30
+max 67.3µs
+p75 27.7µs
+median 14.5µs
+p25 8.3µs
+min 7.9µs"><title>clojure [clojure]
+n=30
+max 67.3µs
+p75 27.7µs
+median 14.5µs
+p25 8.3µs
+min 7.9µs</title></rect><line x1="304.0" y1="49.2" x2="352.0" y2="49.2" stroke="var(--series-3)" stroke-width="2"/><text class="axis-label" x="328.0" y="194" text-anchor="middle">clojure (n=30)</text><line class="baseline" x1="440.0" y1="109.2" x2="440.0" y2="104.2"/><line class="baseline" x1="430.4" y1="109.2" x2="449.6" y2="109.2"/><line class="baseline" x1="430.4" y1="104.2" x2="449.6" y2="104.2"/><rect class="pt" x="416.0" y="109.2" width="48.0" height="1.0" fill="var(--series-4)" fill-opacity="0.18" stroke="var(--series-4)" stroke-width="1.5" rx="2" data-tooltip="racket [racket]
+n=23
+max 1.2µs
+p75 977ns
+median 977ns
+p25 977ns
+min 977ns"><title>racket [racket]
+n=23
+max 1.2µs
+p75 977ns
+median 977ns
+p25 977ns
+min 977ns</title></rect><line x1="416.0" y1="109.2" x2="464.0" y2="109.2" stroke="var(--series-4)" stroke-width="2"/><text class="axis-label" x="440.0" y="194" text-anchor="middle">racket (n=23)</text><line class="baseline" x1="552.0" y1="108.6" x2="552.0" y2="108.6"/><line class="baseline" x1="542.4" y1="108.6" x2="561.6" y2="108.6"/><line class="baseline" x1="542.4" y1="108.6" x2="561.6" y2="108.6"/><rect class="pt" x="528.0" y="108.6" width="48.0" height="1.0" fill="var(--series-5)" fill-opacity="0.18" stroke="var(--series-5)" stroke-width="1.5" rx="2" data-tooltip="sbcl [sbcl]
+n=20
+max 1.0µs
+p75 1.0µs
+median 1.0µs
+p25 1.0µs
+min 1.0µs"><title>sbcl [sbcl]
+n=20
+max 1.0µs
+p75 1.0µs
+median 1.0µs
+p25 1.0µs
+min 1.0µs</title></rect><line x1="528.0" y1="108.6" x2="576.0" y2="108.6" stroke="var(--series-5)" stroke-width="2"/><text class="axis-label" x="552.0" y="194" text-anchor="middle">sbcl (n=20)</text></svg><details><summary>table</summary><table class="data-table"><thead><tr><th>impl</th><th>n</th><th>min</th><th>p25</th><th>median</th><th>p75</th><th>max</th></tr></thead><tbody><tr><td>tantalisp</td><td>20</td><td>79ns</td><td>80ns</td><td>82ns</td><td>84ns</td><td>244ns</td></tr><tr><td>chez</td><td>7</td><td>1.0µs</td><td>1.0µs</td><td>1.0µs</td><td>1.0µs</td><td>1.0µs</td></tr><tr><td>clojure</td><td>30</td><td>7.9µs</td><td>8.3µs</td><td>14.5µs</td><td>27.7µs</td><td>67.3µs</td></tr><tr><td>racket</td><td>23</td><td>977ns</td><td>977ns</td><td>977ns</td><td>977ns</td><td>1.2µs</td></tr><tr><td>sbcl</td><td>20</td><td>1.0µs</td><td>1.0µs</td><td>1.0µs</td><td>1.0µs</td><td>1.0µs</td></tr></tbody></table></details></div>
+</div>
+
+<script>
+(function() {
+  var tip = document.createElement('div');
+  tip.className = 'tbench-tooltip';
+  document.body.appendChild(tip);
+  document.addEventListener('mouseover', function(e) {
+    var t = e.target.closest ? e.target.closest('.pt') : null;
+    if (!t) return;
+    tip.textContent = t.getAttribute('data-tooltip') || '';
+    tip.style.display = 'block';
+  });
+  document.addEventListener('mousemove', function(e) {
+    if (tip.style.display === 'block') {
+      tip.style.left = (e.clientX + 12) + 'px';
+      tip.style.top = (e.clientY + 12) + 'px';
+    }
+  });
+  document.addEventListener('mouseout', function(e) {
+    var t = e.target.closest ? e.target.closest('.pt') : null;
+    if (t) tip.style.display = 'none';
+  });
+})();
+</script>
+</body>
+</html>
