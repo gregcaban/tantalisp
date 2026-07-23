@@ -255,8 +255,8 @@ fn history_view(runs: &[Run]) -> String {
             }
         }
         out.push_str(&panel_wrap(
-            "geomean runtime relative to first run",
-            "↓ lower = faster",
+            "whole-suite summary: geomean runtime relative to first run",
+            "↓ lower = faster · unitless: each benchmark ÷ its own first-run time, combined by geometric mean (0.5 = suite runs in half its original time)",
             &render_line_panel(
                 &points,
                 n_runs,
