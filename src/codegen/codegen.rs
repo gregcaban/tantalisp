@@ -793,13 +793,17 @@ impl<'ctx> CodeGen<'ctx> {
         // then turns direct recursive tail calls (div2/sum shape) into loops.
         // Run on the clone: the source module stays as emitted (debug dumps
         // show honest pre-pass IR, and repeated optimization can't compound).
+        // TANTALISP_LLVM_PASSES overrides the pipeline (new-PM syntax, e.g.
+        // "default<O1>") — for benchmarking pass configurations without a
+        // rebuild. The default is the measured sweet spot; see
+        // proposals/benchmark-driven-optimization.md.
+        let pipeline = match std::env::var("TANTALISP_LLVM_PASSES") {
+            Ok(p) if !p.trim().is_empty() => p,
+            _ => "function(simplifycfg,tailcallelim)".to_string(),
+        };
         module_clone
-            .run_passes(
-                "function(simplifycfg,tailcallelim)",
-                &self.target_machine,
-                PassBuilderOptions::create(),
-            )
-            .map_err(|e| anyhow!("LLVM pass pipeline failed: {}", e))?;
+            .run_passes(&pipeline, &self.target_machine, PassBuilderOptions::create())
+            .map_err(|e| anyhow!("LLVM pass pipeline '{}' failed: {}", pipeline, e))?;
 
         // Create execution engine from the clone
         let engine = module_clone
