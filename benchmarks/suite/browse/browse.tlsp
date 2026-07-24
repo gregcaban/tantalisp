@@ -1,0 +1,117 @@
+;; BROWSE — Gabriel benchmark. Builds a small unit database (property
+;; lists) and repeatedly pattern-matches queries against it.
+;;
+;; Representation choices (documented since the original relies on
+;; Lisp-specific plist/CLOS-object machinery this language doesn't have):
+;;
+;; - Each "unit" is a flat list `((unit N) a <val> b <val> c <val>)` — the
+;;   classic Gabriel unit-as-property-list shape, minus a symbol-name
+;;   lookup (we can't inspect a symbol's print-name here, so the id is a
+;;   small list `(unit N)` instead of an interned `UNIT-27`).
+;; - Pattern variables: since symbols can't be inspected for a leading `?`
+;;   character, a variable is written as the dedicated 2-element marker
+;;   list `(? name)` (the "marker list structure" option) — `match-var?`
+;;   recognizes any list whose head is the symbol `?`. This is exactly the
+;;   classic pattern-matcher's variable case, just spelled as a list
+;;   instead of a naming convention.
+;; - `match` is the textbook unification-style matcher: walks pattern and
+;;   datum in lockstep, binds fresh variables, and checks previously-bound
+;;   variables for consistency (so `(? v) ... (? v)` in one pattern forces
+;;   both occurrences to agree) — this is the actual "pattern matching"
+;;   work BROWSE measures, not just structural equality.
+;; - Randomness: a seeded linear congruential generator over plain Ints
+;;   (`next-state`), so the database is deterministic across runs/langs
+;;   without needing a real PRNG primitive.
+;;
+;; Landmine found while shaping this (recorded per CLAUDE.md convention):
+;; this language's truthy semantics make Int 0 truthy (only `nil` and
+;; `false` are falsy — see CLAUDE.md "Truthy Semantics"). An early
+;; `match-var?` used `(if (list? p) (= (car p) '?) 0)` — the `0` fallback
+;; for the non-list case is ITSELF truthy, so `match-var?` looked true for
+;; every plain atom, and `match` silently treated every atom-vs-atom
+;; comparison as a fresh variable binding (wrong bindings list, but no
+;; crash — the kind of bug that only shows up by inspecting output).
+;; Fixed by returning the `false` literal instead of `0`.
+;;
+;; main loops N times over the fixed (patterns, units) pair, summing the
+;; match-success count per pass (deterministic Int, no hoisting-friendly
+;; shortcut since match tears down and rebuilds a fresh bindings list each
+;; call).
+
+(def match-var? (fn [p] (if (list? p) (= (car p) '?) false)))
+
+(def lookup (fn [var bindings]
+  (if (nil? bindings)
+    nil
+    (if (= (car (car bindings)) var)
+      (car bindings)
+      (lookup var (cdr bindings))))))
+
+(def match-variable (fn [var datum bindings]
+  (let [b (lookup var bindings)]
+    (if (nil? b)
+      (cons (list var datum) bindings)
+      (if (= (car (cdr b)) datum) bindings 'fail)))))
+
+(def match (fn [pattern datum bindings]
+  (if (= bindings 'fail)
+    'fail
+    (if (nil? pattern)
+      (if (nil? datum) bindings 'fail)
+      (if (match-var? pattern)
+        (match-variable pattern datum bindings)
+        (if (list? pattern)
+          (if (list? datum)
+            (match (cdr pattern) (cdr datum) (match (car pattern) (car datum) bindings))
+            'fail)
+          (if (= pattern datum) bindings 'fail)))))))
+
+(def next-state (fn [state] (mod (+ (* state 1103515245) 12345) 2147483648)))
+
+(def make-unit (fn [n state]
+  (let [s1 (next-state state)
+        va (mod s1 5)
+        s2 (next-state s1)
+        vb (mod s2 5)
+        s3 (next-state s2)
+        vc (mod s3 5)
+        uname (list 'unit n)]
+    (list (list uname 'a va 'b vb 'c vc) s3))))
+
+(def build-units (fn [n state acc]
+  (if (<= n 0)
+    acc
+    (let [pair (make-unit n state)
+          unit (car pair)
+          newstate (car (cdr pair))]
+      (build-units (- n 1) newstate (cons unit acc))))))
+
+(def units (build-units 40 42 '()))
+
+(def patterns (list
+  (list (list '? 'nm) 'a 0 'b (list '? 'v) 'c (list '? 'v))
+  (list (list '? 'nm) 'a (list '? 'v) 'b (list '? 'v) 'c (list '? 'w))
+  (list (list '? 'nm) 'a 3 'b (list '? 'v) 'c 4)
+  (list (list '? 'nm) 'a (list '? 'v) 'b 0 'c (list '? 'w))
+  (list (list '? 'nm) 'a (list '? 'v) 'b (list '? 'w) 'c (list '? 'v))
+  (list (list '? 'nm) 'a 1 'b 1 'c 1)))
+
+(def match-count (fn [p u]
+  (if (= (match p u '()) 'fail) 0 1)))
+
+(def match-pattern-all (fn [p us]
+  (if (nil? us)
+    0
+    (+ (match-count p (car us)) (match-pattern-all p (cdr us))))))
+
+(def match-all-patterns (fn [ps us]
+  (if (nil? ps)
+    0
+    (+ (match-pattern-all (car ps) us) (match-all-patterns (cdr ps) us)))))
+
+(def browse-loop (fn [n acc]
+  (if (<= n 0)
+    acc
+    (browse-loop (- n 1) (+ acc (match-all-patterns patterns units))))))
+
+(def main (fn [] (browse-loop 4 0)))

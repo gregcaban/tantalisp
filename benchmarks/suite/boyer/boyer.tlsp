@@ -1,0 +1,206 @@
+;; BOYER — Gabriel benchmark, reduced. Term rewriting engine
+;; (rewrite/rewrite-args/one-way-unify, verbatim in structure to the
+;; classic benchmark) plus a case-split tautology checker, run over a
+;; SMALL rule set (18 rules across and/or/not/implies, vs. full BOYER's
+;; ~100 across list/arithmetic operators) and a 3-variable theorem (vs.
+;; full BOYER's much larger fixed formula). Reduced for the 0.5-5ms
+;; steady-state window this suite targets; the algorithmic shape —
+;; pattern-directed rewriting to a fixpoint, then recursive case-split on
+;; remaining free variables — is the real thing, just scaled down.
+;;
+;; Representation choices:
+;; - Terms are S-expressions: an atom (a boolean variable p/q/r/... or the
+;;   constants `true`/`false`), or a list `(op arg1 arg2 ...)`.
+;; - Rule patterns use the same `(? name)` marker-list convention as
+;;   browse.tlsp for pattern variables (documented there) — `one-way-unify`
+;;   is structurally the same walk as browse's `match`, except ONE-WAY:
+;;   only the pattern (term2) may contain variables, the subject (term1)
+;;   is always ground, matching the classic algorithm's asymmetry.
+;; - `rules` is a map keyed by the head operator symbol -> list of
+;;   `(lhs rhs)` pairs, tried in order (the "rule-lookup ... searched by
+;;   operator symbol" from the design brief; maps-keyed-by-symbol works
+;;   fine here, confirmed empirically while shaping this benchmark).
+;; - `rewrite` rewrites args first (innermost-out, like the original),
+;;   then tries each rule for the (rewritten) head operator; on a hit it
+;;   instantiates the rhs with the unifier's bindings and recursively
+;;   rewrites that (since one simplification often enables another).
+;; - `tautp` is the case-split driver: rewrite to a fixpoint; if a free
+;;   variable remains, recursively prove both the true- and false-
+;;   substituted instances (classic exponential-in-var-count case split;
+;;   3 vars here is enough for real branching work without ballooning
+;;   past the timing window once wrapped in the outer repeat-loop below).
+;;
+;; Bug found while shaping this benchmark (2026-07-24), NOT worked around
+;; in src/ per instructions, only avoided here: an anonymous `fn` literal
+;; placed in the THEN branch of an `if` crashes codegen outright —
+;;   thread 'main' ... (not actually a panic, a graceful compiler Error,
+;;   but a hard failure either way):
+;;   Error: IRBuilder current_block not found!
+;; Minimal repro (verified 2026-07-24, both as a bare top-level form and
+;; inside a named `fn`):
+;;   (if true (fn [t] (+ t 1)) 99)                      ; crashes
+;;   (if true ((fn [t] (+ t 1)) 5) 99)                  ; crashes (called or not)
+;;   (if (< 1 2) (fn [t] (+ t 1)) 99)                    ; crashes (non-literal cond)
+;;   (if false (fn [t] (+ t 1)) 99)                      ; crashes (fn in THEN, even if dead)
+;;   (if false 99 (fn [t] (+ t 1)))                      ; OK — fn in ELSE branch is fine
+;;   (if (< 1 2) 99 ((fn [t] (+ t 1)) 5))                ; OK — fn in ELSE branch is fine
+;; i.e. it's specifically an anonymous lambda literal in the *true* arm of
+;; an `if` (not the condition, not the false arm, and unrelated to whether
+;; the lambda is ever called) — reproduces standalone with no `map`/HOF
+;; involved at all, so this is NOT a HOF-specific issue; `map`/`filter`/
+;; `reduce` calls only tripped it because their callback is written as an
+;; inline `(fn [t] ...)` literal, and this benchmark's `instantiate`
+;; originally had exactly that shape
+;; (`(map (fn [t] (instantiate t bindings)) (cdr pattern))`) inside an
+;; `if`'s then-branch. Workaround used throughout this file: no inline `fn`
+;; literals inside `if` branches anywhere — every such case is hoisted to a
+;; named top-level recursive helper (see `instantiate`/`instantiate-args`,
+;; `rewrite`/`rewrite-args`, `term-subst`/`term-subst-args`, all written as
+;; explicit recursion instead of `map` + inline lambda).
+;;
+;; main loops N times over the fixed theorem, summing the tautp result
+;; (1 each time) so nothing can be hoisted — tautp reconstructs and tears
+;; down its bindings/rewrite state fresh on every call.
+
+(def match-var? (fn [p] (if (list? p) (= (car p) '?) false)))
+
+(def lookup (fn [var bindings]
+  (if (nil? bindings)
+    nil
+    (if (= (car (car bindings)) var)
+      (car bindings)
+      (lookup var (cdr bindings))))))
+
+(def one-way-unify-args (fn [args1 args2 bindings]
+  (if (nil? args1)
+    (if (nil? args2) bindings 'fail)
+    (if (nil? args2)
+      'fail
+      (one-way-unify-args (cdr args1) (cdr args2) (one-way-unify (car args1) (car args2) bindings))))))
+
+(def one-way-unify (fn [term1 term2 bindings]
+  (if (= bindings 'fail)
+    'fail
+    (if (match-var? term2)
+      (let [b (lookup (car (cdr term2)) bindings)]
+        (if (nil? b)
+          (cons (list (car (cdr term2)) term1) bindings)
+          (if (= (car (cdr b)) term1) bindings 'fail)))
+      (if (list? term2)
+        (if (list? term1)
+          (if (= (car term1) (car term2))
+            (one-way-unify-args (cdr term1) (cdr term2) bindings)
+            'fail)
+          'fail)
+        (if (= term1 term2) bindings 'fail))))))
+
+(def instantiate-args (fn [args bindings]
+  (if (nil? args)
+    '()
+    (cons (instantiate (car args) bindings) (instantiate-args (cdr args) bindings)))))
+
+(def instantiate (fn [pattern bindings]
+  (if (match-var? pattern)
+    (car (cdr (lookup (car (cdr pattern)) bindings)))
+    (if (list? pattern)
+      (cons (car pattern) (instantiate-args (cdr pattern) bindings))
+      pattern))))
+
+(def V (fn [n] (list '? n)))
+
+(def rules
+  {'and (list
+          (list (list 'and (V 'x) (V 'x)) (V 'x))
+          (list (list 'and (V 'x) 'true) (V 'x))
+          (list (list 'and 'true (V 'x)) (V 'x))
+          (list (list 'and (V 'x) 'false) 'false)
+          (list (list 'and 'false (V 'x)) 'false)
+          (list (list 'and (V 'x) (list 'not (V 'x))) 'false)
+          (list (list 'and (list 'not (V 'x)) (V 'x)) 'false))
+   'or  (list
+          (list (list 'or (V 'x) (V 'x)) (V 'x))
+          (list (list 'or (V 'x) 'true) 'true)
+          (list (list 'or 'true (V 'x)) 'true)
+          (list (list 'or (V 'x) 'false) (V 'x))
+          (list (list 'or 'false (V 'x)) (V 'x))
+          (list (list 'or (V 'x) (list 'not (V 'x))) 'true)
+          (list (list 'or (list 'not (V 'x)) (V 'x)) 'true))
+   'not (list
+          (list (list 'not (list 'not (V 'x))) (V 'x))
+          (list (list 'not 'true) 'false)
+          (list (list 'not 'false) 'true))
+   'implies (list
+          (list (list 'implies (V 'x) (V 'y)) (list 'or (list 'not (V 'x)) (V 'y))))})
+
+(def rewrite-args (fn [args]
+  (if (nil? args)
+    '()
+    (cons (rewrite (car args)) (rewrite-args (cdr args))))))
+
+(def try-rules (fn [term rules-for]
+  (if (nil? rules-for)
+    term
+    (let [rule (car rules-for)
+          lhs (car rule)
+          rhs (car (cdr rule))
+          b (one-way-unify term lhs '())]
+      (if (= b 'fail)
+        (try-rules term (cdr rules-for))
+        (rewrite (instantiate rhs b)))))))
+
+(def rewrite (fn [term]
+  (if (list? term)
+    (let [newterm (cons (car term) (rewrite-args (cdr term)))
+          rs (get rules (car newterm))]
+      (if (nil? rs)
+        newterm
+        (try-rules newterm rs)))
+    term)))
+
+(def find-var-list (fn [args]
+  (if (nil? args)
+    nil
+    (let [v (find-var (car args))]
+      (if (nil? v) (find-var-list (cdr args)) v)))))
+
+(def find-var (fn [term]
+  (if (list? term)
+    (find-var-list (cdr term))
+    (if (= term 'true) nil (if (= term 'false) nil term)))))
+
+(def term-subst-args (fn [args var val]
+  (if (nil? args)
+    '()
+    (cons (term-subst (car args) var val) (term-subst-args (cdr args) var val)))))
+
+(def term-subst (fn [term var val]
+  (if (list? term)
+    (cons (car term) (term-subst-args (cdr term) var val))
+    (if (= term var) val term))))
+
+(def tautp (fn [term]
+  (let [r (rewrite term)
+        v (find-var r)]
+    (if (nil? v)
+      (if (= r 'true) 1 0)
+      (if (= (tautp (term-subst r v 'true)) 1)
+        (tautp (term-subst r v 'false))
+        0)))))
+
+;; (implies (and (and (p|~p) (q|~q)) (r|~r)) (p&q&r | ~p | ~q | ~r)) — a
+;; genuine tautology, 3 free variables (8 case-split leaves).
+(def theorem
+  (list 'implies
+    (list 'and
+      (list 'and (list 'or 'p (list 'not 'p)) (list 'or 'q (list 'not 'q)))
+      (list 'or 'r (list 'not 'r)))
+    (list 'or
+      (list 'and 'p (list 'and 'q 'r))
+      (list 'or (list 'not 'p) (list 'or (list 'not 'q) (list 'not 'r))))))
+
+(def boyer-loop (fn [n acc]
+  (if (<= n 0)
+    acc
+    (boyer-loop (- n 1) (+ acc (tautp theorem))))))
+
+(def main (fn [] (boyer-loop 3 0)))
