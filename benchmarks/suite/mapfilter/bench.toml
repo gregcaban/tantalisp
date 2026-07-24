@@ -1,0 +1,7 @@
+name = "mapfilter"
+tags = ["micro"]
+expected = "11719374"
+warmup = 3
+iters = 10
+timeout_secs = 120
+status = "ok"

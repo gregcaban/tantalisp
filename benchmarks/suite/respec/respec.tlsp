@@ -1,0 +1,48 @@
+;; respec — deliberately triggers runtime re-specialization: `gen-loop` takes
+;; the step function `f` as a first-class parameter threaded through the
+;; recursion, so its call `(f a)` is an *indirect* call whose argument type
+;; isn't known until the runtime tag of `a` is inspected (unlike a direct
+;; self-recursive loop called with literal args, where the compiler already
+;; knows both types at compile time and there is nothing left to specialize
+;; at runtime — an earlier draft of this benchmark used exactly that shape
+;; and measured a flat ~1.0x warmup ratio, which is *why* `gen-loop` takes
+;; `f` as a parameter here instead of calling `+` directly).
+;; `main` calls `gen-loop` once with an Int accumulator and once with a Float
+;; accumulator, so the FIRST invocation of `main` pays for building/caching
+;; two distinct tag-typed dispatch specializations (M2's
+;; lisp_val.tag->Type-driven specialization) while every subsequent
+;; invocation hits the already-specialized clones. The warmup curve
+;; (first_iter / steady_min) is the interesting output here, not the
+;; steady-state number alone.
+;;
+;; Empirical note (2026-07-23): the actual one-time specialization/dispatch
+;; cost on this build is small (roughly hundreds of ns, measured directly —
+;; see below), so it only shows up as a *visible* ratio when the per-call
+;; loop itself is also small; scaling N up to reach the harness's usual
+;; 0.5-5ms steady-state window dilutes the one-time cost below the noise
+;; floor (verified: at N=100,000 the ratio was statistically indistinguishable
+;; from 1.0). N is intentionally kept small here so the curve stays visible;
+;; steady-state per `main()` call is correspondingly ~4-5us, well under the
+;; usual microbenchmark window. This is a real property of the compiler
+;; (re-specialization is cheap!), not a benchmark-shaping shortcut.
+;;
+;; Bug found while shaping this benchmark (2026-07-23): summing the two
+;; results directly —
+;;   (def main (fn [] (+ (gen-loop step 2000 0) (gen-loop step 2000 0.0))))
+;; — panics the compiler (not a graceful compile error, a Rust panic/abort):
+;;   thread 'main' panicked at src/codegen/codegen.rs:1796:46:
+;;   Found FloatValue(FloatValue { ... llvm_type: "double" }) but expected
+;;   the IntValue variant
+;; i.e. `(+ Int Float)`, where the Float operand comes from a re-specialized
+;; indirect call, crashes codegen outright (also reproduces with the simpler
+;; direct-recursion `acc-loop` shape, so it's not specific to indirect
+;; dispatch — any `+` of a statically-Int-typed value and a Float value that
+;; arrives via a runtime-specialized call site hits this). Worked around here
+;; by returning `(list int-result float-result)` instead of adding them — the
+;; workaround is itself evidence of the bug, kept as a landmark case for the
+;; numeric tower's mixed-type arithmetic work.
+(def step (fn [a] (+ a 1)))
+(def gen-loop (fn [f n a]
+  (if (<= n 0) a (gen-loop f (- n 1) (f a)))))
+(def main (fn []
+  (list (gen-loop step 2000 0) (gen-loop step 2000 0.0))))
