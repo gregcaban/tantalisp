@@ -1,0 +1,7 @@
+name = "browse"
+tags = ["gabriel-big"]
+expected = "100"
+warmup = 3
+iters = 10
+timeout_secs = 120
+status = "ok"

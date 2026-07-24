@@ -1,0 +1,7 @@
+name = "deriv"
+tags = ["gabriel-big"]
+expected = "2300"
+warmup = 3
+iters = 10
+timeout_secs = 120
+status = "ok"
