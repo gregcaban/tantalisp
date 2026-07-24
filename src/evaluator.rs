@@ -131,6 +131,29 @@ fn builtin_print(args: &[SExpr]) -> Result<SExpr> {
     Ok(SExpr::Int(0)) // Return dummy value
 }
 
+// Type predicates. Mirrors the JIT's tag semantics: the empty list is nil
+// (nil? true, list? false), non-empty List is a list. fn? recognizes
+// BuiltinFn — the interpreter's only first-class function value today.
+fn type_pred(args: &[SExpr], name: &str, f: fn(&SExpr) -> bool) -> Result<SExpr> {
+    match args {
+        [v] => Ok(SExpr::Bool(f(v))),
+        _ => bail!("{name} expects exactly 1 argument"),
+    }
+}
+fn builtin_is_symbol(a: &[SExpr]) -> Result<SExpr> { type_pred(a, "symbol?", |v| matches!(v, SExpr::Symbol(_, _))) }
+fn builtin_is_keyword(a: &[SExpr]) -> Result<SExpr> { type_pred(a, "keyword?", |v| matches!(v, SExpr::Keyword(_, _))) }
+fn builtin_is_string(a: &[SExpr]) -> Result<SExpr> { type_pred(a, "string?", |v| matches!(v, SExpr::String(_))) }
+fn builtin_is_list(a: &[SExpr]) -> Result<SExpr> { type_pred(a, "list?", |v| matches!(v, SExpr::List(xs) if !xs.is_empty())) }
+fn builtin_is_nil(a: &[SExpr]) -> Result<SExpr> { type_pred(a, "nil?", |v| matches!(v, SExpr::List(xs) if xs.is_empty())) }
+fn builtin_is_number(a: &[SExpr]) -> Result<SExpr> { type_pred(a, "number?", |v| matches!(v, SExpr::Int(_) | SExpr::Float(_))) }
+fn builtin_is_int(a: &[SExpr]) -> Result<SExpr> { type_pred(a, "int?", |v| matches!(v, SExpr::Int(_))) }
+fn builtin_is_float(a: &[SExpr]) -> Result<SExpr> { type_pred(a, "float?", |v| matches!(v, SExpr::Float(_))) }
+fn builtin_is_bool(a: &[SExpr]) -> Result<SExpr> { type_pred(a, "bool?", |v| matches!(v, SExpr::Bool(_))) }
+fn builtin_is_fn(a: &[SExpr]) -> Result<SExpr> { type_pred(a, "fn?", |v| matches!(v, SExpr::BuiltinFn(_, _))) }
+fn builtin_is_map(a: &[SExpr]) -> Result<SExpr> { type_pred(a, "map?", |v| matches!(v, SExpr::Map(_))) }
+fn builtin_is_vector(a: &[SExpr]) -> Result<SExpr> { type_pred(a, "vector?", |v| matches!(v, SExpr::Vector(_))) }
+fn builtin_is_set(a: &[SExpr]) -> Result<SExpr> { type_pred(a, "set?", |v| matches!(v, SExpr::Set(_))) }
+
 fn builtin_nano_time(args: &[SExpr]) -> Result<SExpr> {
     if !args.is_empty() {
         bail!("nano-time expects no arguments");
@@ -315,6 +338,19 @@ impl Interpreter {
             // parity with the JIT's PrimOps (see backend-parity TODO)
             ("println", builtin_print),
             ("nano-time", builtin_nano_time),
+            ("symbol?", builtin_is_symbol),
+            ("keyword?", builtin_is_keyword),
+            ("string?", builtin_is_string),
+            ("list?", builtin_is_list),
+            ("nil?", builtin_is_nil),
+            ("number?", builtin_is_number),
+            ("int?", builtin_is_int),
+            ("float?", builtin_is_float),
+            ("bool?", builtin_is_bool),
+            ("fn?", builtin_is_fn),
+            ("map?", builtin_is_map),
+            ("vector?", builtin_is_vector),
+            ("set?", builtin_is_set),
         ] {
             self.define_global(ns, core, name, SExpr::BuiltinFn(name.to_string(), func));
         }

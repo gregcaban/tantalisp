@@ -1644,6 +1644,51 @@ mod codegen_test {
         assert_eq!(lisp.eval("(println (quote (a b :c)))").unwrap(), "nil");
     }
 
+    // ===== type predicates (symbol?, number?, ... — tag checks → Bool) =====
+
+    #[test]
+    fn test_type_predicates_boxed_path() {
+        // Values reaching the predicate boxed (list elements) take the
+        // runtime tag-load + compare path.
+        assert_result("(symbol? (car '(a)))", "true");
+        assert_result("(symbol? (car '(1)))", "false");
+        assert_result("(number? (car '(1)))", "true");
+        assert_result("(keyword? (car '(:k)))", "true");
+        assert_result("(string? (car (list \"s\")))", "true");
+        assert_result("(list? '(1 2))", "true");
+        assert_result("(list? '())", "false"); // empty list is nil
+        assert_result("(nil? '())", "true");
+        assert_result("(fn? (fn [x] x))", "true");
+    }
+
+    #[test]
+    fn test_type_predicates_native_fast_path() {
+        // Natively-repped values (unboxed i64/f64/i1) constant-fold.
+        assert_result("(number? (+ 1 2))", "true");
+        assert_result("(int? (+ 1 2))", "true");
+        assert_result("(float? (+ 1 2))", "false");
+        assert_result("(symbol? (+ 1 2))", "false");
+        assert_result("(bool? (< 1 2))", "true");
+        assert_result("(number? (+ 0.5 1.0))", "true");
+    }
+
+    #[test]
+    fn test_type_predicates_collections() {
+        assert_result("(map? {:a 1})", "true");
+        assert_result("(vector? [1])", "true");
+        assert_result("(set? #{1})", "true");
+        assert_result("(map? [1])", "false");
+    }
+
+    #[test]
+    fn test_type_predicates_interpreter_parity() {
+        let mut lisp = Tantalisp::new_without_prelude(DEBUG_MODE, true, false);
+        assert_eq!(lisp.eval("(symbol? (quote a))").unwrap(), "true");
+        assert_eq!(lisp.eval("(number? 3)").unwrap(), "true");
+        assert_eq!(lisp.eval("(list? (list 1))").unwrap(), "true");
+        assert_eq!(lisp.eval("(nil? (list))").unwrap(), "true");
+    }
+
     // NOTE on the runtime tag-trap (lisp_val_check_tag → type_assert_error_handler):
     // it is a *backstop* for a value that is statically `Type::Any` yet non-Int at
     // runtime. Because `meet` rejects every statically-known mismatch above at
