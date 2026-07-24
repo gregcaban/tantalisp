@@ -1689,6 +1689,21 @@ mod codegen_test {
         assert_eq!(lisp.eval("(nil? (list))").unwrap(), "true");
     }
 
+    #[test]
+    fn test_lambda_literal_in_if_then_branch() {
+        // Bug #15: emit_lambda ran re_arrange_blocks on the restored OUTER
+        // builder instead of the lambda's own — RPO from entry drops blocks
+        // not yet jump-targeted, and mid-if the merge block is exactly that.
+        // Then-branch crashed with "IRBuilder current_block not found!";
+        // else-branch accidentally worked (then's jump had made merge
+        // reachable by the time else lowered).
+        assert_result("((if true (fn [t] (+ t 1)) 99) 5)", "6");
+        assert_result("(if true ((fn [t] (+ t 1)) 5) 99)", "6");
+        assert_result("(if false 99 ((fn [t] (+ t 1)) 5))", "6");
+        // dead then-branch lambda must also compile
+        assert_result("(if false (fn [t] t) 99)", "99");
+    }
+
     // NOTE on the runtime tag-trap (lisp_val_check_tag → type_assert_error_handler):
     // it is a *backstop* for a value that is statically `Type::Any` yet non-Int at
     // runtime. Because `meet` rejects every statically-known mismatch above at

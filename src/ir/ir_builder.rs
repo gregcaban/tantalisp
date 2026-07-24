@@ -755,13 +755,18 @@ impl<'n> IrLoweringContext<'n> {
          bb.terminate(Terminator::Return { value: result });
 
          // swap builder and env back
-         let lambda_builder = std::mem::replace(&mut self.builder, old_builder);
+         let mut lambda_builder = std::mem::replace(&mut self.builder, old_builder);
          self.env = old_env;
          self.current_params = old_params;
 
          // now lambda_builder can be consumed (with it's blocks etc.) to finish function definition
          // Lambda return type is inferred (Int, Bool, BoxedLispVal, etc.)
-        self.builder.re_arrange_blocks();
+         // RPO-order the LAMBDA's blocks (mirrors the toplevel path). This used
+         // to run on `self.builder` — the just-restored OUTER builder — whose
+         // RPO drops not-yet-reachable blocks; with a lambda inside an if's
+         // then-branch, the merge block isn't jump-targeted yet and vanished,
+         // crashing emit_if with "current_block not found" (bug #15).
+         lambda_builder.re_arrange_blocks();
         let func = lambda_builder.finish(
              fun_id,
              format!("lambda_{}", fun_id.0),  // Auto-generated name
