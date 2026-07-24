@@ -1674,6 +1674,48 @@ impl<'ctx> CodeGen<'ctx> {
         Ok(false)
     }
 
+    /// Type predicates (symbol?, number?, ...): true iff the value's runtime
+    /// tag is one of `tags`. Natively-repped values carry their type in the
+    /// LLVM value kind, so the answer is a compile-time constant: i1 = Bool,
+    /// wider ints = Int, floats = Float. Boxed values get a tag load + compare
+    /// (or-chain for multi-tag predicates like number?).
+    fn emit_type_pred(&mut self, ssa: &SsaId, tags: &[u8]) -> Result<BasicValueEnum<'ctx>> {
+        let (_, _, val) = self.lookup_ssa_id_with_type(ssa)?;
+        let val = *val;
+        let bool_ty = self.ctx.bool_type();
+
+        if val.is_int_value() {
+            let native_tag = if val.into_int_value().get_type().get_bit_width() == 1 {
+                TAG_BOOL
+            } else {
+                TAG_INT
+            };
+            return Ok(bool_ty.const_int(tags.contains(&native_tag) as u64, false).into());
+        }
+        if val.is_float_value() {
+            return Ok(bool_ty.const_int(tags.contains(&TAG_FLOAT) as u64, false).into());
+        }
+
+        let ptr = val.into_pointer_value();
+        let tag = self.lisp_val_tag(ptr)?;
+        let mut acc = self.builder.build_int_compare(
+            IntPredicate::EQ,
+            tag,
+            self.ctx.i8_type().const_int(tags[0] as u64, false),
+            "tag_pred",
+        )?;
+        for t in &tags[1..] {
+            let cmp = self.builder.build_int_compare(
+                IntPredicate::EQ,
+                tag,
+                self.ctx.i8_type().const_int(*t as u64, false),
+                "tag_pred_alt",
+            )?;
+            acc = self.builder.build_or(acc, cmp, "tag_pred_or")?;
+        }
+        Ok(acc.into())
+    }
+
     fn emit_equals(&mut self, args: &[SsaId], negate: bool) -> Result<BasicValueEnum<'ctx>> {
         let (ty0, _, _) = self.lookup_ssa_id_with_type(&args[0])?;
         let (ty1, _, _) = self.lookup_ssa_id_with_type(&args[1])?;
@@ -1802,6 +1844,19 @@ impl<'ctx> CodeGen<'ctx> {
                     _ => bail!("println expects 1 argument"),
                 }
             },
+            Operator::IsSymbol => self.emit_type_pred(&args[0], &[TAG_SYMBOL]),
+            Operator::IsKeyword => self.emit_type_pred(&args[0], &[TAG_KEYWORD]),
+            Operator::IsString => self.emit_type_pred(&args[0], &[TAG_STRING]),
+            Operator::IsList => self.emit_type_pred(&args[0], &[TAG_LIST]),
+            Operator::IsNil => self.emit_type_pred(&args[0], &[TAG_NIL]),
+            Operator::IsNumber => self.emit_type_pred(&args[0], &[TAG_INT, TAG_FLOAT]),
+            Operator::IsInt => self.emit_type_pred(&args[0], &[TAG_INT]),
+            Operator::IsFloat => self.emit_type_pred(&args[0], &[TAG_FLOAT]),
+            Operator::IsBool => self.emit_type_pred(&args[0], &[TAG_BOOL]),
+            Operator::IsFn => self.emit_type_pred(&args[0], &[TAG_LAMBDA]),
+            Operator::IsMap => self.emit_type_pred(&args[0], &[TAG_MAP]),
+            Operator::IsVector => self.emit_type_pred(&args[0], &[TAG_VECTOR]),
+            Operator::IsSet => self.emit_type_pred(&args[0], &[TAG_SET]),
             Operator::NanoTime => {
                 if !args.is_empty() { bail!("nano-time expects no arguments"); }
                 Ok(self.builder.build_call(self.runtime_nano_time_fn, &[], "nano_time")?
