@@ -623,6 +623,63 @@ mod codegen_test {
         assert_eq!(new_lisp().eval("(length (filter (fn [x] (> x 2)) (list 1 2 3 4 5)))").unwrap(), "3");
     }
 
+    // The prelude HOFs take `(seq coll)` at the boundary because `(if coll ...)`
+    // is a valid emptiness test for LISTS only — the empty list *is* nil, which
+    // is falsy, whereas `[]`/`{}`/`#{}` are ordinary TRUTHY objects. With the old
+    // guard the loop body ran on an empty vector and called `(first [])` => nil:
+    // `(map f [])` returned `(nil)` and `(sum [])` trapped in the unbox. `seq`
+    // maps every empty container to nil, so one guard is correct for all of them.
+    #[test]
+    fn test_prelude_hofs_on_empty_vector() {
+        let mut l = new_lisp();
+        assert_eq!(l.eval("(count (map (fn [x] x) []))").unwrap(), "0");
+        assert_eq!(l.eval("(count (filter (fn [x] true) []))").unwrap(), "0");
+        assert_eq!(l.eval("(reduce + 0 [])").unwrap(), "0");
+        assert_eq!(l.eval("(sum [])").unwrap(), "0");
+        assert_eq!(l.eval("(count (reverse []))").unwrap(), "0");
+        assert_eq!(l.eval("(count (take 2 []))").unwrap(), "0");
+        assert_eq!(l.eval("(count (drop 1 []))").unwrap(), "0");
+        // `any` on an empty collection is false, and neither predicate is ever
+        // called — the old guard invoked `pred` on nil.
+        assert_eq!(l.eval("(any (fn [x] true) [])").unwrap(), "false");
+        assert_eq!(l.eval("(all (fn [x] true) [])").unwrap(), "true");
+    }
+
+    #[test]
+    fn test_prelude_hofs_on_empty_map_and_set() {
+        let mut l = new_lisp();
+        assert_eq!(l.eval("(count (map (fn [x] x) {}))").unwrap(), "0");
+        assert_eq!(l.eval("(count (map (fn [x] x) #{}))").unwrap(), "0");
+        assert_eq!(l.eval("(sum #{})").unwrap(), "0");
+        assert_eq!(l.eval("(count (filter (fn [x] true) {}))").unwrap(), "0");
+    }
+
+    #[test]
+    fn test_prelude_hofs_accept_any_collection() {
+        // The point of seq'ing at the boundary: one implementation, every
+        // container. Results are seqs (lists) — `map` conses its output.
+        let mut l = new_lisp();
+        assert_eq!(l.eval("(sum [1 2 3])").unwrap(), "6");
+        assert_eq!(l.eval("(sum (list 1 2 3))").unwrap(), "6");
+        assert_eq!(l.eval("(sum #{1 2 3})").unwrap(), "6");
+        assert_eq!(l.eval("(map (fn [x] (* x 2)) [1 2 3])").unwrap(), "(2 4 6)");
+        assert_eq!(l.eval("(reverse [1 2 3])").unwrap(), "(3 2 1)");
+        assert_eq!(l.eval("(count (take 2 [1 2 3]))").unwrap(), "2");
+        assert_eq!(l.eval("(any (fn [x] (> x 2)) [1 2 3])").unwrap(), "true");
+        assert_eq!(l.eval("(all (fn [x] (> x 0)) [1 2 3])").unwrap(), "true");
+    }
+
+    #[test]
+    fn test_prelude_append_seqs_both_arguments() {
+        // `cons` requires a List tail, so returning a raw `ys` vector would make
+        // the caller's `(cons x ys)` fail with "ListCons expects type List".
+        let mut l = new_lisp();
+        assert_eq!(l.eval("(append [1] [2])").unwrap(), "(1 2)");
+        assert_eq!(l.eval("(append [] [1])").unwrap(), "(1)");
+        assert_eq!(l.eval("(append [1] [])").unwrap(), "(1)");
+        assert_eq!(l.eval("(append (list 1) [2])").unwrap(), "(1 2)");
+    }
+
     #[test]
     fn test_prelude_reduce_sum() {
         // `sum` passes `+` as a first-class value to `reduce`. Works via primop
@@ -726,13 +783,16 @@ mod codegen_test {
         assert_eq!(new_lisp().eval("(reverse (list 1))").unwrap(), "(1)");
     }
 
+    // `concat` is Operator::ListConcat, an n-ARY PrimOp — not a prelude
+    // function. The prelude used to define a single-arg `(concat colls)` too,
+    // which `parse_primop` silently shadowed; it was dead code and is gone.
     #[test]
-    fn test_prelude_concat() {
+    fn test_primop_concat() {
         assert_eq!(new_lisp().eval("(concat (list 1 2) (list 3 4) (list 5))").unwrap(), "(1 2 3 4 5)");
     }
 
     #[test]
-    fn test_prelude_concat_empty() {
+    fn test_primop_concat_empty() {
         assert_eq!(new_lisp().eval("(concat '())").unwrap(), "nil");
     }
 
@@ -988,7 +1048,28 @@ mod codegen_test {
 
     #[test]
     fn test_poly_rest_vector() {
-        assert_result("(rest [10 20 30])", "(20 30)");
+        // rest PRESERVES the container (the poly_* contract) — `imbl::Vector`
+        // is an RRB tree, so skip(1) is O(log n) with structural sharing and
+        // costs strictly less than materializing n-1 cons cells.
+        assert_result("(rest [10 20 30])", "[20 30]");
+        // ...down to the last element, where it returns nil rather than an
+        // empty vector: `(if coll ...)` is the loop guard in reduce/map/filter
+        // and only nil/:false are falsy, so `[]` here would never terminate.
+        assert_result("(rest [10])", "nil");
+        assert_result("(rest [])", "nil");
+        // `seq` remains the explicit conversion to a list.
+        assert_result("(seq [10 20 30])", "(10 20 30)");
+    }
+
+    #[test]
+    fn test_poly_rest_preserves_map_and_set() {
+        // Same contract for the unordered containers: `rest` drops whatever
+        // `first` would have returned (both use iter().next()) via an O(log n)
+        // hash-trie remove, and the container type survives.
+        assert_result("(count (rest {1 2 3 4}))", "1");
+        assert_result("(map? (rest {1 2 3 4}))", "true");
+        assert_result("(count (rest #{1 2 3}))", "2");
+        assert_result("(set? (rest #{1 2 3}))", "true");
     }
 
     #[test]

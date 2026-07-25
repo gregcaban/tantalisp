@@ -9,74 +9,93 @@
 (defmacro unless [test & body]
   `(if ~test nil (do ~@body)))
 
-(defn map [f lst]
-  (if lst
-    (cons (f (first lst)) (map f (rest lst)))
+(defn map-helper [f s]
+  (if s
+    (cons (f (first s)) (map-helper f (rest s)))
     '()))
 
-(defn filter [pred lst]
-  (if lst
-    (if (pred (first lst))
-      (cons (first lst) (filter pred (rest lst)))
-      (filter pred (rest lst)))
+(defn map [f coll]
+  (map-helper f (seq coll)))
+
+(defn filter-helper [pred s]
+  (if s
+    (if (pred (first s))
+      (cons (first s) (filter-helper pred (rest s)))
+      (filter-helper pred (rest s)))
     '()))
 
-(defn reduce [f acc lst]
-  (if lst
-    (reduce f (f acc (first lst)) (rest lst))
+(defn filter [pred coll]
+  (filter-helper pred (seq coll)))
+
+(defn reduce-helper [f acc s]
+  (if s
+    (reduce-helper f (f acc (first s)) (rest s))
     acc))
+
+(defn reduce [f acc coll]
+  (reduce-helper f acc (seq coll)))
 
 (defn length [coll]
   (count coll))
 
-(defn sum [lst]
-  (reduce + 0 lst))
+(defn sum [coll]
+  (reduce + 0 coll))
 
-(defn reverse-helper [lst acc]
-  (if lst
-    (reverse-helper (rest lst) (cons (first lst) acc))
+(defn reverse-helper [s acc]
+  (if s
+    (reverse-helper (rest s) (cons (first s) acc))
     acc))
 
-(defn reverse [lst]
-  (reverse-helper lst '()))
+(defn reverse [coll]
+  (reverse-helper (seq coll) '()))
 
-(defn append [xs ys]
-  (if xs
-    (cons (first xs) (append (rest xs) ys))
+(defn append-helper [s ys]
+  (if s
+    (cons (first s) (append-helper (rest s) ys))
     ys))
 
-(defn concat [lists]
-  (if lists
-    (append (first lists) (concat (rest lists)))
-    '()))
+(defn append [xs ys]
+  (append-helper (seq xs) (seq ys)))
 
-(defn take [n lst]
+(defn take-helper [n s]
   (if (= n 0)
     '()
-    (if lst
-      (cons (first lst) (take (- n 1) (rest lst)))
+    (if s
+      (cons (first s) (take-helper (- n 1) (rest s)))
       '())))
 
-(defn drop [n lst]
+(defn take [n coll]
+  (take-helper n (seq coll)))
+
+(defn drop-helper [n s]
   (if (= n 0)
-    lst
-    (if lst
-      (drop (- n 1) (rest lst))
+    s
+    (if s
+      (drop-helper (- n 1) (rest s))
       '())))
 
-(defn any [pred lst]
-  (if lst
-    (if (pred (first lst))
+(defn drop [n coll]
+  (drop-helper n (seq coll)))
+
+(defn any-helper [pred s]
+  (if s
+    (if (pred (first s))
       true
-      (any pred (rest lst)))
+      (any-helper pred (rest s)))
     false))
 
-(defn all [pred lst]
-  (if lst
-    (if (pred (first lst))
-      (all pred (rest lst))
+(defn any [pred coll]
+  (any-helper pred (seq coll)))
+
+(defn all-helper [pred s]
+  (if s
+    (if (pred (first s))
+      (all-helper pred (rest s))
       false)
     true))
+
+(defn all [pred coll]
+  (all-helper pred (seq coll)))
 
 (defn range-helper [current end]
   (if (>= current end)

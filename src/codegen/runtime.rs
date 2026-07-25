@@ -1104,38 +1104,46 @@ pub extern "C" fn runtime_poly_rest(coll: *mut LispValLayout) -> *mut LispValLay
             TAG_VECTOR => {
                 let tl_vec = &*((*coll).data as *const TlVector);
                 if tl_vec.0.len() <= 1 {
-                    alloc_lisp_val() // nil
-                } else {
-                    // Build cons list from elements 1..n
-                    let elems: Vec<*mut LispValLayout> = tl_vec.0.iter()
-                        .skip(1)
-                        .map(|rc| rc.share_out())
-                        .collect();
-                    build_list_from_elements(&elems)
+                    // nil, NOT an empty vector: `(if coll ...)` 
+                    alloc_lisp_val()
+                } else {                    
+                    let mut rest_vec = tl_vec.0.clone();
+                    rest_vec.pop_front();
+                    let rest = Box::new(TlVector(rest_vec));
+                    let lisp_val = alloc_lisp_val();
+                    (*lisp_val).tag = TAG_VECTOR;
+                    (*lisp_val).data = Box::into_raw(rest) as i64;
+                    lisp_val
                 }
             }
             TAG_MAP => {
                 let tl_map = &*((*coll).data as *const TlMap);
-                let entries: Vec<*mut LispValLayout> = tl_map.0.iter()
-                    .skip(1)
-                    .map(|(k, v)| map_entry_vector(k, v))
-                    .collect();
-                if entries.is_empty() {
-                    alloc_lisp_val()
-                } else {
-                    build_list_from_elements(&entries)
+                match tl_map.0.iter().next() {
+                    Some((k, _)) if tl_map.0.len() > 1 => {
+                        let mut rest = tl_map.0.clone();
+                        rest.remove(&k.clone());
+                        let boxed = Box::new(TlMap(rest));
+                        let lisp_val = alloc_lisp_val();
+                        (*lisp_val).tag = TAG_MAP;
+                        (*lisp_val).data = Box::into_raw(boxed) as i64;
+                        lisp_val
+                    }
+                    _ => alloc_lisp_val(), // nil 
                 }
             }
             TAG_SET => {
                 let tl_set = &*((*coll).data as *const TlSet);
-                let elems: Vec<*mut LispValLayout> = tl_set.0.iter()
-                    .skip(1)
-                    .map(|k| map_key_to_lisp_val(k))
-                    .collect();
-                if elems.is_empty() {
-                    alloc_lisp_val()
-                } else {
-                    build_list_from_elements(&elems)
+                match tl_set.0.iter().next() {
+                    Some(k) if tl_set.0.len() > 1 => {
+                        let mut rest = tl_set.0.clone();
+                        rest.remove(&k.clone());
+                        let boxed = Box::new(TlSet(rest));
+                        let lisp_val = alloc_lisp_val();
+                        (*lisp_val).tag = TAG_SET;
+                        (*lisp_val).data = Box::into_raw(boxed) as i64;
+                        lisp_val
+                    }
+                    _ => alloc_lisp_val(), // nil
                 }
             }
             _ => alloc_lisp_val(),
@@ -1192,7 +1200,6 @@ pub extern "C" fn runtime_poly_seq(coll: *mut LispValLayout) -> *mut LispValLayo
             _ => alloc_lisp_val(),
         }
     };
-    // coll is borrowed: released by the RefCountOptimizer at last use.
     result
 }
 
@@ -1240,7 +1247,6 @@ pub extern "C" fn runtime_poly_get(coll: *mut LispValLayout, key: *mut LispValLa
             _ => alloc_lisp_val(),
         }
     };
-    // coll and key are borrowed: released by the RefCountOptimizer at last use.
     result
 }
 
