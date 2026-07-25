@@ -613,7 +613,7 @@ impl<'n> IrLoweringContext<'n> {
         // Types join; the rep stays canonical. A phi over two `Int^boxed` arms
         // is therefore built as native Int and re-boxed by
         // `normalize_phi_inputs` — redundant but correct, and inference
-        // overwrites this dest's rep anyway (`Instruction::forced_rep` has no
+        // overwrites this dest's rep anyway (`Instruction::dest_rep` has no
         // Phi arm). Revisit if phi-of-boxed shows up in a profile.
         let phi_type = t_type.ty.join(&f_type.ty);
         let result = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, phi_type);

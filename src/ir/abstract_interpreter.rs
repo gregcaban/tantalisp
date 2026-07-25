@@ -298,7 +298,7 @@ impl<'n> AbstractInterpreter<'n> {
 
     fn infer_instruction(&mut self, i: &Instruction, _bb: &BasicBlock) -> Result<TypeRep> {
         let ty = self.infer_instruction_type(i, _bb)?;
-        let rep = i.forced_rep(&ty);
+        let rep = i.dest_rep(&ty);
         Ok(TypeRep {ty, rep})
     }
 

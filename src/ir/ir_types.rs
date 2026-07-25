@@ -949,7 +949,7 @@ impl Operator {
         }
     }
 
-    pub(crate) fn forced_rep(&self, ty: &Type) -> Rep { 
+    pub(crate) fn dest_rep(&self, ty: &Type) -> Rep { 
         use Operator::*;
         match self {
             // -> *mut LispValLayout
@@ -964,7 +964,7 @@ impl Operator {
     pub(crate) fn result_type_rep(&self, arg_types: &[Type]) -> TypeRep {
         
         let ty = self.result_type(arg_types);
-        let rep = self.forced_rep(&ty);
+        let rep = self.dest_rep(&ty);
 
         TypeRep { ty, rep }
 

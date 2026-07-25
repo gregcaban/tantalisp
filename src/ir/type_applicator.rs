@@ -457,7 +457,7 @@ impl TypeApplicator {
                 // `First` over a `List(Numeric)` is `Numeric^boxed`, and
                 // `runtime_poly_first` still returns a pointer after we rewrite
                 // the type to Int. Computed before `dest_mut()` borrows `i`.
-                let rep = i.forced_rep(&Type::Int);
+                let rep = i.dest_rep(&Type::Int);
                 if let Some(dest) = i.dest_mut() {
                     if dest.ty.ty == Type::Numeric {
                         dest.ty = TypeRep { ty: Type::Int, rep };
