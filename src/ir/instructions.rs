@@ -156,9 +156,9 @@ impl Instruction {
         }
     }
 
-    pub(crate) fn forced_rep(&self, ty: &Type) -> Rep {
+    pub(crate) fn dest_rep(&self, ty: &Type) -> Rep {
         match self {
-            Instruction::PrimOp {  op, .. } => op.forced_rep(ty),
+            Instruction::PrimOp {  op, .. } => op.dest_rep(ty),
             Instruction::Box { .. } => Rep::Boxed,
             Instruction::LoadCapture { .. } => Rep::Boxed,
             _ => Rep::canonical(ty)

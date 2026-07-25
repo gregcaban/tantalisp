@@ -166,7 +166,7 @@ pub struct CodeGen<'ctx> {
     compiler_handle: *mut JitCompilerHandle,
     
     // Mapping IR Ids to LLVM values
-    ssa_values: HashMap<SsaId, (Type, Rep, BasicValueEnum<'ctx>)>,
+    ssa_values: HashMap<SsaId, (TypeRep, BasicValueEnum<'ctx>)>,
     basic_blocks: HashMap<BlockId, BasicBlock<'ctx>>,
     functions: HashMap<SpecializationKey, FunctionValue<'ctx>>,
     // Track which FunctionIds have been emitted to LLVM (for incremental compilation)
@@ -1084,7 +1084,7 @@ impl<'ctx> CodeGen<'ctx> {
                     let arr_type = self.ptr_type.array_type(count as u32);
                     let alloca = self.builder.build_alloca(arr_type, "vec_elems")?;
                     for (i, elem_ssa) in elements.iter().enumerate() {
-                        let (elem_ty, elem_rep, elem_val) = self.lookup_ssa_id_with_type(elem_ssa)?;
+                        let (TypeRep { ty: elem_ty, rep: elem_rep }, elem_val) = self.lookup_ssa_id_with_type(elem_ssa)?;
                         let (elem_ty, elem_rep, elem_val) = (elem_ty.clone(), *elem_rep, *elem_val);
                         let elem_ptr = self.box_value_by_type(&elem_ty, elem_rep, elem_val)?;
                         let gep = unsafe {
@@ -1112,11 +1112,9 @@ impl<'ctx> CodeGen<'ctx> {
                 let keys_alloca = self.builder.build_alloca(keys_arr_type, "map_keys")?;
                 let vals_alloca = self.builder.build_alloca(vals_arr_type, "map_vals")?;
                 for i in 0..count {
-                    let (_, _, k_val) = self.lookup_ssa_id_with_type(&elements[i * 2])?;
-                    let k_val = *k_val;
+                    let k_val = *self.lookup_ssa_id(&elements[i * 2])?;
                     let k_ptr = if k_val.is_pointer_value() { k_val.into_pointer_value() } else { self.box_int(k_val.into_int_value())? };
-                    let (_, _, v_val) = self.lookup_ssa_id_with_type(&elements[i * 2 + 1])?;
-                    let v_val = *v_val;
+                    let v_val = *self.lookup_ssa_id(&elements[i * 2 + 1])?;
                     let v_ptr = if v_val.is_pointer_value() { v_val.into_pointer_value() } else { self.box_int(v_val.into_int_value())? };
                     let k_gep = unsafe { self.builder.build_gep(keys_arr_type, keys_alloca, &[self.ctx.i64_type().const_zero(), self.ctx.i64_type().const_int(i as u64, false)], &format!("mk_{}", i))? };
                     let v_gep = unsafe { self.builder.build_gep(vals_arr_type, vals_alloca, &[self.ctx.i64_type().const_zero(), self.ctx.i64_type().const_int(i as u64, false)], &format!("mv_{}", i))? };
@@ -1134,8 +1132,7 @@ impl<'ctx> CodeGen<'ctx> {
                 let arr_type = self.ptr_type.array_type(count as u32);
                 let arr_alloca = self.builder.build_alloca(arr_type, "set_elems")?;
                 for (i, elem_ssa) in elements.iter().enumerate() {
-                    let (_, _, elem_val) = self.lookup_ssa_id_with_type(elem_ssa)?;
-                    let elem_val = *elem_val;
+                    let elem_val = *self.lookup_ssa_id(elem_ssa)?;
                     let elem_ptr = if elem_val.is_pointer_value() { elem_val.into_pointer_value() } else { self.box_int(elem_val.into_int_value())? };
                     let gep = unsafe { self.builder.build_gep(arr_type, arr_alloca, &[self.ctx.i64_type().const_zero(), self.ctx.i64_type().const_int(i as u64, false)], &format!("se_{}", i))? };
                     self.builder.build_store(gep, elem_ptr)?;
@@ -1285,7 +1282,7 @@ impl<'ctx> CodeGen<'ctx> {
     }
 
     fn emit_call(&mut self, block_id: BlockId, ns: &CompilationState, dest: &TypedValue, func: &SsaId, args: &Vec<SsaId>) -> Result<()> {
-        let (lambda_type, _, _) = self.lookup_ssa_id_with_type(func)?;
+        let (TypeRep { ty: lambda_type, .. }, _) = self.lookup_ssa_id_with_type(func)?;
         let lambda_type = lambda_type.clone();
 
         // Try to resolve to a direct call if we know the function identity
@@ -1327,7 +1324,7 @@ impl<'ctx> CodeGen<'ctx> {
             // Indirect call: either unknown identity, or known closure with captures.
             // Uses runtime_specialize_and_call for dispatch with caching.
             (Type::Function { .. } | Type::Any | Type::Union(_), _) => {
-                let (_, _, func_val) = self.lookup_ssa_id_with_type(func)?;
+                let func_val = *self.lookup_ssa_id(func)?;
                 let lisp_val_ptr = func_val.into_pointer_value();
 
                 // Guard the callee's tag before treating it as a closure. An
@@ -1511,7 +1508,7 @@ impl<'ctx> CodeGen<'ctx> {
             let captured_val = captured_val.clone();
 
             let capture_val_ptr = self.closure_slot_ptr(closure_obj, i as u32)?;
-            let (cap_ty, cap_rep, _) = self.lookup_ssa_id_with_type(captured)?;
+            let (TypeRep { ty: cap_ty, rep: cap_rep }, _) = self.lookup_ssa_id_with_type(captured)?;
             let cap_tr = cap_ty.clone().with_rep(*cap_rep);
             let storable = match coerce(&cap_tr, &TypeRep::boxed(Type::Any))?
             {
@@ -1555,13 +1552,13 @@ impl<'ctx> CodeGen<'ctx> {
             _ => bail!("Cannot unbox to type: {}", expected_type)
         };
         // An unbox result is in the type's canonical rep (native for scalars).
-        self.ssa_values.insert(dest.id, (expected_type.clone(), Rep::canonical(expected_type), unboxed));
+        self.ssa_values.insert(dest.id, (TypeRep::of(expected_type.clone()), unboxed));
         Ok(())
     }
     
     /// Ensure an SSA value is a boxed pointer (for passing to runtime functions)
     fn ensure_boxed(&mut self, ssa: &SsaId) -> Result<PointerValue<'ctx>> {
-        let (ty, _, val) = self.lookup_ssa_id_with_type(ssa)?;
+        let (TypeRep { ty, .. }, val) = self.lookup_ssa_id_with_type(ssa)?;
         let ty = ty.clone();
         let val = *val;
         if val.is_pointer_value() {
@@ -1573,7 +1570,7 @@ impl<'ctx> CodeGen<'ctx> {
     }
 
     fn emit_box(&mut self, dest: &TypedValue, value: &SsaId) -> Result<()> {
-        let (ty, rep, val) = self.lookup_ssa_id_with_type(value)?;
+        let (TypeRep { ty, rep }, val) = self.lookup_ssa_id_with_type(value)?;
         let (ty, rep, val) = (ty.clone(), *rep, *val);
         let boxed = self.box_value(val, &ty, rep)?;
         self.bind_ssa(dest, boxed);
@@ -1628,7 +1625,7 @@ impl<'ctx> CodeGen<'ctx> {
     }
 
     fn get_int_operand(&mut self, op_id: SsaId) -> Result<IntValue<'ctx>> {
-        let (ty, rep, op_val) = self.lookup_ssa_id_with_type(&op_id)?;
+        let (TypeRep { ty, rep }, op_val) = self.lookup_ssa_id_with_type(&op_id)?;
         match (rep, ty) {
             (Rep::Native, Type::Int) => Ok(op_val.into_int_value()),
             // A boxed value that could hold an Int: checked unbox (tag trap).
@@ -1640,7 +1637,7 @@ impl<'ctx> CodeGen<'ctx> {
     }
 
     fn get_float_operand(&mut self, op_id: SsaId) -> Result<FloatValue<'ctx>> {
-        let (ty, rep, op_val) = self.lookup_ssa_id_with_type(&op_id)?;
+        let (TypeRep { ty, rep }, op_val) = self.lookup_ssa_id_with_type(&op_id)?;
         match (rep, ty) {
             (Rep::Native, Type::Float) => Ok(op_val.into_float_value()),
             (Rep::Boxed, Type::Float | Type::Any | Type::Union(_)) => {
@@ -1665,7 +1662,7 @@ impl<'ctx> CodeGen<'ctx> {
         // a tag check. Checking only args[0] would pick the int flavor for
         // (Boxed, Float) against a Float-typed dest.
         for a in args {
-            let (ty, _, _) = self.lookup_ssa_id_with_type(a)?;
+            let (TypeRep { ty, .. }, _) = self.lookup_ssa_id_with_type(a)?;
             if *ty == Type::Float {
                 return Ok(true);
             }
@@ -1679,8 +1676,7 @@ impl<'ctx> CodeGen<'ctx> {
     /// wider ints = Int, floats = Float. Boxed values get a tag load + compare
     /// (or-chain for multi-tag predicates like number?).
     fn emit_type_pred(&mut self, ssa: &SsaId, tags: &[u8]) -> Result<BasicValueEnum<'ctx>> {
-        let (_, _, val) = self.lookup_ssa_id_with_type(ssa)?;
-        let val = *val;
+        let val = *self.lookup_ssa_id(ssa)?;
         let bool_ty = self.ctx.bool_type();
 
         if val.is_int_value() {
@@ -1716,8 +1712,8 @@ impl<'ctx> CodeGen<'ctx> {
     }
 
     fn emit_equals(&mut self, args: &[SsaId], negate: bool) -> Result<BasicValueEnum<'ctx>> {
-        let (ty0, _, _) = self.lookup_ssa_id_with_type(&args[0])?;
-        let (ty1, _, _) = self.lookup_ssa_id_with_type(&args[1])?;
+        let (TypeRep { ty: ty0, .. }, _) = self.lookup_ssa_id_with_type(&args[0])?;
+        let (TypeRep { ty: ty1, .. }, _) = self.lookup_ssa_id_with_type(&args[1])?;
         if ty0 == &Type::Int && ty1 == &Type::Int {
             if negate {
                 emit_cmp_binop!(self, get_int_operand, args[0], args[1], build_int_compare, IntPredicate::NE, "ne")
@@ -1793,7 +1789,7 @@ impl<'ctx> CodeGen<'ctx> {
                 // stores the optimizer's ref for heap types (no ad-hoc retain —
                 // that would double-count/leak, as it did only for List).
                 let ptr_vals: Result<Vec<PointerValue>> =  args.iter().map(|ssa_id| {
-                    let (ty, rep, v) = self.lookup_ssa_id_with_type(ssa_id)?;
+                    let (TypeRep { ty, rep }, v) = self.lookup_ssa_id_with_type(ssa_id)?;
                     let (ty, rep, v) = (ty.clone(), *rep, *v);
                     self.box_value_by_type(&ty, rep, v)
                 }
@@ -1811,7 +1807,7 @@ impl<'ctx> CodeGen<'ctx> {
                     let arr_type = self.ptr_type.array_type(count as u32);
                     let alloca = self.builder.build_alloca(arr_type, "concat_lists")?;
                     for (i, elem_ssa) in args.iter().enumerate() {
-                        let (_, _, elem_val) = self.lookup_ssa_id_with_type(elem_ssa)?;
+                        let elem_val = *self.lookup_ssa_id(elem_ssa)?;
                         let elem_ptr = elem_val.into_pointer_value();
                         let gep = unsafe {
                             self.builder.build_gep(arr_type, alloca, &[
@@ -1830,7 +1826,7 @@ impl<'ctx> CodeGen<'ctx> {
             Operator::Println => {
                 match args {
                     [val_ssa] => {
-                        let (_, _, val) = self.lookup_ssa_id_with_type(val_ssa)?;
+                        let val = *self.lookup_ssa_id(val_ssa)?;
                         let val_ptr = if val.is_pointer_value() {
                             val.into_pointer_value()
                         } else {
@@ -1887,7 +1883,7 @@ impl<'ctx> CodeGen<'ctx> {
             Operator::ListHead => {
                 match args {
                     [xs_ssa_id] => {
-                        let (ty, _, val) = self.lookup_ssa_id_with_type(xs_ssa_id)?;
+                        let (TypeRep { ty, .. }, val) = self.lookup_ssa_id_with_type(xs_ssa_id)?;
                         match ty {
                             Type::List(..) | Type::Any | Type::Union(_) => {
                                 let lst_ptr = self.unbox_list(val.into_pointer_value())?;
@@ -1912,8 +1908,8 @@ impl<'ctx> CodeGen<'ctx> {
             Operator::ListCons => {
                 match args {
                     [new_elem_id, lst_id] => {
-                        let (new_elem_ty, new_elem_rep, new_elem_val) = self.lookup_ssa_id_with_type(new_elem_id)?;
-                        let (lst_ty, _, lst_val) = self.lookup_ssa_id_with_type(lst_id)?;
+                        let (TypeRep { ty: new_elem_ty, rep: new_elem_rep }, new_elem_val) = self.lookup_ssa_id_with_type(new_elem_id)?;
+                        let (TypeRep { ty: lst_ty, .. }, lst_val) = self.lookup_ssa_id_with_type(lst_id)?;
                         // release those borrowed values above by derefing / cloning, so that we can borrow mut self again below
                         let new_elem_val = *new_elem_val;
                         let new_elem_rep = *new_elem_rep;
@@ -1951,7 +1947,7 @@ impl<'ctx> CodeGen<'ctx> {
             Operator::ListTail => {
                 match args {
                     [xs_ssa_id] => {
-                        let (ty, _, val) = self.lookup_ssa_id_with_type(xs_ssa_id)?;
+                        let (TypeRep { ty, .. }, val) = self.lookup_ssa_id_with_type(xs_ssa_id)?;
                         match ty {
                             Type::List(..) | Type::Any | Type::Union(_) => {
                                 let lst_ptr = self.unbox_list(val.into_pointer_value())?;
@@ -1981,7 +1977,7 @@ impl<'ctx> CodeGen<'ctx> {
                 let arr_type = self.ptr_type.array_type(count as u32);
                 let arr_alloca = self.builder.build_alloca(arr_type, "vec_elems")?;
                 for (i, arg_ssa) in args.iter().enumerate() {
-                    let (arg_ty, arg_rep, arg_val) = self.lookup_ssa_id_with_type(arg_ssa)?;
+                    let (TypeRep { ty: arg_ty, rep: arg_rep }, arg_val) = self.lookup_ssa_id_with_type(arg_ssa)?;
                     let (arg_ty, arg_rep, arg_val) = (arg_ty.clone(), *arg_rep, *arg_val);
                     let arg_ptr = self.box_value_by_type(&arg_ty, arg_rep, arg_val)?;
                     let gep = unsafe {
@@ -1999,10 +1995,8 @@ impl<'ctx> CodeGen<'ctx> {
             Operator::VectorGet => {
                 // (nth vec idx) -> element
                 if args.len() != 2 { bail!("VectorGet expects 2 args (vec, index)"); }
-                let (_, _, vec_val) = self.lookup_ssa_id_with_type(&args[0])?;
-                let vec_val = *vec_val;
-                let (_, _, idx_val) = self.lookup_ssa_id_with_type(&args[1])?;
-                let idx_val = *idx_val;
+                let vec_val = *self.lookup_ssa_id(&args[0])?;
+                let idx_val = *self.lookup_ssa_id(&args[1])?;
                 let idx_i64 = if idx_val.is_int_value() {
                     idx_val.into_int_value()
                 } else {
@@ -2015,12 +2009,9 @@ impl<'ctx> CodeGen<'ctx> {
             Operator::VectorSet => {
                 // (assoc vec idx val) -> new vec
                 if args.len() != 3 { bail!("VectorSet expects 3 args (vec, index, value)"); }
-                let (_, _, vec_val) = self.lookup_ssa_id_with_type(&args[0])?;
-                let vec_val = *vec_val;
-                let (_, _, idx_val) = self.lookup_ssa_id_with_type(&args[1])?;
-                let idx_val = *idx_val;
-                let (_, _, new_val) = self.lookup_ssa_id_with_type(&args[2])?;
-                let new_val = *new_val;
+                let vec_val = *self.lookup_ssa_id(&args[0])?;
+                let idx_val = *self.lookup_ssa_id(&args[1])?;
+                let new_val = *self.lookup_ssa_id(&args[2])?;
                 let idx_i64 = if idx_val.is_int_value() {
                     idx_val.into_int_value()
                 } else {
@@ -2038,16 +2029,15 @@ impl<'ctx> CodeGen<'ctx> {
             Operator::VectorLen => {
                 // (count vec) -> int
                 if args.len() != 1 { bail!("VectorLen expects 1 arg (vec)"); }
-                let (_, _, vec_val) = self.lookup_ssa_id_with_type(&args[0])?;
-                let vec_val = *vec_val;
+                let vec_val = *self.lookup_ssa_id(&args[0])?;
                 Ok(self.builder.build_call(
                     self.runtime_vector_len_fn, &[vec_val.into()], "vec_len"
                 )?.try_as_basic_value().left().ok_or(anyhow!("runtime_vector_len returned void"))?)
             },
             Operator::VectorPush => {
                 if args.len() != 2 { bail!("VectorPush expects 2 args (vec, val)"); }
-                let vec_val = self.lookup_ssa_id_with_type(&args[0])?.2;
-                let elem_val = self.lookup_ssa_id_with_type(&args[1])?.2;
+                let vec_val = *self.lookup_ssa_id(&args[0])?;
+                let elem_val = *self.lookup_ssa_id(&args[1])?;
                 let elem_ptr = if elem_val.is_pointer_value() { elem_val.into_pointer_value() } else { self.box_int(elem_val.into_int_value())? };
                 Ok(self.builder.build_call(self.runtime_vector_push_fn, &[vec_val.into(), elem_ptr.into()], "vec_push")?
                     .try_as_basic_value().left().ok_or(anyhow!("vec_push void"))?)
@@ -2060,11 +2050,9 @@ impl<'ctx> CodeGen<'ctx> {
                 let keys_alloca = self.builder.build_alloca(keys_arr_type, "map_keys")?;
                 let vals_alloca = self.builder.build_alloca(vals_arr_type, "map_vals")?;
                 for i in 0..count {
-                    let (_, _, k_val) = self.lookup_ssa_id_with_type(&args[i * 2])?;
-                    let k_val = *k_val;
+                    let k_val = *self.lookup_ssa_id(&args[i * 2])?;
                     let k_ptr = if k_val.is_pointer_value() { k_val.into_pointer_value() } else { self.box_int(k_val.into_int_value())? };
-                    let (_, _, v_val) = self.lookup_ssa_id_with_type(&args[i * 2 + 1])?;
-                    let v_val = *v_val;
+                    let v_val = *self.lookup_ssa_id(&args[i * 2 + 1])?;
                     let v_ptr = if v_val.is_pointer_value() { v_val.into_pointer_value() } else { self.box_int(v_val.into_int_value())? };
                     let k_gep = unsafe { self.builder.build_gep(keys_arr_type, keys_alloca, &[self.ctx.i64_type().const_zero(), self.ctx.i64_type().const_int(i as u64, false)], &format!("map_k_{}", i))? };
                     let v_gep = unsafe { self.builder.build_gep(vals_arr_type, vals_alloca, &[self.ctx.i64_type().const_zero(), self.ctx.i64_type().const_int(i as u64, false)], &format!("map_v_{}", i))? };
@@ -2076,17 +2064,17 @@ impl<'ctx> CodeGen<'ctx> {
             },
             Operator::MapGet => {
                 if args.len() != 2 { bail!("MapGet expects 2 args (map, key)"); }
-                let map_val = self.lookup_ssa_id_with_type(&args[0])?.2;
-                let key_val = self.lookup_ssa_id_with_type(&args[1])?.2;
+                let map_val = *self.lookup_ssa_id(&args[0])?;
+                let key_val = *self.lookup_ssa_id(&args[1])?;
                 let key_ptr = if key_val.is_pointer_value() { key_val.into_pointer_value() } else { self.box_int(key_val.into_int_value())? };
                 Ok(self.builder.build_call(self.runtime_map_get_fn, &[map_val.into(), key_ptr.into()], "map_get")?
                     .try_as_basic_value().left().ok_or(anyhow!("map_get void"))?)
             },
             Operator::MapAssoc => {
                 if args.len() != 3 { bail!("MapAssoc expects 3 args (map, key, val)"); }
-                let map_val = self.lookup_ssa_id_with_type(&args[0])?.2;
-                let key_val = self.lookup_ssa_id_with_type(&args[1])?.2;
-                let val_val = self.lookup_ssa_id_with_type(&args[2])?.2;
+                let map_val = *self.lookup_ssa_id(&args[0])?;
+                let key_val = *self.lookup_ssa_id(&args[1])?;
+                let val_val = *self.lookup_ssa_id(&args[2])?;
                 let key_ptr = if key_val.is_pointer_value() { key_val.into_pointer_value() } else { self.box_int(key_val.into_int_value())? };
                 let val_ptr = if val_val.is_pointer_value() { val_val.into_pointer_value() } else { self.box_int(val_val.into_int_value())? };
                 Ok(self.builder.build_call(self.runtime_map_assoc_fn, &[map_val.into(), key_ptr.into(), val_ptr.into()], "map_assoc")?
@@ -2094,42 +2082,42 @@ impl<'ctx> CodeGen<'ctx> {
             },
             Operator::MapDissoc => {
                 if args.len() != 2 { bail!("MapDissoc expects 2 args (map, key)"); }
-                let map_val = self.lookup_ssa_id_with_type(&args[0])?.2;
-                let key_val = self.lookup_ssa_id_with_type(&args[1])?.2;
+                let map_val = *self.lookup_ssa_id(&args[0])?;
+                let key_val = *self.lookup_ssa_id(&args[1])?;
                 let key_ptr = if key_val.is_pointer_value() { key_val.into_pointer_value() } else { self.box_int(key_val.into_int_value())? };
                 Ok(self.builder.build_call(self.runtime_map_dissoc_fn, &[map_val.into(), key_ptr.into()], "map_dissoc")?
                     .try_as_basic_value().left().ok_or(anyhow!("map_dissoc void"))?)
             },
             Operator::MapContains => {
                 if args.len() != 2 { bail!("MapContains expects 2 args (map, key)"); }
-                let map_val = self.lookup_ssa_id_with_type(&args[0])?.2;
-                let key_val = self.lookup_ssa_id_with_type(&args[1])?.2;
+                let map_val = *self.lookup_ssa_id(&args[0])?;
+                let key_val = *self.lookup_ssa_id(&args[1])?;
                 let key_ptr = if key_val.is_pointer_value() { key_val.into_pointer_value() } else { self.box_int(key_val.into_int_value())? };
                 Ok(self.builder.build_call(self.runtime_map_contains_fn, &[map_val.into(), key_ptr.into()], "map_contains")?
                     .try_as_basic_value().left().ok_or(anyhow!("map_contains void"))?)
             },
             Operator::MapKeys => {
                 if args.len() != 1 { bail!("MapKeys expects 1 arg (map)"); }
-                let map_val = self.lookup_ssa_id_with_type(&args[0])?.2;
+                let map_val = *self.lookup_ssa_id(&args[0])?;
                 Ok(self.builder.build_call(self.runtime_map_keys_fn, &[map_val.into()], "map_keys")?
                     .try_as_basic_value().left().ok_or(anyhow!("map_keys void"))?)
             },
             Operator::MapVals => {
                 if args.len() != 1 { bail!("MapVals expects 1 arg (map)"); }
-                let map_val = self.lookup_ssa_id_with_type(&args[0])?.2;
+                let map_val = *self.lookup_ssa_id(&args[0])?;
                 Ok(self.builder.build_call(self.runtime_map_vals_fn, &[map_val.into()], "map_vals")?
                     .try_as_basic_value().left().ok_or(anyhow!("map_vals void"))?)
             },
             Operator::MapLen => {
                 if args.len() != 1 { bail!("MapLen expects 1 arg (map)"); }
-                let map_val = self.lookup_ssa_id_with_type(&args[0])?.2;
+                let map_val = *self.lookup_ssa_id(&args[0])?;
                 Ok(self.builder.build_call(self.runtime_map_len_fn, &[map_val.into()], "map_len")?
                     .try_as_basic_value().left().ok_or(anyhow!("map_len void"))?)
             },
             Operator::MapMerge => {
                 if args.len() != 2 { bail!("MapMerge expects 2 args (map1, map2)"); }
-                let m1 = self.lookup_ssa_id_with_type(&args[0])?.2;
-                let m2 = self.lookup_ssa_id_with_type(&args[1])?.2;
+                let m1 = *self.lookup_ssa_id(&args[0])?;
+                let m2 = *self.lookup_ssa_id(&args[1])?;
                 Ok(self.builder.build_call(self.runtime_map_merge_fn, &[m1.into(), m2.into()], "map_merge")?
                     .try_as_basic_value().left().ok_or(anyhow!("map_merge void"))?)
             },
@@ -2139,8 +2127,7 @@ impl<'ctx> CodeGen<'ctx> {
                 let arr_type = self.ptr_type.array_type(count as u32);
                 let arr_alloca = self.builder.build_alloca(arr_type, "set_elems")?;
                 for (i, arg_ssa) in args.iter().enumerate() {
-                    let (_, _, arg_val) = self.lookup_ssa_id_with_type(arg_ssa)?;
-                    let arg_val = *arg_val;
+                    let arg_val = *self.lookup_ssa_id(arg_ssa)?;
                     let arg_ptr = if arg_val.is_pointer_value() { arg_val.into_pointer_value() } else { self.box_int(arg_val.into_int_value())? };
                     let gep = unsafe { self.builder.build_gep(arr_type, arr_alloca, &[self.ctx.i64_type().const_zero(), self.ctx.i64_type().const_int(i as u64, false)], &format!("set_elem_{}", i))? };
                     self.builder.build_store(gep, arg_ptr)?;
@@ -2150,52 +2137,52 @@ impl<'ctx> CodeGen<'ctx> {
             },
             Operator::SetContains => {
                 if args.len() != 2 { bail!("SetContains expects 2 args (set, elem)"); }
-                let set_val = self.lookup_ssa_id_with_type(&args[0])?.2;
-                let elem_val = self.lookup_ssa_id_with_type(&args[1])?.2;
+                let set_val = *self.lookup_ssa_id(&args[0])?;
+                let elem_val = *self.lookup_ssa_id(&args[1])?;
                 let elem_ptr = if elem_val.is_pointer_value() { elem_val.into_pointer_value() } else { self.box_int(elem_val.into_int_value())? };
                 Ok(self.builder.build_call(self.runtime_set_contains_fn, &[set_val.into(), elem_ptr.into()], "set_contains")?
                     .try_as_basic_value().left().ok_or(anyhow!("set_contains void"))?)
             },
             Operator::SetAdd => {
                 if args.len() != 2 { bail!("SetAdd expects 2 args (set, elem)"); }
-                let set_val = self.lookup_ssa_id_with_type(&args[0])?.2;
-                let elem_val = self.lookup_ssa_id_with_type(&args[1])?.2;
+                let set_val = *self.lookup_ssa_id(&args[0])?;
+                let elem_val = *self.lookup_ssa_id(&args[1])?;
                 let elem_ptr = if elem_val.is_pointer_value() { elem_val.into_pointer_value() } else { self.box_int(elem_val.into_int_value())? };
                 Ok(self.builder.build_call(self.runtime_set_add_fn, &[set_val.into(), elem_ptr.into()], "set_add")?
                     .try_as_basic_value().left().ok_or(anyhow!("set_add void"))?)
             },
             Operator::SetRemove => {
                 if args.len() != 2 { bail!("SetRemove expects 2 args (set, elem)"); }
-                let set_val = self.lookup_ssa_id_with_type(&args[0])?.2;
-                let elem_val = self.lookup_ssa_id_with_type(&args[1])?.2;
+                let set_val = *self.lookup_ssa_id(&args[0])?;
+                let elem_val = *self.lookup_ssa_id(&args[1])?;
                 let elem_ptr = if elem_val.is_pointer_value() { elem_val.into_pointer_value() } else { self.box_int(elem_val.into_int_value())? };
                 Ok(self.builder.build_call(self.runtime_set_remove_fn, &[set_val.into(), elem_ptr.into()], "set_remove")?
                     .try_as_basic_value().left().ok_or(anyhow!("set_remove void"))?)
             },
             Operator::SetUnion => {
                 if args.len() != 2 { bail!("SetUnion expects 2 args"); }
-                let s1 = self.lookup_ssa_id_with_type(&args[0])?.2;
-                let s2 = self.lookup_ssa_id_with_type(&args[1])?.2;
+                let s1 = *self.lookup_ssa_id(&args[0])?;
+                let s2 = *self.lookup_ssa_id(&args[1])?;
                 Ok(self.builder.build_call(self.runtime_set_union_fn, &[s1.into(), s2.into()], "set_union")?
                     .try_as_basic_value().left().ok_or(anyhow!("set_union void"))?)
             },
             Operator::SetIntersection => {
                 if args.len() != 2 { bail!("SetIntersection expects 2 args"); }
-                let s1 = self.lookup_ssa_id_with_type(&args[0])?.2;
-                let s2 = self.lookup_ssa_id_with_type(&args[1])?.2;
+                let s1 = *self.lookup_ssa_id(&args[0])?;
+                let s2 = *self.lookup_ssa_id(&args[1])?;
                 Ok(self.builder.build_call(self.runtime_set_intersection_fn, &[s1.into(), s2.into()], "set_intersection")?
                     .try_as_basic_value().left().ok_or(anyhow!("set_intersection void"))?)
             },
             Operator::SetDifference => {
                 if args.len() != 2 { bail!("SetDifference expects 2 args"); }
-                let s1 = self.lookup_ssa_id_with_type(&args[0])?.2;
-                let s2 = self.lookup_ssa_id_with_type(&args[1])?.2;
+                let s1 = *self.lookup_ssa_id(&args[0])?;
+                let s2 = *self.lookup_ssa_id(&args[1])?;
                 Ok(self.builder.build_call(self.runtime_set_difference_fn, &[s1.into(), s2.into()], "set_difference")?
                     .try_as_basic_value().left().ok_or(anyhow!("set_difference void"))?)
             },
             Operator::SetLen => {
                 if args.len() != 1 { bail!("SetLen expects 1 arg (set)"); }
-                let set_val = self.lookup_ssa_id_with_type(&args[0])?.2;
+                let set_val = *self.lookup_ssa_id(&args[0])?;
                 Ok(self.builder.build_call(self.runtime_set_len_fn, &[set_val.into()], "set_len")?
                     .try_as_basic_value().left().ok_or(anyhow!("set_len void"))?)
             },
@@ -2293,7 +2280,7 @@ impl<'ctx> CodeGen<'ctx> {
 
 
     fn emit_retain(&mut self, id: &SsaId) -> Result<()> {
-        let (_, rep, val) = self.lookup_ssa_id_with_type(id)?;
+        let (TypeRep { rep, .. }, val) = self.lookup_ssa_id_with_type(id)?;
         // Only boxed values are refcounted — native scalars live in registers.
         if *rep == Rep::Native {
             return Ok(());
@@ -2308,7 +2295,7 @@ impl<'ctx> CodeGen<'ctx> {
     }
 
     fn emit_release(&mut self, id: &SsaId) -> Result<()> {
-        let (_, rep, val) = self.lookup_ssa_id_with_type(id)?;
+        let (TypeRep { rep, .. }, val) = self.lookup_ssa_id_with_type(id)?;
         // Only boxed values are refcounted — native scalars live in registers.
         if *rep == Rep::Native {
             return Ok(());
@@ -2610,7 +2597,7 @@ impl<'ctx> CodeGen<'ctx> {
     fn emit_terminator(&mut self, bb: &instructions::BasicBlock, needs_return_boxing: bool) -> Result<InstructionValue<'ctx>> {
         match bb.terminator  {
             Terminator::Return { value } =>   {
-                let (ty, rep, ret_val) = self.lookup_ssa_id_with_type(&value)?;
+                let (TypeRep { ty, rep }, ret_val) = self.lookup_ssa_id_with_type(&value)?;
                 let (ty, rep, ret_val) = (ty.clone(), *rep, *ret_val);
 
                 // Box return value if needed:
@@ -2649,7 +2636,7 @@ impl<'ctx> CodeGen<'ctx> {
     }
 
     fn to_truthy(&mut self, id: &SsaId) -> Result<IntValue<'ctx>> {
-          let (ty, rep, pred_val) = self.lookup_ssa_id_with_type(id)?;
+          let (TypeRep { ty, rep }, pred_val) = self.lookup_ssa_id_with_type(id)?;
           let rep = *rep;
           match ty {
             // Statically truthy types — regardless of rep (a boxed Int is
@@ -2707,11 +2694,15 @@ impl<'ctx> CodeGen<'ctx> {
         Ok(is_truthy)
     }
 
+    /// The emitted LLVM value alone — the common case.
     fn lookup_ssa_id(&self, ssa_id: &SsaId) -> Result<&BasicValueEnum<'ctx>> {
-        self.ssa_values.get(ssa_id).map(|(_, _, v)| v).ok_or(anyhow!("Expected SsaId: {} not found!", ssa_id))
+        self.ssa_values.get(ssa_id).map(|(_, v)| v).ok_or(anyhow!("Expected SsaId: {} not found!", ssa_id))
     }
 
-    fn lookup_ssa_id_with_type(&self, ssa_id: &SsaId) -> Result<&(Type, Rep, BasicValueEnum<'ctx>)> {
+    /// The value together with the `(Type, Rep)` it was bound with — the
+    /// read side of `bind_ssa`. Only for the ops that must branch on the
+    /// representation (boxing, unboxing, ABI reconciliation).
+    fn lookup_ssa_id_with_type(&self, ssa_id: &SsaId) -> Result<&(TypeRep, BasicValueEnum<'ctx>)> {
         self.ssa_values.get(ssa_id).ok_or(anyhow!("Expected SsaId: {} not found!", ssa_id))
     }
 
@@ -2721,7 +2712,7 @@ impl<'ctx> CodeGen<'ctx> {
     /// `count`/`first` return) is recorded as an unboxed i64 and the next
     /// `get_int_operand` panics.
     fn bind_ssa(&mut self, dest: &TypedValue, val: impl Into<BasicValueEnum<'ctx>>) {
-        self.ssa_values.insert(dest.id, (dest.ty().clone(), dest.rep(), val.into()));
+        self.ssa_values.insert(dest.id, (dest.ty.clone(), val.into()));
     }
 
 
