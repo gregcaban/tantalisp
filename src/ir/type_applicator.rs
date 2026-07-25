@@ -997,7 +997,7 @@ mod lower_type_asserts_tests {
         assert_eq!(coerce((&Type::Any, Boxed), (&Type::Int, Native)).unwrap(),
             CoerceAction::UnboxChecked);
         // Boxed → Boxed: uniform ptr rep, nothing to do.
-        assert_eq!(coerce((&Type::List, Boxed), (&Type::Any, Boxed)).unwrap(),
+        assert_eq!(coerce((&Type::list_of_any(), Boxed), (&Type::Any, Boxed)).unwrap(),
             CoerceAction::Elide);
         // Native → Native, same type: nothing to do.
         assert_eq!(coerce((&Type::Int, Native), (&Type::Int, Native)).unwrap(),

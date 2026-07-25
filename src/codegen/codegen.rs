@@ -348,10 +348,10 @@ impl<'ctx> CodeGen<'ctx> {
             TAG_STRING => Ok(Type::String),
             TAG_NIL => Ok(Type::Any),
             TAG_LAMBDA => Ok(Type::Any),  //Ok(Type::Function { params: (), return_type: () }), Would be ideal, but how can we get function signature here?
-            TAG_LIST => Ok(Type::List),
-            TAG_VECTOR => Ok(Type::Vector),
-            TAG_MAP => Ok(Type::Map),
-            TAG_SET => Ok(Type::Set),
+            TAG_LIST => Ok(Type::list_of_any()),
+            TAG_VECTOR => Ok(Type::vector_of_any()),
+            TAG_MAP => Ok(Type::map_of_any()),
+            TAG_SET => Ok(Type::set_of_any()),
             _ => Ok(Type::Any),
         }
     }
@@ -1890,7 +1890,7 @@ impl<'ctx> CodeGen<'ctx> {
                     [xs_ssa_id] => {
                         let (ty, _, val) = self.lookup_ssa_id_with_type(xs_ssa_id)?;
                         match ty {
-                            Type::List | Type::Any | Type::Union(_) => {
+                            Type::List(..) | Type::Any | Type::Union(_) => {
                                 let lst_ptr = self.unbox_list(val.into_pointer_value())?;
                                 let head_elem_ptr = self.emit_list_car(lst_ptr)?;
                                 self.call_retain(head_elem_ptr.as_basic_value_enum())?;
@@ -1923,7 +1923,7 @@ impl<'ctx> CodeGen<'ctx> {
                         let lst_val = *lst_val;
                         let lst_ty = lst_ty.clone();
                             match lst_ty {
-                                Type::List | Type::Any | Type::Union(_) => {
+                                Type::List(..) | Type::Any | Type::Union(_) => {
                                     // box_value checks if it needs to box or not
                                     let new_elem_ptr = self.box_value(new_elem_val, &new_elem_ty, new_elem_rep)?;
 
@@ -1954,7 +1954,7 @@ impl<'ctx> CodeGen<'ctx> {
                     [xs_ssa_id] => {
                         let (ty, _, val) = self.lookup_ssa_id_with_type(xs_ssa_id)?;
                         match ty {
-                            Type::List | Type::Any | Type::Union(_) => {
+                            Type::List(..) | Type::Any | Type::Union(_) => {
                                 let lst_ptr = self.unbox_list(val.into_pointer_value())?;
                                 let lst_tail_ptr = self.emit_list_cdr(lst_ptr)?;
                                 self.call_retain(lst_tail_ptr.as_basic_value_enum())?;
@@ -2659,7 +2659,7 @@ impl<'ctx> CodeGen<'ctx> {
                 Ok(self.ctx.bool_type().const_int(1, false)),
             Type::Bool if rep == Rep::Native => Ok(pred_val.into_int_value()),
             // Everything boxed with a possibly-falsy runtime value (nil, false):
-            Type::Bool | Type::List | Type::Vector | Type::Map | Type::Set
+            Type::Bool | Type::List(..) | Type::Vector(..) | Type::Map(..) | Type::Set(..)
             | Type::Any | Type::Union(..) =>
                 self.lisp_val_to_truthy(pred_val.into_pointer_value()),
             Type::Bottom | Type::Numeric=> unreachable!(),

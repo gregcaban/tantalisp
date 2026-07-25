@@ -138,7 +138,7 @@ pub struct IrLoweringContext<'n> {
 }
 
 macro_rules! emit_collection {
-    ($self:expr, $collection_type:path, $instruction_type:ident, $elements_exprs:expr) => {{
+    ($self:expr, $collection_type:expr, $instruction_type:ident, $elements_exprs:expr) => {{
             let elements: Vec<SsaId> = $elements_exprs
                 .iter()
                 .map(|e| $self.lower_expr(e))
@@ -187,7 +187,7 @@ impl<'n> IrLoweringContext<'n> {
 
         // return last value or Nil
         let mut return_val = last_val.unwrap_or_else(|| {
-            self.emit_constant(Type::List, Constant::Nil).unwrap()
+            self.emit_constant(Type::list_of_any(), Constant::Nil).unwrap()
         });
         let return_type = self.get_ssa_type(return_val)?;
 
@@ -318,19 +318,19 @@ impl<'n> IrLoweringContext<'n> {
                     let quoted_xs: Vec<SExpr> = xs.iter()
                         .map(|x| SExpr::quoted(x.clone()))
                         .collect();
-                    emit_collection!(self, Type::List, MakeList, &quoted_xs)
+                    emit_collection!(self, Type::list_of_any(), MakeList, &quoted_xs)
                 },
                 SExpr::Vector(xs) => {
                     let quoted_xs: Vec<SExpr> = xs.iter()
                         .map(|x| SExpr::quoted(x.clone()))
                         .collect();
-                    emit_collection!(self, Type::Vector, MakeVector, &quoted_xs)
+                    emit_collection!(self, Type::vector_of_any(), MakeVector, &quoted_xs)
                 },
                 SExpr::Set(xs) => {
                     let quoted_xs: Vec<SExpr> = xs.iter()
                         .map(|x| SExpr::quoted(x.clone()))
                         .collect();
-                    emit_collection!(self, Type::Set, MakeSet, &quoted_xs)
+                    emit_collection!(self, Type::set_of_any(), MakeSet, &quoted_xs)
                 },
                 SExpr::Map(pairs) => {
                     // Quote keys and values so map literals stay literal under
@@ -339,7 +339,7 @@ impl<'n> IrLoweringContext<'n> {
                         .flat_map(|(k, v)| [SExpr::quoted(k.clone()), SExpr::quoted(v.clone())])
                         .collect();
                     let elements = self.lower_sequence(&flat)?;
-                    let dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, Type::Map);
+                    let dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, Type::map_of_any());
                     let dest_id = dest.id;
                     let bb = self.current_block()?;
                     bb.emit(Instruction::MakeMap { dest, elements });
@@ -380,20 +380,20 @@ impl<'n> IrLoweringContext<'n> {
             e if is_nil(e) => self.emit_nil(),
             SExpr::Symbol(ns, sym) => self.lower_get_var(ns,  sym),
             SExpr::List(args) => self.lower_list(args),
-            SExpr::Vector(sexprs) => emit_collection!(self, Type::Vector, MakeVector, &sexprs),
+            SExpr::Vector(sexprs) => emit_collection!(self, Type::vector_of_any(), MakeVector, &sexprs),
             SExpr::Map(pairs) => {
                 // Flatten pairs into [k1, v1, k2, v2, ...]
                 let flat: Vec<SExpr> = pairs.iter()
                     .flat_map(|(k, v)| [k.clone(), v.clone()])
                     .collect();
                 let elements = self.lower_sequence(&flat)?;
-                let dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, Type::Map);
+                let dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, Type::map_of_any());
                 let dest_id = dest.id;
                 let bb = self.current_block()?;
                 bb.emit(Instruction::MakeMap { dest, elements });
                 Ok(dest_id)
             },
-            SExpr::Set(elems) => emit_collection!(self, Type::Set, MakeSet, &elems),
+            SExpr::Set(elems) => emit_collection!(self, Type::set_of_any(), MakeSet, &elems),
             SExpr::BuiltinFn(_, _) => bail!("BuiltinFn is only used in Interpreted mode!"),
         }
     }
@@ -549,7 +549,7 @@ impl<'n> IrLoweringContext<'n> {
     fn emit_nil(&mut self) -> Result<SsaId> {
         // TODO - might be that that '() is not Type::Any.. But what instead? List? Bool? 
         // That's a consequential decision, you might want to think about more, but now is not the best time
-        self.emit_constant(Type::List, Constant::Nil)
+        self.emit_constant(Type::list_of_any(), Constant::Nil)
     }
 
     fn emit_type_assert(&mut self, value: SsaId, ty: &Type) -> Result<SsaId> {

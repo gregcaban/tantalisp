@@ -361,10 +361,10 @@ impl<'n> AbstractInterpreter<'n> {
                     Ok(Type::Any)
                 }
             },
-            Instruction::MakeVector { .. } => Ok(Type::Vector),
-            Instruction::MakeMap { .. } => Ok(Type::Map),
-            Instruction::MakeSet { .. } => Ok(Type::Set),
-            Instruction::MakeList { .. } => Ok(Type::List),
+            Instruction::MakeVector { .. } => Ok(Type::vector_of_any()),
+            Instruction::MakeMap { .. } => Ok(Type::map_of_any()),
+            Instruction::MakeSet { .. } => Ok(Type::set_of_any()),
+            Instruction::MakeList { .. } => Ok(Type::list_of_any()),
             Instruction::Retain { .. } | Instruction::Release { .. } => Ok(Type::Any),
             Instruction::Phi { incoming, .. } => {
                 let joined_type = incoming
