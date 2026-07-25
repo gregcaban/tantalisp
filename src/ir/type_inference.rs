@@ -23,7 +23,7 @@ pub fn infer_namespace(namespace: &mut CompilationState) -> Result<()> {
         // Pass 1: Forward analysis (recursive from entry function)
         if let Some(entry_fn_id) = ai.cs.entry_fn_id {
             let entry = ai.cs.functions.get(&entry_fn_id).unwrap();
-            let param_types: Vec<Type> = entry.params.iter().map(|p| p.ty.clone()).collect();
+            let param_types: Vec<Type> = entry.params.iter().map(|p| p.ty.ty.clone()).collect();
             let param_fn_ids: Vec<Option<FunctionId>> = vec![None; param_types.len()];
             ai.analyze_function(entry_fn_id, &param_types, &param_fn_ids, SpecAbi::Canonical)?;
         }
@@ -54,7 +54,7 @@ fn track_closures(namespace: &mut CompilationState) -> Result<()> {
             .flat_map(|bb| bb.instructions.iter())
             .filter_map(|instr| {
                 if let Instruction::MakeClosure { dest, func, .. } = instr {
-                    Some((dest.id, dest.ty.clone(), *func))
+                    Some((dest.id, dest.ty().clone(), *func))
                 } else {
                     None
                 }
@@ -142,7 +142,7 @@ mod type_inference_tests {
                 f.params.len() == param_count
                     && !f.blocks.is_empty()
                     && !f.is_entry_point()
-                    && f.params.iter().zip(param_types).all(|(p, t)| p.ty == *t)
+                    && f.params.iter().zip(param_types).all(|(p, t)| p.ty() == t)
             })
     }
 
@@ -167,9 +167,9 @@ mod type_inference_tests {
         let max_clone = find_specialized_function(&ir, 2, &[Type::Int, Type::Int])
             .expect("Couldn't find specialized max clone");
 
-        assert_eq!(max_clone.params[0].ty, Type::Int,
+        assert_eq!(max_clone.params[0].ty(), &Type::Int,
             "Clone first parameter should be Int from call site");
-        assert_eq!(max_clone.params[1].ty, Type::Int,
+        assert_eq!(max_clone.params[1].ty(), &Type::Int,
             "Clone second parameter should be Int from call site");
         assert_eq!(max_clone.return_type, Type::Int,
             "Clone return type should be Int");
@@ -197,8 +197,8 @@ mod type_inference_tests {
         let formula_clone = find_specialized_function(&ir, 2, &[Type::Int, Type::Int])
             .expect("Couldn't find specialized formula clone");
 
-        assert_eq!(formula_clone.params[0].ty, Type::Int);
-        assert_eq!(formula_clone.params[1].ty, Type::Int);
+        assert_eq!(formula_clone.params[0].ty(), &Type::Int);
+        assert_eq!(formula_clone.params[1].ty(), &Type::Int);
         assert_eq!(formula_clone.return_type, Type::Int);
     }
 
@@ -216,16 +216,16 @@ mod type_inference_tests {
         let clone = find_specialized_function(&ir, 2, &[Type::Int, Type::Int])
             .expect("Couldn't find specialized clone");
 
-        assert_eq!(clone.params[0].ty, Type::Int);
-        assert_eq!(clone.params[1].ty, Type::Int);
+        assert_eq!(clone.params[0].ty(), &Type::Int);
+        assert_eq!(clone.params[1].ty(), &Type::Int);
         assert_eq!(clone.return_type, Type::Bool,
             "Comparison operators should return Bool");
 
         let original = ir.functions.values()
             .find(|f| f.params.len() == 2 && !f.is_entry_point() && !ir.clone_origins.contains_key(&f.id))
             .expect("Couldn't find original");
-        assert_eq!(original.params[0].ty, Type::Any);
-        assert_eq!(original.params[1].ty, Type::Any);
+        assert_eq!(original.params[0].ty(), &Type::Any);
+        assert_eq!(original.params[1].ty(), &Type::Any);
     }
 
     #[test]
@@ -296,16 +296,16 @@ mod type_inference_tests {
         let add_clone = find_specialized_function(&ir, 2, &[Type::Int, Type::Int])
             .expect("Couldn't find specialized add clone");
 
-        assert_eq!(double_clone.params[0].ty, Type::Int);
+        assert_eq!(double_clone.params[0].ty(), &Type::Int);
         assert_eq!(double_clone.return_type, Type::Int);
 
-        assert_eq!(add_clone.params[0].ty, Type::Int);
-        assert_eq!(add_clone.params[1].ty, Type::Int);
+        assert_eq!(add_clone.params[0].ty(), &Type::Int);
+        assert_eq!(add_clone.params[1].ty(), &Type::Int);
         assert_eq!(add_clone.return_type, Type::Int);
 
         let double_orig = ir.functions.values()
             .find(|f| f.params.len() == 1 && !f.blocks.is_empty() && !f.is_entry_point()
-                && f.params[0].ty == Type::Any);
+                && f.params[0].ty() == &Type::Any);
         assert!(double_orig.is_some(), "Original double should keep Any params");
     }
 
@@ -335,9 +335,9 @@ mod type_inference_tests {
                 && !ir.clone_origins.contains_key(&f.id))
             .expect("Couldn't find original add");
 
-        assert_eq!(original.params[0].ty, Type::Any,
+        assert_eq!(original.params[0].ty(), &Type::Any,
             "Original params stay Any");
-        assert_eq!(original.params[1].ty, Type::Any,
+        assert_eq!(original.params[1].ty(), &Type::Any,
             "Original params stay Any");
         assert_eq!(original.return_type, Type::Any,
             "Originals return BoxedLispVal for ptr ABI");
@@ -349,7 +349,7 @@ mod type_inference_tests {
 
         // And no Numeric may survive into any function's signature or return type.
         for f in ir.functions.values() {
-            assert!(f.params.iter().all(|p| p.ty != Type::Numeric),
+            assert!(f.params.iter().all(|p| p.ty() != &Type::Numeric),
                 "Numeric param leaked into {}", f.name);
             assert_ne!(f.return_type, Type::Numeric,
                 "Numeric return type leaked into {}", f.name);
@@ -370,9 +370,9 @@ mod type_inference_tests {
             .find(|f| f.params.len() == 2 && !f.is_entry_point() && !ir.clone_origins.contains_key(&f.id))
             .expect("Couldn't find original apply function");
 
-        assert_eq!(apply_fn.params[0].ty, Type::Any,
+        assert_eq!(apply_fn.params[0].ty(), &Type::Any,
             "Function parameter type unknown without usage");
-        assert_eq!(apply_fn.params[1].ty, Type::Any,
+        assert_eq!(apply_fn.params[1].ty(), &Type::Any,
             "Argument type unknown without usage");
 
         assert_eq!(apply_fn.return_type, Type::Any,
@@ -393,7 +393,7 @@ mod type_inference_tests {
 
         let identity_fn = find_function_with_params(&ir, 1).expect("Couldn't find function");
 
-        let param_type = &identity_fn.params[0].ty;
+        let param_type = identity_fn.params[0].ty();
 
         let is_general = matches!(param_type, Type::Any) ||
                          matches!(param_type, Type::Union(_));
@@ -430,7 +430,7 @@ mod type_inference_tests {
 
         println!("Inner closure param type: {:?}", inner_fn.params[0].ty);
 
-        let is_inferred = inner_fn.params[0].ty == Type::Int;
+        let is_inferred = inner_fn.params[0].ty() == &Type::Int;
         if !is_inferred {
             println!("LIMITATION: Indirect call through closure didn't refine parameter");
         }
@@ -452,7 +452,7 @@ mod type_inference_tests {
         let fact_clone = find_specialized_function(&ir, 1, &[Type::Int])
             .expect("Couldn't find specialized factorial clone");
 
-        assert_eq!(fact_clone.params[0].ty, Type::Int,
+        assert_eq!(fact_clone.params[0].ty(), &Type::Int,
             "Specialized clone parameter should be Int from call site");
         assert_eq!(fact_clone.return_type, Type::Int,
             "Specialized clone return type should be Int");
@@ -576,7 +576,7 @@ mod type_inference_tests {
         let int_int_clones: Vec<_> = ir.functions.values()
             .filter(|f| f.params.len() == 2 && !f.is_entry_point()
                 && ir.clone_origins.contains_key(&f.id)
-                && f.params[0].ty == Type::Int && f.params[1].ty == Type::Int)
+                && f.params[0].ty() == &Type::Int && f.params[1].ty() == &Type::Int)
             .collect();
 
         assert_eq!(int_int_clones.len(), 1,
@@ -636,7 +636,7 @@ mod type_inference_tests {
         // double-square could match square's clone, so just check at least one exists with Int return
         let all_int_1param_clones: Vec<_> = ir.functions.values()
             .filter(|f| f.params.len() == 1 && ir.clone_origins.contains_key(&f.id)
-                && f.params[0].ty == Type::Int && f.return_type == Type::Int)
+                && f.params[0].ty() == &Type::Int && f.return_type == Type::Int)
             .collect();
         assert!(all_int_1param_clones.len() >= 2,
             "At least square and double-square should have Int→Int clones, got {}", all_int_1param_clones.len());
@@ -665,7 +665,7 @@ mod type_inference_tests {
             for instr in &bb.instructions {
                 if let Instruction::DirectCall { func, dest, .. } = instr {
                     if *func == clone.id {
-                        assert_eq!(dest.ty, clone.return_type,
+                        assert_eq!(dest.ty(), &clone.return_type,
                             "Self-recursive DirectCall dest type ({}) must match function return type ({})",
                             dest.ty, clone.return_type);
                     }
@@ -692,7 +692,7 @@ mod type_inference_tests {
         // Check all function params
         for (id, f) in &ir.functions {
             for (i, p) in f.params.iter().enumerate() {
-                assert_ne!(p.ty, Type::Bottom,
+                assert_ne!(p.ty(), &Type::Bottom,
                     "Function {} param {} is Bottom", id, i);
             }
         }
@@ -703,7 +703,7 @@ mod type_inference_tests {
                 for bb in &f.blocks {
                     for instr in &bb.instructions {
                         if let Some(dest) = instr.dest() {
-                            assert_ne!(dest.ty, Type::Bottom,
+                            assert_ne!(dest.ty(), &Type::Bottom,
                                 "Function {} instruction %{} has Bottom dest type", id, dest.id);
                         }
                     }
@@ -736,7 +736,7 @@ mod type_inference_tests {
         // We only check that no clone has Int/Bool/etc. refined params from backward inference.
         let backward_refined_clone = ir.functions.values()
             .find(|f| !f.is_entry_point() && ir.clone_origins.contains_key(&f.id)
-                && f.params.iter().any(|p| matches!(p.ty, Type::Int | Type::Bool)));
+                && f.params.iter().any(|p| matches!(p.ty(), Type::Int | Type::Bool)));
         assert!(backward_refined_clone.is_none(),
             "HOF with unconstrained param should NOT get backward-specialized with concrete types");
 
@@ -744,7 +744,7 @@ mod type_inference_tests {
         let original = ir.functions.values()
             .find(|f| f.params.len() == 2 && !f.is_entry_point() && !ir.clone_origins.contains_key(&f.id))
             .expect("Couldn't find original function");
-        assert_eq!(original.params[0].ty, Type::Any);
+        assert_eq!(original.params[0].ty(), &Type::Any);
     }
 
     #[test]
@@ -763,7 +763,7 @@ mod type_inference_tests {
         let clones: Vec<_> = ir.functions.values()
             .filter(|f| f.params.len() == 2 && !f.is_entry_point()
                 && ir.clone_origins.contains_key(&f.id)
-                && f.params[0].ty == Type::Int && f.params[1].ty == Type::Int)
+                && f.params[0].ty() == &Type::Int && f.params[1].ty() == &Type::Int)
             .collect();
 
         assert_eq!(clones.len(), 1,
@@ -788,7 +788,7 @@ mod type_inference_tests {
         // No function should have Bottom params
         for (id, f) in &ir.functions {
             for (i, p) in f.params.iter().enumerate() {
-                assert_ne!(p.ty, Type::Bottom,
+                assert_ne!(p.ty(), &Type::Bottom,
                     "Function {} param {} has Bottom type — should never happen", id, i);
             }
         }

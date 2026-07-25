@@ -3,7 +3,7 @@ use anyhow::{Context, Result, bail};
 use crate::ir::ir_types::SpecAbi;
 
 use super::instructions::{Function, Instruction, CompilationState, SsaInfo, Terminator};
-use super::ir_types::{BlockId, FunctionId, Operator, Rep, SsaId, SpecKey, Type, TypedValue};
+use super::ir_types::{BlockId, FunctionId, Operator, Rep, SsaId, SpecKey, Type, TypeRep, TypedValue};
 
 /// What it takes to move a value from one `(Type, Rep)` state to another.
 /// Returned by [`coerce`]; each variant maps 1:1 to an IR instruction (or none).
@@ -26,9 +26,9 @@ pub enum CoerceAction {
 /// is rep-driven; only the both-Native case consults the types, via
 /// `Type::coerces_to` (the one widening oracle). Anything both-native without
 /// a widening rule is an inference bug — bail, never reinterpret bits.
-pub fn coerce(from: (&Type, Rep), to: (&Type, Rep)) -> Result<CoerceAction> {
-    let (from_ty, from_rep) = from;
-    let (to_ty, to_rep) = to;
+pub fn coerce(from: &TypeRep, to: &TypeRep) -> Result<CoerceAction> {
+    let (from_ty, from_rep) = (&from.ty, from.rep);
+    let (to_ty, to_rep) = (&to.ty, to.rep);
     Ok(match (from_rep, to_rep) {
         (Rep::Native, Rep::Boxed) => CoerceAction::Box,
         (Rep::Boxed, Rep::Native) => CoerceAction::UnboxChecked,
@@ -190,10 +190,10 @@ impl TypeApplicator {
                     _ => continue,
                 };
 
-                let param_types: Vec<(Type, Rep)> = match cs.functions.get(&target_func_id) {
+                let param_types: Vec<TypeRep> = match cs.functions.get(&target_func_id) {
                     Some(target_fn) => target_fn.params
                         .iter()
-                        .map(|p| (p.ty.clone(), p.rep))
+                        .map(|p| p.ty.clone())
                         .collect(),
                     None => continue,
                 };
@@ -206,14 +206,14 @@ impl TypeApplicator {
                     let Some(arg_type) = cs.lookup_ssa_type(arg_ssa).cloned() else {
                         continue;
                     };
-                    let Some((param_type, param_rep)) = param_types.get(i) else { continue };
+                    let Some(param_tr) = param_types.get(i) else { continue };
                     let arg_rep = cs.lookup_ssa_info(arg_ssa)
                         .map(|i| i.rep)
                         .unwrap_or_else(|| Rep::canonical(&arg_type));
 
                     let action = coerce(
-                        (&arg_type, arg_rep),
-                        (param_type, *param_rep),
+                        &TypeRep { ty: arg_type.clone(), rep: arg_rep },
+                        param_tr,
                     ).with_context(|| format!(
                         "normalize_call_args: arg {} into param #{} of the callee — \
                          type inference produced an unboxed type mismatch", arg_ssa, i))?;
@@ -234,11 +234,11 @@ impl TypeApplicator {
                         CoerceAction::UnboxChecked => {
                             let unboxed_id = SsaId(cs.next_ssa_id);
                             cs.next_ssa_id += 1;
-                            cs.set_ssa_type(unboxed_id, param_type.clone());
+                            cs.set_ssa_type(unboxed_id, param_tr.ty.clone());
                             coercions.push(Instruction::Unbox {
-                                dest: TypedValue::new(unboxed_id, param_type.clone()),
+                                dest: TypedValue::new(unboxed_id, param_tr.ty.clone()),
                                 value: *arg_ssa,
-                                expected_type: param_type.clone(),
+                                expected_type: param_tr.ty.clone(),
                             });
                             new_args[i] = unboxed_id;
                             changed = true;
@@ -334,7 +334,8 @@ impl TypeApplicator {
                     }
                     // Int → Float, both native: always the widening action.
                     let Ok(CoerceAction::Coerce { from, to }) = coerce(
-                        (&arg_types[i], Rep::Native), (&Type::Float, Rep::Native))
+                        &TypeRep { ty: arg_types[i].clone(), rep: Rep::Native },
+                        &TypeRep { ty: Type::Float, rep: Rep::Native })
                     else { continue };
                     let coerced_id = SsaId(cs.next_ssa_id);
                     cs.next_ssa_id += 1;
@@ -379,7 +380,7 @@ impl TypeApplicator {
                 if let Instruction::Phi { dest, incoming } = instr {
                     let phi_type = ns.lookup_ssa_type(&dest.id)
                         .cloned()
-                        .unwrap_or(dest.ty.clone());
+                        .unwrap_or(dest.ty.ty.clone());
 
                     // A native-rep phi means all incoming values share that
                     // native form — nothing to normalize.
@@ -390,7 +391,7 @@ impl TypeApplicator {
                     for (inc_idx, (val_id, src_block_id)) in incoming.iter().enumerate() {
                         if let Some(ty) = ns.lookup_ssa_type(val_id) {
                             if let Ok(CoerceAction::Box) = coerce(
-                                (ty, Rep::canonical(ty)), (&phi_type, Rep::Boxed))
+                                &TypeRep::of(ty.clone()), &TypeRep::boxed(phi_type.clone()))
                             {
                                 fixups.push((bb.id, instr_idx, inc_idx, *val_id, *src_block_id));
                             }
@@ -432,14 +433,12 @@ impl TypeApplicator {
             for i in &mut bb.instructions {
                 if let Instruction::Call { dest, func, .. } = i {
                     if let Some(Type::Function { return_type, .. }) = ns.lookup_ssa_type(func) {
-                        dest.ty = (**return_type).clone();
-                        dest.rep = Rep::canonical(&dest.ty);
-                        ns.set_ssa_type(dest.id, dest.ty.clone());
+                        dest.ty = TypeRep::of((**return_type).clone());
+                        ns.set_ssa_type(dest.id, dest.ty.ty.clone());
                     }
                 } else if let Some(dest) = i.dest_mut() {
                     if let Some(info) = ns.lookup_ssa_info(&dest.id) {
-                        dest.ty = info.ty.clone();
-                        dest.rep = info.rep;
+                        dest.ty = TypeRep { ty: info.ty.clone(), rep: info.rep };
                     }
                 }
             }
@@ -454,17 +453,21 @@ impl TypeApplicator {
         // before the return-type join below so f.return_type is never Numeric.
         for bb in &mut f.blocks {
             for i in &mut bb.instructions {
+                // Resolve the type but KEEP the instruction's forced rep: a
+                // `First` over a `List(Numeric)` is `Numeric^boxed`, and
+                // `runtime_poly_first` still returns a pointer after we rewrite
+                // the type to Int. Computed before `dest_mut()` borrows `i`.
+                let rep = i.forced_rep(&Type::Int);
                 if let Some(dest) = i.dest_mut() {
-                    if dest.ty == Type::Numeric {
-                        dest.ty = Type::Int;
-                        dest.rep = Rep::canonical(&Type::Int);
-                        ns.set_ssa_type(dest.id, Type::Int);
+                    if dest.ty.ty == Type::Numeric {
+                        dest.ty = TypeRep { ty: Type::Int, rep };
+                        ns.set_ssa_type_and_rep(dest.id, dest.ty.clone());
                     }
                 }
             }
         }
 
-        let has_any_params = f.params.iter().any(|p| p.ty == Type::Any);
+        let has_any_params = f.params.iter().any(|p| p.ty.ty == Type::Any);
         if !f.is_entry_point() && !has_any_params && abi == SpecAbi::Canonical {
             for bb in &mut f.blocks {
                 if let Terminator::Return { value: return_value } = &mut bb.terminator {
@@ -503,6 +506,34 @@ impl TypeApplicator {
             }
             f.return_type = return_type.clone();
 
+            // `Function::return_type` is a bare `Type`, so codegen derives the
+            // LLVM return ABI with `Rep::canonical` (`compute_fn_signature`).
+            // A returned `Int^boxed` — what `(count coll)` produces — joins to
+            // `Int`, whose canonical rep is Native, and the signature then says
+            // i64 while the terminator hands back a ptr ("Function return type
+            // does not match operand type of return inst"). Reconcile the
+            // return site to the declared rep. Mirror of
+            // `normalize_boxed_return`, which handles the all-ptr originals.
+            // TODO: dissolves once `return_type` becomes a `TypeRep` — the
+            // "rep field on Function returns" the M2 note in codegen.rs flags.
+            let want = TypeRep::of(return_type.clone());
+            for bb in &mut f.blocks {
+                let Terminator::Return { value } = &mut bb.terminator else { continue };
+                let Some(info) = ns.lookup_ssa_info(value) else { continue };
+                let have = TypeRep { ty: info.ty.clone(), rep: info.rep };
+                if let Ok(CoerceAction::UnboxChecked) = coerce(&have, &want) {
+                    let unboxed_id = SsaId(ns.next_ssa_id);
+                    ns.next_ssa_id += 1;
+                    ns.set_ssa_type(unboxed_id, want.ty.clone());
+                    bb.instructions.push(Instruction::Unbox {
+                        dest: TypedValue::new(unboxed_id, want.ty.clone()),
+                        value: *value,
+                        expected_type: want.ty.clone(),
+                    });
+                    *value = unboxed_id;
+                }
+            }
+
             // Fix up self-recursive call return types.
             // During inference, recursive calls return Bottom (recursion guard).
             // Now that we know the actual return type (after box removal),
@@ -513,8 +544,7 @@ impl TypeApplicator {
                         if let Instruction::DirectCall { func, dest, .. } = instr {
                             if *func == f.id {
                                 ns.set_ssa_type(dest.id, return_type.clone());
-                                dest.ty = return_type.clone();
-                                dest.rep = Rep::canonical(&dest.ty);
+                                dest.ty = TypeRep::of(return_type.clone());
                             }
                         }
                     }
@@ -548,9 +578,9 @@ impl TypeApplicator {
             for (ii, instr) in bb.instructions.iter().enumerate() {
                 if let Instruction::TypeAssert { dest, value, .. } = instr {
                     let vty = ns.lookup_ssa_type(value).cloned().unwrap_or(Type::Any);
-                    let dty = ns.lookup_ssa_type(&dest.id).cloned().unwrap_or(dest.ty.clone());
+                    let dty = ns.lookup_ssa_type(&dest.id).cloned().unwrap_or(dest.ty.ty.clone());
                     let action = match coerce(
-                        (&vty, Rep::canonical(&vty)), (&dty, Rep::canonical(&dty)))
+                        &TypeRep::of(vty.clone()), &TypeRep::of(dty.clone()))
                         .with_context(|| format!(
                             "TypeAssert {vty} -> {dty}: unboxed scalar mismatch \
                              should have been a meet contradiction"))?
@@ -639,8 +669,8 @@ impl TypeApplicator {
         for bb in &mut f.blocks {
             if let Terminator::Return { value } = &mut bb.terminator {
                 let Some(info) = cs.lookup_ssa_info(value) else { continue };
-                let (ty, rep) = (info.ty.clone(), info.rep);
-                if let Ok(CoerceAction::Box) = coerce((&ty, rep), (&Type::Any, Rep::Boxed)) {
+                let tr = TypeRep { ty: info.ty.clone(), rep: info.rep };
+                if let Ok(CoerceAction::Box) = coerce(&tr, &TypeRep::boxed(Type::Any)) {
                     let boxed_id = SsaId(cs.next_ssa_id);
                     cs.next_ssa_id += 1;
                     cs.set_ssa_type(boxed_id, Type::Any);
@@ -672,8 +702,10 @@ impl TypeApplicator {
                 .flat_map(|bb| bb.instructions.iter())
                 .filter_map(|i| i.dest().map(|d| (d.id, d.ty.clone()))))
             .collect();
-        for (id, ty) in types {
-            ns.set_ssa_type(id, ty);
+        // Registers the rep alongside the type: a builder-time `Int^boxed`
+        // PrimOp dest must not be re-canonicalized to Native here.
+        for (id, tr) in types {
+            ns.set_ssa_type_and_rep(id, tr);
         }
 
         let mut f = ns.functions.get(func_id).unwrap().clone();
@@ -989,25 +1021,32 @@ mod lower_type_asserts_tests {
 
     #[test]
     fn coerce_resolves_all_rep_pairs() {
-        use Rep::*;
+        let native = |t: Type| TypeRep { ty: t, rep: Rep::Native };
+        let boxed = TypeRep::boxed;
         // Native → Boxed: box, regardless of the semantic types involved.
-        assert_eq!(coerce((&Type::Int, Native), (&Type::Any, Boxed)).unwrap(),
+        assert_eq!(coerce(&native(Type::Int), &boxed(Type::Any)).unwrap(),
             CoerceAction::Box);
         // Boxed → Native: checked unbox (runtime tag trap on mismatch).
-        assert_eq!(coerce((&Type::Any, Boxed), (&Type::Int, Native)).unwrap(),
+        assert_eq!(coerce(&boxed(Type::Any), &native(Type::Int)).unwrap(),
             CoerceAction::UnboxChecked);
         // Boxed → Boxed: uniform ptr rep, nothing to do.
-        assert_eq!(coerce((&Type::list_of_any(), Boxed), (&Type::Any, Boxed)).unwrap(),
+        assert_eq!(coerce(&boxed(Type::list_of_any()), &boxed(Type::Any)).unwrap(),
             CoerceAction::Elide);
+        // An `Int^boxed` (a `count` result) is Boxed → Boxed: NOT re-boxed.
+        assert_eq!(coerce(&boxed(Type::Int), &boxed(Type::Any)).unwrap(),
+            CoerceAction::Elide);
+        // ...and reaching a native operand position, it unboxes.
+        assert_eq!(coerce(&boxed(Type::Int), &native(Type::Int)).unwrap(),
+            CoerceAction::UnboxChecked);
         // Native → Native, same type: nothing to do.
-        assert_eq!(coerce((&Type::Int, Native), (&Type::Int, Native)).unwrap(),
+        assert_eq!(coerce(&native(Type::Int), &native(Type::Int)).unwrap(),
             CoerceAction::Elide);
         // Native → Native, legal widening: Coerce (the one coerces_to edge).
-        assert_eq!(coerce((&Type::Int, Native), (&Type::Float, Native)).unwrap(),
+        assert_eq!(coerce(&native(Type::Int), &native(Type::Float)).unwrap(),
             CoerceAction::Coerce { from: Type::Int, to: Type::Float });
         // Native → Native without a widening rule: never bit-reinterpret.
-        assert!(coerce((&Type::Bool, Native), (&Type::Int, Native)).is_err());
-        assert!(coerce((&Type::Float, Native), (&Type::Int, Native)).is_err());
+        assert!(coerce(&native(Type::Bool), &native(Type::Int)).is_err());
+        assert!(coerce(&native(Type::Float), &native(Type::Int)).is_err());
     }
 
     #[test]

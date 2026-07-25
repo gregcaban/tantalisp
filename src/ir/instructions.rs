@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use crate::ir::ir_types::SpecKey;
+use crate::ir::ir_types::{SpecKey, TypeRep};
 
 use super::ir_types::{BlockId, Constant, FunctionId, Operator, Rep, SsaId, SymbolId, Type, TypedValue};
 
@@ -156,6 +156,15 @@ impl Instruction {
         }
     }
 
+    pub(crate) fn forced_rep(&self, ty: &Type) -> Rep {
+        match self {
+            Instruction::PrimOp {  op, .. } => op.forced_rep(ty),
+            Instruction::Box { .. } => Rep::Boxed,
+            Instruction::LoadCapture { .. } => Rep::Boxed,
+            _ => Rep::canonical(ty)
+        }
+    } 
+
     /// Returns the SSA values that this instruction **consumes** (takes ownership of).
     ///
     /// # Ownership Semantics
@@ -251,7 +260,7 @@ impl Instruction {
     ) -> Instruction {
         let remap_ssa = |id: &SsaId| -> SsaId { ssa.get(id).copied().unwrap_or(*id) };
         let remap_tv = |tv: &TypedValue| -> TypedValue {
-            TypedValue { id: remap_ssa(&tv.id), ty: tv.ty.clone(), rep: tv.rep }
+            TypedValue { id: remap_ssa(&tv.id), ty: tv.ty.clone() }
         };
 
         match self {
@@ -494,7 +503,7 @@ impl Function {
 
     pub fn get_type(&self) -> Type {
         Type::Function {
-            params: self.params.iter().map(|p| p.ty.clone()).collect(),
+            params: self.params.iter().map(|p| p.ty().clone()).collect(),
             return_type: Box::new(self.return_type.clone())
         }
     }
@@ -675,14 +684,14 @@ impl CompilationState {
     /// Like `set_ssa_type`, but with an explicit rep instead of the type's
     /// canonical one. Preserves any existing `function_id` (same contract as
     /// `set_ssa_type`).
-    pub(crate) fn set_ssa_type_and_rep(&mut self, id: SsaId, ty: Type, rep: Rep) {
+    pub(crate) fn set_ssa_type_and_rep(&mut self, id: SsaId, ty: TypeRep) {
         self.ssa_types
             .entry(id)
             .and_modify(|e| {
-                e.rep = rep;
-                e.ty = ty.clone();
+                e.rep = ty.rep;
+                e.ty = ty.ty.clone();
             })
-            .or_insert_with(|| SsaInfo { rep, ty, function_id: None });
+            .or_insert_with(|| SsaInfo { rep: ty.rep, ty: ty.ty, function_id: None });
     }
 
     pub(crate) fn set_ssa_type(&mut self, id: SsaId, ty: Type) {
@@ -776,7 +785,7 @@ impl CompilationState {
 
         // Build cloned function with remapped SSA IDs, same Block IDs
         let new_params: Vec<TypedValue> = original.params.iter().map(|p| {
-            TypedValue { id: ssa_remap[&p.id], ty: p.ty.clone(), rep: p.rep }
+            TypedValue { id: ssa_remap[&p.id], ty: p.ty.clone() }
         }).collect();
 
         let new_blocks: Vec<BasicBlock> = source_blocks.iter().map(|bb| {

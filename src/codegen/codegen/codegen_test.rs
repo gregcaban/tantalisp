@@ -1261,6 +1261,33 @@ mod codegen_test {
     }
 
     // =====================================================================
+    // `Int^boxed` — PrimOp dests whose runtime helper returns a LispVal ptr
+    // while the compiler knows the payload's type (Stage 3, TODO §17).
+    // `runtime_poly_count` returns `*mut LispValLayout`, so `Count`'s dest is
+    // `(Int, Boxed)`. These pin the two boundaries that reconcile that rep;
+    // both were silently wrong when `Count` was typed `Any`, and both are
+    // invisible to a bare `(count …)` assertion.
+    // =====================================================================
+
+    /// Consuming position: `coerce((Int, Boxed) → (Int, Native))` must insert
+    /// the checked unbox, or `get_int_operand` panics on a PointerValue.
+    #[test]
+    fn test_count_in_arithmetic_unboxes() {
+        assert_result("(+ 1 (count [1 2 3]))", "4");
+        assert_result("(* (count [1 2]) (count #{7 8 9}))", "6");
+    }
+
+    /// Return position: the clone's return type joins to `Int` (canonical rep
+    /// Native, so an i64 signature) while the terminator hands back the ptr
+    /// from `runtime_poly_count` — "Function return type does not match
+    /// operand type of return inst". Reconciled in `apply_types`.
+    #[test]
+    fn test_count_as_sole_fn_body_returns_boxed_int() {
+        assert_result("(def len (fn [coll] (count coll))) (len (list 1 2 3))", "3");
+        assert_result("(def len (fn [coll] (count coll))) (+ 1 (len [1 2]))", "3");
+    }
+
+    // =====================================================================
     // Empty collection edge cases
     // =====================================================================
 
