@@ -6,17 +6,17 @@ pub(crate) fn read_type(nss: &Namespaces, e: &SExpr) -> Result<Type> {
         SExpr::Symbol(_, n) => nss.resolve_type(n).ok_or(anyhow!("Type: {} not found.", n)),
         SExpr::Vector(xs) if xs.len() == 1 => {
             let _elem_ty = read_type(nss, &xs[0])?;
-            Ok(Type::Vector)
+            Ok(Type::vector_of_any())
         },
         SExpr::Map(kvs) if kvs.len() == 1 => {
             let (k, v) = &kvs[0];
             let _k_ty = read_type(nss, k)?;
             let _v_ty = read_type(nss, v)?;
-            Ok(Type::Map)
+            Ok(Type::map_of_any())
         },
         SExpr::Set(xs) if xs.len() == 1 => {
             let _elem_ty = read_type(nss, &xs[0])?;
-            Ok(Type::Set)
+            Ok(Type::set_of_any())
         },
         SExpr::List(elems) => match elems.as_slice() {
             [op, SExpr::Vector(params), ret] if is_fn(op) => {
@@ -28,17 +28,17 @@ pub(crate) fn read_type(nss: &Namespaces, e: &SExpr) -> Result<Type> {
             // (list Int)
             [SExpr::Symbol(_, s), elem] if s == "list" => {
                 let _elem_ty = read_type(nss, elem)?;
-                Ok(Type::List)
+                Ok(Type::list_of_any())
             },
             // '(Int)
             [q, elem] if is_quote(q) => {
                 let _elem_ty = read_type(nss, elem)?;
-                Ok(Type::List)
+                Ok(Type::list_of_any())
             },
             // (Int)
             [elem] => {
                 let _elem_ty = read_type(nss, elem)?;
-                Ok(Type::List)
+                Ok(Type::list_of_any())
             },
             _ => bail!("Invalid type form: {}", e)
         },

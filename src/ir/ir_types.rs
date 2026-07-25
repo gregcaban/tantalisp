@@ -100,13 +100,13 @@ pub enum Type {
     // String (heap-allocated)
     String,
     // Lisp classic linked list of Cons cells  (heap-allocated )
-    List,
+    List(Box<Type>),
     // Vector (heap-allocated collection)
-    Vector,
+    Vector(Box<Type>),
     // Map (heap-allocated persistent hash map)
-    Map,
+    Map(Box<Type>, Box<Type>),
     // Set (heap-allocated persistent hash set)
-    Set,
+    Set(Box<Type>),
     Function {
         params: Vec<Type>,
         return_type: Box<Type>
@@ -147,7 +147,7 @@ impl Rep {
     pub fn canonical(ty: &Type) -> Rep {
         match ty {
             Type::Int | Type::Float | Type::Bool | Type::Numeric => Rep::Native,
-            Type::String | Type::List | Type::Vector | Type::Map | Type::Set
+            Type::String | Type::List(..) | Type::Vector(..) | Type::Map(..) | Type::Set(..)
             | Type::Function { .. }
             | Type::Any | Type::Union(_)
             | Type::Bottom => Rep::Boxed,
@@ -168,19 +168,36 @@ impl fmt::Display for Rep {
 /// inline in `Namespace::types` (no interning / `TypeId` indirection), so
 /// registration needs nothing but the namespace itself. Reintroduce interning
 /// only when user-defined recursive types (`deftype`) require it.
-pub(crate) const GROUND_TYPES: &[(&str, Type)] = &[
-    ("Int", Type::Int),
-    ("Float", Type::Float),
-    ("Bool", Type::Bool),
-    ("String", Type::String),
-    ("List", Type::List),
-    ("Vector", Type::Vector),
-    ("Map", Type::Map),
-    ("Set", Type::Set),
-    ("Any", Type::Any),
-];
+pub(crate) fn ground_types() -> Vec<(&'static str, Type)>  {
+    vec![
+        ("Int", Type::Int),
+        ("Float", Type::Float),
+        ("Bool", Type::Bool),
+        ("String", Type::String),
+        ("List", Type::List(Box::new(Type::Any))),
+        ("Vector", Type::Vector(Box::new(Type::Any))),
+        ("Map", Type::Map(Box::new(Type::Any), Box::new(Type::Any))),
+        ("Set", Type::Set(Box::new(Type::Any))),
+        ("Any", Type::Any),
+    ]
+}
 
 impl Type {
+    pub fn list(elem: Type) -> Type { Type::List(Box::new(elem)) }
+    pub fn vector(elem: Type) -> Type { Type::Vector(Box::new(elem)) }
+    pub fn set(elem: Type) -> Type { Type::Set(Box::new(elem)) }
+    pub fn map(key: Type, value: Type) -> Type {
+        Type::Map(Box::new(key), Box::new(value))
+    }
+
+    /// The element-erased containers — equivalent to the pre-M4 nullary variants.
+    pub fn list_of_any() -> Type { Type::list(Type::Any) }
+    pub fn vector_of_any() -> Type { Type::vector(Type::Any) }
+    pub fn set_of_any() -> Type { Type::set(Type::Any) }
+    pub fn map_of_any() -> Type { Type::map(Type::Any, Type::Any) }
+
+    /// Concreteness is a property of the container, not its element: `List<Any>`
+    /// has a fully determined tag and ABI
     pub fn is_concrete(&self) -> bool {
         !matches!(self, Type::Any | Type::Bottom | Type::Numeric | Type::Union(..))
     } 
@@ -206,11 +223,11 @@ impl Type {
         match rep {
             Rep::Native => false,
             Rep::Boxed => match self {
-                Type::String | Type::List | Type::Vector | Type::Function { .. }
+                Type::String | Type::List(..) | Type::Vector(..) | Type::Function { .. }
                     | Type::Union(_)
                     | Type::Int | Type::Float | Type::Bool // boxed scalars are heap values
                     | Type::Any => true,
-                Type::Map | Type::Set | Type::Bottom | Type::Numeric => false,
+                Type::Map(..) | Type::Set(..) | Type::Bottom | Type::Numeric => false,
             }
         }
     }
@@ -226,6 +243,12 @@ impl Type {
             (_, Any) => true, // everything is a subtype of Any, it's the Top type like Object in Java
             (Bottom, _) => true, // Bottom is a subtype of every type
             (Int | Float, Numeric) => true, // Numeric is super type of numeric types
+            // Collections are covariant in their parameters - sound because they
+            // are immutable (nobody can store a String into your List<Int>).
+            (List(a), List(b)) | (Vector(a), Vector(b)) | (Set(a), Set(b)) =>
+                a.is_subtype_of(b),
+            (Map(k1, v1), Map(k2, v2)) =>
+                k1.is_subtype_of(k2) && v1.is_subtype_of(v2),
             //function subtyping (contravariant in params, covariant in return_type) 
             (Function { params: p1, return_type: r1},
                 Function {params: p2, return_type: r2}) => {
@@ -285,6 +308,12 @@ impl Type {
             // Note: why not (Int | Float) => Numeric
             // join feeds phi nodes. A phi merging an unboxed i64 (Int) and an unboxed f64 (Float) 
             // has no single native representation and needs to be boxed, this is handled by collape_union
+            // Typed Collections, return join of element type
+            (List(ty1), List(ty2)) => List(Box::new(ty1.join(ty2))),
+            (Vector(ty1), Vector(ty2)) => Vector(Box::new(ty1.join(ty2))),
+            (Set(ty1), Set(ty2)) => Set(Box::new(ty1.join(ty2))),
+            (Map(k_ty1, v_ty1), Map(k_ty2, v_ty2)) => 
+                Map(Box::new(k_ty1.join(k_ty2)), Box::new(v_ty1.join(v_ty2))),
             // Simplify unions
             (Union(types1), Union(types2)) => {
                 let mut all_types = types1.clone();
@@ -353,7 +382,12 @@ impl Type {
             (Numeric, ty) | (ty, Numeric) if !matches!(ty, Union(_)) => Bottom,
             // Same concrete type - consistent
             (ty1, ty2) if ty1 == ty2 => ty1.clone(),
-
+            // Typed Collections, return join of element type
+            (List(ty1), List(ty2)) => List(Box::new(ty1.meet(ty2))),
+            (Vector(ty1), Vector(ty2)) => Vector(Box::new(ty1.meet(ty2))),
+            (Set(ty1), Set(ty2)) => Set(Box::new(ty1.meet(ty2))),
+            (Map(k_ty1, v_ty1), Map(k_ty2, v_ty2)) => 
+                Map(Box::new(k_ty1.meet(k_ty2)), Box::new(v_ty1.meet(v_ty2))),
             // Function types - contravariant params, covariant return
             (Function { params: p1, return_type: r1 },
              Function { params: p2, return_type: r2 }) => {
@@ -423,10 +457,10 @@ impl fmt::Display for Type {
             Type::Float => write!(f, "Float"),
             Type::Bool => write!(f, "Bool"),
             Type::String => write!(f, "String"),
-            Type::List => write!(f, "List"),
-            Type::Vector => write!(f, "Vector"),
-            Type::Map => write!(f, "Map"),
-            Type::Set => write!(f, "Set"),
+            Type::List(ty) => write!(f, "List<{ty}>"),
+            Type::Vector(ty) => write!(f, "Vector<{ty}>"),
+            Type::Map(k_ty, v_ty) => write!(f, "Map<{k_ty},{v_ty}>"),
+            Type::Set(ty) => write!(f, "Set<{ty}>"),
             Type::Function { params, return_type } => {
                 write!(f, "(")?;
                 for (i, param) in params.iter().enumerate() {
@@ -462,10 +496,8 @@ impl Ord for Type {
             (Numeric, Numeric) => Ordering::Equal,
             (Bool, Bool) => Ordering::Equal,
             (String, String) => Ordering::Equal,
-            (List, List) => Ordering::Equal,
-            (Vector, Vector) => Ordering::Equal,
-            (Map, Map) => Ordering::Equal,
-            (Set, Set) => Ordering::Equal,
+            (List(a), List(b)) | (Vector(a), Vector(b)) | (Set(a), Set(b)) => a.cmp(b),
+            (Map(k1, v1), Map(k2, v2)) => k1.cmp(k2).then_with(|| v1.cmp(v2)),
             (Any, Any) => Ordering::Equal,
             (Bottom, Bottom) => Ordering::Equal,
             
@@ -492,17 +524,17 @@ impl Ord for Type {
             (String, _) => Ordering::Less,
             (_, String) => Ordering::Greater,
             
-            (List, _) => Ordering::Less,
-            (_, List) => Ordering::Greater,
-            
-            (Vector, _) => Ordering::Less,
-            (_, Vector) => Ordering::Greater,
+            (List(..), _) => Ordering::Less,
+            (_, List(..)) => Ordering::Greater,
 
-            (Map, _) => Ordering::Less,
-            (_, Map) => Ordering::Greater,
+            (Vector(..), _) => Ordering::Less,
+            (_, Vector(..)) => Ordering::Greater,
 
-            (Set, _) => Ordering::Less,
-            (_, Set) => Ordering::Greater,
+            (Map(..), _) => Ordering::Less,
+            (_, Map(..)) => Ordering::Greater,
+
+            (Set(..), _) => Ordering::Less,
+            (_, Set(..)) => Ordering::Greater,
 
             (Function { .. }, _) => Ordering::Less,
             (_, Function { .. }) => Ordering::Greater,
@@ -610,31 +642,31 @@ impl Operator {
             Eq | Ne => vec![Type::Any, Type::Any],
             And | Or => vec![Type::Bool, Type::Bool],
             Not => vec![Type::Bool],
-            ListHead | ListTail | ListLen => vec![Type::List],
-            ListCons => vec![Type::Any, Type::List],
+            ListHead | ListTail | ListLen => vec![Type::list_of_any()],
+            ListCons => vec![Type::Any, Type::list_of_any()],
             ListNew | ListConcat => vec![],
-            VectorGet => vec![Type::Vector, Type::Int],
-            VectorSet => vec![Type::Vector, Type::Int, Type::Any],
-            VectorLen => vec![Type::Vector],
+            VectorGet => vec![Type::vector_of_any(), Type::Int],
+            VectorSet => vec![Type::vector_of_any(), Type::Int, Type::Any],
+            VectorLen => vec![Type::vector_of_any()],
             VectorNew => vec![],
-            VectorPush => vec![Type::Vector, Type::Any],
+            VectorPush => vec![Type::vector_of_any(), Type::Any],
             MapNew => vec![],
-            MapGet => vec![Type::Map, Type::Any],
-            MapAssoc => vec![Type::Map, Type::Any, Type::Any],
-            MapDissoc => vec![Type::Map, Type::Any],
-            MapContains => vec![Type::Map, Type::Any],
-            MapKeys => vec![Type::Map],
-            MapVals => vec![Type::Map],
-            MapLen => vec![Type::Map],
-            MapMerge => vec![Type::Map, Type::Map],
+            MapGet => vec![Type::map_of_any(), Type::Any],
+            MapAssoc => vec![Type::map_of_any(), Type::Any, Type::Any],
+            MapDissoc => vec![Type::map_of_any(), Type::Any],
+            MapContains => vec![Type::map_of_any(), Type::Any],
+            MapKeys => vec![Type::map_of_any()],
+            MapVals => vec![Type::map_of_any()],
+            MapLen => vec![Type::map_of_any()],
+            MapMerge => vec![Type::map_of_any(), Type::map_of_any()],
             SetNew => vec![],
-            SetContains => vec![Type::Set, Type::Any],
-            SetAdd => vec![Type::Set, Type::Any],
-            SetRemove => vec![Type::Set, Type::Any],
-            SetUnion => vec![Type::Set, Type::Set],
-            SetIntersection => vec![Type::Set, Type::Set],
-            SetDifference => vec![Type::Set, Type::Set],
-            SetLen => vec![Type::Set],
+            SetContains => vec![Type::set_of_any(), Type::Any],
+            SetAdd => vec![Type::set_of_any(), Type::Any],
+            SetRemove => vec![Type::set_of_any(), Type::Any],
+            SetUnion => vec![Type::set_of_any(), Type::set_of_any()],
+            SetIntersection => vec![Type::set_of_any(), Type::set_of_any()],
+            SetDifference => vec![Type::set_of_any(), Type::set_of_any()],
+            SetLen => vec![Type::set_of_any()],
             StringConcat => vec![Type::String, Type::String],
             StringLen => vec![Type::String],
             // Polymorphic ops: first arg is any collection, no backward narrowing
@@ -759,14 +791,14 @@ impl Operator {
             VectorLen => Type::Int,
             VectorGet => Type::Any,
             VectorSet => Type::Any,
-            VectorNew => Type::Vector,
-            VectorPush => Type::Vector,
-            MapNew | MapAssoc | MapDissoc | MapMerge => Type::Map,
+            VectorNew => Type::vector_of_any(),
+            VectorPush => Type::vector_of_any(),
+            MapNew | MapAssoc | MapDissoc | MapMerge => Type::map_of_any(),
             MapGet => Type::Any,
             MapContains => Type::Any,
-            MapKeys | MapVals => Type::List,
+            MapKeys | MapVals => Type::list_of_any(),
             MapLen => Type::Int,
-            SetNew | SetAdd | SetRemove | SetUnion | SetIntersection | SetDifference => Type::Set,
+            SetNew | SetAdd | SetRemove | SetUnion | SetIntersection | SetDifference => Type::set_of_any(),
             SetContains => Type::Any,
             SetLen => Type::Int,
             StringConcat => Type::String,
@@ -776,21 +808,21 @@ impl Operator {
             EmptyQ | ContainsQ => Type::Any, // runtime returns boxed bool (ptr)
             First | Get | Nth => Type::Any, // element type unknown without generics
             Rest => match arg_types.first() {
-                Some(Type::Vector) => Type::Vector,
-                Some(Type::List) => Type::List,
+                Some(Type::Vector(..)) => Type::vector_of_any(),
+                Some(Type::List(..)) => Type::list_of_any(),
                 _ => Type::Any,
             },
             Seq => Type::Any, // always returns list or nil
             Conj => match arg_types.first() {
-                Some(Type::Vector) => Type::Vector,
-                Some(Type::List) => Type::List,
-                Some(Type::Set) => Type::Set,
-                Some(Type::Map) => Type::Map,
+                Some(Type::Vector(..)) => Type::vector_of_any(),
+                Some(Type::List(..)) => Type::list_of_any(),
+                Some(Type::Set(..)) => Type::set_of_any(),
+                Some(Type::Map(..)) => Type::map_of_any(),
                 _ => Type::Any,
             },
             Assoc => match arg_types.first() {
-                Some(Type::Vector) => Type::Vector,
-                Some(Type::Map) => Type::Map,
+                Some(Type::Vector(..)) => Type::vector_of_any(),
+                Some(Type::Map(..)) => Type::map_of_any(),
                 _ => Type::Any,
             },
             IsSymbol | IsKeyword | IsString | IsList | IsNil | IsNumber | IsInt
@@ -855,7 +887,8 @@ impl Constant {
             Constant::Bool(_) => Type::Bool,
             Constant::String(_) => Type::String,
             Constant::Unit => Type::Any, 
-            Constant::Nil => Type::List, // technically '() is a list? but also acts as bool 
+            // Stage 2 (M4) will make this List(Bottom) so nil is the join identity.
+            Constant::Nil => Type::list_of_any(), // technically '() is a list? but also acts as bool 
             Constant::Symbol(_) => Type::Any,
             Constant::Keyword(_) => Type::Any,
             Constant::Float(_) => Type::Float,
@@ -880,63 +913,77 @@ mod ir_types_tests {
         assert_eq!(String, Bottom.join(&String));
 
         // Any always dominates
-        assert_eq!(Any, Any.join(&Vector));
+        assert_eq!(Any, Any.join(&Type::vector_of_any()));
 
         // Joins of distinct concrete types keep their members as a Union
         // (sorted by the Ord order); the REP of such a value is Boxed —
         // decided at the phi/return site, not by the lattice.
-        assert_eq!(Union(vec![String, List]), List.join(&String));
-        assert_eq!(Union(vec![String, List]), String.join(&List));
+        let list = Type::list_of_any();
+        assert_eq!(Union(vec![String, list.clone()]), list.join(&String));
+        assert_eq!(Union(vec![String, list.clone()]), String.join(&list));
         assert_eq!(Union(vec![Bool, String]), Bool.join(&String));
-        assert_eq!(Union(vec![Int, List]), Int.join(&List));
+        assert_eq!(Union(vec![Int, list.clone()]), Int.join(&list));
         assert_eq!(Union(vec![Int, Bool]), Int.join(&Bool));
         assert_eq!(Union(vec![Int, Bool]), Bool.join(&Int));
-        assert_eq!(Union(vec![Int, String, List]), Union(vec![String, List]).join(&Int));
-        assert_eq!(Union(vec![Int, String, List]), Int.join(&Union(vec![String, List])));
+        assert_eq!(Union(vec![Int, String, list.clone()]),
+            Union(vec![String, list.clone()]).join(&Int));
+        assert_eq!(Union(vec![Int, String, list.clone()]),
+            Int.join(&Union(vec![String, list.clone()])));
+
+        // Collections join elementwise; with erased elements this is identity.
+        assert_eq!(list, list.join(&list));
 
         // A union member that is the boxed-unknown absorbs the whole union.
-        assert_eq!(Any, Any.join(&Vector));
+        assert_eq!(Any, Any.join(&Type::vector_of_any()));
         assert_eq!(Any, Bool.join(&Any));
         assert_eq!(Any, Int.join(&Any));
 
         // Any dominates union
-        assert_eq!(Any, Union(vec![String, List]).join(&Any));
+        assert_eq!(Any, Union(vec![String, list]).join(&Any));
     }
 
     #[test]
     pub fn test_is_subtype_of() {
         use Type::*;
+        let list = Type::list_of_any();
+        let vector = Type::vector_of_any();
         // everythign is a subtype of Any
         assert!(Int.is_subtype_of(&Any));
         assert!(String.is_subtype_of(&Any));
-        assert!(List.is_subtype_of(&Any));
+        assert!(list.is_subtype_of(&Any));
         assert!(Union(vec![Int, String]).is_subtype_of(&Any));
-        assert!(Union(vec![Int, String, Union(vec![Bool, Vector])]).is_subtype_of(&Any));
-        
+        assert!(Union(vec![Int, String, Union(vec![Bool, vector.clone()])]).is_subtype_of(&Any));
+
         // Bottom is a suptype of very type
-        assert!(Bottom.is_subtype_of(&Vector));
-        assert!(Bottom.is_subtype_of(&List));
+        assert!(Bottom.is_subtype_of(&vector));
+        assert!(Bottom.is_subtype_of(&list));
         assert!(Bottom.is_subtype_of(&Union(vec![Int, String])));
-        assert!(Bottom.is_subtype_of(&Union(vec![Int, String, Union(vec![Bool, Vector])])));
-        
+        assert!(Bottom.is_subtype_of(&Union(vec![Int, String, Union(vec![Bool, vector.clone()])])));
+
 
         // Most types are not subtypes of each other
         assert!(!Int.is_subtype_of(&String));
-        assert!(!Bool.is_subtype_of(&Vector));
-        assert!(!List.is_subtype_of(&Vector));
-        assert!(!Union(vec![Int]).is_subtype_of(&Vector));
+        assert!(!Bool.is_subtype_of(&vector));
+        assert!(!list.is_subtype_of(&vector));
+        assert!(!Union(vec![Int]).is_subtype_of(&vector));
 
         // same types are subtypes
         assert!(String.is_subtype_of(&String));
-        assert!(Union(vec![Int, String, Union(vec![Bool, Vector])])
-            .is_subtype_of(&Union(vec![Int, String, Union(vec![Bool, Vector])])));
-        
+        assert!(Union(vec![Int, String, Union(vec![Bool, vector.clone()])])
+            .is_subtype_of(&Union(vec![Int, String, Union(vec![Bool, vector.clone()])])));
+
+        // Collections are covariant in their element (sound: immutable).
+        assert!(Type::list(Int).is_subtype_of(&Type::list(Any)));
+        assert!(!Type::list(Any).is_subtype_of(&Type::list(Int)));
+        assert!(!Type::list(Int).is_subtype_of(&Type::vector(Int)));
+        assert!(Type::map(Int, Int).is_subtype_of(&Type::map(Any, Any)));
+
         // concrete types are subtypes of Box
         assert!(Int.is_subtype_of(&Any));
         assert!(String.is_subtype_of(&Any));
         assert!(Bool.is_subtype_of(&Any));
-        assert!(List.is_subtype_of(&Any));
-        assert!(Vector.is_subtype_of(&Any));
+        assert!(list.is_subtype_of(&Any));
+        assert!(vector.is_subtype_of(&Any));
         assert!(Int.is_subtype_of(&Any));
 
 
@@ -954,55 +1001,55 @@ mod ir_types_tests {
             params: vec![Any, Any, Any], 
             return_type: Box::new(Int) 
         }.is_subtype_of(&Function { 
-            params: vec![Int, String, List], 
+            params: vec![Int, String, list.clone()],
             return_type: Box::new(Any) 
         }));
 
         // The opposite relation ship is not true
-        assert!(!Function { params: vec![Int, String, List], return_type: Box::new(Any) }
-        .is_subtype_of(&Function { 
-            params: vec![Any, Any, Any], 
-            return_type: Box::new(Int) 
+        assert!(!Function { params: vec![Int, String, list.clone()], return_type: Box::new(Any) }
+        .is_subtype_of(&Function {
+            params: vec![Any, Any, Any],
+            return_type: Box::new(Int)
         }));
 
         // same if some (all) of the types match exactly
         assert!(Function { 
-            params: vec![Any, String, List], 
+            params: vec![Any, String, list.clone()],
             return_type: Box::new(Int) 
         }.is_subtype_of(&Function { 
-            params: vec![Int, String, List], 
+            params: vec![Int, String, list.clone()],
             return_type: Box::new(Any) 
         }));
 
         // exact match is a subtype
         assert!(Function { 
-            params: vec![Int, String, List], 
+            params: vec![Int, String, list.clone()],
             return_type: Box::new(Int) 
         }.is_subtype_of(&Function { 
-            params: vec![Int, String, List], 
+            params: vec![Int, String, list.clone()],
             return_type: Box::new(Int) 
         }));
 
         // And of course it's false if  param count mismatch
-        assert!(!Function { params: vec![Int, String, List], return_type: Box::new(Any) }
-        .is_subtype_of(&Function { 
-            params: vec![Int], 
-            return_type: Box::new(Int) 
+        assert!(!Function { params: vec![Int, String, list.clone()], return_type: Box::new(Any) }
+        .is_subtype_of(&Function {
+            params: vec![Int],
+            return_type: Box::new(Int)
         }));
 
         // or if param types don't match
-        assert!(!Function { params: vec![Int, List, List], return_type: Box::new(Any) }
+        assert!(!Function { params: vec![Int, list.clone(), list.clone()], return_type: Box::new(Any) }
         .is_subtype_of(&Function { 
-            params: vec![Int, String, List], 
+            params: vec![Int, String, list.clone()],
             return_type: Box::new(Int) 
         }));
 
         // or if return_type doesn't check
         assert!(!Function { 
-            params: vec![Int, String, List], 
+            params: vec![Int, String, list.clone()],
             return_type: Box::new(Int) 
         }.is_subtype_of(&Function { 
-            params: vec![Int, String, List], 
+            params: vec![Int, String, list.clone()],
             return_type: Box::new(String) 
         }));
 
@@ -1047,19 +1094,19 @@ mod ir_types_tests {
     fn test_required_arg_types_list() {
         use Operator::*;
         assert_eq!(ListNew.required_arg_types(), vec![]);
-        assert_eq!(ListCons.required_arg_types(), vec![Type::Any, Type::List]);
-        assert_eq!(ListHead.required_arg_types(), vec![Type::List]);
-        assert_eq!(ListTail.required_arg_types(), vec![Type::List]);
-        assert_eq!(ListLen.required_arg_types(), vec![Type::List]);
+        assert_eq!(ListCons.required_arg_types(), vec![Type::Any, Type::list_of_any()]);
+        assert_eq!(ListHead.required_arg_types(), vec![Type::list_of_any()]);
+        assert_eq!(ListTail.required_arg_types(), vec![Type::list_of_any()]);
+        assert_eq!(ListLen.required_arg_types(), vec![Type::list_of_any()]);
     }
 
     #[test]
     fn test_required_arg_types_vector() {
         use Operator::*;
         assert_eq!(VectorNew.required_arg_types(), vec![]);
-        assert_eq!(VectorGet.required_arg_types(), vec![Type::Vector, Type::Int]);
-        assert_eq!(VectorSet.required_arg_types(), vec![Type::Vector, Type::Int, Type::Any]);
-        assert_eq!(VectorLen.required_arg_types(), vec![Type::Vector]);
+        assert_eq!(VectorGet.required_arg_types(), vec![Type::vector_of_any(), Type::Int]);
+        assert_eq!(VectorSet.required_arg_types(), vec![Type::vector_of_any(), Type::Int, Type::Any]);
+        assert_eq!(VectorLen.required_arg_types(), vec![Type::vector_of_any()]);
     }
 
     #[test]
@@ -1145,7 +1192,7 @@ mod ir_types_tests {
         assert_eq!(Int, Union(vec![Int, String]).meet(&Int));
         assert_eq!(Int, Int.meet(&Union(vec![Int, String])));
         // Incompatible narrowing is still a real contradiction.
-        assert_eq!(Bottom, Union(vec![Int, String]).meet(&List));
+        assert_eq!(Bottom, Union(vec![Int, String]).meet(&Type::list_of_any()));
         // Numeric constraint against a union keeps the numeric members.
         assert_eq!(Union(vec![Int, Float]), Union(vec![Int, Float, String]).meet(&Numeric));
     }
@@ -1157,7 +1204,8 @@ mod ir_types_tests {
         // canonical maps them Boxed. (Numeric is the documented transitional
         // exception: resolved to a concrete type by the apply_types sweep
         // before rep assignment, treated as an unboxed scalar until then.)
-        for ty in [Any, Union(vec![Int, String]), Bottom, String, List, Vector, Map, Set] {
+        for ty in [Any, Union(vec![Int, String]), Bottom, String, Type::list_of_any(),
+                   Type::vector_of_any(), Type::map_of_any(), Type::set_of_any()] {
             assert_eq!(Rep::canonical(&ty), Rep::Boxed, "{ty} must be Boxed-canonical");
         }
         for ty in [Int, Float, Bool, Numeric] {
@@ -1181,7 +1229,7 @@ mod ir_types_tests {
         // Numeric ⊓ non-numeric is inconsistent → Bottom.
         assert_eq!(Bottom, Numeric.meet(&String));
         assert_eq!(Bottom, String.meet(&Numeric));
-        assert_eq!(Bottom, Numeric.meet(&List));
+        assert_eq!(Bottom, Numeric.meet(&Type::list_of_any()));
     }
 
     #[test]
@@ -1224,7 +1272,8 @@ mod ir_types_tests {
         // codegen's `emit_instruction` Coerce case, THEN update this expected list.
         use Type::*;
         let types = [
-            Int, Float, Bool, String, List, Vector, Map, Set,
+            Int, Float, Bool, String, Type::list_of_any(), Type::vector_of_any(),
+            Type::map_of_any(), Type::set_of_any(),
             Any, Numeric, Any, Bottom,
         ];
         let edges: Vec<(&Type, &Type)> = types.iter()
@@ -1260,8 +1309,13 @@ mod ir_types_tests {
         // on union members — the only consumer of Ord — is unsound. This fails
         // if Numeric/Float are declared in a different position than the manual
         // Ord cascade places them.
+        // Includes parameterized collections so the payload-comparing Ord arms
+        // are exercised against the derived PartialOrd, not just the cascade.
         let types = [
-            Int, Float, Bool, String, List, Vector, Map, Set, Any,
+            Int, Float, Bool, String,
+            Type::list_of_any(), Type::list(Int), Type::vector_of_any(), Type::vector(Int),
+            Type::map_of_any(), Type::map(String, Int), Type::set_of_any(), Type::set(Int),
+            Any,
             Function { params: vec![Int], return_type: Box::new(Int) },
             Numeric, Any, Union(vec![Int, String]), Bottom,
         ];

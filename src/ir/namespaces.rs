@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use crate::{ir::ir_types::{SymbolId, Type, GROUND_TYPES}, macro_expander::MacroDef};
+use crate::{ir::ir_types::{SymbolId, Type, ground_types}, macro_expander::MacroDef};
 
 pub const DEFAULT_NAMESPACE_NAME: &str = "user";
 pub const CORE_NAMESPACE_NAME: &str = "core"; 
@@ -296,8 +296,8 @@ impl Namespaces {
 
     fn init_core_namespace() -> Namespace {
         let mut core = Namespace::new("core");
-        for (name, ty) in GROUND_TYPES {
-            core.types.insert((*name).to_string(), ty.clone());
+        for (name, ty) in ground_types() {
+            core.types.insert(name.to_string(), ty);
         }
         core
     }
