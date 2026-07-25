@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use anyhow::{anyhow, bail, Result};
-use crate::ir::ir_types::SpecAbi;
+use crate::ir::ir_types::{SpecAbi, TypeRep};
 
 use super::instructions::{BasicBlock, Function, Instruction, CompilationState, SsaInfo, Terminator};
 use super::ir_types::{BlockId, FunctionId, Rep, SsaId, SpecKey, Type};
@@ -111,7 +111,7 @@ impl<'n> AbstractInterpreter<'n> {
 
         for (i, param_ty) in param_types.iter().enumerate() {
             if i < cloned.params.len() {
-                let declared_ty = self.cs.functions[&original_id].params[i].ty.clone();
+                let declared_ty = self.cs.functions[&original_id].params[i].ty().clone();
                 let clone_ty = declared_ty.meet(param_ty); //
                 if clone_ty == Type::Bottom { 
                     // if arg type and declared type are not compatible
@@ -121,8 +121,7 @@ impl<'n> AbstractInterpreter<'n> {
                     SpecAbi::Canonical => Rep::canonical(&clone_ty),
                     SpecAbi::AllBoxed => Rep::Boxed
                 };
-                cloned.params[i].rep = param_rep;
-                cloned.params[i].ty = clone_ty.clone();
+                cloned.params[i].ty = TypeRep { ty: clone_ty.clone(), rep: param_rep };
                 // SsaInfo must carry the same rep as the param — passes that
                 // read stored reps (normalize_call_args) depend on it.
                 if let Some(&orig_ssa) = original_param_ssas.get(i) {
@@ -130,7 +129,7 @@ impl<'n> AbstractInterpreter<'n> {
                     if let Some(fn_id) = param_fn_ids.get(i).copied().flatten() {
                         self.cs.add_ssa_info_with_rep(new_ssa, param_ty.clone(), param_rep, Some(fn_id));
                     } else {
-                        self.cs.set_ssa_type_and_rep(new_ssa, param_ty.clone(), param_rep);
+                        self.cs.set_ssa_type_and_rep(new_ssa, param_ty.clone().with_rep(param_rep));
                     }
                 }
             }
@@ -139,9 +138,12 @@ impl<'n> AbstractInterpreter<'n> {
         // Copy SSA type info for all remapped SSAs from the original
         for (orig_ssa, new_ssa) in &ssa_remap {
             if let Some(info) = self.cs.lookup_ssa_info(orig_ssa).cloned() {
-                // Don't overwrite params we just set above
+                // Don't overwrite params we just set above.
+                // Carries the rep, not just the type: `add_ssa_info` would
+                // stamp the canonical rep and silently demote the original's
+                // `Int^boxed` (a `count`/`first` dest) to native Int.
                 if !self.cs.ssa_types.contains_key(new_ssa) {
-                    self.cs.add_ssa_info(*new_ssa, info.ty, info.function_id);
+                    self.cs.add_ssa_info_with_rep(*new_ssa, info.ty, info.rep, info.function_id);
                 }
             }
         }
@@ -216,7 +218,7 @@ impl<'n> AbstractInterpreter<'n> {
                 .unwrap_or(Type::Any);
         }
 
-        let has_any_params = f.params.iter().any(|p| p.ty == Type::Any);
+        let has_any_params = f.params.iter().any(|p| *p.ty() == Type::Any);
         let mut return_type = Type::Bottom;
 
         for bb in &f.blocks {
@@ -251,7 +253,7 @@ impl<'n> AbstractInterpreter<'n> {
         for param in &f.params {
             // Preserve the param's declared rep — set_ssa_type would stamp the
             // canonical one, wiping an AllBoxed clone's (T, Boxed) params.
-            self.cs.set_ssa_type_and_rep(param.id, param.ty.clone(), param.rep);
+            self.cs.set_ssa_type_and_rep(param.id, param.ty.clone());
         }
 
         for bb in &f.blocks {
@@ -274,12 +276,18 @@ impl<'n> AbstractInterpreter<'n> {
 
         let mut type_changed = false;
         for i in &bb.instructions {
-            let new_type = self.infer_instruction(i, bb)?;
+            let new_tr = self.infer_instruction(i, bb)?;
             if let Some(dest) = i.dest() {
-                let old_type = self.cs.lookup_ssa_type(&dest.id);
+                // Compare the PAIR, not just the type. A dest seeded with the
+                // canonical rep (a clone's copied SSA info) whose inferred type
+                // is unchanged would otherwise keep the wrong rep forever —
+                // `Count` re-infers to `Int` either way, and the `Int^boxed`
+                // never lands.
+                let old_tr = self.cs.lookup_ssa_info(&dest.id)
+                    .map(|i| (i.ty.clone(), i.rep));
 
-                if old_type != Some(&new_type) {
-                    self.cs.set_ssa_type(dest.id, new_type);
+                if old_tr.as_ref() != Some(&(new_tr.ty.clone(), new_tr.rep)) {
+                    self.cs.set_ssa_type_and_rep(dest.id, new_tr);
                     type_changed = true;
                 }
             }
@@ -288,7 +296,13 @@ impl<'n> AbstractInterpreter<'n> {
         Ok(type_changed)
     }
 
-    fn infer_instruction(&mut self, i: &Instruction, _bb: &BasicBlock) -> Result<Type> {
+    fn infer_instruction(&mut self, i: &Instruction, _bb: &BasicBlock) -> Result<TypeRep> {
+        let ty = self.infer_instruction_type(i, _bb)?;
+        let rep = i.forced_rep(&ty);
+        Ok(TypeRep {ty, rep})
+    }
+
+    fn infer_instruction_type(&mut self, i: &Instruction, _bb: &BasicBlock) -> Result<Type> {
         match i {
             Instruction::Const { value, .. } => Ok(value.ty()),
             Instruction::PrimOp { op, args , ..} => {
@@ -354,7 +368,7 @@ impl<'n> AbstractInterpreter<'n> {
                 } else if let Some(f) = self.cs.functions.get(func) {
                     // For inline lambdas, construct type from function signature
                     Ok(Type::Function {
-                        params: f.params.iter().map(|p| p.ty.clone()).collect(),
+                        params: f.params.iter().map(|p| p.ty().clone()).collect(),
                         return_type: Box::new(f.return_type.clone())
                     })
                 } else {

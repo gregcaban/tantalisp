@@ -533,7 +533,7 @@ mod ir_lowering_tests {
         for bb in &toplevel.blocks {
             for inst in &bb.instructions {
                 if let Instruction::Const { dest, value: Constant::Int(_) } = inst {
-                    assert_eq!(dest.ty, Type::Int, "Int constant should have Type::Int");
+                    assert_eq!(dest.ty(), &Type::Int, "Int constant should have Type::Int");
                 }
             }
         }
@@ -548,7 +548,7 @@ mod ir_lowering_tests {
         for bb in &toplevel.blocks {
             for inst in &bb.instructions {
                 if let Instruction::Const { dest, value: Constant::Bool(_) } = inst {
-                    assert_eq!(dest.ty, Type::Bool, "Bool constant should have Type::Bool");
+                    assert_eq!(dest.ty(), &Type::Bool, "Bool constant should have Type::Bool");
                 }
             }
         }
@@ -563,7 +563,7 @@ mod ir_lowering_tests {
         for bb in &toplevel.blocks {
             for inst in &bb.instructions {
                 if let Instruction::Const { dest, value: Constant::String(_) } = inst {
-                    assert_eq!(dest.ty, Type::String, "String constant should have Type::String");
+                    assert_eq!(dest.ty(), &Type::String, "String constant should have Type::String");
                 }
             }
         }
@@ -585,7 +585,7 @@ mod ir_lowering_tests {
         for bb in &toplevel.blocks {
             for inst in &bb.instructions {
                 if let Instruction::PrimOp { dest, op: Operator::Add, .. } = inst {
-                    assert_eq!(dest.ty, Type::Int, "Add with Int args should produce Type::Int");
+                    assert_eq!(dest.ty(), &Type::Int, "Add with Int args should produce Type::Int");
                 }
             }
         }
@@ -607,7 +607,7 @@ mod ir_lowering_tests {
         for bb in &toplevel.blocks {
             for inst in &bb.instructions {
                 if let Instruction::PrimOp { dest, op: Operator::Eq, .. } = inst {
-                    assert_eq!(dest.ty, Type::Bool, "Eq should always produce Type::Bool");
+                    assert_eq!(dest.ty(), &Type::Bool, "Eq should always produce Type::Bool");
                 }
             }
         }
@@ -640,7 +640,7 @@ mod ir_lowering_tests {
                 if let Instruction::PrimOp { dest, op, .. } = inst {
                     match op {
                         Operator::Add | Operator::Mul | Operator::Sub => {
-                            assert_eq!(dest.ty, Type::Int, "{:?} should produce Type::Int", op);
+                            assert_eq!(dest.ty(), &Type::Int, "{:?} should produce Type::Int", op);
                         }
                         _ => {}
                     }
@@ -677,8 +677,8 @@ mod ir_lowering_tests {
                     if let Instruction::PrimOp { dest, op, .. } = inst {
                         if op == &expected_op {
                             assert_eq!(
-                                dest.ty,
-                                Type::Bool,
+                                dest.ty(),
+                                &Type::Bool,
                                 "{} should always produce Type::Bool",
                                 op_str
                             );
@@ -715,8 +715,8 @@ mod ir_lowering_tests {
                     if let Instruction::PrimOp { dest, op, .. } = inst {
                         if op == &expected_op {
                             assert_eq!(
-                                dest.ty,
-                                Type::Int,
+                                dest.ty(),
+                                &Type::Int,
                                 "{} with Int args should produce Type::Int",
                                 op_str
                             );
@@ -972,7 +972,7 @@ mod ir_lowering_tests {
 
         // All params should initially be Type::Any
         for param in &lambda_func.params {
-            assert_eq!(param.ty, Type::Any, "Parameters should have Type::Any initially");
+            assert_eq!(param.ty(), &Type::Any, "Parameters should have Type::Any initially");
         }
     }
 

@@ -164,6 +164,54 @@ impl fmt::Display for Rep {
     }
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct TypeRep {pub ty: Type, pub rep: Rep}
+
+impl TypeRep {
+    pub fn new(ty: Type, rep: Rep) -> TypeRep {
+        TypeRep { ty, rep }
+    }
+
+    /// The type in its canonical rep — the common case.
+    pub fn of(ty: Type) -> TypeRep {
+        let rep = Rep::canonical(&ty);
+        TypeRep { ty, rep  }
+    }
+
+    /// A `*mut LispValLayout` the compiler knows holds a `ty`. `Int^boxed` —
+    /// what the runtime-dispatched helpers (`count`, `first`, …) produce.
+    pub fn boxed(ty: Type) -> TypeRep {
+        TypeRep { ty, rep: Rep::Boxed }
+    }
+
+    /// An unboxed scalar in a register. Only meaningful for types that have a
+    /// native form (Int/Float/Bool); prefer `of` unless you mean to assert it.
+    pub fn native(ty: Type) -> TypeRep {
+        TypeRep { ty, rep: Rep::Native }
+    }
+}
+
+impl Type {
+    /// Pair this type with an explicit rep: `param_ty.with_rep(param_rep)`.
+    pub fn with_rep(self, rep: Rep) -> TypeRep {
+        TypeRep { ty: self, rep }
+    }
+}
+
+
+
+impl fmt::Display for TypeRep {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}{}", self.ty, self.rep)
+    }
+}
+
+impl From<Type> for TypeRep {
+    fn from(value: Type) -> Self {
+        TypeRep::of(value)
+    }
+}
+
 /// Ground types pre-registered in every `core` namespace at creation. Stored
 /// inline in `Namespace::types` (no interning / `TypeId` indirection), so
 /// registration needs nothing but the namespace itself. Reintroduce interning
@@ -678,7 +726,7 @@ impl Operator {
     /// Returns the types required for each argument by this operator.
     /// Used by backward type inference to refine parameters from Any
     /// when their usage context reveals the required type.
-    pub fn required_arg_types(&self) -> Vec<Type> {
+    pub(crate) fn required_arg_types(&self) -> Vec<Type> {
         use Operator::*;
         match self {
             Add | Sub | Mul | Div | Mod => vec![Type::Numeric, Type::Numeric],
@@ -726,7 +774,7 @@ impl Operator {
         }
     }
 
-    pub fn parse_primop(ns: &str, name: &str) -> Option<Operator> {
+    pub(crate) fn parse_primop(ns: &str, name: &str) -> Option<Operator> {
         if !ns.is_empty() && ns != CORE_NAMESPACE_NAME {
             return None;
         }
@@ -794,15 +842,11 @@ impl Operator {
     }
 
 
-
-    //compute result type of primitive operation
-    pub fn result_type(&self, arg_types: &[Type]) -> Type {
+    pub(crate) fn result_type(&self, arg_types: &[Type]) -> Type { 
         use Operator::*;
-
         // arg_type access helpers 
         let arg = |i: usize| arg_types.get(i);
         let arg_or_any = |i: usize| arg_types.get(i).unwrap_or(&Type::Any);
-
         match self {
             Add | Sub | Mul | Div | Mod => {
                 let known: Vec<&Type> = arg_types.iter()
@@ -819,11 +863,11 @@ impl Operator {
             Lt | Gt | Eq | Le | Ge | Ne => Type::Bool,
             And | Or => Type::Bool,
             Not => {
-                if matches!(arg_types.first(), Some(Type::Bool)) {
-                    Type::Bool
-                } else {
-                    Type::Any
-                }
+                    if matches!(arg_types.first(), Some(Type::Bool)) {
+                        Type::Bool
+                    } else {
+                        Type::Any
+                    }
             },
             // PROJECT — `ListHead`/`VectorGet` are the monomorphic list/vector
             ListHead | VectorGet => arg(0).and_then(Type::elem).cloned().unwrap_or(Type::Any),
@@ -851,12 +895,11 @@ impl Operator {
                 .cloned().unwrap_or(Type::map_of_any()),
             SetRemove | SetDifference => arg(0).filter(|t| matches!(t, Type::Set(..)))
                 .cloned().unwrap_or(Type::set_of_any()),
-            MapMerge => match (arg(0), arg(1)) {
-                (Some(Type::Map(k1, v1)), Some(Type::Map(k2, v2))) =>
-                    Type::map(k1.join(k2), v1.join(v2)),
-                _ => Type::map_of_any(),
+            MapMerge =>  match (arg(0), arg(1)) {
+                    (Some(Type::Map(k1, v1)), Some(Type::Map(k2, v2))) =>
+                        Type::map(k1.join(k2), v1.join(v2)),
+                    _ => Type::map_of_any(),
             },
-
             // WIDEN — note `cons`'s container is arg 1; every other op's is arg 0.
             ListCons => arg(1).map(|c| c.with_elem(arg_or_any(0))).unwrap_or(Type::Any),
             VectorPush | SetAdd => arg(0).map(|c| c.with_elem(arg_or_any(1)))
@@ -885,26 +928,46 @@ impl Operator {
             // concat/union take COLLECTIONS, so they fold their args' elements
             // rather than the args themselves. Erased inputs fold to `Any`, 
             ListConcat => Type::list(Type::join_all(arg_types.iter().filter_map(Type::elem))),
-            SetUnion | SetIntersection =>
-                Type::set(Type::join_all(arg_types.iter().filter_map(Type::elem))),
+            SetUnion | SetIntersection => Type::set(Type::join_all(arg_types.iter().filter_map(Type::elem))),
             MapNew => Type::map_of_any(),
             MapKeys => arg(0).and_then(Type::map_key).cloned().map(Type::list)
                 .unwrap_or(Type::list_of_any()),
             MapVals => arg(0).and_then(Type::map_value).cloned().map(Type::list)
                 .unwrap_or(Type::list_of_any()),
 
-            MapContains => Type::Any,
+            MapContains => Type::Bool,
             ListLen | VectorLen | MapLen | SetLen => Type::Int,
             StringConcat => Type::String,
             StringLen => Type::Int,
-            Count => Type::Any, // runtime returns boxed int (ptr)
-            EmptyQ | ContainsQ | SetContains => Type::Any, // boxed bool (ptr)
+            Count => Type::Int, 
+            EmptyQ | ContainsQ | SetContains => Type::Bool, 
             IsSymbol | IsKeyword | IsString | IsList | IsNil | IsNumber | IsInt
             | IsFloat | IsBool | IsFn | IsMap | IsVector | IsSet => Type::Bool,
             Println => Type::Any, // returns nil
             NanoTime => Type::Int,
             Require => Type::Any, // returns nil
         }
+    }
+
+    pub(crate) fn forced_rep(&self, ty: &Type) -> Rep { 
+        use Operator::*;
+        match self {
+            // -> *mut LispValLayout
+            Count | First | Rest | Seq | EmptyQ | Get | Nth | Conj | ContainsQ
+            | SetContains | MapGet | MapContains | ListHead | VectorGet => Rep::Boxed,
+            // everything else: rep follows the type
+            _ => Rep::canonical(ty),
+        }
+    }
+
+    //compute result type of primitive operation
+    pub(crate) fn result_type_rep(&self, arg_types: &[Type]) -> TypeRep {
+        
+        let ty = self.result_type(arg_types);
+        let rep = self.forced_rep(&ty);
+
+        TypeRep { ty, rep }
+
     }
 }
 
@@ -913,31 +976,44 @@ impl Operator {
 #[derive(Debug, Clone, PartialEq)]
 pub struct TypedValue {
     pub id: SsaId,
-    pub ty: Type,
-    pub rep: Rep,
+    pub ty: TypeRep,
 }
 
 impl TypedValue {
     /// A value in its type's canonical representation.
     pub fn new(id: SsaId, ty: Type) -> TypedValue {
-        let rep = Rep::canonical(&ty);
-        TypedValue { id, ty, rep }
+        Self{ id, ty: ty.into() }
+    }
+
+    pub fn ty(&self) -> &Type {
+        &self.ty.ty
+    }
+
+    pub fn rep(&self) -> Rep {
+        self.ty.rep
     }
 
     /// A value of the given type in the boxed representation
     /// (*mut LispValLayout), regardless of the type's canonical rep.
     pub fn boxed(id: SsaId, ty: Type) -> TypedValue {
-        TypedValue { id, ty, rep: Rep::Boxed }
+        Self { id, ty: TypeRep::boxed(ty) }
+    }
+
+    pub fn with_rep(id: SsaId, ty: TypeRep) -> TypedValue {
+        Self { id, ty }
     }
 }
 
 impl fmt::Display for TypedValue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // Only the non-canonical states are interesting: `%3: Int^boxed`.
-        if self.rep == Rep::canonical(&self.ty) {
-            write!(f, "{}: {}", self.id, self.ty)
+        // `TypeRep`'s own Display always prints the rep — that is the honest
+        // rendering of the pair — but in an IR dump marking every `Any` and
+        // every collection `^boxed` buries the one case a reader is looking for.
+        if self.rep() == Rep::canonical(self.ty()) {
+            write!(f, "{}: {}", self.id, self.ty.ty)
         } else {
-            write!(f, "{}: {}{}", self.id, self.ty, self.rep)
+            write!(f, "{}: {}", self.id, self.ty)
         }
     }
 }
