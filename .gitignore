@@ -16,3 +16,7 @@ test_*.sh
 
 # tbench: regenerable from benchmarks/results/*.json
 benchmarks/results/report.html
+
+# mutation testing artifacts (cargo-mutants)
+mutants.out/
+mutants.out.old/
