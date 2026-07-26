@@ -7,7 +7,7 @@ use crate::{
     Backend, Tantalisp, codegen::runtime::{
         self, DispatchCache, JitCompilerHandle, TAG_FLOAT, TAG_KEYWORD, TAG_LIST, TAG_SYMBOL, alloc_closure, alloc_cons_cell, alloc_lisp_val, alloc_string, lisp_val_decref, lisp_val_incref, lisp_val_print_refcount, runtime_equals, runtime_get_var, runtime_list_concat, runtime_lookup_fn, runtime_map_assoc, runtime_map_contains, runtime_map_dissoc, runtime_map_get, runtime_map_keys, runtime_map_len, runtime_map_merge, runtime_map_new, runtime_map_vals, runtime_poly_assoc, runtime_poly_conj, runtime_poly_contains, runtime_poly_count, runtime_poly_empty_q, runtime_poly_first, runtime_poly_get, runtime_poly_nth, runtime_poly_rest, runtime_poly_seq, runtime_nano_time, runtime_println, runtime_register_fn, runtime_require, runtime_set_add, runtime_set_contains, runtime_set_difference, runtime_set_intersection, runtime_set_len, runtime_set_new, runtime_set_remove, runtime_set_union, runtime_set_var, runtime_specialize_and_call, runtime_vector_get, runtime_vector_len, runtime_vector_new, runtime_vector_push, runtime_vector_set, type_assert_error_handler, value_not_a_function_error_handler
     }, ir::{
-        abstract_interpreter::AbstractInterpreter, instructions::{self, CompilationState, Function, Instruction, Terminator}, ir_types::{BlockId, Constant, FunctionId, FunctionSpecializationInterner, Operator, Rep, SpecAbi, SpecializationKey, SsaId, SymbolId, Type, TypeRep, TypedValue}, lower_to_ir, ref_count_optimizer::RefCountOptimizer, type_applicator::{CoerceAction, TypeApplicator, coerce}
+        abstract_interpreter::AbstractInterpreter, instructions::{self, CompilationState, Function, Instruction, Terminator}, ir_types::{BlockId, Constant, FunctionId, FunctionSpecializationInterner, Operator, Rep, SpecAbi, SpecKey, SpecializationKey, SsaId, SymbolId, Type, TypeRep, TypedValue}, lower_to_ir, ref_count_optimizer::RefCountOptimizer, type_applicator::{CoerceAction, TypeApplicator, coerce}
     }, parser::SExpr
 };
 use crate::ir::namespaces::Namespaces;
@@ -376,7 +376,7 @@ impl<'ctx> CodeGen<'ctx> {
         let spec_cache = ai.take_spec_cache();
 
         // Find the clone that was created for the requested (fn, tags)
-        let cache_key = (func_id, param_types.clone(), no_fn_ids, SpecAbi::AllBoxed);
+        let cache_key = SpecKey::all_boxed(func_id, &param_types);
         let &(clone_id, _) = spec_cache.get(&cache_key).ok_or(anyhow!("runtime_specialise: Empty spec_cache for {:?}", cache_key))?;
 
         // The analysis may create more clones than the requested one (callees
@@ -395,7 +395,7 @@ impl<'ctx> CodeGen<'ctx> {
             if cs.functions.get(id).map(|f| f.is_entry_point()).unwrap_or(true) {
                 continue;
             }
-            to_compile.push((*id, key.3));
+            to_compile.push((*id, key.abi()));
         }
 
         // Pass pipeline per clone, same order as apply_all. Must run for ALL

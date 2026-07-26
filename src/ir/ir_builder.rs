@@ -145,12 +145,20 @@ pub struct IrLoweringContext<'n> {
 }
 
 macro_rules! emit_collection {
-    ($self:expr, $collection_type:expr, $instruction_type:ident, $elements_exprs:expr) => {{
+    ($self:expr, $coll_type_ctor:ident, $instruction_type:ident, $elements_exprs:expr) => {{
             let elements: Vec<SsaId> = $elements_exprs
                 .iter()
                 .map(|e| $self.lower_expr(e))
                 .collect::<Result<Vec<_>>>()?;
-            let dest = $self.builder.fresh_ssa(&mut $self.compilation_state.next_ssa_id, $collection_type);
+            let element_types = elements
+                .iter()
+                .map(|id| $self.get_ssa_type(*id).map(|tr| tr.ty))
+                .collect::<Result<Vec<Type>>>()?;
+            let collection_type = Type::$coll_type_ctor(Type::join_all(element_types.iter()));
+            let dest = $self.builder.fresh_ssa(
+                &mut $self.compilation_state.next_ssa_id, 
+                collection_type);
+
             let dest_id = dest.id;
             let bb = $self.current_block()?;
             bb.emit(Instruction::$instruction_type { dest: dest, elements: elements });
@@ -325,19 +333,19 @@ impl<'n> IrLoweringContext<'n> {
                     let quoted_xs: Vec<SExpr> = xs.iter()
                         .map(|x| SExpr::quoted(x.clone()))
                         .collect();
-                    emit_collection!(self, Type::list_of_any(), MakeList, &quoted_xs)
+                    emit_collection!(self, list, MakeList, &quoted_xs)
                 },
                 SExpr::Vector(xs) => {
                     let quoted_xs: Vec<SExpr> = xs.iter()
                         .map(|x| SExpr::quoted(x.clone()))
                         .collect();
-                    emit_collection!(self, Type::vector_of_any(), MakeVector, &quoted_xs)
+                    emit_collection!(self, vector, MakeVector, &quoted_xs)
                 },
                 SExpr::Set(xs) => {
                     let quoted_xs: Vec<SExpr> = xs.iter()
                         .map(|x| SExpr::quoted(x.clone()))
                         .collect();
-                    emit_collection!(self, Type::set_of_any(), MakeSet, &quoted_xs)
+                    emit_collection!(self, set, MakeSet, &quoted_xs)
                 },
                 SExpr::Map(pairs) => {
                     // Quote keys and values so map literals stay literal under
@@ -346,7 +354,11 @@ impl<'n> IrLoweringContext<'n> {
                         .flat_map(|(k, v)| [SExpr::quoted(k.clone()), SExpr::quoted(v.clone())])
                         .collect();
                     let elements = self.lower_sequence(&flat)?;
-                    let dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, Type::map_of_any());
+                    let element_types = elements.iter()
+                            .map(|id| self.get_ssa_type(*id).map(|tr| tr.ty))
+                            .collect::<Result<Vec<Type>>>()?;
+                    let dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, 
+                        Type::map_type_from_elems(&element_types));
                     let dest_id = dest.id;
                     let bb = self.current_block()?;
                     bb.emit(Instruction::MakeMap { dest, elements });
@@ -387,20 +399,26 @@ impl<'n> IrLoweringContext<'n> {
             e if is_nil(e) => self.emit_nil(),
             SExpr::Symbol(ns, sym) => self.lower_get_var(ns,  sym),
             SExpr::List(args) => self.lower_list(args),
-            SExpr::Vector(sexprs) => emit_collection!(self, Type::vector_of_any(), MakeVector, &sexprs),
+            SExpr::Vector(sexprs) => emit_collection!(self, vector, MakeVector, &sexprs),
             SExpr::Map(pairs) => {
                 // Flatten pairs into [k1, v1, k2, v2, ...]
                 let flat: Vec<SExpr> = pairs.iter()
                     .flat_map(|(k, v)| [k.clone(), v.clone()])
                     .collect();
                 let elements = self.lower_sequence(&flat)?;
-                let dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, Type::map_of_any());
+                let element_type = elements
+                    .iter().map(|&id| self.get_ssa_type(id).map(|tr| tr.ty))
+                    .collect::<Result<Vec<Type>>>()?;
+                let map_ty = Type::map(Type::join_all(
+                        element_type.iter().step_by(2)), 
+                        Type::join_all(element_type.iter().skip(1).step_by(2)));
+                let dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, map_ty);
                 let dest_id = dest.id;
                 let bb = self.current_block()?;
                 bb.emit(Instruction::MakeMap { dest, elements });
                 Ok(dest_id)
             },
-            SExpr::Set(elems) => emit_collection!(self, Type::set_of_any(), MakeSet, &elems),
+            SExpr::Set(elems) => emit_collection!(self, set, MakeSet, &elems),
             SExpr::BuiltinFn(_, _) => bail!("BuiltinFn is only used in Interpreted mode!"),
         }
     }
@@ -557,9 +575,7 @@ impl<'n> IrLoweringContext<'n> {
     }
 
     fn emit_nil(&mut self) -> Result<SsaId> {
-        // TODO - might be that that '() is not Type::Any.. But what instead? List? Bool? 
-        // That's a consequential decision, you might want to think about more, but now is not the best time
-        self.emit_constant(Type::list_of_any(), Constant::Nil)
+        self.emit_constant(Type::list(Type::Bottom), Constant::Nil)
     }
 
     fn emit_type_assert(&mut self, value: SsaId, ty: &Type) -> Result<SsaId> {

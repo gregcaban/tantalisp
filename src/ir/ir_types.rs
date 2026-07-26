@@ -10,8 +10,66 @@ pub enum SpecAbi {
     AllBoxed
 }
 
-/// Key for specialization cache: (original FunctionId, param types, param fn_ids)
-pub type SpecKey = (FunctionId, Vec<Type>, Vec<Option<FunctionId>>, SpecAbi);
+/// How many parametric wrappers a type may keep before the rest widens to
+/// `Any`. A matrix (`[[Float]]`) needs exactly 2, the deepest shape real code
+/// has called for so far.
+pub const MAX_TYPE_DEPTH: usize = 2;
+
+/// Identity of one specialization: which ORIGINAL function, specialized on
+/// which param types, with which function identities flowing in as args, at
+/// which ABI.
+///
+/// Fields are private on purpose: every key must come from a constructor here,
+/// because they sanitize the param types (`Type::sanitize_abstract`). A key
+/// built from raw types looks up an entry analysis never created — the miss is
+/// silent, and the call just stays indirect instead of becoming a `DirectCall`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct SpecKey {
+    func: FunctionId,
+    param_types: Vec<Type>,
+    param_fn_ids: Vec<Option<FunctionId>>,
+    abi: SpecAbi,
+}
+
+impl SpecKey {
+    pub fn new(
+        func: FunctionId,
+        param_types: &[Type],
+        param_fn_ids: &[Option<FunctionId>],
+        abi: SpecAbi,
+    ) -> Self {
+        Self {
+            func,
+            param_types: param_types.iter().map(Type::sanitize_abstract).collect(),
+            param_fn_ids: param_fn_ids.to_vec(),
+            abi,
+        }
+    }
+
+    /// Compile-time `DirectCall` clone: params in their canonical reps.
+    pub fn canonical(
+        func: FunctionId,
+        param_types: &[Type],
+        param_fn_ids: &[Option<FunctionId>],
+    ) -> Self {
+        Self::new(func, param_types, param_fn_ids, SpecAbi::Canonical)
+    }
+
+    /// Runtime tag-typed clone: every param `(T, Boxed)`, boxed return. Function
+    /// identity is exactly what the indirect call site lost, so fn_ids are all
+    /// `None` by construction.
+    pub fn all_boxed(func: FunctionId, param_types: &[Type]) -> Self {
+        Self::new(func, param_types, &vec![None; param_types.len()], SpecAbi::AllBoxed)
+    }
+
+    pub fn func(&self) -> FunctionId { self.func }
+    pub fn abi(&self) -> SpecAbi { self.abi }
+
+    /// The SANITIZED param types — what a clone's params must be built from.
+    /// Never re-derive them from the caller's raw types.
+    pub fn param_types(&self) -> &[Type] { &self.param_types }
+    pub fn param_fn_ids(&self) -> &[Option<FunctionId>] { &self.param_fn_ids }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SsaId(pub u32);
@@ -231,11 +289,15 @@ pub(crate) fn ground_types() -> Vec<(&'static str, Type)>  {
 }
 
 impl Type {
-    pub fn list(elem: Type) -> Type { Type::List(Box::new(elem)) }
-    pub fn vector(elem: Type) -> Type { Type::Vector(Box::new(elem)) }
-    pub fn set(elem: Type) -> Type { Type::Set(Box::new(elem)) }
+    // The container constructors cap nesting on the way in (see `cap_depth`), so
+    // a type deeper than `MAX_TYPE_DEPTH` cannot be built at all — no caller has
+    // to remember to widen. `cap_depth_to` is the one exception: it builds the
+    // raw variants, since going through here would recurse.
+    pub fn list(elem: Type) -> Type { Type::List(Box::new(elem)).cap_depth() }
+    pub fn vector(elem: Type) -> Type { Type::Vector(Box::new(elem)).cap_depth() }
+    pub fn set(elem: Type) -> Type { Type::Set(Box::new(elem)).cap_depth() }
     pub fn map(key: Type, value: Type) -> Type {
-        Type::Map(Box::new(key), Box::new(value))
+        Type::Map(Box::new(key), Box::new(value)).cap_depth()
     }
 
     /// The element-erased containers — equivalent to the pre-M4 nullary variants.
@@ -250,9 +312,38 @@ impl Type {
         !matches!(self, Type::Any | Type::Bottom | Type::Numeric | Type::Union(..))
     } 
 
+    /// Replace the abstract placeholders (`Bottom`, `Numeric`) with `Any` at
+    /// EVERY depth — the normal form for anything that keys a specialization.
+    ///
+    /// Neither may key a clone: no value inhabits `Bottom` (it appears when a
+    /// recursion guard's return flows into a callee's arg), and `Numeric` is a
+    /// transitional abstraction that must not survive to rep assignment.
+    ///
+    /// Depth is what M4 changed. `is_concrete` looks at the container only, so
+    /// `List(Bottom).is_concrete()` is `true` — an empty literal `'()` would
+    /// otherwise key a *different* clone than `(list 1 2)`'s `List(Int)`, a
+    /// spec-cache split that does not exist pre-M4.
+    ///
+    /// `Union` members are left alone: `join` drops `Bottom`, so a union cannot
+    /// carry one, and a `Union` is not concrete anyway.
+    pub fn sanitize_abstract(&self) -> Type {
+        match self {
+            Type::Bottom | Type::Numeric => Type::Any,
+            Type::List(elem) => Type::list(elem.sanitize_abstract()),
+            Type::Vector(elem) => Type::vector(elem.sanitize_abstract()),
+            Type::Set(elem) => Type::set(elem.sanitize_abstract()),
+            Type::Map(k_ty, v_ty) => Type::map(k_ty.sanitize_abstract(), v_ty.sanitize_abstract()),
+            Type::Function { params, return_type } => Type::Function {
+                params: params.iter().map(Type::sanitize_abstract).collect(),
+                return_type: Box::new(return_type.sanitize_abstract()),
+            },
+            ty => ty.clone(),
+        }
+    }
+
     /// The stored element of a homogeneous collection: `List<T>`/`Vector<T>`/
     /// `Set<T>` -> `T`. `Map` is deliberately absent — it has two parameters and
-    /// no single element. 
+    /// no single element.
     pub fn elem(&self) -> Option<&Type> {
         match self {
             Type::List(ty) | Type::Vector(ty) | Type::Set(ty) => Some(ty),
@@ -284,12 +375,60 @@ impl Type {
         tys.fold(Type::Bottom, |acc, t| acc.join(t))
     }
 
+    pub fn map_type_from_elems(args: &[Type]) -> Type {
+        Type::map(
+            Type::join_all(args.iter().step_by(2)),
+            Type::join_all(args.iter().skip(1).step_by(2)))
+    }
+
+    /// Widen parametric nesting deeper than `MAX_TYPE_DEPTH` to `Any`:
+    /// `List<List<Int>>` survives, `List<List<List<Int>>>` becomes
+    /// `List<List<Any>>`.
+    ///
+    /// Two jobs. It bounds `SpecKey` variety, so code that keeps wrapping
+    /// containers cannot mint unboundedly many clones. And it gives the
+    /// recursive return-type iteration a finite-height lattice to climb: a
+    /// `(cons (f x) '())` shape gains a wrapper every round and would never
+    /// settle otherwise.
+    pub fn cap_depth(&self) -> Type {
+        self.cap_depth_to(MAX_TYPE_DEPTH)
+    }
+
+    fn cap_depth_to(&self, budget: usize) -> Type {
+        match self {
+            Type::List(..) | Type::Vector(..) | Type::Set(..) | Type::Map(..)
+                if budget == 0 => Type::Any,
+            Type::List(elem) => Type::List(Box::new(elem.cap_depth_to(budget - 1))),
+            Type::Vector(elem) => Type::Vector(Box::new(elem.cap_depth_to(budget - 1))),
+            Type::Set(elem) => Type::Set(Box::new(elem.cap_depth_to(budget - 1))),
+            Type::Map(k_ty, v_ty) => Type::Map(
+                Box::new(k_ty.cap_depth_to(budget - 1)),
+                Box::new(v_ty.cap_depth_to(budget - 1))),
+            // A Function is not itself a level of nesting — a signature does not
+            // grow by wrapping — but containers inside it still spend budget.
+            Type::Function { params, return_type } => Type::Function {
+                params: params.iter().map(|p| p.cap_depth_to(budget)).collect(),
+                return_type: Box::new(return_type.cap_depth_to(budget)),
+            },
+            Type::Union(tys) =>
+                Type::Union(tys.iter().map(|t| t.cap_depth_to(budget)).collect()),
+            ty => ty.clone(),
+        }
+    }
+
     /// Same container, element **widened** by self.join(other)
     pub fn with_elem(&self, other: &Type) -> Type {
         match self {
             Type::List(ty) => Type::list(ty.join(other)),
             Type::Vector(ty) => Type::vector(ty.join(other)),
             Type::Set(ty) => Type::set(ty.join(other)),
+            // "Not known YET" is not "not knowable". A Bottom container is a
+            // recursive call whose return type has not been derived yet (the
+            // recursion guard's answer), so stay Bottom: join's identity keeps
+            // the other phi branch's information intact and the next fixpoint
+            // round can improve on it. Answering `Any` here is what pinned
+            // `range` to `List<Any>` — it poisons the phi permanently.
+            Type::Bottom => Type::Bottom,
             _ => Type::Any
         }
     }
@@ -883,9 +1022,11 @@ impl Operator {
             },
             MapGet => arg(0).and_then(Type::map_value).cloned().unwrap_or(Type::Any),
 
-            // REST — PRESERVES the container
+            // REST — PRESERVES the container (and a not-yet-derived one stays
+            // not-yet-derived, same rule as `with_elem`).
             ListTail | Rest =>
-                arg(0).filter(|t| t.elem().is_some() || t.map_key().is_some())
+                arg(0).filter(|t| t.elem().is_some() || t.map_key().is_some()
+                    || matches!(t, Type::Bottom))
                     .cloned().unwrap_or(Type::Any),
             // SEQ — always a cons list by definition ("collection → list or nil").
             Seq => arg(0).and_then(Type::seq_elem).map(Type::list).unwrap_or(Type::Any),
@@ -918,18 +1059,19 @@ impl Operator {
                 Some(Type::Map(k_ty, v_ty)) =>
                     Type::map(k_ty.join(arg_or_any(1)), v_ty.join(arg_or_any(2))),
                 Some(vec @ Type::Vector(..)) => vec.with_elem(arg_or_any(2)),
+                Some(Type::Bottom) => Type::Bottom,
                 _ => Type::Any,
             },
 
             // n-ARY constructors. 
-            ListNew => Type::list_of_any(),
-            VectorNew => Type::vector_of_any(),
-            SetNew => Type::set_of_any(),
+            ListNew => Type::list(Type::join_all(arg_types.iter())),
+            VectorNew => Type::vector(Type::join_all(arg_types.iter())),
+            SetNew => Type::set(Type::join_all(arg_types.iter())),
             // concat/union take COLLECTIONS, so they fold their args' elements
             // rather than the args themselves. Erased inputs fold to `Any`, 
             ListConcat => Type::list(Type::join_all(arg_types.iter().filter_map(Type::elem))),
             SetUnion | SetIntersection => Type::set(Type::join_all(arg_types.iter().filter_map(Type::elem))),
-            MapNew => Type::map_of_any(),
+            MapNew => Type::map_type_from_elems(arg_types),
             MapKeys => arg(0).and_then(Type::map_key).cloned().map(Type::list)
                 .unwrap_or(Type::list_of_any()),
             MapVals => arg(0).and_then(Type::map_value).cloned().map(Type::list)
@@ -962,7 +1104,6 @@ impl Operator {
 
     //compute result type of primitive operation
     pub(crate) fn result_type_rep(&self, arg_types: &[Type]) -> TypeRep {
-        
         let ty = self.result_type(arg_types);
         let rep = self.dest_rep(&ty);
 
@@ -1037,8 +1178,7 @@ impl Constant {
             Constant::Bool(_) => Type::Bool,
             Constant::String(_) => Type::String,
             Constant::Unit => Type::Any, 
-            // Stage 2 (M4) will make this List(Bottom) so nil is the join identity.
-            Constant::Nil => Type::list_of_any(), // technically '() is a list? but also acts as bool 
+            Constant::Nil => Type::list(Type::Bottom), 
             Constant::Symbol(_) => Type::Any,
             Constant::Keyword(_) => Type::Any,
             Constant::Float(_) => Type::Float,
@@ -1383,6 +1523,109 @@ mod ir_types_tests {
         assert!(Type::list(Int).is_concrete());
         assert!(Type::list(Bottom).is_concrete());
         assert!(Type::list(Union(vec![Int, String])).is_concrete());
+    }
+
+    #[test]
+    fn test_sanitize_abstract_reaches_every_depth() {
+        use Type::*;
+        // The counterpart to the test above: `List(Bottom)` IS concrete, so
+        // nothing else stops it from keying a specialization. Sanitization is
+        // what keeps an uninhabited element out of a clone's param types.
+        assert_eq!(Any, Bottom.sanitize_abstract());
+        assert_eq!(Any, Numeric.sanitize_abstract());
+        assert_eq!(Type::list_of_any(), Type::list(Bottom).sanitize_abstract());
+        assert_eq!(Type::vector_of_any(), Type::vector(Numeric).sanitize_abstract());
+        assert_eq!(Type::set_of_any(), Type::set(Bottom).sanitize_abstract());
+        assert_eq!(Type::map_of_any(), Type::map(Bottom, Numeric).sanitize_abstract());
+        // Nested, and through a Function's params and return.
+        assert_eq!(Type::list(Type::vector(Any)),
+            Type::list(Type::vector(Bottom)).sanitize_abstract());
+        assert_eq!(
+            Type::Function { params: vec![Type::list(Any)], return_type: Box::new(Any) },
+            Type::Function {
+                params: vec![Type::list(Bottom)],
+                return_type: Box::new(Numeric),
+            }.sanitize_abstract());
+        // Inhabited types are untouched — sanitization must not erase M4's gains.
+        assert_eq!(Type::list(Int), Type::list(Int).sanitize_abstract());
+        assert_eq!(Union(vec![Int, String]), Union(vec![Int, String]).sanitize_abstract());
+    }
+
+    #[test]
+    fn test_numeric_element_can_never_drive_a_native_rep() {
+        // `apply_types` guarantees no bare `Numeric` reaches rep assignment, but
+        // that sweep does not look INSIDE a parametric wrapper — and arithmetic
+        // over abstract operands genuinely produces `Vector<Numeric>` in a
+        // generic body. It needs no sweep of its own, because both routes from
+        // an element type to a representation force Boxed anyway.
+        //
+        // Route 1: every element READ is boxed regardless of what it reads.
+        use Operator::*;
+        for op in [First, Get, Nth, Rest, Seq, Count, ListHead, VectorGet, MapGet] {
+            assert_eq!(Rep::Boxed, op.dest_rep(&Type::Numeric),
+                "{op:?} must box its dest — a Numeric element would otherwise
+                 land in a register with no decided width");
+        }
+        // Route 2: the container is a heap value, so its own rep is Boxed no
+        // matter what the element says.
+        assert_eq!(Rep::Boxed, Rep::canonical(&Type::vector(Type::Numeric)));
+        assert_eq!(Rep::Boxed, Rep::canonical(&Type::list(Type::Numeric)));
+        assert_eq!(Rep::Boxed, Rep::canonical(&Type::map(Type::Numeric, Type::Numeric)));
+        // For contrast, a BARE Numeric is exactly the case that is Native and
+        // therefore does need the §5e sweep — this is why the two differ.
+        assert_eq!(Rep::Native, Rep::canonical(&Type::Numeric));
+    }
+
+    #[test]
+    fn test_cap_depth_keeps_a_matrix_and_widens_past_it() {
+        use Type::*;
+        // Depth 2 is the budget: a matrix survives exactly.
+        assert_eq!(Type::vector(Type::vector(Float)),
+            Type::vector(Type::vector(Float)).cap_depth());
+        // The level PAST the cap becomes Any — the outer shape is kept, only
+        // the unbounded tail is dropped.
+        assert_eq!(Type::list(Type::list(Any)),
+            Type::list(Type::list(Type::list(Int))).cap_depth());
+        assert_eq!(Type::list(Type::list(Any)),
+            Type::list(Type::list(Type::list(Type::list(Int)))).cap_depth());
+        // Shallow types are untouched, and a Map spends one level for both params.
+        assert_eq!(Int, Int.cap_depth());
+        assert_eq!(Type::list(Int), Type::list(Int).cap_depth());
+        assert_eq!(Type::map(Type::list(Int), Type::list(String)),
+            Type::map(Type::list(Int), Type::list(String)).cap_depth());
+        // A Map's own level counts, so each param keeps one more and no others.
+        assert_eq!(Type::map(Type::list(Any), Type::list(Any)),
+            Type::map(Type::list(Type::list(Int)), Type::list(Type::list(Int))).cap_depth());
+    }
+
+    #[test]
+    fn test_container_constructors_cannot_build_past_the_cap() {
+        use Type::*;
+        // The invariant is enforced at construction, so no caller has to
+        // remember to widen — including the ones that build types indirectly.
+        assert_eq!(Type::list(Type::list(Any)),
+            Type::list(Type::list(Type::list(Int))));
+        assert_eq!(Type::vector(Type::vector(Any)),
+            Type::vector(Type::vector(Type::vector(Float))));
+        // …through `with_elem`,
+        assert_eq!(Type::list(Type::list(Any)),
+            Type::list(Type::list(Type::list(Int))).with_elem(&Type::list(Type::list(Int))));
+        // …and through `join`, which is how a phi could otherwise deepen a type
+        // once per loop iteration.
+        assert_eq!(Type::list(Type::list(Any)),
+            Type::list(Type::list(Int)).join(&Type::list(Type::list(Type::list(Int)))));
+    }
+
+    #[test]
+    fn test_spec_key_sanitizes_its_param_types() {
+        use Type::*;
+        // The key is the enforcement point: analysis, rewrite_calls and
+        // runtime_specialize all build one, so none of them can key a clone on
+        // an uninhabited element even when handed raw types.
+        let key = SpecKey::canonical(FunctionId(7), &[Type::list(Bottom), Numeric], &[None, None]);
+        assert_eq!(&[Type::list_of_any(), Any][..], key.param_types());
+        // Keys built from the two sides of the same call agree after sanitizing.
+        assert_eq!(key, SpecKey::canonical(FunctionId(7), &[Type::list_of_any(), Any], &[None, None]));
     }
 
     #[test]

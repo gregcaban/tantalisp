@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod codegen_test {
-    use crate::Tantalisp;
+    use crate::{Backend, Tantalisp};
+    use crate::ir::ir_types::{Rep, Type};
 
     const DEBUG_MODE: bool = false;
 
@@ -1269,6 +1270,118 @@ mod codegen_test {
     // invisible to a bare `(count …)` assertion.
     // =====================================================================
 
+    // ========================================================================
+    // Typed collections (M4) — behavior. The IR-level production is pinned in
+    // type_inference.rs; these assert the same things still RUN, since an
+    // element type that codegen cannot honor is worse than no element type.
+    // ========================================================================
+
+    #[test]
+    fn test_typed_element_flows_into_arithmetic() {
+        // `first` of a `List<Int>` is `Int^boxed`; consuming it as a number is
+        // where the checked unbox has to land.
+        assert_result("(+ 1 (first (list 1 2 3)))", "2");
+        assert_result("(* (first [2 3]) (first (rest [2 3])))", "6");
+        assert_result("(+ 0.5 (first [1.5 2.5]))", "2.0");
+    }
+
+    #[test]
+    fn test_typed_elements_survive_mixed_and_nested_collections() {
+        // A union element stays runnable — nothing may assume a single tag.
+        assert_result(r#"(first (list 1 "s"))"#, "1");
+        assert_result(r#"(first (rest (list 1 "s")))"#, "s");
+        // Matrices: the shape typed collections must keep (Vector<Vector<Float>>).
+        assert_result("(first (first [[1.5 2.5] [3.5 4.5]]))", "1.5");
+        assert_result("(count (first [[1 2 3] [4]]))", "3");
+        // Past the depth cap the element erases, but the value is unchanged.
+        assert_result("(first (first (first [[[7]]])))", "7");
+    }
+
+    #[test]
+    fn test_element_read_of_empty_collection_is_nil_not_a_wrong_int() {
+        // `First : List<T> → T` is PARTIAL — `first` of an empty collection is
+        // nil, so typing it `Int` is a claim the runtime can refuse. As a value
+        // it stays nil (Clojure), and only consuming it as an Int traps, with a
+        // message rather than a misread pointer.
+        assert_result("(first (list))", "nil");
+        assert_result("(first (rest (list 1)))", "nil");
+
+        let err = new_bare().eval("(+ 1 (first (rest (list 1))))")
+            .unwrap_err().to_string();
+        assert!(err.contains("type assertion failed"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn test_collection_ops_preserve_elements_end_to_end() {
+        assert_result("(count (cons 0 (list 1 2)))", "3");
+        assert_result("(first (conj [1 2] 3))", "1");
+        assert_result(r#"(count (concat (list 1) (list "s") (list true)))"#, "3");
+        assert_result("(first (rest (concat (list 1) (list 2))))", "2");
+        assert_result(r#"(count (assoc {"a" 1} "b" 2))"#, "2");
+    }
+
+    #[test]
+    fn test_recursive_builder_runs_with_its_inferred_element() {
+        // The fixpoint's payoff has to survive codegen: a `cons`-shaped
+        // recursion typed `List<Int>` must still produce the right values.
+        let mut lisp = new_bare();
+        lisp.eval("(def build (fn [i n] (if (>= i n) '() (cons i (build (+ i 1) n)))))")
+            .unwrap();
+        assert_eq!(lisp.eval("(build 0 4)").unwrap(), "(0 1 2 3)");
+        assert_eq!(lisp.eval("(count (build 0 10))").unwrap(), "10");
+        assert_eq!(lisp.eval("(+ 1 (first (build 3 9)))").unwrap(), "4");
+    }
+
+    /// The exit criterion of typed collections, as an assertion instead of a
+    /// hand-read IR dump: mapping a NAMED function over a typed collection must
+    /// reach an unboxed `(Int) -> Int` clone. If the element type stops flowing,
+    /// `inc` gets a boxed-param clone from the runtime path instead and this
+    /// goes red while every behavioral test stays green.
+    #[test]
+    fn test_map_over_typed_list_reaches_an_unboxed_callee_clone() {
+        let mut lisp = new_lisp();
+        lisp.eval("(def inc (fn [x] (+ x 1)))").unwrap();
+        assert_eq!(lisp.eval("(map inc (list 1 2 3))").unwrap(), "(2 3 4)");
+
+        let Backend::Jit { cs, .. } = &lisp.backend else {
+            panic!("JIT backend expected");
+        };
+
+        let unboxed_int_clones = cs.functions.values()
+            .filter(|f| cs.clone_origins.contains_key(&f.id))
+            .filter(|f| f.params.iter().any(|p|
+                *p.ty() == Type::Int && p.rep() == Rep::Native))
+            .count();
+
+        assert!(unboxed_int_clones > 0,
+            "no (Int, Native) clone was created — the element type did not reach the callee");
+
+        // And the collection param itself carried its element, which is what
+        // made the arg concrete enough to specialize on.
+        let typed_coll_clones = cs.functions.values()
+            .filter(|f| f.params.iter().any(|p| *p.ty() == Type::list(Type::Int)))
+            .count();
+
+        assert!(typed_coll_clones > 0, "no clone was specialized on List<Int>");
+    }
+
+    /// The prelude's own `range` must fixpoint, not just a recursion written in
+    /// a test. Nothing about the VALUES changes when it stops — `(range 5)`
+    /// still counts 5 — so this is the only place a regression would show.
+    #[test]
+    fn test_prelude_range_fixpoints_to_a_typed_list() {
+        let mut lisp = new_lisp();
+        assert_eq!(lisp.eval("(count (range 5))").unwrap(), "5");
+
+        let Backend::Jit { cs, .. } = &lisp.backend else {
+            panic!("JIT backend expected");
+        };
+
+        assert!(cs.functions.values().any(|f| f.return_type == Type::list(Type::Int)),
+            "range should return List<Int>, got {:?}",
+            cs.functions.values().map(|f| f.return_type.to_string()).collect::<Vec<_>>());
+    }
+
     /// Consuming position: `coerce((Int, Boxed) → (Int, Native))` must insert
     /// the checked unbox, or `get_int_operand` panics on a PointerValue.
     #[test]
@@ -1523,7 +1636,7 @@ mod codegen_test {
         assert_result("(let [x@Int (car (list 5))] (+ x 1))", "6");
         let err = new_bare().eval(r#"(let [x@Int (car (list "s"))] (+ x 1))"#)
             .unwrap_err().to_string();
-        assert!(err.contains("type assertion failed"), "unexpected error: {err}");
+        assert!(err.contains("Type assertion conflict"), "unexpected error: {err}");
     }
 
     // ============================================================================

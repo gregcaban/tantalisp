@@ -93,43 +93,29 @@ impl TypeApplicator {
                                         .any(|instr| matches!(instr, Instruction::LoadCapture { .. })))
                                     .unwrap_or(false);
                                 if !has_captures {
-                                    // rewrite to DirectCall only
-                                    // when EVERY arg type is concrete 
-                                    let arg_types = args.iter()
-                                        .map(|a| ns.lookup_ssa_type(a)
-                                            .cloned()
-                                            .filter(|t| t.is_concrete()))
-                                        .collect::<Option<Vec<Type>>>();
-                                    if let Some(arg_types) = arg_types {
-                                        let arg_fn_ids: Vec<Option<FunctionId>> = args.iter()
-                                            .map(|a| ns.lookup_ssa_info(a).and_then(|i| i.function_id))
-                                            .collect();
-                                        let spec_key = (original, arg_types, arg_fn_ids, SpecAbi::Canonical);
-                                        if let Some((clone_id, _)) = spec_cache.get(&spec_key) {
-                                            let dead_ssa = *func;
-                                            *i = Instruction::DirectCall {
-                                                dest: dest.clone(),
-                                                func: *clone_id,
-                                                args: args.clone(),
-                                            };
-                                            dead_func_ssas.push(dead_ssa);
-                                        }
+                                    // rewrite to DirectCall only when EVERY arg
+                                    // type is concrete — the gate lives in
+                                    // `for_concrete_call`, shared with analysis.
+                                    let spec_key = SpecKey::for_concrete_call(
+                                        ns, f_id, args, SpecAbi::Canonical);
+                                    if let Some((clone_id, _)) =
+                                        spec_key.and_then(|k| spec_cache.get(&k))
+                                    {
+                                        let dead_ssa = *func;
+                                        *i = Instruction::DirectCall {
+                                            dest: dest.clone(),
+                                            func: *clone_id,
+                                            args: args.clone(),
+                                        };
+                                        dead_func_ssas.push(dead_ssa);
                                     }
-
                                 }
                             }
                         }
                     },
                     Instruction::DirectCall { func, args, .. } => {
-                        let callee_original = ns.clone_origins.get(func).copied().unwrap_or(*func);
-                        if callee_original != self_original {
-                            let arg_types: Vec<Type> = args.iter()
-                                .map(|a| ns.lookup_ssa_type(a).cloned().unwrap_or(Type::Any))
-                                .collect();
-                            let arg_fn_ids: Vec<Option<FunctionId>> = args.iter()
-                                .map(|a| ns.lookup_ssa_info(a).and_then(|i| i.function_id))
-                                .collect();
-                            let spec_key = (callee_original, arg_types, arg_fn_ids, SpecAbi::Canonical);
+                        if ns.original_of(*func) != self_original {
+                            let spec_key = SpecKey::for_call(ns, *func, args, SpecAbi::Canonical);
                             if let Some((clone_id, _)) = spec_cache.get(&spec_key) {
                                 if *clone_id != *func {
                                     *func = *clone_id;
