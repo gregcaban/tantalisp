@@ -381,6 +381,40 @@ impl Type {
             Type::join_all(args.iter().skip(1).step_by(2)))
     }
 
+    /// Do these two types describe a value that cannot exist?
+    ///
+    /// Strictly stronger than `meet(..) == Bottom`, which only sees a
+    /// contradiction at the TOP level. `Vector<Int> ⊓ Vector<String>` is
+    /// `Vector<Bottom>`, not `Bottom` — the element collapses but the container
+    /// survives, because an **empty** vector satisfies both claims. That is the
+    /// right lattice answer, and it is also why a conflicting annotation used to
+    /// reach codegen instead of being reported: nothing was ever `Bottom`.
+    ///
+    /// So an element-level contradiction is real only when **both** sides claim
+    /// a concrete element. That guard is what keeps the satisfiable cases out:
+    /// `Vector<Int> ⊓ Vector<Bottom>` is the annotation-meets-`[]` case (element
+    /// `Bottom` is not concrete), and `Vector<Int> ⊓ Vector<Any>` is an
+    /// unrefined value the annotation is entitled to narrow.
+    ///
+    /// No non-emptiness analysis required — the concreteness of the element
+    /// carries the same information for this purpose.
+    pub fn contradicts(&self, other: &Type) -> bool {
+        if self.meet(other) == Type::Bottom {
+            return true;
+        }
+        let elements_contradict = |a: &Type, b: &Type|
+            a.is_concrete() && b.is_concrete() && a.contradicts(b);
+
+        match (self, other) {
+            (Type::List(a), Type::List(b))
+            | (Type::Vector(a), Type::Vector(b))
+            | (Type::Set(a), Type::Set(b)) => elements_contradict(a, b),
+            (Type::Map(k1, v1), Type::Map(k2, v2)) =>
+                elements_contradict(k1, k2) || elements_contradict(v1, v2),
+            _ => false,
+        }
+    }
+
     /// Widen parametric nesting deeper than `MAX_TYPE_DEPTH` to `Any`:
     /// `List<List<Int>>` survives, `List<List<List<Int>>>` becomes
     /// `List<List<Any>>`.
@@ -1556,6 +1590,53 @@ mod ir_types_tests {
         // Inhabited types are untouched — sanitization must not erase M4's gains.
         assert_eq!(Type::list(Int), Type::list(Int).sanitize_abstract());
         assert_eq!(Union(vec![Int, String]), Union(vec![Int, String]).sanitize_abstract());
+    }
+
+    #[test]
+    fn test_contradicts_sees_element_conflicts_that_meet_cannot() {
+        use Type::*;
+        // The whole reason this predicate exists: the meet of two conflicting
+        // containers is NOT Bottom, so a top-level emptiness test misses it.
+        assert_eq!(Type::vector(Bottom), Type::vector(Int).meet(&Type::vector(String)));
+        assert_ne!(Bottom, Type::vector(Int).meet(&Type::vector(String)));
+        assert!(Type::vector(Int).contradicts(&Type::vector(String)));
+
+        // Top-level contradictions still count.
+        assert!(Int.contradicts(&String));
+        assert!(Type::list(Int).contradicts(&Type::vector(Int)));
+
+        // …and every container.
+        assert!(Type::list(Int).contradicts(&Type::list(String)));
+        assert!(Type::set(Int).contradicts(&Type::set(String)));
+        assert!(Type::map(String, Int).contradicts(&Type::map(String, Bool)));
+        assert!(Type::map(String, Int).contradicts(&Type::map(Int, Int)));
+        // Nested, one level down.
+        assert!(Type::vector(Type::vector(Int))
+            .contradicts(&Type::vector(Type::vector(String))));
+
+        // Symmetric — the annotation may be on either side of the comparison.
+        assert!(Type::vector(String).contradicts(&Type::vector(Int)));
+    }
+
+    #[test]
+    fn test_contradicts_permits_the_satisfiable_cases() {
+        use Type::*;
+        // `(let [v@[Int] []] …)` — an EMPTY vector satisfies both claims, and is
+        // exactly why an element conflict collapses the element rather than the
+        // container. Bottom is not concrete, so the guard exempts it.
+        assert!(!Type::vector(Int).contradicts(&Type::vector(Bottom)));
+        assert!(!Type::vector(Bottom).contradicts(&Type::vector(Int)));
+        // An unrefined value is what an annotation is FOR — narrowing, not
+        // conflicting.
+        assert!(!Type::vector(Int).contradicts(&Type::vector(Any)));
+        assert!(!Type::vector(Int).contradicts(&Any));
+        // A union element that still contains the asserted type is satisfiable.
+        assert!(!Type::vector(Int).contradicts(&Type::vector(Union(vec![Int, String]))));
+        // Identical types never contradict.
+        assert!(!Type::vector(Int).contradicts(&Type::vector(Int)));
+        assert!(!Int.contradicts(&Int));
+        // Numeric narrows to Int rather than conflicting with it.
+        assert!(!Int.contradicts(&Numeric));
     }
 
     #[test]

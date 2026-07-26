@@ -1639,6 +1639,96 @@ mod codegen_test {
         assert!(err.contains("Type assertion conflict"), "unexpected error: {err}");
     }
 
+    // ========================================================================
+    // Annotation ELEMENT types (M4 Phase 2). `read_type` returns parametric
+    // types, so an annotation is a type source for element knowledge the same
+    // way inference is — including where inference is structurally blind.
+    // ========================================================================
+
+    #[test]
+    fn test_annot_element_types_parse_in_every_surface_form() {
+        assert_result("(def f (fn [xs@[Int]] (count xs))) (f [1 2 3])", "3");
+        assert_result("(def g (fn [xs@(list Int)] (first xs))) (+ 1 (g (list 5 6)))", "6");
+        assert_result("(def g2 (fn [xs@'(Int)] (count xs))) (g2 (list 5 6))", "2");
+        assert_result(r#"(def p (fn [m@{String Int}] (count m))) (p {"a" 1})"#, "1");
+        assert_result("(def q (fn [s@#{Int}] (count s))) (q #{1 2})", "2");
+        assert_result("(def t (fn [f@(fn [Int] Int)] (f 2))) (t (fn [x] (* x 3)))", "6");
+        // Nested, at the depth cap.
+        assert_result("(def r (fn [m@[[Int]]] (count (first m)))) (r [[1 2 3]])", "3");
+        // let-bindings, not just params.
+        assert_result("(let [v@[Int] [1 2 3]] (first v))", "1");
+        assert_result("(let [v@[Int] [1 2]] (+ 1 (first v)))", "2");
+    }
+
+    /// The point of Phase 2: an annotation is a type source where inference has
+    /// nothing to go on. Structural assertion, because the VALUES are identical
+    /// either way — this is the only thing that can see the annotation working.
+    #[test]
+    fn test_annot_element_type_reaches_a_specialized_clone() {
+        let mut lisp = new_bare();
+        lisp.eval("(def sum-ints (fn [xs@[Int]] (if (seq xs) (+ (first xs) (sum-ints (rest xs))) 0)))")
+            .unwrap();
+        assert_eq!(lisp.eval("(sum-ints [1 2 3])").unwrap(), "6");
+
+        let Backend::Jit { cs, .. } = &lisp.backend else {
+            panic!("JIT backend expected");
+        };
+
+        assert!(cs.functions.values().any(|f|
+                f.params.iter().any(|p| *p.ty() == Type::vector(Type::Int))),
+            "annotation should specialize the clone on Vector<Int>, got {:?}",
+            cs.functions.values()
+                .map(|f| f.params.iter().map(|p| p.ty().to_string()).collect::<Vec<_>>())
+                .collect::<Vec<_>>());
+    }
+
+    /// A conflicting element annotation must be diagnosed, not left to codegen.
+    /// `Vector<Int> ⊓ Vector<String>` is `Vector<Bottom>`, NOT `Bottom`, so the
+    /// top-level emptiness test these paths used to do never fired and the error
+    /// surfaced as `Unexpected value Bottom^boxed in get_int_operand` (or, worse,
+    /// not at all).
+    #[test]
+    fn test_annot_element_conflict_is_diagnosed() {
+        // let-binding, element never consumed as Int — used to return "a".
+        let err = new_bare().eval(r#"(let [v@[Int] ["a" "b"]] (first v))"#)
+            .unwrap_err().to_string();
+        assert!(err.contains("Type assertion conflict"), "unexpected error: {err}");
+
+        // …and when it IS consumed as Int — used to leak get_int_operand.
+        let err = new_bare().eval(r#"(let [v@[Int] ["a"]] (+ 1 (first v)))"#)
+            .unwrap_err().to_string();
+        assert!(err.contains("Type assertion conflict"), "unexpected error: {err}");
+
+        // Annotated parameter vs a conflicting argument, both directions.
+        let err = new_bare().eval(r#"(def h (fn [xs@[Int]] (first xs))) (h ["a"])"#)
+            .unwrap_err().to_string();
+        assert!(err.contains("declares parameter"), "unexpected error: {err}");
+
+        // …including when the body never touches an element — used to return 2.
+        let err = new_bare().eval(r#"(def m (fn [xs@[String]] (count xs))) (m [1 2])"#)
+            .unwrap_err().to_string();
+        assert!(err.contains("declares parameter"), "unexpected error: {err}");
+    }
+
+    /// The cases that LOOK like conflicts and must not be rejected — this is
+    /// what makes the check element-concreteness-based rather than a plain
+    /// `meet == Bottom`.
+    #[test]
+    fn test_annot_element_narrowing_still_permitted() {
+        // An EMPTY collection satisfies any element annotation. Its element type
+        // is Bottom, which is not concrete, so it is exempt by construction —
+        // no non-emptiness analysis needed.
+        assert_result("(let [v@[Int] []] (count v))", "0");
+        assert_result("(let [v@'(Int) '()] (count v))", "0");
+        // …and the container itself must still match: `'()` is a List, so a
+        // Vector annotation on it is a genuine conflict, not a narrowing.
+        let err = new_bare().eval("(let [v@[Int] '()] (count v))")
+            .unwrap_err().to_string();
+        assert!(err.contains("Type assertion conflict"), "unexpected error: {err}");
+        // Narrowing an unrefined value is the entire purpose of an annotation.
+        assert_result("(def w (fn [xs] (let [ys@[Int] xs] (count ys)))) (w [1 2])", "2");
+    }
+
     // ============================================================================
     // Tag-typed runtime specialization — indirect calls where function identity
     // is lost (phi-selected) dispatch through runtime_specialize with real arg
