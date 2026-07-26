@@ -1523,6 +1523,13 @@ mod ir_types_tests {
         assert!(Type::list(Int).is_concrete());
         assert!(Type::list(Bottom).is_concrete());
         assert!(Type::list(Union(vec![Int, String])).is_concrete());
+        // The negative half. Without these the whole predicate can be replaced
+        // by `true` and every test still passes — which is exactly what a
+        // mutation run reported, and it gates M3's monomorphization.
+        assert!(!Any.is_concrete());
+        assert!(!Bottom.is_concrete());
+        assert!(!Numeric.is_concrete());
+        assert!(!Union(vec![Int, String]).is_concrete());
     }
 
     #[test]
@@ -1596,6 +1603,12 @@ mod ir_types_tests {
         // A Map's own level counts, so each param keeps one more and no others.
         assert_eq!(Type::map(Type::list(Any), Type::list(Any)),
             Type::map(Type::list(Type::list(Int)), Type::list(Type::list(Int))).cap_depth());
+        // Every container arm spends budget, not just the two the tests above
+        // happen to nest — the Set arm's decrement survived a mutation run.
+        assert_eq!(Type::set(Type::set(Any)),
+            Type::set(Type::set(Type::set(Int))).cap_depth());
+        assert_eq!(Type::list(Type::set(Any)),
+            Type::list(Type::set(Type::list(Int))).cap_depth());
     }
 
     #[test]
@@ -1647,6 +1660,13 @@ mod ir_types_tests {
         // Maps join key and value independently.
         assert_eq!(Type::map(String, Union(vec![Int, Float])),
             Type::map(String, Int).join(&Type::map(String, Float)));
+        // Vector and Set need their own cases: their join arms can be DELETED
+        // with every other assertion here still passing, since the List and Map
+        // cases exercise different arms.
+        assert_eq!(Type::vector(Union(vec![Int, Float])),
+            Type::vector(Int).join(&Type::vector(Float)));
+        assert_eq!(Type::set(Union(vec![Int, Float])),
+            Type::set(Int).join(&Type::set(Float)));
     }
 
     #[test]
@@ -1663,6 +1683,12 @@ mod ir_types_tests {
         assert_eq!(Type::list(Bottom), Type::list(Int).meet(&Type::list(String)));
         // Different containers are still a genuine contradiction.
         assert_eq!(Bottom, Type::list(Int).meet(&Type::vector(Int)));
+        // Per-container arms, same reason as the join test: Vector, Set and Map
+        // each have their own and none is reached by the List cases above.
+        assert_eq!(Type::vector(Int), Type::vector(Any).meet(&Type::vector(Int)));
+        assert_eq!(Type::set(Int), Type::set(Any).meet(&Type::set(Int)));
+        assert_eq!(Type::map(String, Int),
+            Type::map(Any, Any).meet(&Type::map(String, Int)));
     }
 
     #[test]
