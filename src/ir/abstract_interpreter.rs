@@ -179,11 +179,14 @@ impl<'n> AbstractInterpreter<'n> {
         for (i, param_ty) in param_types.iter().enumerate() {
             if i < cloned.params.len() {
                 let declared_ty = self.cs.functions[&original_id].params[i].ty().clone();
-                let clone_ty = declared_ty.meet(param_ty); //
-                if clone_ty == Type::Bottom { 
-                    // if arg type and declared type are not compatible
-                    bail!("TypeError: FunctionId: {original_id} with param types: {param_types:?} cannot be called with {param_ty} as {i} argument");
+                // Same reason as the TypeAssert arm: an annotated param whose
+                // element conflicts with the argument's meets to a `Vector<Bottom>`
+                // that is not itself `Bottom`, so a top-level test lets the call
+                // through and the failure surfaces later as an internal message.
+                if declared_ty.contradicts(param_ty) {
+                    bail!("TypeError: FunctionId: {original_id} declares parameter {i} as {declared_ty}, cannot be called with {param_ty}");
                 }
+                let clone_ty = declared_ty.meet(param_ty);
                 let param_rep = match abi {
                     SpecAbi::Canonical => Rep::canonical(&clone_ty),
                     SpecAbi::AllBoxed => Rep::Boxed
@@ -466,11 +469,14 @@ impl<'n> AbstractInterpreter<'n> {
                 if current.coerces_to(expected_type) {
                     return Ok(expected_type.clone())
                 }
-                let narrowed_ty = current.meet(expected_type);
-                if narrowed_ty == Type::Bottom  {
-                      bail!("Type assertion conflict: value has type {current}, asserted {expected_type}");
+                // `contradicts`, not `meet(..) == Bottom`: an element-level
+                // conflict leaves the CONTAINER intact (`Vector<Bottom>`), so a
+                // top-level emptiness test never fires for `[Int]` vs `[String]`
+                // and the annotation's lie reaches codegen instead.
+                if current.contradicts(expected_type) {
+                    bail!("Type assertion conflict: value has type {current}, asserted {expected_type}");
                 }
-                Ok(narrowed_ty)
+                Ok(current.meet(expected_type))
             },
         }
     }
