@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use crate::ir::ir_types::{SpecKey, TypeRep};
+use crate::ir::ir_types::{SpecAbi, SpecKey, TypeRep};
 
 use super::ir_types::{BlockId, Constant, FunctionId, Operator, Rep, SsaId, SymbolId, Type, TypedValue};
 
@@ -597,6 +597,37 @@ pub struct SsaInfo {
 }
 
 /// Struct containing all functions and other metadata in current compilation unit
+impl SpecKey {
+    /// Key for a call site whose args are SSA values: types read from `cs`
+    /// (unknown → `Any`), callee resolved to its original.
+    pub(crate) fn for_call(
+        cs: &CompilationState,
+        func: FunctionId,
+        args: &[SsaId],
+        abi: SpecAbi,
+    ) -> SpecKey {
+        let (arg_types, arg_fn_ids) = cs.call_arg_info(args);
+        SpecKey::new(cs.original_of(func), &arg_types, &arg_fn_ids, abi)
+    }
+
+    /// Same, but `None` unless EVERY arg type is concrete — the M3
+    /// monomorphization gate. Analysis and `rewrite_calls` must BOTH go through
+    /// this one: if their gates drift, the rewrite looks up a key analysis never
+    /// created and the call silently stays indirect.
+    pub(crate) fn for_concrete_call(
+        cs: &CompilationState,
+        func: FunctionId,
+        args: &[SsaId],
+        abi: SpecAbi,
+    ) -> Option<SpecKey> {
+        let (arg_types, arg_fn_ids) = cs.call_arg_info(args);
+        arg_types
+            .iter()
+            .all(Type::is_concrete)
+            .then(|| SpecKey::new(cs.original_of(func), &arg_types, &arg_fn_ids, abi))
+    }
+}
+
 pub struct CompilationState {
     pub functions: HashMap<FunctionId, Function>,
     // Ssa -> Type (and other metadata)
@@ -736,6 +767,12 @@ impl CompilationState {
         self.ssa_types.get(id).map(|i| &i.ty)
     }
     
+    /// The original a clone came from (identity for a non-clone). Specializations
+    /// are always keyed on the original, never on another clone.
+    pub(crate) fn original_of(&self, id: FunctionId) -> FunctionId {
+        self.clone_origins.get(&id).copied().unwrap_or(id)
+    }
+
     pub(crate) fn set_entry_fn(&mut self, fn_id: FunctionId)  {
         self.entry_fn_id = Some(fn_id);
     }
@@ -745,6 +782,23 @@ impl CompilationState {
     }
     
     
+    /// Has any specialization of this ORIGINAL been created (at any arg types
+    /// or ABI)? Distinct from `clone_origins`, which answers the reverse.
+    pub(crate) fn has_specialization_of(&self, original: FunctionId) -> bool {
+        self.specialization_cache.keys().any(|k| k.func() == original)
+    }
+
+    /// Arg types and function identities for a call site's SSA args.
+    fn call_arg_info(&self, args: &[SsaId]) -> (Vec<Type>, Vec<Option<FunctionId>>) {
+        let arg_types = args.iter()
+            .map(|a| self.lookup_ssa_type(a).cloned().unwrap_or(Type::Any))
+            .collect();
+        let arg_fn_ids = args.iter()
+            .map(|a| self.lookup_ssa_info(a).and_then(|i| i.function_id))
+            .collect();
+        (arg_types, arg_fn_ids)
+    }
+
     /// Clone a function with fresh SSA IDs but same Block IDs.
     /// Returns the clone (not yet inserted into self.functions)
     /// and the SSA remap table so the caller can propagate type info.

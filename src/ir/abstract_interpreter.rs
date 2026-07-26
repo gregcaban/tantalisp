@@ -7,10 +7,19 @@ use super::ir_types::{BlockId, FunctionId, Rep, SsaId, SpecKey, Type};
 
 const MAX_ITERATIONS: usize = 1000;
 
+/// Rounds of Kleene iteration allowed for one recursive function's return type
+/// (see `iterate_return_type`). Two rounds settle a `cons`-shaped recursion;
+/// the rest is headroom for nesting, bounded because parametric depth is not
+/// yet capped.
+const MAX_FIXPOINT_ROUNDS: usize = 8;
+
 pub(crate) struct AbstractInterpreter<'n> {
     pub(crate) cs: &'n mut CompilationState,
     pub(crate) spec_cache: HashMap<SpecKey, (FunctionId, Type)>,
     in_progress: HashSet<SpecKey>,
+    /// Keys whose analysis consulted the recursion guard, so their first result
+    /// is only F(⊥) and must be iterated.
+    guard_fired: HashSet<SpecKey>,
 }
 
 impl<'n> AbstractInterpreter<'n> {
@@ -19,6 +28,7 @@ impl<'n> AbstractInterpreter<'n> {
             cs,
             spec_cache: HashMap::new(),
             in_progress: HashSet::new(),
+            guard_fired: HashSet::new(),
         }
     }
 
@@ -40,27 +50,22 @@ impl<'n> AbstractInterpreter<'n> {
         param_fn_ids: &[Option<FunctionId>],
         abi: SpecAbi,
     ) -> Result<Type> {
-        // Bottom as a param type is meaningless (no value inhabits Bottom).
-        // It can appear when a recursion guard's return value flows into a callee's arg.
-        // Replace with Any so the clone stays generic for that param.
-        let param_types: Vec<Type> = param_types.iter()
-            .map(|t| match t {
-                Type::Bottom | Type::Numeric => Type::Any,
-                t => t.clone()
-            })
-            .collect();
-        let param_types = &param_types;
-
-        let original_id = self.cs.clone_origins.get(&func_id).copied().unwrap_or(func_id);
-        let spec_key = (original_id, param_types.to_vec(), param_fn_ids.to_vec(), abi);
+        // The key sanitizes the param types (Bottom/Numeric → Any, at every
+        // depth) — see `Type::sanitize_abstract`. Everything downstream, the
+        // clone's own params included, reads them back off the key so the
+        // sanitized form is the only one in play.
+        let spec_key = SpecKey::new(self.cs.original_of(func_id), param_types, param_fn_ids, abi);
+        let param_types = spec_key.param_types().to_vec();
 
         // Cache hit
         if let Some((_, ret_type)) = self.spec_cache.get(&spec_key) {
             return Ok(ret_type.clone());
         }
 
-        // Recursion guard
+        // Recursion guard. Bottom is the ⊥ of the Kleene iteration below, not a
+        // final answer — record that this key's result is provisional.
         if self.in_progress.contains(&spec_key) {
+            self.guard_fired.insert(spec_key.clone());
             return Ok(Type::Bottom);
         }
         self.in_progress.insert(spec_key.clone());
@@ -71,10 +76,16 @@ impl<'n> AbstractInterpreter<'n> {
         let analyze_id = if is_entry {
             func_id
         } else {
-            self.get_or_create_clone(original_id, param_types, param_fn_ids, abi)?
+            self.get_or_create_clone(&spec_key, &param_types)?
         };
 
-        let return_type = self.process_function(&analyze_id, abi)?;
+        let mut return_type = self.process_function(&analyze_id, abi)?;
+
+        // That first pass answered every self-call with Bottom, so its result is
+        // F(⊥) — one step of a Kleene iteration, not the fixpoint. Iterate.
+        if self.guard_fired.remove(&spec_key) {
+            return_type = self.iterate_return_type(&spec_key, analyze_id, abi, return_type)?;
+        }
 
         self.in_progress.remove(&spec_key);
         self.spec_cache.insert(spec_key, (analyze_id, return_type.clone()));
@@ -82,18 +93,74 @@ impl<'n> AbstractInterpreter<'n> {
         Ok(return_type)
     }
 
-    /// Create or reuse a specialized clone of `original_id` with the given param types.
+    /// Kleene iteration for a self-recursive function's return type.
+    ///
+    /// `first` is F(⊥): the body analyzed with the recursion guard answering
+    /// every self-call with `Bottom`. Re-analyze with that answer seeded in the
+    /// spec cache — the cache lookup precedes the recursion guard, so the
+    /// self-call now reads the previous round's type — until the result stops
+    /// moving. For `range-helper` that is two rounds:
+    ///
+    ///   F(⊥)          = phi[List<Bottom> (nil), ListCons(Int, ⊥) = ⊥] = List<Bottom>
+    ///   F(List<⊥>)    = phi[List<Bottom>, ListCons(Int, List<Bottom>)] = List<Int>
+    ///   F(List<Int>)  = List<Int>                                       ← fixed
+    ///
+    /// The chain ascends (each round can only widen what the previous one knew)
+    /// and `cap_depth` keeps its height finite, so it settles. A shape that
+    /// gains a wrapper per round — `(cons (f x) '())` — settles at the cap
+    /// rather than climbing forever. `MAX_FIXPOINT_ROUNDS` is a backstop for
+    /// anything that still fails to converge; it degrades to `Any`, which is
+    /// sound, just imprecise.
+    ///
+    /// CAVEAT — mutual recursion: analyzing A→B→A memoizes B's result while A
+    /// was still provisional, and this loop re-seeds only A. B keeps its
+    /// first-round answer. Every prelude helper is directly self-recursive, so
+    /// this converges today; proper support needs cycle-wide eviction (drop
+    /// every entry cached while the cycle was in progress, not just this key's).
+    fn iterate_return_type(
+        &mut self,
+        spec_key: &SpecKey,
+        analyze_id: FunctionId,
+        abi: SpecAbi,
+        first: Type,
+    ) -> Result<Type> {
+        let mut current = first;
+
+        for _ in 0..MAX_FIXPOINT_ROUNDS {
+            self.spec_cache.insert(spec_key.clone(), (analyze_id, current.clone()));
+
+            let next = self.process_function(&analyze_id, abi)?;
+            if next == current {
+                return Ok(current);
+            }
+            current = next;
+        }
+
+        // Gave up: seed the erased answer and take one more pass, so the body's
+        // SSA types agree with what callers are told. Returning `Any` while the
+        // clone kept the last (arbitrarily deep) round's types would leave the
+        // two disagreeing — and that depth is exactly what the Stage 6 cap is
+        // for. By monotonicity the result under `Any` over-approximates the
+        // real fixpoint, so this is sound, just imprecise.
+        self.spec_cache.insert(spec_key.clone(), (analyze_id, Type::Any));
+        self.process_function(&analyze_id, abi)
+    }
+
+    /// Create or reuse the specialized clone `spec_key` identifies.
     /// Checks namespace.specialization_cache for cross-REPL persistence first.
+    /// `param_types` are the key's own (sanitized) types, passed separately only
+    /// to keep them borrowable while `self` is mutated.
     fn get_or_create_clone(
         &mut self,
-        original_id: FunctionId,
+        spec_key: &SpecKey,
         param_types: &[Type],
-        param_fn_ids: &[Option<FunctionId>],
-        abi: SpecAbi
     ) -> Result<FunctionId> {
+        let original_id = spec_key.func();
+        let abi = spec_key.abi();
+        let param_fn_ids = spec_key.param_fn_ids().to_vec();
+
         // Check cross-REPL specialization cache first
-        let cache_key = (original_id, param_types.to_vec(), param_fn_ids.to_vec(), abi);
-        if let Some(&clone_id) = self.cs.specialization_cache.get(&cache_key) {
+        if let Some(&clone_id) = self.cs.specialization_cache.get(spec_key) {
             return Ok(clone_id);
         }
 
@@ -162,7 +229,7 @@ impl<'n> AbstractInterpreter<'n> {
         }
 
         self.cs.clone_origins.insert(clone_id, original_id);
-        self.cs.specialization_cache.insert(cache_key, clone_id);
+        self.cs.specialization_cache.insert(spec_key.clone(), clone_id);
         self.cs.functions.insert(clone_id, cloned);
 
         Ok(clone_id)
@@ -338,18 +405,16 @@ impl<'n> AbstractInterpreter<'n> {
             },
             Instruction::Call { func, args, .. } => {
                 if let Some(SsaInfo { function_id: Some(f_id), .. }) = self.cs.lookup_ssa_info(func).cloned() {
-                    let arg_types: Vec<Type> = args.iter()
-                        .map(|a| self.cs.lookup_ssa_type(a).cloned().unwrap_or(Type::Any))
-                        .collect();
                     // Monomorphize only when EVERY arg type is concrete;
                     // abstract-arg sites stay indirect and get tag-typed at
-                    // runtime. Must mirror rewrite_calls' gate exactly, or the
-                    // rewrite looks up spec-cache keys analysis never created.
-                    if arg_types.iter().all(|t| t.is_concrete()) {
-                        let arg_fn_ids: Vec<_> = args.iter()
-                            .map(|a| self.cs.lookup_ssa_info(a).and_then(|i| i.function_id))
-                            .collect();
-                        self.analyze_function(f_id, &arg_types, &arg_fn_ids, SpecAbi::Canonical)
+                    // runtime. The gate lives in `for_concrete_call` so it
+                    // cannot drift from rewrite_calls', which would have this
+                    // analysis create keys the rewrite never looks up.
+                    if let Some(key) = SpecKey::for_concrete_call(
+                        self.cs, f_id, args, SpecAbi::Canonical)
+                    {
+                        self.analyze_function(
+                            f_id, key.param_types(), key.param_fn_ids(), key.abi())
                     } else {
                         // Unknown/abstract call: boxed unknown result, like the
                         // no-identity case below.
@@ -375,10 +440,15 @@ impl<'n> AbstractInterpreter<'n> {
                     Ok(Type::Any)
                 }
             },
-            Instruction::MakeVector { .. } => Ok(Type::vector_of_any()),
-            Instruction::MakeMap { .. } => Ok(Type::map_of_any()),
-            Instruction::MakeSet { .. } => Ok(Type::set_of_any()),
-            Instruction::MakeList { .. } => Ok(Type::list_of_any()),
+            Instruction::MakeVector { elements, .. } => Ok(Type::vector(self.compute_element_type(elements))),
+            Instruction::MakeMap { elements, .. } => {
+                Ok(Type::map(
+                    self.type_join_elements(elements.iter().step_by(2)),
+                    self.type_join_elements(elements.iter().skip(1).step_by(2))                
+                ))
+            },
+            Instruction::MakeSet { elements, .. } => Ok(Type::set(self.compute_element_type(elements))),
+            Instruction::MakeList { elements, .. } => Ok(Type::list(self.compute_element_type(elements))),
             Instruction::Retain { .. } | Instruction::Release { .. } => Ok(Type::Any),
             Instruction::Phi { incoming, .. } => {
                 let joined_type = incoming
@@ -403,5 +473,18 @@ impl<'n> AbstractInterpreter<'n> {
                 Ok(narrowed_ty)
             },
         }
+    }
+
+    fn compute_element_type(&mut self, element_ids: &[SsaId]) -> Type {
+        self.type_join_elements(element_ids.iter())
+    }
+
+    fn type_join_elements<'a>(&mut self, element_ids: impl Iterator<Item = &'a SsaId>) -> Type {
+        Type::join_all(
+        element_ids
+            .map(|e| 
+                self.cs
+                .lookup_ssa_type(e)
+                .unwrap_or(&Type::Any)))
     }
 }

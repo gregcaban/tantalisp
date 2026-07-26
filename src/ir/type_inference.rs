@@ -92,7 +92,7 @@ fn backward_refine(ai: &mut AbstractInterpreter) -> Result<()> {
         })
         .filter(|(id, _)| {
             // Skip functions that were already forward-analyzed via a call site
-            !ai.cs.specialization_cache.keys().any(|(orig, _, _, _)| orig == *id)
+            !ai.cs.has_specialization_of(**id)
         })
         .filter_map(|(id, f)| {
             ConstraintSolver::solve_function(f).map(|params| (*id, params))
@@ -114,9 +114,42 @@ fn backward_refine(ai: &mut AbstractInterpreter) -> Result<()> {
 
 #[cfg(test)]
 mod type_inference_tests {
-    use crate::{ir::{namespaces::Namespaces, ir_builder::IrLoweringContext}, lexer::tokenize, parser::parse};
+    use crate::{ir::{namespaces::Namespaces, ir_builder::IrLoweringContext,
+        ir_types::{Rep, TypeRep}}, lexer::tokenize, parser::parse};
 
     use super::*;
+
+    /// Every instruction dest `(Type, Rep)` produced by lowering + inferring
+    /// `source`. Element production is a property of what the passes PRODUCE,
+    /// so these assertions look for a shape rather than naming an SSA id —
+    /// which keeps them stable when unrelated lowering changes renumber things.
+    fn inferred_dests(source: &str) -> Vec<TypeRep> {
+        let mut ir = source_to_ir(source).expect("lowering failed");
+        infer_namespace(&mut ir).expect("inference failed");
+
+        ir.functions.values()
+            .flat_map(|f| f.blocks.iter())
+            .flat_map(|bb| bb.instructions.iter())
+            .filter_map(|i| i.dest().map(|d| d.ty.clone()))
+            .collect()
+    }
+
+    /// `source` produces a value of exactly this type somewhere.
+    fn assert_produces(source: &str, expected: Type) {
+        let produced = inferred_dests(source);
+        assert!(produced.iter().any(|tr| tr.ty == expected),
+            "`{source}` should produce {expected}, got {:?}",
+            produced.iter().map(|tr| tr.ty.to_string()).collect::<Vec<_>>());
+    }
+
+    /// Same, but pins the representation too — `First` on a typed collection is
+    /// the case where type and rep deliberately disagree (`Int^boxed`).
+    fn assert_produces_rep(source: &str, expected: Type, rep: Rep) {
+        let produced = inferred_dests(source);
+        assert!(produced.iter().any(|tr| tr.ty == expected && tr.rep == rep),
+            "`{source}` should produce {expected} as {rep:?}, got {:?}",
+            produced.iter().map(|tr| format!("{}/{:?}", tr.ty, tr.rep)).collect::<Vec<_>>());
+    }
 
     fn source_to_ir(source: &str) -> Result<CompilationState> {
         let mut cs = CompilationState::new();
@@ -581,6 +614,195 @@ mod type_inference_tests {
 
         assert_eq!(int_int_clones.len(), 1,
             "Two calls with same types should reuse one clone, got {}", int_int_clones.len());
+    }
+
+    // ========================================================================
+    // Element production (M4). Everything below was verified by reading IR
+    // dumps by hand while the feature was built — which is exactly why it
+    // needs to be pinned: none of it survives a refactor otherwise.
+    // ========================================================================
+
+    #[test]
+    fn test_literals_produce_their_element_type() {
+        assert_produces("(list 1 2 3)", Type::list(Type::Int));
+        assert_produces("[1 2 3]", Type::vector(Type::Int));
+        assert_produces("#{1 2}", Type::set(Type::Int));
+        assert_produces(r#"(list "a" "b")"#, Type::list(Type::String));
+        assert_produces("[1.5 2.5]", Type::vector(Type::Float));
+        // Quoted literals go down a different lowering path (MakeList, not the
+        // ListNew primop) and must agree.
+        assert_produces("'(1 2 3)", Type::list(Type::Int));
+    }
+
+    #[test]
+    fn test_map_literal_types_keys_and_values_separately() {
+        assert_produces(r#"{"a" 1}"#, Type::map(Type::String, Type::Int));
+        assert_produces(r#"{"a" 1 "b" 2.5}"#,
+            Type::map(Type::String, Type::Union(vec![Type::Int, Type::Float])));
+    }
+
+    #[test]
+    fn test_mixed_elements_join_rather_than_erase() {
+        // The join is the honest answer — a union, not `Any`. `Any` would throw
+        // away everything a downstream `first` could still narrow.
+        assert_produces(r#"(list 1 "s")"#,
+            Type::list(Type::Union(vec![Type::Int, Type::String])));
+        assert_produces(r#"[1 "s"]"#,
+            Type::vector(Type::Union(vec![Type::Int, Type::String])));
+    }
+
+    #[test]
+    fn test_empty_literal_has_bottom_element() {
+        // Bottom is join's identity, which is what lets an empty collection
+        // absorb into a typed one instead of poisoning it to `Any`.
+        assert_produces("(list)", Type::list(Type::Bottom));
+        assert_produces("'()", Type::list(Type::Bottom));
+    }
+
+    #[test]
+    fn test_cons_head_widens_the_element() {
+        assert_produces("(cons 1 (list 2 3))", Type::list(Type::Int));
+        assert_produces(r#"(cons "s" (list 1))"#,
+            Type::list(Type::Union(vec![Type::Int, Type::String])));
+        // Consing onto the empty list is where Bottom-as-identity pays off.
+        assert_produces("(cons 1 '())", Type::list(Type::Int));
+    }
+
+    #[test]
+    fn test_conj_and_assoc_widen_from_the_added_value() {
+        assert_produces("(conj [1 2] 3)", Type::vector(Type::Int));
+        assert_produces(r#"(conj [1 2] "s")"#,
+            Type::vector(Type::Union(vec![Type::Int, Type::String])));
+        assert_produces(r#"(assoc {"a" 1} "b" 2)"#, Type::map(Type::String, Type::Int));
+        assert_produces(r#"(assoc {"a" 1} "b" 2.5)"#,
+            Type::map(Type::String, Type::Union(vec![Type::Int, Type::Float])));
+    }
+
+    #[test]
+    fn test_concat_folds_every_argument_not_just_the_first_two() {
+        // n-ary: a fold that stopped at arity 2 would silently drop `Bool`.
+        assert_produces(r#"(concat (list 1) (list "s") (list true))"#,
+            Type::list(Type::Union(vec![Type::Int, Type::Bool, Type::String])));
+    }
+
+    #[test]
+    fn test_rest_preserves_the_container_and_its_element() {
+        // Contract, not an optimization: it is what lets a specialized loop
+        // keep its element type across iterations.
+        assert_produces("(rest (list 1 2 3))", Type::list(Type::Int));
+        assert_produces("(rest [1 2 3])", Type::vector(Type::Int));
+    }
+
+    #[test]
+    fn test_element_read_is_the_element_type_but_boxed() {
+        // The Stage 4 split in one assertion: `first` of a `List<Int>` is an
+        // `Int` the runtime hands back as a `*mut LispValLayout`. Claiming
+        // native here is what used to panic codegen in `get_int_operand`.
+        assert_produces_rep("(first (list 1 2 3))", Type::Int, Rep::Boxed);
+        assert_produces_rep("(first [1.5])", Type::Float, Rep::Boxed);
+        // `count` is an Int the same way — boxed, but honestly typed.
+        assert_produces_rep("(count (list 1 2 3))", Type::Int, Rep::Boxed);
+        // A nested read yields the inner container, still boxed.
+        assert_produces_rep("(first [[1.5 2.5]])", Type::vector(Type::Float), Rep::Boxed);
+    }
+
+    #[test]
+    fn test_nesting_is_preserved_to_the_cap_and_widened_past_it() {
+        // A matrix is the deepest shape real code needs, and it survives intact.
+        assert_produces("[[1.5 2.5] [3.5 4.5]]", Type::vector(Type::vector(Type::Float)));
+        // Deeper widens rather than minting unbounded SpecKey variety.
+        assert_produces("[[[1]]]", Type::vector(Type::vector(Type::Any)));
+    }
+
+    #[test]
+    fn test_recursive_builder_fixpoints_to_a_typed_element() {
+        // The engine of M4. A cons-shaped recursion cannot type its element in
+        // one pass: the self-call is answered `Bottom` by the recursion guard,
+        // so round one only learns `List<Bottom>` from the nil branch. Round two
+        // feeds that back and `ListCons(Int, List<Bottom>)` closes it to
+        // `List<Int>`. Without the iteration this returns `List<Any>` and every
+        // consumer downstream of `range` stays erased.
+        let source = r#"
+(def build (fn [i n]
+  (if (>= i n)
+      '()
+      (cons i (build (+ i 1) n)))))
+(build 0 5)"#;
+
+        let mut ir = source_to_ir(source).expect("Failed");
+
+        infer_namespace(&mut ir).expect("Inference failed");
+
+        let clone_returns: Vec<_> = ir.functions.values()
+            .filter(|f| ir.clone_origins.contains_key(&f.id))
+            .map(|f| f.return_type.clone())
+            .collect();
+
+        assert!(clone_returns.contains(&Type::list(Type::Int)),
+            "recursive builder should fixpoint to List<Int>, got {clone_returns:?}");
+    }
+
+    #[test]
+    fn test_recursion_fixpoint_terminates_on_unbounded_nesting() {
+        // The chain ascends, but parametric nesting makes the lattice's height
+        // unbounded until the depth cap lands: each round wraps another List
+        // around the last. MAX_FIXPOINT_ROUNDS must stop it and degrade to a
+        // sound answer instead of looping or blowing the stack.
+        let source = r#"
+(def nest (fn [n]
+  (if (<= n 0)
+      '()
+      (cons (nest (- n 1)) '()))))
+(nest 3)"#;
+
+        let mut ir = source_to_ir(source).expect("Failed");
+
+        infer_namespace(&mut ir).expect("Inference should terminate, not diverge");
+
+        // And it degrades to an erased element rather than shipping whatever
+        // depth the last round happened to reach.
+        let deepest = ir.functions.values()
+            .filter(|f| ir.clone_origins.contains_key(&f.id))
+            .map(|f| nesting_depth(&f.return_type))
+            .max().unwrap_or(0);
+
+        assert!(deepest <= 2,
+            "unsettled recursion must not ship a deeply nested type, got depth {deepest}");
+    }
+
+    /// How many parametric wrappers deep a type goes: `List<List<Int>>` is 2.
+    fn nesting_depth(ty: &Type) -> usize {
+        match ty.elem() {
+            Some(inner) => 1 + nesting_depth(inner),
+            None => 0,
+        }
+    }
+
+    #[test]
+    fn test_empty_collection_arg_never_keys_a_bottom_element_clone() {
+        // Since M4 an empty literal is `List(Bottom)` / `Vector(Bottom)` — Bottom
+        // is the element-join identity. But `List(Bottom).is_concrete()` is true,
+        // so nothing else stops it from keying a clone whose param element type
+        // is uninhabited; `SpecKey` sanitizes it to `List(Any)` instead. Both
+        // sides of the call (analysis and rewrite_calls) key the same way.
+        let source = r#"
+(def len (fn [xs] (count xs)))
+(len '())
+(len [])"#;
+
+        let mut ir = source_to_ir(source).expect("Failed");
+
+        infer_namespace(&mut ir).expect("Inference failed");
+
+        let bottom_element_params: Vec<_> = ir.functions.values()
+            .flat_map(|f| f.params.iter().map(move |p| (f.id, p.ty().clone())))
+            .filter(|(_, ty)| matches!(ty.elem(), Some(Type::Bottom))
+                || matches!(ty.map_key(), Some(Type::Bottom))
+                || matches!(ty.map_value(), Some(Type::Bottom)))
+            .collect();
+
+        assert!(bottom_element_params.is_empty(),
+            "no clone may be specialized on an uninhabited element, got {bottom_element_params:?}");
     }
 
     #[test]
