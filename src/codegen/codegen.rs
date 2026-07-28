@@ -377,7 +377,7 @@ impl<'ctx> CodeGen<'ctx> {
 
         // Find the clone that was created for the requested (fn, tags)
         let cache_key = SpecKey::all_boxed(func_id, &param_types);
-        let &(clone_id, _) = spec_cache.get(&cache_key).ok_or(anyhow!("runtime_specialise: Empty spec_cache for {:?}", cache_key))?;
+        let &clone_id = spec_cache.get(&cache_key).ok_or(anyhow!("runtime_specialise: Empty spec_cache for {:?}", cache_key))?;
 
         // The analysis may create more clones than the requested one (callees
         // reached from the body get their own Canonical clones, DirectCalled
@@ -386,7 +386,7 @@ impl<'ctx> CodeGen<'ctx> {
         // comes from its spec-cache key.
         let mut to_compile: Vec<(FunctionId, SpecAbi)> = Vec::new();
         let mut seen: HashSet<FunctionId> = HashSet::new();
-        for (key, (id, _)) in &spec_cache {
+        for (key, id) in &spec_cache {
             if self.emitted_functions.contains(id) || !seen.insert(*id) {
                 continue;
             }

@@ -9,40 +9,99 @@ const MAX_ITERATIONS: usize = 1000;
 
 /// Rounds of Kleene iteration allowed for one recursive function's return type
 /// (see `iterate_return_type`). Two rounds settle a `cons`-shaped recursion;
-/// the rest is headroom for nesting, bounded because parametric depth is not
-/// yet capped.
+/// the rest is a backstop for non-convergence, not a measured bound. Too high
+/// costs compile time on shapes that hit it; too low silently degrades a real
+/// program to `Any` — so it is deliberately generous.
 const MAX_FIXPOINT_ROUNDS: usize = 8;
+
+/// Where a key stands in the analysis. One enum in one map: `spec_cache`,
+/// `in_progress` and `guard_fired` used to be three containers keyed by the
+/// same `SpecKey`, and Stage 7's bug was them disagreeing.
+enum SpecState {
+    /// On the stack, no result yet. A lookup landing here IS the cycle
+    /// detection: flips `recursive` and answers ⊥.
+    InProgress { recursive: bool },
+    /// Cycle head mid-Kleene-iteration; payload is the current seed self-calls
+    /// read back. Distinct from `Provisional` because it must ALSO count as an
+    /// open cycle — fold the two together and `under_open_cycle` goes false
+    /// mid-iteration, every callee marks itself `Settled`, and nothing gets
+    /// evicted again.
+    UnderIteration(Type),
+    /// Computed while someone else's cycle was open, so it rests on that ⊥.
+    /// Evicted and re-derived every round. Payload is NOT ⊥ in general — only
+    /// when the body is strict in the cycle; after the first eviction it tracks
+    /// the head's improving seed.
+    Provisional(Type),
+    /// Fixpoint, or a result no cycle ever touched.
+    Settled(Type)
+}
+
+/// `fid` is the CLONE analyzed for this key, not the original — it is what
+/// `take_spec_cache` hands `rewrite_calls`, so an original here rewrites every
+/// call to the unspecialized all-`Any` function.
+struct AnalysisState { fid: FunctionId, state: SpecState}
+
+impl AnalysisState {
+    fn in_progress(fid: FunctionId) -> AnalysisState {
+        AnalysisState { fid, state: SpecState::InProgress { recursive: false } }
+    }
+}
 
 pub(crate) struct AbstractInterpreter<'n> {
     pub(crate) cs: &'n mut CompilationState,
-    pub(crate) spec_cache: HashMap<SpecKey, (FunctionId, Type)>,
-    in_progress: HashSet<SpecKey>,
-    /// Keys whose analysis consulted the recursion guard, so their first result
-    /// is only F(⊥) and must be iterated.
-    guard_fired: HashSet<SpecKey>,
+    specs: HashMap<SpecKey, AnalysisState>,
 }
 
 impl<'n> AbstractInterpreter<'n> {
     pub fn new(cs: &'n mut CompilationState) -> Self {
         Self {
             cs,
-            spec_cache: HashMap::new(),
-            in_progress: HashSet::new(),
-            guard_fired: HashSet::new(),
+            specs: HashMap::new()
         }
     }
 
-    /// Transfer ownership of the spec_cache out when analysis is complete.
-    pub fn take_spec_cache(self) -> HashMap<SpecKey, (FunctionId, Type)> {
-        self.spec_cache
+    /// Drop every result derived under an open cycle so the next round
+    /// re-derives it against the improved seed. Entries go entirely; re-analysis
+    /// reuses the same clone via `cs.specialization_cache`.
+    fn evict_provisional(&mut self) {
+        self.specs.retain(|_, s| !matches!(s.state, SpecState::Provisional(_)))
+    }
+
+    /// Is any cycle still open? Ask only AFTER clearing your own marker —
+    /// otherwise a head sees itself and marks itself provisional forever.
+    fn under_open_cycle(&self) -> bool {
+        self.specs
+        .values()
+        .any(|s| 
+            matches!(s.state, 
+                SpecState::InProgress { recursive : true }
+                | SpecState::UnderIteration(_)))
+    }
+
+    /// Transfer ownership out when analysis is complete. Only the clone ids
+    /// escape — `rewrite_calls` and `runtime_specialize` never read the types.
+    pub fn take_spec_cache(self) -> HashMap<SpecKey, FunctionId> {
+       HashMap::from_iter(self
+            .specs
+            .into_iter()
+            .map(|(k, s)| (k, s.fid)))
+    }
+
+
+    /// Transition a key. Separate from the lookup so no `&mut` entry borrow is
+    /// held across the `&mut self` calls between transitions.
+    fn set_state(&mut self, key: &SpecKey, state: SpecState) {
+        if let Some(s) = self.specs.get_mut(key) {
+            s.state = state;
+        }
     }
 
     /// Recursively analyze a function with concrete argument types.
     /// Returns the inferred return type.
     ///
     /// For entry functions, analyzes directly. For others, creates/reuses
-    /// a specialized clone. The spec_cache memoizes results; in_progress
-    /// guards against infinite recursion (returns Bottom for cycles).
+    /// a specialized clone. `specs` is both the memo and the recursion guard:
+    /// a lookup that lands on `InProgress` is the cycle, and answers ⊥.
     pub fn analyze_function(
         &mut self,
         func_id: FunctionId,
@@ -58,17 +117,18 @@ impl<'n> AbstractInterpreter<'n> {
         let param_types = spec_key.param_types().to_vec();
 
         // Cache hit
-        if let Some((_, ret_type)) = self.spec_cache.get(&spec_key) {
-            return Ok(ret_type.clone());
+        if let Some(s) = self.specs.get_mut(&spec_key) {
+            match &mut s.state {
+                SpecState::Settled(ty) 
+                | SpecState::UnderIteration(ty) 
+                | SpecState::Provisional(ty) => return Ok(ty.clone()),
+                SpecState::InProgress { recursive } => {
+                    *recursive = true;
+                    return Ok(Type::Bottom);
+                 }
+            }
         }
 
-        // Recursion guard. Bottom is the ⊥ of the Kleene iteration below, not a
-        // final answer — record that this key's result is provisional.
-        if self.in_progress.contains(&spec_key) {
-            self.guard_fired.insert(spec_key.clone());
-            return Ok(Type::Bottom);
-        }
-        self.in_progress.insert(spec_key.clone());
 
         // Entry functions: analyze directly. Others: create/lookup clone.
         let is_entry = self.cs.functions.get(&func_id)
@@ -79,27 +139,42 @@ impl<'n> AbstractInterpreter<'n> {
             self.get_or_create_clone(&spec_key, &param_types)?
         };
 
-        let mut return_type = self.process_function(&analyze_id, abi)?;
+        // insert analyse_id: FunctionId as InProgress 
+        self.specs.insert(spec_key.clone(), AnalysisState::in_progress(analyze_id));
 
-        // That first pass answered every self-call with Bottom, so its result is
-        // F(⊥) — one step of a Kleene iteration, not the fixpoint. Iterate.
-        if self.guard_fired.remove(&spec_key) {
-            return_type = self.iterate_return_type(&spec_key, analyze_id, abi, return_type)?;
+
+        let return_type = self.process_function(&analyze_id, abi)?;
+        let recursive = match self.specs.get(&spec_key).map(|s| &s.state) {
+            Some(SpecState::InProgress { recursive }) => *recursive,
+            _ => bail!("analyze_function: {spec_key:?} left InProgress by its own analysis"),
+        };
+        let return_type = if recursive {
+            // cycle head
+            self.set_state(&spec_key, SpecState::UnderIteration(return_type.clone()));
+            self.iterate_return_type(&spec_key, analyze_id, abi, return_type)?
+        } else {
+            return_type
+        };
+        // Clear current fn open-cycle (state == Settled)
+        self.set_state(&spec_key, SpecState::Settled(return_type.clone()));
+        // before asking if any other function under analysis has a hope cycle
+        if self.under_open_cycle() {
+            // if yes we cannot be sure it's the final type, mark as Provisional
+            self.set_state(&spec_key, SpecState::Provisional(return_type.clone()));
+        } else {
+            // if no open-cycles, mark all provisinal Types as Settled
+            self.settle_provisional();
         }
-
-        self.in_progress.remove(&spec_key);
-        self.spec_cache.insert(spec_key, (analyze_id, return_type.clone()));
 
         Ok(return_type)
     }
 
-    /// Kleene iteration for a self-recursive function's return type.
+    /// Kleene iteration for a recursive function's return type.
     ///
     /// `first` is F(⊥): the body analyzed with the recursion guard answering
-    /// every self-call with `Bottom`. Re-analyze with that answer seeded in the
-    /// spec cache — the cache lookup precedes the recursion guard, so the
-    /// self-call now reads the previous round's type — until the result stops
-    /// moving. For `range-helper` that is two rounds:
+    /// every self-call with `Bottom`. Re-analyze with that answer seeded as
+    /// `UnderIteration` — a lookup reads the seed instead of firing the guard —
+    /// until the result stops moving. For `range-helper` that is two rounds:
     ///
     ///   F(⊥)          = phi[List<Bottom> (nil), ListCons(Int, ⊥) = ⊥] = List<Bottom>
     ///   F(List<⊥>)    = phi[List<Bottom>, ListCons(Int, List<Bottom>)] = List<Int>
@@ -112,11 +187,12 @@ impl<'n> AbstractInterpreter<'n> {
     /// anything that still fails to converge; it degrades to `Any`, which is
     /// sound, just imprecise.
     ///
-    /// CAVEAT — mutual recursion: analyzing A→B→A memoizes B's result while A
-    /// was still provisional, and this loop re-seeds only A. B keeps its
-    /// first-round answer. Every prelude helper is directly self-recursive, so
-    /// this converges today; proper support needs cycle-wide eviction (drop
-    /// every entry cached while the cycle was in progress, not just this key's).
+    /// Mutual recursion: re-seeding the head alone is not enough, because a
+    /// callee reached through the cycle was cached against the head's ⊥ and
+    /// would hit that stale entry every round. Each round evicts the provisional
+    /// entries, so the whole cycle re-derives. Cycle length costs no extra
+    /// rounds — one round makes a full trip, since each member is evicted and
+    /// re-derived transitively.
     fn iterate_return_type(
         &mut self,
         spec_key: &SpecKey,
@@ -127,7 +203,8 @@ impl<'n> AbstractInterpreter<'n> {
         let mut current = first;
 
         for _ in 0..MAX_FIXPOINT_ROUNDS {
-            self.spec_cache.insert(spec_key.clone(), (analyze_id, current.clone()));
+            self.set_state(spec_key, SpecState::UnderIteration(current.clone()));
+            self.evict_provisional();
 
             let next = self.process_function(&analyze_id, abi)?;
             if next == current {
@@ -142,7 +219,8 @@ impl<'n> AbstractInterpreter<'n> {
         // two disagreeing — and that depth is exactly what the Stage 6 cap is
         // for. By monotonicity the result under `Any` over-approximates the
         // real fixpoint, so this is sound, just imprecise.
-        self.spec_cache.insert(spec_key.clone(), (analyze_id, Type::Any));
+        self.set_state(spec_key, SpecState::UnderIteration(Type::Any));
+        self.evict_provisional();
         self.process_function(&analyze_id, abi)
     }
 
@@ -492,5 +570,16 @@ impl<'n> AbstractInterpreter<'n> {
                 self.cs
                 .lookup_ssa_type(e)
                 .unwrap_or(&Type::Any)))
+    }
+    
+    /// No cycle is open, so every cycle that made an entry provisional has
+    /// closed and its result is final. Without this they stay evictable, and a
+    /// later unrelated cycle drops finished work — including its call rewrites.
+    fn settle_provisional(&mut self)  {
+        for s in self.specs.values_mut() {
+            if let SpecState::Provisional(ty) = &s.state {
+                s.state = SpecState::Settled(ty.clone())
+            }
+        }
     }
 }

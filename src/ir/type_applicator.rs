@@ -60,7 +60,7 @@ impl TypeApplicator {
     pub fn rewrite_calls(
         ns: &mut CompilationState,
         f: &mut Function,
-        spec_cache: &HashMap<SpecKey, (FunctionId, Type)>,
+        spec_cache: &HashMap<SpecKey, FunctionId>,
     ) {
         let self_original = ns.clone_origins.get(&f.id).copied().unwrap_or(f.id);
         let mut dead_func_ssas: Vec<SsaId> = Vec::new();
@@ -98,7 +98,7 @@ impl TypeApplicator {
                                     // `for_concrete_call`, shared with analysis.
                                     let spec_key = SpecKey::for_concrete_call(
                                         ns, f_id, args, SpecAbi::Canonical);
-                                    if let Some((clone_id, _)) =
+                                    if let Some(clone_id) =
                                         spec_key.and_then(|k| spec_cache.get(&k))
                                     {
                                         let dead_ssa = *func;
@@ -116,7 +116,7 @@ impl TypeApplicator {
                     Instruction::DirectCall { func, args, .. } => {
                         if ns.original_of(*func) != self_original {
                             let spec_key = SpecKey::for_call(ns, *func, args, SpecAbi::Canonical);
-                            if let Some((clone_id, _)) = spec_cache.get(&spec_key) {
+                            if let Some(clone_id) = spec_cache.get(&spec_key) {
                                 if *clone_id != *func {
                                     *func = *clone_id;
                                 }
@@ -703,7 +703,7 @@ impl TypeApplicator {
     /// entry functions and clones get full rewrite_calls + apply_types.
     pub fn apply_all(
         ns: &mut CompilationState,
-        spec_cache: &HashMap<SpecKey, (FunctionId, Type)>,
+        spec_cache: &HashMap<SpecKey, FunctionId>,
     ) -> Result<()> {
         let func_ids: Vec<FunctionId> = ns.functions.keys().copied().collect();
 

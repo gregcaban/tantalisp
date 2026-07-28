@@ -743,6 +743,89 @@ mod type_inference_tests {
     }
 
     #[test]
+    fn test_mutually_recursive_builder_fixpoints_to_a_typed_element() {
+        // Stage 7. Same cons-shaped recursion as above, but the cycle runs
+        // through a second function. The inner `a` is answered `Bottom` by the
+        // recursion guard, `b` completes on that provisional answer — and the
+        // iteration re-seeds only `a`, so unless `b`'s cache entry is evicted
+        // per round it keeps its first-round `List<Bottom>` and the cycle
+        // settles one level short, silently erasing the element.
+        let source = r#"
+(def a (fn [n]
+  (if (<= n 0)
+      '()
+      (cons n (b (- n 1))))))
+(def b (fn [n] (a n)))
+(a 5)"#;
+
+        let mut ir = source_to_ir(source).expect("Failed");
+
+        infer_namespace(&mut ir).expect("Inference failed");
+
+        let clone_returns: Vec<_> = ir.functions.values()
+            .filter(|f| ir.clone_origins.contains_key(&f.id))
+            .map(|f| f.return_type.clone())
+            .collect();
+
+        assert!(clone_returns.contains(&Type::list(Type::Int)),
+            "mutually recursive builder should fixpoint to List<Int>, got {clone_returns:?}");
+    }
+
+    #[test]
+    fn test_mutual_recursion_cycle_is_rewritten_to_direct_calls() {
+        // The other half of Stage 7. Eviction drops a provisional entry from the
+        // spec cache wholesale, and `rewrite_calls` reads that same cache to turn
+        // `Call` into `DirectCall`. So a cycle member that is evicted in the final
+        // round and never re-derived loses its rewrite silently: the types stay
+        // right, the call just degrades to an indirect one. Nothing else in the
+        // suite notices that.
+        let source = r#"
+(def a (fn [n]
+  (if (<= n 0)
+      '()
+      (cons n (b (- n 1))))))
+(def b (fn [n] (a n)))
+(a 5)"#;
+
+        let mut ir = source_to_ir(source).expect("Failed");
+
+        infer_namespace(&mut ir).expect("Inference failed");
+
+        let clone_ids: Vec<_> = ir.functions.values()
+            .filter(|f| ir.clone_origins.contains_key(&f.id))
+            .map(|f| f.id)
+            .collect();
+        assert!(clone_ids.len() >= 2,
+            "each cycle member should get a clone, got {clone_ids:?}");
+
+        for id in &clone_ids {
+            let f = &ir.functions[id];
+
+            let kept_indirect = f.blocks.iter()
+                .flat_map(|bb| &bb.instructions)
+                .any(|i| matches!(i, Instruction::Call { .. }));
+            assert!(!kept_indirect,
+                "clone {id} kept an indirect Call — its callee's spec-cache entry \
+                 was evicted and never re-derived");
+
+            // Every DirectCall that leaves this clone must land on another clone,
+            // never on an unspecialized original.
+            let outgoing: Vec<_> = f.blocks.iter()
+                .flat_map(|bb| &bb.instructions)
+                .filter_map(|i| match i {
+                    Instruction::DirectCall { func, .. } => Some(*func),
+                    _ => None,
+                })
+                .filter(|t| t != id)
+                .collect();
+            assert!(!outgoing.is_empty(),
+                "clone {id} lost its cross-call to the other cycle member");
+            assert!(outgoing.iter().all(|t| ir.clone_origins.contains_key(t)),
+                "clone {id} calls unspecialized originals: {outgoing:?}");
+        }
+    }
+
+    #[test]
     fn test_recursion_fixpoint_terminates_on_unbounded_nesting() {
         // The chain ascends, but parametric nesting makes the lattice's height
         // unbounded until the depth cap lands: each round wraps another List
