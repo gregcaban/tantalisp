@@ -1826,11 +1826,13 @@ impl<'ctx> CodeGen<'ctx> {
             Operator::Println => {
                 match args {
                     [val_ssa] => {
-                        let val = *self.lookup_ssa_id(val_ssa)?;
-                        let val_ptr = if val.is_pointer_value() {
-                            val.into_pointer_value()
-                        } else {
-                            self.box_int(val.into_int_value())?
+                        let (TypeRep { ty, rep}, val) = self.lookup_ssa_id_with_type(val_ssa)?;
+      
+                        let (ty, rep, val) = (ty.clone(), *rep, *val);
+
+                        let val_ptr = match rep {
+                            Rep::Boxed => val.into_pointer_value(),
+                            Rep::Native => self.box_value(val, &ty, rep)?
                         };
                         let result = self.builder.build_call(self.runtime_println_fn, &[val_ptr.into()], "println")?
                             .try_as_basic_value().left().ok_or(anyhow!("runtime_println returned void"))?;
