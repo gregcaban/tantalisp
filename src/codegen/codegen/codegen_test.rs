@@ -1955,6 +1955,25 @@ mod codegen_test {
         assert_eq!(lisp.eval("(println (quote (a b :c)))").unwrap(), "nil");
     }
 
+    #[test]
+    fn test_println_boxes_native_values_by_representation() {
+        // Found by the benchmark harness (sumf driver, 2026-07-29): the Println
+        // arm boxed every non-pointer operand with box_int, so a Native Float
+        // hit into_int_value() and panicked, and a Native Bool would have been
+        // boxed as an Int. Boxing here must be representation-driven
+        // (box_value), not value-shape-driven. The float literal case
+        // reproduces on its own — `(println 1.5)` — and predates the typed
+        // collections work; what changed is that a Float-returning call now
+        // arrives Native instead of Boxed, which is how the driver hit it.
+        let mut lisp = new_bare();
+        assert_eq!(lisp.eval("(println 1.5)").unwrap(), "nil");
+        assert_eq!(lisp.eval("(println (< 1 2))").unwrap(), "nil");
+        assert_eq!(lisp.eval("(println (+ 0.5 1))").unwrap(), "nil");
+        // The driver's shape: println of a call whose return type is Float.
+        lisp.eval("(def fmain (fn [] (+ 0.0 1)))").unwrap();
+        assert_eq!(lisp.eval("(println (fmain))").unwrap(), "nil");
+    }
+
     // ===== type predicates (symbol?, number?, ... — tag checks → Bool) =====
 
     #[test]
