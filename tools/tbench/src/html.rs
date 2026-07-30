@@ -244,7 +244,6 @@ fn history_view(runs: &[Run]) -> String {
 
     let n_runs = runs.len();
     let x_labels: Vec<String> = runs.iter().map(run_x_label).collect();
-    let first = &runs[0];
 
     let mut out = String::new();
 
@@ -253,22 +252,33 @@ fn history_view(runs: &[Run]) -> String {
     // something different (unitless ratio, not a time), so it must not look
     // like just another benchmark.
     {
-        // Inverted from geomean_speedup so this panel reads the same way as
-        // every raw-time panel around it: down = faster. (1.0 = first run;
-        // 0.5 = on average twice as fast as when tracking began.)
+        // Inverted from the cumulative speedup index so this panel reads the
+        // same way as every raw-time panel around it: down = faster. (1.0 =
+        // first run; 0.5 = on average twice as fast as when tracking began.)
+        // The index is chain-linked — see report::geomean_index for why a
+        // fixed first-run base silently discarded every later-added benchmark.
         let mut points: Vec<(usize, f64, String)> = Vec::new();
-        for (i, r) in runs.iter().enumerate() {
-            if let Some(g) = report::geomean_speedup(&names, first, r, "tantalisp") {
-                if g > 0.0 {
-                    let rel = 1.0 / g;
-                    points.push((i, rel, format!("{}\nrelative runtime: {:.2}x ({:.2}x speedup)", run_x_label(r), rel, g)));
-                }
+        for ((i, r), g) in runs.iter().enumerate().zip(report::geomean_index(&names, runs, "tantalisp")) {
+            if g.index > 0.0 {
+                let rel = 1.0 / g.index;
+                let link = match g.link {
+                    Some((l, n)) => format!("\nvs previous run: {l:.2}x (n={n})"),
+                    None => String::new(),
+                };
+                points.push((
+                    i,
+                    rel,
+                    format!(
+                        "{}\nrelative runtime: {:.2}x ({:.2}x cumulative speedup){}",
+                        run_x_label(r), rel, g.index, link
+                    ),
+                ));
             }
         }
         out.push_str(&panel_wrap_class(
             "panel headline",
-            "whole-suite summary: geomean runtime relative to first run",
-            "↓ lower = faster · unitless: each benchmark ÷ its own first-run time, combined by geometric mean (0.5 = suite runs in half its original time)",
+            "whole-suite summary: chain-linked geomean runtime",
+            "↓ lower = faster · unitless: consecutive runs compared on the benchmarks they share, links multiplied (0.5 = suite runs in half its original time)",
             &render_line_panel(
                 &points,
                 n_runs,
@@ -547,7 +557,7 @@ fn cross_impl_view(runs: &[Run]) -> String {
             .benchmarks
             .iter()
             .find(|b| b.name == *bench && b.impl_name == "tantalisp")
-            .and_then(|b| stats::compute(&b.iters_ns));
+            .and_then(|b| stats::compute(b.samples()));
         let Some(baseline) = baseline else { continue };
         if baseline.min <= 0 {
             continue;
@@ -560,7 +570,7 @@ fn cross_impl_view(runs: &[Run]) -> String {
                 .iter()
                 .find(|b| b.name == *bench && b.impl_name == *impl_name)
             {
-                if let (Some(s), Some(range)) = (stats::compute(&b.iters_ns), stats::range(&b.iters_ns)) {
+                if let (Some(s), Some(range)) = (stats::compute(b.samples()), stats::range(b.samples())) {
                     // A 0ns min is a below-timer-resolution reading, not data:
                     // a zero bar would annihilate the geomean (it multiplies)
                     // and draw as a lying empty slot. Excluded here; the table
@@ -943,7 +953,7 @@ fn distribution_panel(runs: &[Run], bench: &str, impl_list: &[String], newest_co
             for b in &r.file.benchmarks {
                 if b.name == bench && &b.impl_name == impl_name {
                     found = true;
-                    samples.extend(b.iters_ns.iter().copied());
+                    samples.extend(b.samples().iter().copied());
                 }
             }
         }

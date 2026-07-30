@@ -3,6 +3,13 @@ Claude.md
 ToDo.md
 .tantalisp_history
 
+# Symlinks into the iCloud/Obsidian vault where the design docs live. Left
+# untracked deliberately — but while they showed up as untracked, `git status
+# --porcelain` was never empty, so tbench marked every benchmark run "dirty"
+# and `tbench report` (which hides dirty runs) showed nothing by default.
+proposals
+handoff-docs
+
 # OS / editor
 .DS_Store
 .vscode/
