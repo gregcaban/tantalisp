@@ -41,6 +41,26 @@ pub struct BenchmarkResult {
     pub timeout: bool,
 }
 
+impl BenchmarkResult {
+    /// The iteration samples, but **only for a benchmark that passed its
+    /// `expected` gate**. A run that produced the wrong answer, no answer, or
+    /// timed out measured something that isn't the workload, so its timings
+    /// are not data. Every consumer goes through here instead of reading
+    /// `iters_ns` directly.
+    ///
+    /// `cmd_run` also refuses to persist samples for a failed benchmark, so
+    /// for newly-saved files this is belt-and-braces; it is what makes the
+    /// files saved *before* that (2026-07-29 and earlier) safe to report on.
+    pub fn samples(&self) -> &[i64] {
+        if self.ok { &self.iters_ns } else { &[] }
+    }
+
+    /// The warmup samples, under the same gate as [`Self::samples`].
+    pub fn warmup_samples(&self) -> &[i64] {
+        if self.ok { &self.warmup_ns } else { &[] }
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ResultsFile {
     pub schema: u32,
