@@ -1,5 +1,5 @@
 
-use instructions::CompilationState;
+use compilation_state::CompilationState;
 use ir_builder::IrLoweringContext;
 use ref_count_optimizer::RefCountOptimizer;
 
@@ -13,6 +13,8 @@ pub mod special_forms;
 pub mod namespaces;
 pub mod ir_builder;
 mod type_reader;
+mod method_table;
+pub mod compilation_state;
 pub mod abstract_interpreter;
 mod constraint_solver;
 mod type_inference;

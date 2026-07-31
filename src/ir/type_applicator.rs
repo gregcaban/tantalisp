@@ -1,9 +1,10 @@
 use std::collections::HashMap;
 use anyhow::{Context, Result, bail};
+use crate::ir::compilation_state::{CompilationState, SpecKey};
 use crate::ir::ir_types::SpecAbi;
 
-use super::instructions::{Function, Instruction, CompilationState, SsaInfo, Terminator};
-use super::ir_types::{BlockId, FunctionId, Operator, Rep, SsaId, SpecKey, Type, TypeRep, TypedValue};
+use super::instructions::{Function, Instruction, SsaInfo, Terminator};
+use super::ir_types::{BlockId, FunctionId, Operator, Rep, SsaId, Type, TypeRep, TypedValue};
 
 /// What it takes to move a value from one `(Type, Rep)` state to another.
 /// Returned by [`coerce`]; each variant maps 1:1 to an IR instruction (or none).

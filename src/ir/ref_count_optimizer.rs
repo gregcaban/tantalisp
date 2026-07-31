@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 
-use super::{instructions::{Function, Instruction, Terminator, CompilationState}, ir_types::{BlockId, Rep, SsaId, Type}};
+use crate::ir::compilation_state::CompilationState;
+
+use super::{instructions::{Function, Instruction, Terminator}, ir_types::{BlockId, Rep, SsaId, Type}};
 use anyhow::Result;
 
 pub struct RefCountOptimizer {
