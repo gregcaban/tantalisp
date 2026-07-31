@@ -13,13 +13,13 @@ use super::type_applicator::TypeApplicator;
 /// Pass 1: Forward analysis — recursive from entry function (via AbstractInterpreter)
 /// Pass 2: Backward constraint solving — refine uncalled functions from operator usage
 /// Pass 3: Apply types to IR — rewrite calls, insert Box/Unbox, remove redundant boxes
-pub fn infer_namespace(namespace: &mut CompilationState) -> Result<()> {
+pub fn infer_namespace(cs: &mut CompilationState) -> Result<()> {
     // Pre-pass: track MakeClosure instructions for function identity propagation
-    track_closures(namespace)?;
+    track_closures(cs)?;
 
     // Passes 1+2: Forward + backward analysis
     let spec_cache = {
-        let mut ai = AbstractInterpreter::new(namespace);
+        let mut ai = AbstractInterpreter::new(cs);
 
         // Pass 1: Forward analysis (recursive from entry function)
         if let Some(entry_fn_id) = ai.cs.entry_fn_id {
@@ -39,16 +39,16 @@ pub fn infer_namespace(namespace: &mut CompilationState) -> Result<()> {
     }; // ai drops here, releasing &mut namespace
 
     // Pass 3: Apply types to IR
-    TypeApplicator::apply_all(namespace, &spec_cache)?;
+    TypeApplicator::apply_all(cs, &spec_cache)?;
 
     Ok(())
 }
 
-fn track_closures(namespace: &mut CompilationState) -> Result<()> {
-    let func_ids: Vec<_> = namespace.functions.keys().copied().collect();
+fn track_closures(cs: &mut CompilationState) -> Result<()> {
+    let func_ids: Vec<_> = cs.functions.keys().copied().collect();
 
     for func_id in &func_ids {
-        let f = namespace.functions.get(func_id)
+        let f = cs.functions.get(func_id)
             .ok_or(anyhow!("track_closures: FunctionId: {} not found!", func_id))?;
 
         let closures: Vec<_> = f.blocks.iter()
@@ -64,16 +64,16 @@ fn track_closures(namespace: &mut CompilationState) -> Result<()> {
         let creator_id = f.id;
 
         for (dest_id, dest_ty, func) in closures {
-            let func_type = namespace.lookup_global_fn_id(func)
+            let func_type = cs.lookup_global_fn_id(func)
                 .map(|b| b.ty.clone())
                 .or_else(|| {
-                    namespace.functions.get(&func).map(|fn_def| fn_def.get_type())
+                    cs.functions.get(&func).map(|fn_def| fn_def.get_type())
                 })
                 .unwrap_or(dest_ty);
 
-            namespace.add_ssa_info(dest_id, func_type, Some(func));
-            namespace.add_lambda_creator(func, creator_id);
-            namespace.closure_targets.insert(func);
+            cs.add_ssa_info(dest_id, func_type, Some(func));
+            cs.add_lambda_creator(func, creator_id);
+            cs.closure_targets.insert(func);
         }
     }
     Ok(())

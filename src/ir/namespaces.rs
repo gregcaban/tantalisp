@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use crate::{ir::ir_types::{SymbolId, Type, ground_types}, macro_expander::MacroDef};
+use crate::{ir::{ir_types::{Operator, SymbolId, Type, ground_types}, method_table::{MethodEntry, MethodId}}, macro_expander::MacroDef};
 
 pub const DEFAULT_NAMESPACE_NAME: &str = "user";
 pub const CORE_NAMESPACE_NAME: &str = "core"; 
@@ -12,7 +12,8 @@ pub struct Namespace {
     pub types: HashMap<String, Type>,
     pub referred_syms: HashMap<String, String>,
     pub macros: HashMap<String, MacroDef>,
-    pub referred_nss: Vec<String>
+    pub referred_nss: Vec<String>,
+    pub method_table: HashMap<MethodId, MethodEntry>
 }
 
 impl Namespace {
@@ -25,6 +26,7 @@ impl Namespace {
             referred_syms: HashMap::new(),
             macros: HashMap::new(),
             referred_nss: Vec::new(),
+            method_table: HashMap::new()
         }
     }
 
@@ -159,7 +161,7 @@ impl Namespaces {
         };
         // Auto-create the core namespace (special forms + primops registered as
         // sentinels) so resolve fallthroughs to core succeed.
-        nss.namespaces.insert(CORE_NAMESPACE_NAME.to_string(), Self::init_core_namespace());
+        nss.init_core_namespace();
 
         // Create the requested current namespace (unless it IS core).
         if current != CORE_NAMESPACE_NAME {
@@ -294,12 +296,29 @@ impl Namespaces {
         n.resolve_macro(name, &self.namespaces)
     }
 
-    fn init_core_namespace() -> Namespace {
-        let mut core = Namespace::new("core");
+    fn init_core_namespace(&mut self) {
+        let core_ns = Namespace::new(CORE_NAMESPACE_NAME);    
+        self.namespaces.insert(CORE_NAMESPACE_NAME.to_string(), core_ns);
+        let core = self
+            .namespaces
+            .get_mut(CORE_NAMESPACE_NAME)
+            .expect("{CORE_NAMESPACE_NAME} ns was just inserted");
+
         for (name, ty) in ground_types() {
             core.types.insert(name.to_string(), ty);
         }
-        core
+        for (name, op) in Operator::primop_names() {
+            let sym_id = self
+                .resolve_or_intern(CORE_NAMESPACE_NAME, name)
+                .expect("{CORE_NAMESPACE_NAME} ns was just inserted");
+
+            self.namespaces
+                .get_mut(CORE_NAMESPACE_NAME)
+                .unwrap()
+                .method_table
+                .insert(sym_id, op.into());
+            
+        }
     }
     
     pub fn resolve_or_intern(&mut self, ns: &str, name:&str) -> Option<SymbolId> {

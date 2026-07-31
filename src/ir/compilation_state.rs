@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use crate::ir::{instructions::{BasicBlock, Function, GlobalBinding, SsaInfo}, ir_types::{BlockId, FunctionId, Operator, Rep, SpecAbi, SsaId, SymbolId, Type, TypeRep, TypedValue}, method_table::{MethodEntry, MethodId}};
+use crate::ir::{instructions::{BasicBlock, Function, GlobalBinding, SsaInfo}, ir_types::{BlockId, FunctionId, Operator, Rep, SpecAbi, SsaId, SymbolId, Type, TypeRep, TypedValue}};
 
 
 pub struct CompilationState {
@@ -30,9 +30,7 @@ pub struct CompilationState {
     pub next_function_id: u32,
     pub next_ssa_id: u32,  // Global SSA ID counter (unique across all functions)
 
-    pub entry_fn_id: Option<FunctionId>,
-
-    pub method_table: HashMap<MethodId, MethodEntry>
+    pub entry_fn_id: Option<FunctionId>
 }
 
 
@@ -48,7 +46,6 @@ impl CompilationState {
             clone_origins: HashMap::new(),
             specialization_cache: HashMap::new(),
             primop_wrappers: HashMap::new(),
-            method_table: HashMap::new(),
             next_function_id: 0,
             next_ssa_id: 0,
             entry_fn_id: None,

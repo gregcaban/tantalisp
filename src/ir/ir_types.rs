@@ -124,6 +124,10 @@ pub enum Type {
     Bottom,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TypeId(pub u32) ; 
+
+
 /// How a value is materialized in an SSA register, orthogonal to its semantic
 /// `Type` (see `proposals/type-vs-representation.md`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -840,6 +844,74 @@ pub enum Operator {
         Require,
 }
 
+/// Surface name → `Operator`, transcribed row-for-row from the match in
+/// `Operator::parse_primop`. Several names may map to one operator
+/// (`first`/`head`/`car`, `rest`/`tail`/`cdr`).
+pub(crate) const PRIMOP_NAMES: &[(&str, Operator)] = &[
+    ("+", Operator::Add),
+    ("-", Operator::Sub),
+    ("*", Operator::Mul),
+    ("/", Operator::Div),
+    ("mod", Operator::Mod),
+    ("<", Operator::Lt),
+    (">", Operator::Gt),
+    ("=", Operator::Eq),
+    ("<=", Operator::Le),
+    (">=", Operator::Ge),
+    ("!=", Operator::Ne),
+    ("list", Operator::ListNew),
+    ("concat", Operator::ListConcat),
+    ("cons", Operator::ListCons),
+    // Polymorphic collection operations
+    ("count", Operator::Count),
+    ("first", Operator::First),
+    ("head", Operator::First),
+    ("car", Operator::First),
+    ("rest", Operator::Rest),
+    ("tail", Operator::Rest),
+    ("cdr", Operator::Rest),
+    ("seq", Operator::Seq),
+    ("get", Operator::Get),
+    ("nth", Operator::Nth),
+    ("conj", Operator::Conj),
+    ("assoc", Operator::Assoc),
+    ("contains?", Operator::ContainsQ),
+    ("empty?", Operator::EmptyQ),
+    // Type predicates
+    ("symbol?", Operator::IsSymbol),
+    ("keyword?", Operator::IsKeyword),
+    ("string?", Operator::IsString),
+    ("list?", Operator::IsList),
+    ("nil?", Operator::IsNil),
+    ("number?", Operator::IsNumber),
+    ("int?", Operator::IsInt),
+    ("float?", Operator::IsFloat),
+    ("bool?", Operator::IsBool),
+    ("fn?", Operator::IsFn),
+    ("map?", Operator::IsMap),
+    ("vector?", Operator::IsVector),
+    ("set?", Operator::IsSet),
+    // I/O
+    ("println", Operator::Println),
+    ("nano-time", Operator::NanoTime),
+    // require ns
+    ("require", Operator::Require),
+    // Collection constructors (list/cons already listed above)
+    ("vec", Operator::VectorNew),
+    ("hash-map", Operator::MapNew),
+    ("hash-set", Operator::SetNew),
+    // Map-only operations
+    ("dissoc", Operator::MapDissoc),
+    ("keys", Operator::MapKeys),
+    ("vals", Operator::MapVals),
+    ("merge", Operator::MapMerge),
+    // Set-only operations
+    ("disj", Operator::SetRemove),
+    ("union", Operator::SetUnion),
+    ("intersection", Operator::SetIntersection),
+    ("difference", Operator::SetDifference),
+];
+
 impl Operator {
     /// Returns the types required for each argument by this operator.
     /// Used by backward type inference to refine parameters from Any
@@ -890,6 +962,10 @@ impl Operator {
             NanoTime => vec![],
             Require => vec![Type::Any],
         }
+    }
+
+    pub(crate) fn primop_names() -> &'static[(&'static str, Operator)] {
+        PRIMOP_NAMES
     }
 
     pub(crate) fn parse_primop(ns: &str, name: &str) -> Option<Operator> {
