@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use anyhow::{anyhow, bail, Result};
+use crate::ir::compilation_state::CompilationState;
 use crate::ir::special_forms::{is_at_op, is_def, is_defmacro, is_do, is_fn, is_if, is_in_ns, is_let, is_nil, is_prim_op, is_quote, is_special_form};
 use crate::ir::type_applicator::{coerce, CoerceAction};
 use crate::ir::type_reader::read_type;
@@ -8,7 +9,7 @@ use crate::ir::ir_types::{Rep, TypeRep};
 use crate::{ir::{instructions::Terminator, ir_types::{Constant, SsaId, SymbolId}}, parser::SExpr};
 use crate::ir::namespaces::Namespaces;
 use super::{
-    instructions::{BasicBlock, Function, Instruction, CompilationState},
+    instructions::{BasicBlock, Function, Instruction},
     ir_types::{BlockId, FunctionId, Operator, Type, TypedValue},
 };
 

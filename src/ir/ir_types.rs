@@ -15,61 +15,6 @@ pub enum SpecAbi {
 /// has called for so far.
 pub const MAX_TYPE_DEPTH: usize = 2;
 
-/// Identity of one specialization: which ORIGINAL function, specialized on
-/// which param types, with which function identities flowing in as args, at
-/// which ABI.
-///
-/// Fields are private on purpose: every key must come from a constructor here,
-/// because they sanitize the param types (`Type::sanitize_abstract`). A key
-/// built from raw types looks up an entry analysis never created — the miss is
-/// silent, and the call just stays indirect instead of becoming a `DirectCall`.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct SpecKey {
-    func: FunctionId,
-    param_types: Vec<Type>,
-    param_fn_ids: Vec<Option<FunctionId>>,
-    abi: SpecAbi,
-}
-
-impl SpecKey {
-    pub fn new(
-        func: FunctionId,
-        param_types: &[Type],
-        param_fn_ids: &[Option<FunctionId>],
-        abi: SpecAbi,
-    ) -> Self {
-        Self {
-            func,
-            param_types: param_types.iter().map(Type::sanitize_abstract).collect(),
-            param_fn_ids: param_fn_ids.to_vec(),
-            abi,
-        }
-    }
-
-    /// Compile-time `DirectCall` clone: params in their canonical reps.
-    pub fn canonical(
-        func: FunctionId,
-        param_types: &[Type],
-        param_fn_ids: &[Option<FunctionId>],
-    ) -> Self {
-        Self::new(func, param_types, param_fn_ids, SpecAbi::Canonical)
-    }
-
-    /// Runtime tag-typed clone: every param `(T, Boxed)`, boxed return. Function
-    /// identity is exactly what the indirect call site lost, so fn_ids are all
-    /// `None` by construction.
-    pub fn all_boxed(func: FunctionId, param_types: &[Type]) -> Self {
-        Self::new(func, param_types, &vec![None; param_types.len()], SpecAbi::AllBoxed)
-    }
-
-    pub fn func(&self) -> FunctionId { self.func }
-    pub fn abi(&self) -> SpecAbi { self.abi }
-
-    /// The SANITIZED param types — what a clone's params must be built from.
-    /// Never re-derive them from the caller's raw types.
-    pub fn param_types(&self) -> &[Type] { &self.param_types }
-    pub fn param_fn_ids(&self) -> &[Option<FunctionId>] { &self.param_fn_ids }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SsaId(pub u32);
@@ -1222,7 +1167,9 @@ impl Constant {
 
 #[cfg(test)] 
 mod ir_types_tests {
-    use super::*;
+    use crate::ir::compilation_state::SpecKey;
+
+use super::*;
 
     #[test]
     fn test_type_join(){

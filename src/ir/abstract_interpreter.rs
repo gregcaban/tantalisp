@@ -1,9 +1,10 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use anyhow::{anyhow, bail, Result};
+use crate::ir::compilation_state::{CompilationState, SpecKey};
 use crate::ir::ir_types::{SpecAbi, TypeRep};
 
-use super::instructions::{BasicBlock, Function, Instruction, CompilationState, SsaInfo, Terminator};
-use super::ir_types::{BlockId, FunctionId, Rep, SsaId, SpecKey, Type};
+use super::instructions::{BasicBlock, Function, Instruction, SsaInfo, Terminator};
+use super::ir_types::{BlockId, FunctionId, Rep, SsaId, Type};
 
 const MAX_ITERATIONS: usize = 1000;
 

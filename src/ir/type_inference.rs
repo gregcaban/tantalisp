@@ -1,9 +1,10 @@
 use anyhow::{anyhow, Result};
+use crate::ir::compilation_state::CompilationState;
 use crate::ir::ir_types::SpecAbi;
 
 use super::abstract_interpreter::AbstractInterpreter;
 use super::constraint_solver::ConstraintSolver;
-use super::instructions::{Instruction, CompilationState};
+use super::instructions::{Instruction};
 use super::ir_types::{FunctionId, Type};
 use super::type_applicator::TypeApplicator;
 
