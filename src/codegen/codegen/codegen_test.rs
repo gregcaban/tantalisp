@@ -2315,4 +2315,39 @@ mod codegen_test {
         lisp.eval("(def mk (fn [f] (f (list 1) false)))").unwrap();
         assert_eq!(lisp.eval("(mk Box2)").unwrap(), "#Box2{:a (1) :b false}");
     }
+
+    // --- records under the polymorphic ops (Phase R2) ------------------------
+
+    #[test]
+    fn test_record_get_count_contains() {
+        let mut lisp = new_bare();
+        lisp.eval("(deftype Point [x@Int y@Int])").unwrap();
+        lisp.eval("(def p (Point 1 2))").unwrap();
+        assert_eq!(lisp.eval("(get p :x)").unwrap(), "1", "field by keyword");
+        assert_eq!(lisp.eval("(get p :nope)").unwrap(), "nil", "missing key is nil, like maps");
+        assert_eq!(lisp.eval("(count p)").unwrap(), "2", "count = field count");
+        assert_eq!(lisp.eval("(contains? p :y)").unwrap(), "true");
+        assert_eq!(lisp.eval("(contains? p :z)").unwrap(), "false");
+    }
+
+    #[test]
+    fn test_record_assoc_is_persistent_update() {
+        let mut lisp = new_bare();
+        lisp.eval("(deftype Point [x@Int y@Int])").unwrap();
+        lisp.eval("(def p (Point 1 2))").unwrap();
+        assert_eq!(lisp.eval("(assoc p :x 10)").unwrap(), "#Point{:x 10 :y 2}");
+        assert_eq!(lisp.eval("p").unwrap(), "#Point{:x 1 :y 2}", "original untouched");
+        // Result keeps its nominal identity.
+        assert_eq!(lisp.eval("(= (assoc p :x 1) p)").unwrap(), "true");
+    }
+
+    #[test]
+    fn test_record_assoc_unknown_field_errors_records_are_closed() {
+        let mut lisp = new_bare();
+        lisp.eval("(deftype Point [x@Int y@Int])").unwrap();
+        let err = lisp.eval("(assoc (Point 1 2) :z 9)").unwrap_err().to_string();
+        assert!(err.contains("records are closed"), "got: {err}");
+        assert!(err.contains("Point"), "error must name the type; got: {err}");
+        assert_eq!(lisp.eval("(count (Point 1 2))").unwrap(), "2", "session survives");
+    }
 }
