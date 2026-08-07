@@ -423,7 +423,7 @@ impl<'ctx> CodeGen<'ctx> {
             let mut clone_fn = cs.functions.get(id)
                 .ok_or(anyhow!("runtime_specialise: Function not found for clone_id: {id}"))?
                 .clone();
-            TypeApplicator::rewrite_calls(cs, &mut clone_fn, &spec_cache);
+            TypeApplicator::rewrite_calls(cs, nss, &mut clone_fn, &spec_cache);
             TypeApplicator::apply_types(cs, &mut clone_fn, *abi);
             if *abi == SpecAbi::AllBoxed {
                 // The indirect-call ABI needs a boxed return even when the
@@ -1207,6 +1207,9 @@ impl<'ctx> CodeGen<'ctx> {
                     (from, to) => bail!("Instruction::Coerce {from} -> {to} reached codegen with no valid emit path.")
                 }
             },
+            Instruction::MethodCall { .. } => bail!(
+                "dynamic protocol dispatch is not implemented yet (Phase P commit 4) — \
+                 this call site's argument types did not resolve statically"),
             Instruction::MakeRecord { dest, type_id, args } => {
                 // The MakeVector arg-array recipe: alloca an array of boxed
                 // pointers, hand it to the runtime constructor. Args are

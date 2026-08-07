@@ -500,6 +500,44 @@ impl<'n> AbstractInterpreter<'n> {
             // Captured vals are always boxed at runtime: (Any, Boxed).
             // type_applicator will inject Unbox if downstream usage needs a refined type
             Instruction::LoadCapture { .. } => Ok(Type::Any),
+            // THE static-dispatch decision point (§9.2): a protocol call with
+            // resolvable argument types analyzes the chosen impl like any
+            // DirectCall — the caller sees the impl's INFERRED return type
+            // (which may be more specific than the declared contract, the
+            // §4.2 property). Unresolved keeps the declared return and stays
+            // a dynamic-dispatch boundary; concrete-args misses and
+            // ambiguities are compile errors.
+            Instruction::MethodCall { method, args, .. } => {
+                let arg_types: Vec<Type> = args.iter()
+                    .map(|a| self.cs.lookup_ssa_type(a).cloned().unwrap_or(Type::Any))
+                    .collect();
+                let entry = self.nss.method_entry(*method)
+                    .ok_or_else(|| anyhow!("MethodCall to unknown method {method}"))?;
+                match entry.resolve(&arg_types) {
+                    Resolution::One(mi) => match &mi.body {
+                        crate::ir::method_table::MethodBody::Function(fid) => {
+                            let fid = *fid;
+                            let arg_fn_ids: Vec<Option<FunctionId>> = args.iter()
+                                .map(|a| self.cs.lookup_ssa_info(a).and_then(|i| i.function_id))
+                                .collect();
+                            self.analyze_function(fid, &arg_types, &arg_fn_ids, SpecAbi::Canonical)
+                        }
+                        crate::ir::method_table::MethodBody::Intrinsic(op) => {
+                            Ok(self.method_result_type(op, &arg_types))
+                        }
+                    },
+                    Resolution::Unresolved => Ok(entry.sig.return_type.clone()),
+                    Resolution::Ambiguous(cands) => bail!(
+                        "ambiguous method call '{}' for ({}): {} impls match with no most-specific winner",
+                        self.nss.symbol_name(*method).unwrap_or("?"),
+                        arg_types.iter().map(|t| self.nss.display_type(t)).collect::<Vec<_>>().join(", "),
+                        cands.len()),
+                    Resolution::NoMethod => bail!(
+                        "no method '{}' for ({})",
+                        self.nss.symbol_name(*method).unwrap_or("?"),
+                        arg_types.iter().map(|t| self.nss.display_type(t)).collect::<Vec<_>>().join(", ")),
+                }
+            }
             // Field access is typed with no inference work at all (§7.2): the
             // declared field type is a def-table lookup. `dest_rep` forces
             // Boxed, so a declared Int field is honest `Int^boxed`.

@@ -63,6 +63,7 @@ impl TypeApplicator {
     /// and normalize call args. Runs after analysis completes.
     pub fn rewrite_calls(
         ns: &mut CompilationState,
+        nss: &Namespaces,
         f: &mut Function,
         spec_cache: &HashMap<SpecKey, FunctionId>,
     ) {
@@ -124,6 +125,44 @@ impl TypeApplicator {
                                 if *clone_id != *func {
                                     *func = *clone_id;
                                 }
+                            }
+                        }
+                    },
+                    // Site of §9.2's static dispatch: re-run the same
+                    // deterministic resolution the abstract interpreter did;
+                    // a Function impl whose specialization was analyzed
+                    // becomes a DirectCall to that clone, an Intrinsic
+                    // becomes the PrimOp. Anything else stays a MethodCall —
+                    // the dynamic-dispatch boundary codegen handles.
+                    Instruction::MethodCall { dest, method, args } => {
+                        if let Some(entry) = nss.method_entry(*method) {
+                            let arg_types: Vec<Type> = args.iter()
+                                .map(|a| ns.lookup_ssa_type(a).cloned().unwrap_or(Type::Any))
+                                .collect();
+                            match entry.resolve(&arg_types) {
+                                crate::ir::method_table::Resolution::One(mi) => match &mi.body {
+                                    crate::ir::method_table::MethodBody::Function(fid) => {
+                                        if let Some(key) = SpecKey::for_concrete_call(
+                                            ns, *fid, args, SpecAbi::Canonical)
+                                        {
+                                            if let Some(clone_id) = spec_cache.get(&key) {
+                                                *i = Instruction::DirectCall {
+                                                    dest: dest.clone(),
+                                                    func: *clone_id,
+                                                    args: args.clone(),
+                                                };
+                                            }
+                                        }
+                                    }
+                                    crate::ir::method_table::MethodBody::Intrinsic(op) => {
+                                        *i = Instruction::PrimOp {
+                                            dest: dest.clone(),
+                                            op: *op,
+                                            args: args.clone(),
+                                        };
+                                    }
+                                },
+                                _ => {}
                             }
                         }
                     },
@@ -716,7 +755,7 @@ impl TypeApplicator {
 
             if is_entry || is_clone {
                 let mut function = ns.functions.get(&func_id).unwrap().clone();
-                Self::rewrite_calls(ns, &mut function, spec_cache);
+                Self::rewrite_calls(ns, nss, &mut function, spec_cache);
                 Self::apply_types(ns, &mut function, SpecAbi::Canonical);
                 Self::insert_numeric_coercions(ns, nss, &mut function);
                 Self::normalize_call_args(ns, &mut function)?;
