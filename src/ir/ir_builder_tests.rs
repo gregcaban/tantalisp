@@ -1054,3 +1054,285 @@ mod ir_lowering_tests {
         assert!(factorial_fn.blocks.len() >= 3);
     }
 }
+
+/// The method-table funnel: every call to a symbol that names a method — and
+/// every reference to one as a *value* — routes through `Namespaces::resolve_method`
+/// instead of the old ad-hoc `Operator::parse_primop` check.
+///
+/// The invariant these tests protect: a method entry alone decides *that* a call
+/// is a primop. Impl selection only refines the result type, so a dispatch miss
+/// (unrefined `Any` args, variadic arity, mixed numerics) must still lower to a
+/// PrimOp — never fall through to a global load + indirect call.
+#[cfg(test)]
+mod method_table_funnel_tests {
+    use super::*;
+    use crate::ir::ir_types::{Rep, TypeRep};
+    use crate::ir::instructions::Function;
+
+    fn primops(f: &Function) -> Vec<Operator> {
+        f.blocks.iter()
+            .flat_map(|bb| &bb.instructions)
+            .filter_map(|i| match i {
+                Instruction::PrimOp { op, .. } => Some(*op),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn primop_dest_type(f: &Function, want: Operator) -> Option<crate::ir::ir_types::TypeRep> {
+        f.blocks.iter()
+            .flat_map(|bb| &bb.instructions)
+            .find_map(|i| match i {
+                Instruction::PrimOp { dest, op, .. } if *op == want => Some(dest.ty.clone()),
+                _ => None,
+            })
+    }
+
+    fn lambda_body(cs: &CompilationState) -> &Function {
+        cs.functions.get(&FunctionId(1)).expect("lambda function should exist")
+    }
+
+    fn has_global_load(f: &Function) -> bool {
+        f.blocks.iter().flat_map(|bb| &bb.instructions)
+            .any(|i| matches!(i, Instruction::LoadGlobal { .. }))
+    }
+
+    fn has_indirect_call(f: &Function) -> bool {
+        f.blocks.iter().flat_map(|bb| &bb.instructions)
+            .any(|i| matches!(i, Instruction::Call { .. }))
+    }
+
+    // --- calls with a matching impl --------------------------------------
+
+    #[test]
+    fn int_args_select_the_int_impl_return_rep() {
+        // (+ 1 2)
+        let expr = SExpr::list_of(&[SExpr::symbol("+"), SExpr::Int(1), SExpr::Int(2)]);
+        let cs = lower_expr_to_namespace(&expr).expect("failed to lower");
+        let top = get_toplevel_function(&cs).expect("no toplevel");
+
+        assert_eq!(primops(top), vec![Operator::Add]);
+        assert_eq!(primop_dest_type(top, Operator::Add), Some(TypeRep::new(Type::Int, Rep::Native)));
+    }
+
+    #[test]
+    fn float_args_select_the_float_impl_return_rep() {
+        // (+ 1.5 2.5) — a different impl of the same entry, not a different entry.
+        let expr = SExpr::list_of(&[SExpr::symbol("+"), SExpr::Float(1.5), SExpr::Float(2.5)]);
+        let cs = lower_expr_to_namespace(&expr).expect("failed to lower");
+        let top = get_toplevel_function(&cs).expect("no toplevel");
+
+        assert_eq!(primops(top), vec![Operator::Add]);
+        assert_eq!(primop_dest_type(top, Operator::Add), Some(TypeRep::new(Type::Float, Rep::Native)));
+    }
+
+    #[test]
+    fn comparison_lowers_to_a_bool_primop() {
+        // (< 1 2)
+        let expr = SExpr::list_of(&[SExpr::symbol("<"), SExpr::Int(1), SExpr::Int(2)]);
+        let cs = lower_expr_to_namespace(&expr).expect("failed to lower");
+        let top = get_toplevel_function(&cs).expect("no toplevel");
+
+        assert_eq!(primops(top), vec![Operator::Lt]);
+        assert_eq!(primop_dest_type(top, Operator::Lt).map(|t| t.ty), Some(Type::Bool));
+    }
+
+    // --- calls with NO matching impl (the regression) --------------------
+
+    #[test]
+    fn unrefined_param_still_lowers_to_a_primop() {
+        // (fn [x] (+ x 1)) — `x` is `Any` at lowering time, so no impl matches.
+        // Regression: dispatching on the impl alone made this fall through to a
+        // LoadGlobal of `+` plus an indirect call, which JITs to a garbage
+        // function pointer (misaligned pointer dereference at runtime).
+        let expr = SExpr::list_of(&[
+            SExpr::symbol("fn"),
+            SExpr::vector_of(&[SExpr::symbol("x")]),
+            SExpr::list_of(&[SExpr::symbol("+"), SExpr::symbol("x"), SExpr::Int(1)]),
+        ]);
+        let cs = lower_expr_to_namespace(&expr).expect("failed to lower");
+        let body = lambda_body(&cs);
+
+        assert_eq!(primops(body), vec![Operator::Add], "unrefined `+` must still be a PrimOp");
+        assert!(!has_global_load(body), "`+` must not be loaded as a global");
+        assert!(!has_indirect_call(body), "`+` must not become an indirect call");
+    }
+
+    #[test]
+    fn mixed_numeric_args_still_lower_to_a_primop() {
+        // (+ 1 2.5) — matches neither the Int/Int nor the Float/Float impl.
+        let expr = SExpr::list_of(&[SExpr::symbol("+"), SExpr::Int(1), SExpr::Float(2.5)]);
+        let cs = lower_expr_to_namespace(&expr).expect("failed to lower");
+        let top = get_toplevel_function(&cs).expect("no toplevel");
+
+        assert_eq!(primops(top), vec![Operator::Add]);
+        assert!(!has_indirect_call(top));
+        // Falls back to the operator's own widening rule.
+        assert_eq!(primop_dest_type(top, Operator::Add).map(|t| t.ty), Some(Type::Float));
+    }
+
+    #[test]
+    fn variadic_call_still_lowers_to_a_primop() {
+        // (list 1 2 3) — the only impl is 0-arity, so arity never matches.
+        let expr = SExpr::list_of(&[SExpr::symbol("list"), SExpr::Int(1), SExpr::Int(2), SExpr::Int(3)]);
+        let cs = lower_expr_to_namespace(&expr).expect("failed to lower");
+        let top = get_toplevel_function(&cs).expect("no toplevel");
+
+        assert_eq!(primops(top), vec![Operator::ListNew]);
+        assert!(!has_indirect_call(top), "`list` must not become an indirect call");
+    }
+
+    #[test]
+    fn nary_arithmetic_still_lowers_to_a_primop() {
+        // (+ 1 2 3) — three Int args, but the Int impl is binary.
+        let expr = SExpr::list_of(&[SExpr::symbol("+"), SExpr::Int(1), SExpr::Int(2), SExpr::Int(3)]);
+        let cs = lower_expr_to_namespace(&expr).expect("failed to lower");
+        let top = get_toplevel_function(&cs).expect("no toplevel");
+
+        assert_eq!(primops(top), vec![Operator::Add]);
+        assert!(!has_indirect_call(top));
+    }
+
+    #[test]
+    fn arguments_are_lowered_exactly_once_on_the_fallback_path() {
+        // The funnel lowers args *before* consulting the method table; a
+        // fallback must reuse those SSA values, not re-lower the arguments.
+        let expr = SExpr::list_of(&[
+            SExpr::symbol("+"),
+            SExpr::list_of(&[SExpr::symbol("*"), SExpr::Int(2), SExpr::Int(3)]),
+            SExpr::Float(1.5),
+        ]);
+        let cs = lower_expr_to_namespace(&expr).expect("failed to lower");
+        let top = get_toplevel_function(&cs).expect("no toplevel");
+
+        assert_eq!(primops(top), vec![Operator::Mul, Operator::Add], "each operand lowered once, in order");
+    }
+
+    // --- local bindings shadow the method table --------------------------
+
+    #[test]
+    fn a_let_binding_shadows_an_operator_in_call_position() {
+        // (let [+ (fn [a b] 7)] (+ 1 2)) — the local `+` wins; no Add PrimOp.
+        let expr = SExpr::list_of(&[
+            SExpr::symbol("let"),
+            SExpr::vector_of(&[
+                SExpr::symbol("+"),
+                SExpr::list_of(&[
+                    SExpr::symbol("fn"),
+                    SExpr::vector_of(&[SExpr::symbol("a"), SExpr::symbol("b")]),
+                    SExpr::Int(7),
+                ]),
+            ]),
+            SExpr::list_of(&[SExpr::symbol("+"), SExpr::Int(1), SExpr::Int(2)]),
+        ]);
+        let cs = lower_expr_to_namespace(&expr).expect("failed to lower");
+        let top = get_toplevel_function(&cs).expect("no toplevel");
+
+        assert!(!primops(top).contains(&Operator::Add), "a local binding must shadow the method table");
+        assert!(has_indirect_call(top), "the shadowing local must be called instead");
+    }
+
+    #[test]
+    fn a_fn_parameter_shadows_an_operator_in_call_position() {
+        // (fn [+] (+ 1 2)) — same rule, at a param binding.
+        let expr = SExpr::list_of(&[
+            SExpr::symbol("fn"),
+            SExpr::vector_of(&[SExpr::symbol("+")]),
+            SExpr::list_of(&[SExpr::symbol("+"), SExpr::Int(1), SExpr::Int(2)]),
+        ]);
+        let cs = lower_expr_to_namespace(&expr).expect("failed to lower");
+        let body = lambda_body(&cs);
+
+        assert!(!primops(body).contains(&Operator::Add), "a param must shadow the method table");
+        assert!(has_indirect_call(body), "the shadowing param must be called instead");
+    }
+
+    // --- operators referenced as values ----------------------------------
+
+    #[test]
+    fn a_binary_operator_as_a_value_becomes_a_cached_wrapper_closure() {
+        // (def f +) — eta-expands into a real wrapper function, and the entry
+        // remembers its FunctionId so a second reference reuses it.
+        let exprs = vec![
+            SExpr::list_of(&[SExpr::symbol("def"), SExpr::symbol("f"), SExpr::symbol("+")]),
+            SExpr::list_of(&[SExpr::symbol("def"), SExpr::symbol("g"), SExpr::symbol("+")]),
+        ];
+        let (cs, nss) = lower_exprs_full(&exprs).expect("failed to lower");
+        let top = get_toplevel_function(&cs).expect("no toplevel");
+
+        let closures: Vec<_> = top.blocks.iter().flat_map(|bb| &bb.instructions)
+            .filter_map(|i| match i {
+                Instruction::MakeClosure { func, .. } => Some(*func),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(closures.len(), 2, "both references must produce a closure");
+        assert_eq!(closures[0], closures[1], "the wrapper must be created once and cached");
+
+        // The cache lives on the method entry, in the *owning* (core) namespace.
+        match nss.resolve_method("", "+").expect("+ must resolve") {
+            crate::ir::method_table::MethodEntry::Operator { wrapper_lambda, .. } =>
+                assert_eq!(*wrapper_lambda, Some(closures[0]), "entry must record the wrapper it handed out"),
+            _ => panic!("expected an operator entry"),
+        }
+
+        // And the wrapper is a real binary function containing the PrimOp.
+        let wrapper = cs.functions.get(&closures[0]).expect("wrapper function must exist");
+        assert_eq!(wrapper.params.len(), 2, "the eta-expanded wrapper is binary");
+        assert_eq!(primops(wrapper), vec![Operator::Add]);
+    }
+
+    #[test]
+    fn distinct_operators_get_distinct_wrappers() {
+        let exprs = vec![
+            SExpr::list_of(&[SExpr::symbol("def"), SExpr::symbol("f"), SExpr::symbol("+")]),
+            SExpr::list_of(&[SExpr::symbol("def"), SExpr::symbol("g"), SExpr::symbol("*")]),
+        ];
+        let (cs, _) = lower_exprs_full(&exprs).expect("failed to lower");
+        let top = get_toplevel_function(&cs).expect("no toplevel");
+
+        let closures: Vec<_> = top.blocks.iter().flat_map(|bb| &bb.instructions)
+            .filter_map(|i| match i {
+                Instruction::MakeClosure { func, .. } => Some(*func),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(closures.len(), 2);
+        assert_ne!(closures[0], closures[1], "`+` and `*` must not share a wrapper");
+    }
+
+    #[test]
+    fn a_local_shadowing_an_operator_is_not_eta_expanded() {
+        // (fn [+] +) — the value position must read the param, not build a wrapper.
+        let expr = SExpr::list_of(&[
+            SExpr::symbol("fn"),
+            SExpr::vector_of(&[SExpr::symbol("+")]),
+            SExpr::symbol("+"),
+        ]);
+        let cs = lower_expr_to_namespace(&expr).expect("failed to lower");
+        let body = lambda_body(&cs);
+
+        assert!(
+            !body.blocks.iter().flat_map(|bb| &bb.instructions)
+                .any(|i| matches!(i, Instruction::MakeClosure { .. })),
+            "a shadowed operator must not be eta-expanded"
+        );
+    }
+
+    #[test]
+    fn a_non_binary_operator_as_a_value_is_not_eta_expanded() {
+        // `println` is unary — the binary wrapper doesn't apply to it, so it
+        // must fall through to the global-load path rather than build a
+        // wrapper with the wrong arity.
+        let expr = SExpr::list_of(&[SExpr::symbol("def"), SExpr::symbol("p"), SExpr::symbol("println")]);
+        let cs = lower_expr_to_namespace(&expr).expect("failed to lower");
+        let top = get_toplevel_function(&cs).expect("no toplevel");
+
+        assert!(
+            !top.blocks.iter().flat_map(|bb| &bb.instructions)
+                .any(|i| matches!(i, Instruction::MakeClosure { .. })),
+            "a unary operator must not get a binary wrapper"
+        );
+        assert!(has_global_load(top));
+    }
+}

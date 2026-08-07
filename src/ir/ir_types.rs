@@ -964,6 +964,28 @@ impl Operator {
         }
     }
 
+    pub(crate) fn possible_arg_types(&self) -> Vec<Vec<Type>> {
+        let arg_types = self.required_arg_types();
+        if arg_types.iter().any(|t| t == &Type::Numeric) {
+            let mut concrete_arg_types = vec![];
+            for concrete_ty in &[Type::Int, Type::Float] {
+                let mut new_arg_types = vec![];
+                for ty in &arg_types {
+                    if ty == &Type::Numeric {
+                        new_arg_types.push(concrete_ty.clone());
+                    } else {
+                        new_arg_types.push(ty.clone());
+                    }
+                }
+                concrete_arg_types.push(new_arg_types);
+            }
+
+            concrete_arg_types
+        } else {
+            vec![arg_types]
+        }
+    }
+
     pub(crate) fn primop_names() -> &'static[(&'static str, Operator)] {
         PRIMOP_NAMES
     }
