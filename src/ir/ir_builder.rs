@@ -2,12 +2,12 @@ use std::collections::{HashMap, HashSet};
 
 use anyhow::{anyhow, bail, Result};
 use crate::ir::compilation_state::CompilationState;
-use crate::ir::special_forms::{is_at_op, is_def, is_defmacro, is_do, is_fn, is_if, is_in_ns, is_let, is_nil, is_prim_op, is_quote, is_special_form};
+use crate::ir::special_forms::{is_at_op, is_def, is_defmacro, is_deftype, is_do, is_fn, is_if, is_in_ns, is_let, is_nil, is_prim_op, is_quote, is_special_form};
 use crate::ir::type_applicator::{coerce, CoerceAction};
 use crate::ir::type_reader::read_type;
 use crate::ir::ir_types::{Rep, TypeRep};
 use crate::{ir::{instructions::Terminator, ir_types::{Constant, SsaId, SymbolId}}, parser::SExpr};
-use crate::ir::namespaces::Namespaces;
+use crate::ir::namespaces::{Namespaces, TypeDef};
 use super::{
     instructions::{BasicBlock, Function, Instruction},
     ir_types::{BlockId, FunctionId, Operator, Type, TypedValue},
@@ -256,7 +256,9 @@ impl<'n> IrLoweringContext<'n> {
             [e, sexpr] if is_quote(e)=> self.emit_quoted(sexpr),
             [e, pred, truthy_exprs, falsy_exprs] if is_if(e) => self.emit_if(pred, truthy_exprs, falsy_exprs),
             [e, SExpr::Vector(params), body @ ..] if is_fn(e) => self.emit_lambda(params, body),
-            [e, SExpr::Symbol(_, var_sym), val] if is_def(e) => self.lower_def(var_sym, val), 
+            [e, SExpr::Symbol(_, var_sym), val] if is_def(e) => self.lower_def(var_sym, val),
+            [e, SExpr::Symbol(_, ty_name), SExpr::Vector(fields)] if is_deftype(e) =>
+                self.lower_deftype(ty_name, fields),
             [e, SExpr::Vector(bindings), body@..]
                 if is_let(e) => self.emit_let(bindings, body),
             [e, exprs @ ..] if is_do(e) => self.lower_block(exprs),
@@ -522,6 +524,95 @@ impl<'n> IrLoweringContext<'n> {
         bb.emit(Instruction::MakeClosure { dest, func: *fn_id, captures: vec![] });
         self.compilation_state.add_ssa_info(dest_id, func_ty, Some(*fn_id));
         Ok(dest_id)
+    }
+
+    /// `(deftype Point [x@Int y@Int])` — register the nominal type and
+    /// synthesize its constructor (user-defined-types §5.3/§7.1).
+    ///
+    /// The type name lands in BOTH registries: `Namespace::types` (type
+    /// position — annotations, later `extend-type`) and, via the constructor
+    /// binding, `defs` (value position). A later `(def Point …)` shadows the
+    /// value; the type-position meaning is unaffected.
+    fn lower_deftype(&mut self, name: &str, fields: &[SExpr]) -> Result<SsaId> {
+        // Register-then-patch so a field type can name the type being defined
+        // (`(deftype Tree [value@Int kids@(list Tree)])`).
+        let tid = self.namespaces.add_type_def(TypeDef::Record { name: name.to_string(), fields: vec![] });
+        let record_ty = self.namespaces.record_type(tid);
+        self.namespaces.define_type(name, record_ty.clone());
+
+        let mut seen = HashSet::new();
+        let field_defs: Vec<(String, Type)> = fields.iter().map(|f| {
+            let (fname, ty) = self.extract_type_annotation(f)?;
+            if !seen.insert(fname.clone()) {
+                bail!("deftype {name}: duplicate field '{fname}'");
+            }
+            Ok((fname, ty.unwrap_or(Type::Any)))
+        }).collect::<Result<_>>()?;
+
+        match self.namespaces.type_def_mut(tid) {
+            Some(TypeDef::Record { fields, .. }) => *fields = field_defs.clone(),
+            None => bail!("deftype {name}: type def vanished during registration"),
+        }
+
+        // Synthesize the constructor: a real IR function with the DECLARED
+        // signature `(field types) -> Record(tid)` and a one-instruction body.
+        // It participates in analyze_function/clone-on-refine like any
+        // function, and the declared param types give backward inference its
+        // constructor-argument constraints without a call site.
+        let old_builder = std::mem::replace(&mut self.builder, FunctionIrBuilder::new());
+        let old_env = std::mem::replace(&mut self.env, HashMap::new());
+        let old_params = std::mem::replace(&mut self.current_params, vec![]);
+
+        let fun_id = FunctionId(self.compilation_state.next_function_id);
+        self.compilation_state.next_function_id += 1;
+        self.current_function_id = fun_id;
+
+        let typed_params: Vec<TypedValue> = field_defs.iter()
+            .map(|(_, ty)| self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, ty.clone()))
+            .collect();
+        self.current_params = typed_params.clone();
+
+        let dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, record_ty.clone());
+        let dest_id = dest.id;
+        let args = typed_params.iter().map(|p| p.id).collect();
+        let bb = self.current_block()?;
+        bb.emit(Instruction::MakeRecord { dest, type_id: tid, args });
+        let bb = self.current_block()?;
+        bb.terminate(Terminator::Return { value: dest_id });
+
+        let mut ctor_builder = std::mem::replace(&mut self.builder, old_builder);
+        self.env = old_env;
+        self.current_params = old_params;
+
+        ctor_builder.re_arrange_blocks();
+        let func = ctor_builder.finish(
+            fun_id,
+            name.to_string(),
+            typed_params,
+            record_ty.clone(),
+            false,
+        );
+        self.compilation_state.add_function(func);
+
+        // The type name IS the constructor (value position).
+        let sym_id = self.namespaces.resolve_or_intern("", name)
+            .ok_or_else(|| anyhow!("deftype: current namespace missing for '{name}'"))?;
+        let func_type = Type::Function {
+            params: field_defs.iter().map(|(_, t)| t.clone()).collect(),
+            return_type: Box::new(record_ty),
+        };
+        let closure_dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, func_type.clone());
+        let closure_id = closure_dest.id;
+        let bb = self.current_block()?;
+        bb.emit(Instruction::MakeClosure { dest: closure_dest, func: fun_id, captures: vec![] });
+        self.compilation_state.add_ssa_info(closure_id, func_type.clone(), Some(fun_id));
+        self.compilation_state.add_fn_def(sym_id, name, &func_type, fun_id);
+
+        let store_dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, Type::Any);
+        let store_id = store_dest.id;
+        let bb = self.current_block()?;
+        bb.emit(Instruction::StoreGlobal { dest: store_dest, sym_id, val_id: closure_id, expected_type: Some(func_type) });
+        Ok(store_id)
     }
 
     fn lower_def(&mut self,  sym: &str,  val_expr: &SExpr) -> Result<SsaId> {
