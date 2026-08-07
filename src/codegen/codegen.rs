@@ -390,7 +390,7 @@ impl<'ctx> CodeGen<'ctx> {
             TAG_FLOAT => Ok(Type::Float),
             TAG_BOOL => Ok(Type::Bool),
             TAG_STRING => Ok(Type::String),
-            TAG_NIL => Ok(Type::Any),
+            TAG_NIL => Ok(Type::Nil),
             TAG_LAMBDA => Ok(Type::Any),  //Ok(Type::Function { params: (), return_type: () }), Would be ideal, but how can we get function signature here?
             TAG_LIST => Ok(Type::list_of_any()),
             TAG_VECTOR => Ok(Type::vector_of_any()),
@@ -2992,6 +2992,8 @@ impl<'ctx> CodeGen<'ctx> {
             | Type::Record { .. } =>
                 Ok(self.ctx.bool_type().const_int(1, false)),
             Type::Bool if rep == Rep::Native => Ok(pred_val.into_int_value()),
+            // Statically falsy: nil is the one always-false value.
+            Type::Nil => Ok(self.ctx.bool_type().const_int(0, false)),
             // Everything boxed with a possibly-falsy runtime value (nil, false):
             Type::Bool | Type::List(..) | Type::Vector(..) | Type::Map(..) | Type::Set(..)
             | Type::Any | Type::Union(..) =>

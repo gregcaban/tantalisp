@@ -34,6 +34,13 @@ pub(crate) fn read_type(nss: &Namespaces, e: &SExpr) -> Result<Type> {
             // already the `(Int)` list-type form below. Wrapping here too would
             // read `'(Int)` as List<List<Int>>.
             [q, inner] if is_quote(q) => read_type(nss, inner),
+            // (? T) — nilable shorthand for the union `T | Nil`. Built via
+            // `join` so `(? Any)` stays `Any` and `(? Nil)` collapses to `Nil`
+            // instead of minting degenerate unions.
+            [SExpr::Symbol(_, s), inner] if s == "?" => {
+                let inner_ty = read_type(nss, inner)?;
+                Ok(Type::Nil.join(&inner_ty))
+            },
             // (Int)
             [elem] => {
                 let elem_ty = read_type(nss, elem)?;
@@ -95,6 +102,17 @@ mod type_reader_tests {
     }
 
     #[test]
+    fn nilable_shorthand_reads_as_a_nil_union() {
+        assert_eq!(Type::Nil, ty("Nil"));
+        assert_eq!(Type::Union(vec![Type::Int, Type::Nil]), ty("(? Int)"));
+        // Degenerate forms normalize instead of minting unions…
+        assert_eq!(Type::Any, ty("(? Any)"));
+        assert_eq!(Type::Nil, ty("(? Nil)"));
+        // …and a nilable LIST is just the list (empty list IS nil).
+        assert_eq!(Type::list(Type::Int), ty("(? (Int))"));
+    }
+
+    #[test]
     fn rejects_unknown_and_malformed_types() {
         let nss = Namespaces::new_default();
         let read = |src: &str| {
@@ -104,5 +122,6 @@ mod type_reader_tests {
         };
         assert!(read("Nope").is_err(), "unknown type name must not resolve");
         assert!(read("(Int Int Int)").is_err(), "3-element list is not a type form");
+        assert!(read("(? Nope)").is_err(), "nilable of an unknown type must not resolve");
     }
 }
