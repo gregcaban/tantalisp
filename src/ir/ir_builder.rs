@@ -431,6 +431,7 @@ impl<'n> IrLoweringContext<'n> {
         match expr {
             SExpr::Int(i)  =>  self.emit_constant(Type::Int, Constant::Int(*i)),
             SExpr::Float(f) => self.emit_constant(Type::Float, Constant::Float(*f)),
+            SExpr::Char(c) => self.emit_constant(Type::Char, Constant::Char(*c)),
             SExpr::Bool(b) => self.emit_constant( Type::Bool, Constant::Bool(*b)),
             SExpr::String(s) =>  self.emit_constant( Type::String, Constant::String(s.clone())),
             SExpr::Keyword(ns, k) => self.emit_constant(Type::Any, Constant::Keyword(self.keyword_fqn(ns, k))),

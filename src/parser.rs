@@ -43,6 +43,7 @@ fn qualify_template_sexpr(expr: SExpr, current_ns: &str) -> SExpr {
 pub enum SExpr {
     Int(i64),
     Float(f64),
+    Char(char),
     Bool(bool),
     String(String), 
     Symbol(String, String),
@@ -146,6 +147,7 @@ impl<'a> Parser<'a> {
                 match e {
                     Token::Int(_) => self.consume_int(),
                     Token::Float(_) => self.consume_float(), 
+                    Token::Char(_) => self.consume_char(),
                     Token::Bool(_) => self.consume_bool(),
                     Token::String(_) => self.consume_string(),
                     Token::Symbol(_) => self.consume_symbol(),
@@ -395,6 +397,14 @@ impl<'a> Parser<'a> {
         }
     }
     
+    fn consume_char(&mut self) -> Result<SExpr> {
+        if let Some(Token::Char(c)) = self.consume() {
+            Ok(SExpr::Char(*c))
+        } else {
+            bail!("Failed to parse CharToken, expected Char")
+        }
+    }
+
     fn consume_string(&mut self) -> Result<SExpr> {
         if let Some(Token::String(s)) =  self.consume() {
             Ok(SExpr::String(s.clone()))
@@ -509,6 +519,7 @@ impl std::fmt::Debug for SExpr {
             SExpr::BuiltinFn(name, _) => write!(f, "BuiltinFn({})", name),
             SExpr::Keyword(ns, k) => if ns.is_empty() { write!(f, "Keyword({})", k) } else { write!(f, "Keyword({}/{})", ns, k)}
             SExpr::Float(v) => write!(f, "Float({})", v),
+            SExpr::Char(c) => write!(f, "Char({:?})", c),
         }
     }
 }
@@ -518,6 +529,7 @@ impl PartialEq for SExpr {
         match (self, other) {
             (SExpr::Int(a), SExpr::Int(b)) => a == b,
             (SExpr::Float(a), SExpr::Float(b)) => a == b,
+            (SExpr::Char(a), SExpr::Char(b)) => a == b,
             (SExpr::Bool(a), SExpr::Bool(b)) => a == b,
             (SExpr::String(a), SExpr::String(b)) => a == b,
             (SExpr::Symbol(ns_a, a), SExpr::Symbol(ns_b, b)) => ns_a == ns_b && a == b,
@@ -537,11 +549,25 @@ impl PartialEq for SExpr {
     }
 }
 
+/// Reader syntax for a char: named literals for the whitespace chars
+/// (`\newline`, `\space`, `\tab`, `\return`), `\c` otherwise. Shared by
+/// every display path (SExpr, runtime values, map keys).
+pub fn char_display(c: char) -> String {
+    match c {
+        '\n' => "\\newline".to_string(),
+        ' ' => "\\space".to_string(),
+        '\t' => "\\tab".to_string(),
+        '\r' => "\\return".to_string(),
+        c => format!("\\{c}"),
+    }
+}
+
 impl std::fmt::Display for SExpr {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             SExpr::Int(n) => write!(f, "{}", n),
             SExpr::Float(n) => write!(f, "{:?}", n),
+            SExpr::Char(c) => write!(f, "{}", char_display(*c)),
             SExpr::Bool(b) => write!(f, "{}", if *b { "true" } else { "false" }),
             SExpr::String(s) => write!(f, "\"{}\"", s),
             SExpr::Symbol(ns, s) => if ns.is_empty() { write!(f, "{}", s) } else {  write!(f, "{}/{}", ns, s) },
@@ -626,6 +652,7 @@ mod parser_tests {
         // The lexer emits Token::Float(-3.5) for `-3.5`; consume_float must
         // round-trip the sign into the SExpr.
         assert_eq!(parse_one(&[Token::Float(-3.5)]), SExpr::Float(-3.5));
+        assert_eq!(parse_one(&[Token::Char('a')]), SExpr::Char('a'));
     }
 
     #[test]
@@ -648,6 +675,9 @@ mod parser_tests {
         assert_eq!(format!("{}", SExpr::Float(1.0)), "1.0");
         assert_eq!(format!("{}", SExpr::Float(3.5)), "3.5");
         assert_eq!(format!("{}", SExpr::Float(-2.0)), "-2.0");
+        assert_eq!(format!("{}", SExpr::Char('a')), "\\a");
+        assert_eq!(format!("{}", SExpr::Char('\n')), "\\newline");
+        assert_eq!(format!("{}", SExpr::Char(' ')), "\\space");
     }
 
     #[test]

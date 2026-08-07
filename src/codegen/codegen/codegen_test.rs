@@ -730,6 +730,70 @@ mod codegen_test {
         assert_eq!(t.eval("(= (/ 0.0 0.0) (/ 0.0 0.0))").unwrap(), "false"); // NaN != NaN
     }
 
+    // ===== Char (SP0) =====
+
+    #[test]
+    fn test_char_literals_display_and_equality() {
+        let mut t = new_bare();
+        assert_eq!(t.eval(r"\a").unwrap(), r"\a");
+        assert_eq!(t.eval(r"\newline").unwrap(), r"\newline");
+        assert_eq!(t.eval(r"\space").unwrap(), r"\space");
+        assert_eq!(t.eval(r"(= \a \a)").unwrap(), "true");
+        assert_eq!(t.eval(r"(= \a \b)").unwrap(), "false");
+        // Cross-tag: a char is never equal to its code point (Clojure rule,
+        // same shape as (= true 1) => false).
+        assert_eq!(t.eval(r"(= \a 97)").unwrap(), "false");
+        assert_eq!(t.eval(r#"(= \a "a")"#).unwrap(), "false");
+    }
+
+    #[test]
+    fn test_char_predicate_distinguishes_native_int() {
+        // The emit_type_pred landmine: native Char and Int are both i64 in
+        // LLVM, so the predicate must consult the STATIC type, not the value
+        // kind. Before the fix (char? 97) and (int? \a) would both be wrong.
+        let mut t = new_bare();
+        assert_eq!(t.eval(r"(char? \a)").unwrap(), "true");
+        assert_eq!(t.eval(r"(char? 97)").unwrap(), "false");
+        assert_eq!(t.eval(r"(int? \a)").unwrap(), "false");
+        assert_eq!(t.eval(r"(int? 97)").unwrap(), "true");
+        assert_eq!(t.eval(r"(number? \a)").unwrap(), "false",
+            "Char stays outside the numeric tower");
+    }
+
+    #[test]
+    fn test_char_is_truthy_and_annotatable() {
+        let mut t = new_bare();
+        assert_eq!(t.eval(r"(if \a 1 2)").unwrap(), "1");
+        // Char registers as a ground type: annotations resolve it.
+        assert_eq!(t.eval(r"(let [c@Char \x] (if (= c \x) 5 6))").unwrap(), "5");
+    }
+
+    #[test]
+    fn test_chars_as_map_and_set_keys() {
+        // The new MapKey::Char capability (Float deliberately has no MapKey —
+        // chars do).
+        let mut t = new_bare();
+        assert_eq!(t.eval(r"(get {\a 10 \b 20} \b)").unwrap(), "20");
+        assert_eq!(t.eval(r"(contains? {\a 10} \a)").unwrap(), "true");
+        assert_eq!(t.eval(r"(contains? {\a 10} \c)").unwrap(), "false");
+        assert_eq!(t.eval(r"(contains? #{\a \b} \a)").unwrap(), "true");
+        assert_eq!(t.eval(r"(count (assoc {\a 1} \b 2))").unwrap(), "2");
+        // Char keys are distinct from their code points.
+        assert_eq!(t.eval(r"(get {\a 10 97 20} 97)").unwrap(), "20");
+        // Same relic class, other native scalars: a native Bool key must box
+        // as Bool, not ride the old box_int fallback.
+        assert_eq!(t.eval(r"(get {true 1 false 0} false)").unwrap(), "0");
+    }
+
+    #[test]
+    fn test_char_through_hof_runtime_dispatch() {
+        // TAG_CHAR -> Type::Char in runtime-specialization keys; the clone's
+        // native-char param boxes back correctly for the list result.
+        let mut t = new_lisp();
+        t.eval(r"(def keep-a (fn [c] (if (= c \a) 1 0)))").unwrap();
+        assert_eq!(t.eval(r"(map keep-a (list \a \b \a))").unwrap(), "(1 0 1)");
+    }
+
     #[test]
     fn test_float_specialization_distinct_clones() {
         // Same def specializes per concrete numeric type (the SpecKey free lunch).

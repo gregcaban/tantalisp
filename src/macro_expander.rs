@@ -27,6 +27,7 @@ impl MacroExpander {
             SExpr::Int(_) | 
             SExpr::Bool(_) |
             SExpr::Float(_) |
+            SExpr::Char(_) |
             SExpr::Keyword(_, _) |
             SExpr::String(_) => Ok(expr),
             SExpr::Symbol(ns, s) => Ok(SExpr::Symbol(ns, s)),
@@ -134,6 +135,7 @@ impl MacroExpander {
         match expr {
             SExpr::Int(_) |
             SExpr::Float(_) |
+            SExpr::Char(_) |
             SExpr::Bool(_) |
             SExpr::String(_) |
             SExpr::Keyword(_, _) |

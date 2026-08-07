@@ -7,6 +7,7 @@ pub enum Token {
     Bool(bool),
     Int(i64),
     Float(f64),
+    Char(char),
     String(String),
     Symbol(String),
     Keyword(String),
@@ -106,6 +107,26 @@ impl<'a> Tokenizer<'a> {
         }
     }
 
+    /// `\a`, plus the named literals `\newline` `\space` `\tab` `\return`.
+    /// The name is read as one symbol-char run: a single char is itself, a
+    /// known name maps, anything else (incl. a bare `\`) is an error.
+    fn consume_char(&mut self) -> Result<Token> {
+        self.consume(); // consume '\'
+        let name = self.consume_while(|c| is_symbol_char(&c));
+        let mut chars = name.chars();
+        match (chars.next(), chars.next()) {
+            (Some(c), None) => Ok(Token::Char(c)),
+            _ => match name.as_str() {
+                "newline" => Ok(Token::Char('\n')),
+                "space" => Ok(Token::Char(' ')),
+                "tab" => Ok(Token::Char('\t')),
+                "return" => Ok(Token::Char('\r')),
+                "" => bail!("Expected a character after '\\'"),
+                other => bail!("Unsupported character literal: \\{}", other),
+            },
+        }
+    }
+
     fn consume_string(&mut self) -> Result<Token> {
         // consume opening quote
         self.consume();
@@ -202,7 +223,7 @@ impl<'a> Tokenizer<'a> {
 
 fn is_symbol_char(c: &char) -> bool {
     match c {
-        '(' | ')' | '[' | ']' | '{' | '}' | '"' | '\'' | ',' | ';' | '~' | '@' => false,
+        '(' | ')' | '[' | ']' | '{' | '}' | '"' | '\'' | ',' | ';' | '~' | '@' | '\\' => false,
         c if c.is_whitespace() => false,
         _ => true
     }
@@ -229,6 +250,7 @@ impl<'a> Iterator for Tokenizer<'a> {
             '#' => self.consume_hash(),
             '"' => self.consume_string(), 
             ':' => self.consume_keyword(),
+            '\\' => self.consume_char(),
             '0'..='9' | '+' | '-' => self.consume_number(),
             c if is_symbol_char(c) => self.consume_symbol(),
             c => Err(anyhow::anyhow!("Unexpected character: {}", c))
@@ -371,6 +393,34 @@ mod lexer_tests {
     #[test]
     fn multiple_ints_with_spaces() {
         assert_eq!(tokenize("1 22 333").unwrap(), vec![Int(1), Int(22), Int(333)])
+    }
+
+    // ===== Character Literal Tests =====
+
+    #[test]
+    fn char_literals() {
+        use Token::Char;
+        assert_eq!(tokenize("\\a").unwrap(), vec![Char('a')]);
+        assert_eq!(tokenize("\\1").unwrap(), vec![Char('1')]);
+        assert_eq!(tokenize("\\newline").unwrap(), vec![Char('\n')]);
+        assert_eq!(tokenize("\\space").unwrap(), vec![Char(' ')]);
+        assert_eq!(tokenize("\\tab").unwrap(), vec![Char('\t')]);
+        assert_eq!(tokenize("\\return").unwrap(), vec![Char('\r')]);
+        // \n is the LETTER n; \newline is the newline (Clojure semantics).
+        assert_eq!(tokenize("\\n").unwrap(), vec![Char('n')]);
+    }
+
+    #[test]
+    fn char_literals_in_forms() {
+        use Token::*;
+        assert_eq!(tokenize("(= \\a \\b)").unwrap(),
+            vec![LeftParen, Symbol("=".to_string()), Char('a'), Char('b'), RightParen]);
+    }
+
+    #[test]
+    fn malformed_char_literals_error() {
+        assert!(tokenize("\\").is_err(), "bare backslash");
+        assert!(tokenize("\\foo").is_err(), "unknown character name");
     }
 
     // ===== Signed / Negative Literal Tests =====

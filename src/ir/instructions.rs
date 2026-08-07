@@ -706,6 +706,7 @@ impl fmt::Display for Instruction {
                 match value {
                     Constant::Int(i) => write!(f, "{}", i),
                     Constant::Float(v) => write!(f, "{}", v),
+                    Constant::Char(c) => write!(f, "{}", crate::parser::char_display(*c)),
                     Constant::Bool(b) => write!(f, "{}", b),
                     Constant::String(s) => write!(f, "\"{}\"", s.escape_debug()),
                     Constant::Unit => write!(f, "unit"),
