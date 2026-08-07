@@ -12,7 +12,8 @@ pub(crate) const NIL: &str = "nil";
 pub(crate) const AT_OP: &str = "@";
 pub(crate) const DEFTYPE: &str = "deftype";
 pub(crate) const DEFPROTOCOL: &str = "defprotocol";
-pub(crate) const SPECIAL_FORMS: &[&str] = &[IF, FN, DEF, LET, DO, DEFMACRO, IN_NS, NIL, QUOTE, AT_OP, DEFTYPE, DEFPROTOCOL];
+pub(crate) const EXTEND_TYPE: &str = "extend-type";
+pub(crate) const SPECIAL_FORMS: &[&str] = &[IF, FN, DEF, LET, DO, DEFMACRO, IN_NS, NIL, QUOTE, AT_OP, DEFTYPE, DEFPROTOCOL, EXTEND_TYPE];
 pub(crate) fn is_special_form(s: &str) -> bool {SPECIAL_FORMS.contains(&s)}
 pub(crate) fn is_quote(e: &SExpr) -> bool { matches!(e, SExpr::Symbol(_, q) if q == QUOTE)}
 pub(crate) fn is_if(e: &SExpr) -> bool { matches!(e, SExpr::Symbol(_, n) if n == IF)}
@@ -26,4 +27,5 @@ pub(crate) fn is_at_op(e: &SExpr) -> bool { matches!(e, SExpr::Symbol(_, at) if 
 pub(crate) fn is_nil(e: &SExpr) -> bool { matches!(e, SExpr::Symbol(_, n) if n == NIL)}
 pub(crate) fn is_deftype(e: &SExpr) -> bool { matches!(e, SExpr::Symbol(_, n) if n == DEFTYPE)}
 pub(crate) fn is_defprotocol(e: &SExpr) -> bool { matches!(e, SExpr::Symbol(_, n) if n == DEFPROTOCOL)}
+pub(crate) fn is_extend_type(e: &SExpr) -> bool { matches!(e, SExpr::Symbol(_, n) if n == EXTEND_TYPE)}
 pub(crate) fn is_prim_op(ns: &str, op: &str) -> bool { Operator::parse_primop(ns, op).is_some()}                 

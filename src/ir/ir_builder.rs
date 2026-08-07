@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use anyhow::{anyhow, bail, Result};
 use crate::ir::compilation_state::CompilationState;
-use crate::ir::special_forms::{is_at_op, is_def, is_defmacro, is_defprotocol, is_deftype, is_do, is_fn, is_if, is_in_ns, is_let, is_nil, is_prim_op, is_quote, is_special_form};
+use crate::ir::special_forms::{is_at_op, is_def, is_defmacro, is_defprotocol, is_deftype, is_do, is_extend_type, is_fn, is_if, is_in_ns, is_let, is_nil, is_prim_op, is_quote, is_special_form};
 use crate::ir::type_applicator::{coerce, CoerceAction};
 use crate::ir::type_reader::read_type;
 use crate::ir::ir_types::{Rep, TypeRep};
@@ -262,6 +262,8 @@ impl<'n> IrLoweringContext<'n> {
                 self.lower_deftype(ty_name, fields),
             [e, SExpr::Symbol(_, proto_name), method_decls @ ..] if is_defprotocol(e) =>
                 self.lower_defprotocol(proto_name, method_decls),
+            [e, SExpr::Symbol(_, ty_name), groups @ ..] if is_extend_type(e) =>
+                self.lower_extend_type(ty_name, groups),
             // (.x p) — record field access; `..` etc. are not field syntax.
             [SExpr::Symbol(_, dot), receiver]
                 if dot.len() > 1 && dot.starts_with('.') && !dot.starts_with("..") =>
@@ -588,6 +590,96 @@ impl<'n> IrLoweringContext<'n> {
         match self.namespaces.type_def_mut(tid) {
             Some(TypeDef::Protocol { methods: m, .. }) => *m = methods,
             _ => bail!("defprotocol {name}: type def vanished during registration"),
+        }
+        self.emit_nil()
+    }
+
+    /// `(extend-type Point Show (show [p] …) OtherProto (m [p] …))` — register
+    /// protocol impls for a type (user-defined-types §9.2). Open extension,
+    /// Clojure-style: you may extend a protocol you didn't define over a type
+    /// you didn't define; re-registration warns and last wins.
+    ///
+    /// Each impl body lowers as an ordinary lambda whose FIRST param is
+    /// annotated with the implementing type (so the body gets typed field
+    /// access), and registers `MethodImpl { dispatch: [ImplType, declared
+    /// rest…], body: Function(fid) }` on the method's entry. Return-type
+    /// validation is subtyping, checked at dispatch/inference time — an impl
+    /// may return something MORE specific than the declared contract (§4.2).
+    fn lower_extend_type(&mut self, ty_name: &str, groups: &[SExpr]) -> Result<SsaId> {
+        let impl_ty = self.namespaces.resolve_type(ty_name)
+            .ok_or_else(|| anyhow!("extend-type: unknown type '{ty_name}'"))?;
+        if !impl_ty.is_concrete() {
+            bail!("extend-type: '{ty_name}' is not a concrete type — only concrete types appear in dispatch tuples (Phases M/P)");
+        }
+
+        let mut i = 0;
+        while i < groups.len() {
+            let SExpr::Symbol(_, proto_name) = &groups[i] else {
+                bail!("extend-type {ty_name}: expected a protocol name, found {}", groups[i]);
+            };
+            let proto_ty = self.namespaces.resolve_type(proto_name)
+                .ok_or_else(|| anyhow!("extend-type: unknown protocol '{proto_name}'"))?;
+            let Type::Protocol(ptid) = proto_ty else {
+                bail!("extend-type: '{proto_name}' is not a protocol");
+            };
+            let proto_methods = match self.namespaces.type_def(ptid) {
+                Some(TypeDef::Protocol { methods, .. }) => methods.clone(),
+                _ => bail!("extend-type: protocol def for '{proto_name}' vanished"),
+            };
+            i += 1;
+
+            let mut any_impl = false;
+            while i < groups.len() && matches!(&groups[i], SExpr::List(_)) {
+                let SExpr::List(parts) = &groups[i] else { unreachable!() };
+                let [SExpr::Symbol(_, mname), SExpr::Vector(params), mbody @ ..] = parts.as_slice() else {
+                    bail!("extend-type {ty_name}: impl must be (method [params] body…), found {}", groups[i]);
+                };
+                let Some((_, mid)) = proto_methods.iter().find(|(n, _)| n == mname) else {
+                    bail!("protocol {proto_name} does not declare method '{mname}'");
+                };
+                let mid = *mid;
+                let declared_sig = self.namespaces.method_entry(mid)
+                    .map(|e| e.sig.clone())
+                    .ok_or_else(|| anyhow!("extend-type: method entry for '{mname}' vanished"))?;
+                if params.len() != declared_sig.params.len() {
+                    bail!("extend-type {ty_name}: {mname} takes {} parameters, impl has {}",
+                        declared_sig.params.len(), params.len());
+                }
+
+                // Annotate the dispatched-on first param with the impl type so
+                // the body lowers fully typed. An explicit annotation is left
+                // alone (it will be validated like any annotation).
+                let mut impl_params = params.clone();
+                if let SExpr::Symbol(_, _) = &impl_params[0] {
+                    impl_params[0] = SExpr::List(vec![
+                        SExpr::symbol("@"), impl_params[0].clone(), SExpr::symbol(ty_name)]);
+                }
+                let closure_ssa = self.emit_lambda(&impl_params, mbody)?;
+                let fn_id = self.compilation_state.lookup_ssa_info(&closure_ssa)
+                    .and_then(|info| info.function_id)
+                    .ok_or_else(|| anyhow!("extend-type: impl lambda produced no function id"))?;
+
+                let mut dispatch = vec![impl_ty.clone()];
+                dispatch.extend(declared_sig.params.iter().skip(1).cloned());
+
+                let method_display = format!("{proto_name}/{mname}");
+                let entry = self.namespaces.method_entry_mut(mid)
+                    .ok_or_else(|| anyhow!("extend-type: method entry for '{mname}' vanished"))?;
+                if let Some(pos) = entry.impls.iter().position(|m| m.dispatch == dispatch) {
+                    eprintln!("WARNING: overriding existing {method_display} impl for {ty_name}");
+                    entry.impls.remove(pos);
+                }
+                entry.impls.push(crate::ir::method_table::MethodImpl {
+                    dispatch,
+                    return_type: TypeRep::boxed(declared_sig.return_type.clone()),
+                    body: crate::ir::method_table::MethodBody::Function(fn_id),
+                });
+                any_impl = true;
+                i += 1;
+            }
+            if !any_impl {
+                bail!("extend-type {ty_name}: protocol {proto_name} listed with no method impls");
+            }
         }
         self.emit_nil()
     }
