@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use anyhow::{anyhow, bail, Result};
 use crate::ir::compilation_state::CompilationState;
+use crate::ir::method_table::{MethodBody, MethodEntry};
 use crate::ir::special_forms::{is_at_op, is_def, is_defmacro, is_do, is_fn, is_if, is_in_ns, is_let, is_nil, is_prim_op, is_quote, is_special_form};
 use crate::ir::type_applicator::{coerce, CoerceAction};
 use crate::ir::type_reader::read_type;
@@ -432,19 +433,27 @@ impl<'n> IrLoweringContext<'n> {
             }
         }
 
+        let sym_id = self.resolve_symbol(ns, sym)?;
+
         // Eta-expand binary primops referenced as values: `(reduce + 0 xs)` is
         // conceptually `(reduce (fn [a b] (+ a b)) 0 xs)`. The wrapper gets a real
         // FunctionId so monomorphization threads it through HOF params and DirectCalls
         // it; type inference specializes it to unboxed arithmetic at call sites.
-        // Local shadowing was already handled above (line 321), so by here we know
-        // `sym` isn't bound as a local — safe to dispatch the primop.
-        if let Some(op) = Operator::parse_primop(ns, sym) {
-            if is_binary_primop(op) {
-                return self.emit_primop_wrapper_closure(op);
+        // Local shadowing was already handled above, so by here we know `sym` isn't
+        // bound as a local — safe to dispatch the method entry.
+        match self.namespaces.resolve_method(ns, sym).cloned() {
+            Some(MethodEntry::Operator { wrapper_lambda: Some(fn_id), .. }) => {
+                return self.emit_primop_wrapper_closure(&fn_id);
             }
+            Some(MethodEntry::Operator { op, wrapper_lambda: None, .. }) if is_binary_primop(op) => {
+                let fn_id = get_or_create_primop_wrapper(&mut self.compilation_state, &op);
+                self.namespaces.update_method_function_id(ns, sym, fn_id);
+                return self.emit_primop_wrapper_closure(&fn_id);
+            }
+            // Non-binary primops have no wrapper yet; fall through to the global load.
+            _ => {}
         }
-        
-        let sym_id = self.resolve_symbol(ns, sym)?;
+
 
         // try to to find type of this global in the global_env
         let dest_type = self.compilation_state
@@ -496,8 +505,7 @@ impl<'n> IrLoweringContext<'n> {
     /// Emit a MakeClosure that wraps a binary primop. Lazily constructs (and
     /// caches) the wrapper function. Result SSA carries a proper Function type
     /// plus fn_id, so monomorphization can thread it through HOF params.
-    fn emit_primop_wrapper_closure(&mut self, op: Operator) -> Result<SsaId> {
-        let fn_id = get_or_create_primop_wrapper(&mut self.compilation_state, op);
+    fn emit_primop_wrapper_closure(&mut self, fn_id: &FunctionId) -> Result<SsaId> {
         let func_ty = Type::Function {
             params: vec![Type::Any, Type::Any],
             return_type: Box::new(Type::Any),
@@ -505,8 +513,8 @@ impl<'n> IrLoweringContext<'n> {
         let dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, func_ty.clone());
         let dest_id = dest.id;
         let bb = self.current_block()?;
-        bb.emit(Instruction::MakeClosure { dest, func: fn_id, captures: vec![] });
-        self.compilation_state.add_ssa_info(dest_id, func_ty, Some(fn_id));
+        bb.emit(Instruction::MakeClosure { dest, func: *fn_id, captures: vec![] });
+        self.compilation_state.add_ssa_info(dest_id, func_ty, Some(*fn_id));
         Ok(dest_id)
     }
 
@@ -838,15 +846,24 @@ impl<'n> IrLoweringContext<'n> {
         let fun = &args[0];
         let args = &args[1..];
 
+        let arg_vals = args.iter()
+                .map(|a| self.lower_expr(a))
+                .collect::<Result<Vec<_>>>()?;
+
+        let arg_types = arg_vals.iter()
+                .map(|id| self.get_ssa_type(*id).map(|tr| tr.ty))
+                .collect::<Result<Vec<Type>>>()?;
+
+        // A symbol in call position that names a method resolves through the
+        // method table — unless a local binding shadows it.
         if let SExpr::Symbol(ns, sym) = fun {
             if !self.env.contains_key(sym) {
-                if let Some(prim_op) = Operator::parse_primop(ns, sym) {
-                    return self.lower_primop(prim_op, args);
+                if let Some(me) = self.namespaces.resolve_method(ns, sym).cloned() {
+                    return self.lower_method_call(&me, arg_vals, &arg_types);
                 }
             }
         }
 
-    
         let func_val = self.lower_expr(fun)?;
         let func_type = self.get_ssa_type(func_val)?;
 
@@ -858,10 +875,6 @@ impl<'n> IrLoweringContext<'n> {
             _ => bail!("Cannot call non-function type: {}", func_type)
         };
 
-        let arg_vals: Result<Vec<_>> = args.iter()
-                .map(|a| self.lower_expr(a))
-                .collect();
-        let arg_vals = arg_vals?;
         let dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, return_type);
         let dest_id = dest.id;
         let bb = self.current_block()?;
@@ -870,23 +883,32 @@ impl<'n> IrLoweringContext<'n> {
         Ok(dest_id)
     }
     
-    fn lower_primop(&mut self, prim_op: Operator, args: &[SExpr]) -> Result<SsaId> {
-        let arg_vals: Result<Vec<_>> = args.iter()
-            .map(|a| self.lower_expr(a))
-            .collect();
+    /// Lower a call that resolved to a method-table entry.
+    ///
+    /// The matching `MethodImpl` supplies the return TypeRep when the actual arg
+    /// types pin one down. Early in lowering they usually don't (params are still
+    /// `Any`, and variadic ops have no fixed-arity impl), so we fall back to the
+    /// operator's own typing rule and let type inference refine it later.
+    fn lower_method_call(&mut self, me: &MethodEntry, arg_vals: Vec<SsaId>, arg_types: &[Type]) -> Result<SsaId> {
+        match me.find_impl(arg_types).map(|mi| (&mi.body, mi.return_type.clone())) {
+            Some((MethodBody::Intrinsic(op), ret)) => self.lower_primop(*op, arg_vals, &ret),
+            Some((MethodBody::Function(_), _)) => todo!("user-defined method bodies"),
+            None => match me {
+                MethodEntry::Operator { op, .. } => {
+                    let ret = op.result_type_rep(arg_types);
+                    self.lower_primop(*op, arg_vals, &ret)
+                }
+                MethodEntry::ProtocolMethod { .. } => todo!("protocol dynamic dispatch"),
+            },
+        }
+    }
 
-        let arg_vals = arg_vals?;
+    fn lower_primop(&mut self, prim_op: Operator, arg_vals: Vec<SsaId>, result_type: &TypeRep) -> Result<SsaId> {
 
-        // Infer result type from operator and argument types
-        let arg_types: Vec<Type> = arg_vals.iter()
-            .map(|id| self.get_ssa_type(*id).map(|tr| tr.ty).unwrap_or(Type::Any))
-            .collect();
-
-        let result_type = prim_op.result_type_rep(&arg_types);
-        let dest = self.builder.fresh_ssa_with_rep(&mut self.compilation_state.next_ssa_id, result_type);
+        let dest = self.builder.fresh_ssa_with_rep(&mut self.compilation_state.next_ssa_id, result_type.clone());
         let dest_id = dest.id;
         let bb = self.current_block()?;
-        bb.emit(Instruction::PrimOp { dest: dest, op: prim_op, args: arg_vals });
+        bb.emit(Instruction::PrimOp { dest: dest, op: prim_op, args: arg_vals});
 
         Ok(dest_id)
     }
@@ -960,8 +982,8 @@ fn is_binary_primop(op: Operator) -> bool {
 /// Stays as an ORIGINAL (generic). When a monomorphizing caller resolves
 /// `param_fn_ids` to this wrapper, the specialization machinery clones it
 /// with concrete param types, and the PrimOp lowers to an inlinable instruction.
-fn get_or_create_primop_wrapper(namespace: &mut CompilationState, op: Operator) -> FunctionId {
-    if let Some(&id) = namespace.primop_wrappers.get(&op) {
+fn get_or_create_primop_wrapper(namespace: &mut CompilationState, op: &Operator) -> FunctionId {
+    if let Some(&id) = namespace.primop_wrappers.get(op) {
         return id;
     }
 
@@ -977,6 +999,7 @@ fn get_or_create_primop_wrapper(namespace: &mut CompilationState, op: Operator) 
     let primop_dest_id = SsaId(namespace.next_ssa_id); namespace.next_ssa_id += 1;
     let primop_dest = TypedValue::with_rep(primop_dest_id, primop_result_ty.clone());
 
+    let op = op.clone();
     let mut instructions = vec![
         Instruction::PrimOp { dest: primop_dest, op, args: vec![p0_id, p1_id] },
     ];
