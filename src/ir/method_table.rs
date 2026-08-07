@@ -1,81 +1,228 @@
+//! The method table (Phase M of `proposals/user-defined-types.md` §8).
+//!
+//! One `MethodEntry` per interned name, holding the declared signature, the
+//! registered impls, and the lazily-built callable fallback. The table decides
+//! **which implementation** a call resolves to; *how* an implementation is
+//! materialized (native instruction, coercion + instruction, or a `runtime_*`
+//! call) stays below the table, in codegen, driven by `Rep`. In particular an
+//! `Intrinsic` body carries no function pointer and never becomes a call — it
+//! means "the builtin wins, emit the PrimOp you already emit today", and its
+//! *typing* stays with the operator's own rule (`Operator::result_type_rep`).
+//! Do not add a "builtin that happens to be a runtime call" arm: `Eq` proves
+//! one `Operator` can have two realizations chosen by static type inside
+//! codegen, with no method table involvement.
+
 use crate::ir::ir_types::{FunctionId, Operator, SymbolId, Type, TypeId, TypeRep};
 
+/// A method is identified by the interned symbol that names it: `core/+`,
+/// `user/show`. Reuses the `Namespaces` interner, so protocol methods are
+/// first-class names in the same space as every other global.
 pub type MethodId = SymbolId;
 
-#[derive(Clone)]
-pub struct MethodSignature { pub params: Vec<Type>, pub return_type: Type}
+/// The DECLARED signature — a type fact inference *reads* rather than derives.
+/// For the operator core this is `required_arg_types()`/`result_type()` in
+/// table form; backward inference (constraint solving) reads `params`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MethodSignature { pub params: Vec<Type>, pub return_type: Type }
 
-#[derive(Clone)]
-pub enum MethodEntry {
-    Operator {  sig: MethodSignature, op: Operator, impls: Vec<MethodImpl>, wrapper_lambda: Option<FunctionId> },
-    ProtocolMethod {  sig:MethodSignature,   protocol: TypeId,  dynamic_dispatch_stub: FunctionId}
+/// What introduced this method name. Operators are generic functions with no
+/// declaring protocol until Phase O groups them under `Arith`/`Ord`/`Eq`/`Show`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MethodKind {
+    Operator(Operator),
+    /// Declared by `defprotocol` (Phase P); carries the protocol's TypeId.
+    Protocol(TypeId),
+}
+
+pub struct MethodEntry {
+    pub kind: MethodKind,
+    pub sig: MethodSignature,
+    /// Linear, most-specific-wins (`resolve`). Handful of entries in practice.
+    /// Phase P's `extend-type` appends `Function` impls here — for operator
+    /// AND protocol entries alike, which is why impls live on the shared
+    /// struct rather than one variant of a kind enum.
+    pub impls: Vec<MethodImpl>,
+    /// The callable value form of this method: the lazily-built eta wrapper
+    /// for operators referenced as values (`(reduce + 0 xs)`), the all-`Any`
+    /// dynamic-dispatch stub for protocol methods (Phase P). Same concept from
+    /// two directions; `None` until first needed.
+    pub fallback: Option<FunctionId>,
+}
+
+/// The outcome of impl selection. `Unresolved` is a NORMAL answer, not an
+/// error: with abstract argument types (`Any`/`Numeric`/`Union`) every
+/// consumer keeps the operator's own behavior. `NoMethod` (concrete args,
+/// nothing registered) only becomes a user-facing error in Phase P — the
+/// operator core always has the intrinsic fallback.
+pub enum Resolution<'a> {
+    One(&'a MethodImpl),
+    Unresolved,
+    Ambiguous(Vec<&'a MethodImpl>),
+    NoMethod,
 }
 
 impl MethodEntry {
-    /// Pick the impl whose dispatch signature accepts `param_types`.
-    /// `None` is not an error: at IR-lowering time most arg types are still
-    /// `Any`, and variadic ops (`list`, n-ary `+`) never match a fixed-arity
-    /// dispatch. Callers fall back to the operator's own typing rule.
-    pub fn find_impl(&self, param_types: &[Type]) -> Option<&MethodImpl> {
-        match self {
-            MethodEntry::Operator { impls, .. } =>
-                impls.iter().find(|m| m.dispatch_match(param_types)),
-            MethodEntry::ProtocolMethod { .. } => None,
+    pub fn operator(&self) -> Option<Operator> {
+        match self.kind {
+            MethodKind::Operator(op) => Some(op),
+            MethodKind::Protocol(_) => None,
         }
     }
 
-    pub fn update_function_id(&mut self, id: FunctionId) {
-        match self {
-            MethodEntry::Operator { wrapper_lambda, .. } => *wrapper_lambda = Some(id),
-            MethodEntry::ProtocolMethod {  dynamic_dispatch_stub, .. } => *dynamic_dispatch_stub = id,
+    /// Impl selection: among impls whose dispatch tuple accepts `arg_types`
+    /// (`arg <: dispatch_i` per position, exact arity), pick the most specific;
+    /// two incomparable maximal matches are `Ambiguous` (a compile error at the
+    /// consumer). Zero matches with any abstract arg is `Unresolved` — the
+    /// common case at IR-lowering time — and callers fall back to the
+    /// operator's own typing rule.
+    pub fn resolve(&self, arg_types: &[Type]) -> Resolution<'_> {
+        let matches: Vec<&MethodImpl> = self.impls.iter()
+            .filter(|m| m.dispatch_match(arg_types))
+            .collect();
+
+        match matches.len() {
+            0 => {
+                if arg_types.iter().all(Type::is_concrete) {
+                    Resolution::NoMethod
+                } else {
+                    Resolution::Unresolved
+                }
+            }
+            1 => Resolution::One(matches[0]),
+            _ => {
+                let maximal: Vec<&MethodImpl> = matches.iter().copied()
+                    .filter(|c| !matches.iter().any(|o| o.strictly_more_specific_than(c)))
+                    .collect();
+                if maximal.len() == 1 {
+                    Resolution::One(maximal[0])
+                } else {
+                    Resolution::Ambiguous(maximal)
+                }
+            }
+        }
+    }
+
+    /// `resolve` collapsed to the one useful arm. A `None` is a normal
+    /// outcome, not an error — see `resolve`.
+    pub fn find_impl(&self, arg_types: &[Type]) -> Option<&MethodImpl> {
+        match self.resolve(arg_types) {
+            Resolution::One(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    /// Site 3's question: which dispatch tuple should the call's arguments be
+    /// COERCED to? Candidates are impls every argument either subtypes or
+    /// reaches by numeric widening (`Int → Float`); fewest widenings wins.
+    /// Returns `None` when nothing needs coercing (an exact match, cost 0),
+    /// when no impl is reachable, or on a tie — coercion must be unambiguous.
+    pub fn coercion_target(&self, arg_types: &[Type]) -> Option<&[Type]> {
+        fn widens(arg: &Type, slot: &Type) -> bool {
+            matches!((arg, slot), (Type::Int, Type::Float))
+        }
+
+        let mut best: Option<(usize, &MethodImpl)> = None;
+        let mut tie = false;
+        for m in &self.impls {
+            if m.dispatch.len() != arg_types.len() {
+                continue;
+            }
+            let mut cost = 0usize;
+            let mut ok = true;
+            for (a, d) in arg_types.iter().zip(&m.dispatch) {
+                if a.is_subtype_of(d) {
+                    continue;
+                }
+                if widens(a, d) {
+                    cost += 1;
+                    continue;
+                }
+                ok = false;
+                break;
+            }
+            if !ok {
+                continue;
+            }
+            match &best {
+                None => { best = Some((cost, m)); tie = false; }
+                Some((c, _)) if cost < *c => { best = Some((cost, m)); tie = false; }
+                Some((c, _)) if cost == *c => { tie = true; }
+                _ => {}
+            }
+        }
+
+        match best {
+            Some((cost, m)) if !tie && cost > 0 => Some(&m.dispatch),
+            _ => None,
         }
     }
 }
 
 #[derive(Clone)]
 pub struct MethodImpl {
+    /// Concrete types this impl is registered for, positionally. Abstract
+    /// types (`Numeric`, `Any` aside from deliberate catch-all rows) never
+    /// appear here — `Numeric` is expanded to one row per ground type.
     pub dispatch: Vec<Type>,
+    /// The DECLARED return of this impl. Authoritative for `Function` bodies;
+    /// for `Intrinsic` bodies the operator's own rule is authoritative (it is
+    /// a function of the argument types — `(first xs)` projects the element
+    /// type — which a per-tuple constant cannot express). Use
+    /// `result_type_rep`, which encodes that split.
     pub return_type: TypeRep,
-    pub body: MethodBody
+    pub body: MethodBody,
 }
 
 impl MethodImpl {
-    pub fn dispatch_match(&self, param_types: &[Type]) -> bool {
-        self.dispatch.len() == param_types.len() &&
+    pub fn dispatch_match(&self, arg_types: &[Type]) -> bool {
+        self.dispatch.len() == arg_types.len() &&
             self.dispatch.iter()
-                .zip(param_types.iter())
-                .all(|(d, p)| p.is_subtype_of(d))
+                .zip(arg_types.iter())
+                .all(|(d, a)| a.is_subtype_of(d))
+    }
+
+    /// `self` accepts strictly narrower tuples than `other`.
+    fn strictly_more_specific_than(&self, other: &MethodImpl) -> bool {
+        self.dispatch.len() == other.dispatch.len()
+            && self.dispatch.iter().zip(&other.dispatch).all(|(s, o)| s.is_subtype_of(o))
+            && !other.dispatch.iter().zip(&self.dispatch).all(|(o, s)| o.is_subtype_of(s))
+    }
+
+    /// The result of applying this impl to `arg_types` — the table picks
+    /// *which*, the operator's typing rule stays the *how* for intrinsics.
+    pub fn result_type_rep(&self, arg_types: &[Type]) -> TypeRep {
+        match &self.body {
+            MethodBody::Intrinsic(op) => op.result_type_rep(arg_types),
+            MethodBody::Function(_) => self.return_type.clone(),
+        }
     }
 }
 
 #[derive(Clone)]
 pub enum MethodBody {
+    /// "The builtin wins — leave the PrimOp alone." NOT a function pointer.
     Intrinsic(Operator),
-    Function(FunctionId)
+    /// User impl from `extend-type` (Phase P) — becomes a `DirectCall`.
+    Function(FunctionId),
 }
 
 impl From<&Operator> for MethodEntry {
     fn from(op: &Operator) -> Self {
-        let param_types = op.required_arg_types();
-        let return_type = op.result_type(&param_types);
-        
-        let sig = MethodSignature {
-            params: param_types.clone(), 
-            return_type: return_type.clone()
-        };
-        let op = *op;
-        let mut op_impls = vec![];
-        for param_types in op.possible_arg_types() {
-            let return_type = op.result_type_rep(&param_types);
-            let mi = MethodImpl {
-                dispatch: param_types,
-                return_type,
-                body: MethodBody::Intrinsic(op.clone())
-            };
-            op_impls.push(mi);
+        let params = op.required_arg_types();
+        let return_type = op.result_type(&params);
+        let impls = op.possible_arg_types().into_iter()
+            .map(|dispatch| {
+                let return_type = op.result_type_rep(&dispatch);
+                MethodImpl { dispatch, return_type, body: MethodBody::Intrinsic(*op) }
+            })
+            .collect();
+
+        MethodEntry {
+            kind: MethodKind::Operator(*op),
+            sig: MethodSignature { params, return_type },
+            impls,
+            fallback: None,
         }
-        
-        MethodEntry::Operator { sig, op, impls: op_impls, wrapper_lambda: None }
     }
 }
 
@@ -89,9 +236,19 @@ mod method_table_tests {
     }
 
     fn dispatches(me: &MethodEntry) -> Vec<Vec<Type>> {
-        match me {
-            MethodEntry::Operator { impls, .. } => impls.iter().map(|i| i.dispatch.clone()).collect(),
-            MethodEntry::ProtocolMethod { .. } => panic!("not an operator entry"),
+        me.impls.iter().map(|i| i.dispatch.clone()).collect()
+    }
+
+    fn intrinsic_impl(dispatch: Vec<Type>, op: Operator) -> MethodImpl {
+        MethodImpl { dispatch, return_type: TypeRep::of(Type::Any), body: MethodBody::Intrinsic(op) }
+    }
+
+    fn protocol_entry(impls: Vec<MethodImpl>) -> MethodEntry {
+        MethodEntry {
+            kind: MethodKind::Protocol(TypeId(0)),
+            sig: MethodSignature { params: vec![Type::Any], return_type: Type::Any },
+            impls,
+            fallback: None,
         }
     }
 
@@ -114,10 +271,23 @@ mod method_table_tests {
     #[test]
     fn numeric_impls_carry_their_own_return_rep() {
         let me = entry(Operator::Add);
-        let int_ret = me.find_impl(&[Type::Int, Type::Int]).unwrap().return_type.clone();
-        let float_ret = me.find_impl(&[Type::Float, Type::Float]).unwrap().return_type.clone();
-        assert_eq!(int_ret, TypeRep::new(Type::Int, Rep::Native));
-        assert_eq!(float_ret, TypeRep::new(Type::Float, Rep::Native));
+        let int_impl = me.find_impl(&[Type::Int, Type::Int]).unwrap();
+        let float_impl = me.find_impl(&[Type::Float, Type::Float]).unwrap();
+        assert_eq!(int_impl.result_type_rep(&[Type::Int, Type::Int]), TypeRep::new(Type::Int, Rep::Native));
+        assert_eq!(float_impl.result_type_rep(&[Type::Float, Type::Float]), TypeRep::new(Type::Float, Rep::Native));
+    }
+
+    #[test]
+    fn intrinsic_result_delegates_to_the_operator_typing_rule() {
+        // The projection ops' returns are a FUNCTION of the arg types — the
+        // stored per-tuple constant must not shadow the operator's rule.
+        let me = entry(Operator::First);
+        let mi = me.impls.first().expect("first has one impl");
+        assert_eq!(
+            mi.result_type_rep(&[Type::list(Type::Int)]).ty,
+            Type::Int,
+            "Intrinsic result must project through the operator rule, not the seeded constant"
+        );
     }
 
     #[test]
@@ -125,7 +295,7 @@ mod method_table_tests {
         let me = entry(Operator::Lt);
         for args in [[Type::Int, Type::Int], [Type::Float, Type::Float]] {
             let mi = me.find_impl(&args).expect("comparison must have an impl per numeric type");
-            assert_eq!(mi.return_type.ty, Type::Bool, "{args:?} must compare to Bool");
+            assert_eq!(mi.result_type_rep(&args).ty, Type::Bool, "{args:?} must compare to Bool");
         }
     }
 
@@ -150,7 +320,30 @@ mod method_table_tests {
     fn every_builtin_operator_produces_at_least_one_impl() {
         for (name, op) in Operator::primop_names() {
             let me = MethodEntry::from(op);
-            assert!(!dispatches(&me).is_empty(), "operator {name} produced no impls");
+            assert!(!me.impls.is_empty(), "operator {name} produced no impls");
+        }
+    }
+
+    #[test]
+    fn seeded_entries_reproduce_the_operator_rules() {
+        // The cheap, honest form of "behavior-preserving" (§8.5): for every
+        // named operator, the entry's declared sig IS the operator's
+        // required_arg_types (site 2 reads it verbatim), every registered impl
+        // reproduces the operator's result_type_rep on its own dispatch tuple
+        // (site 1), and that tuple resolves back to an impl.
+        for (name, op) in Operator::primop_names() {
+            let me = MethodEntry::from(op);
+            assert_eq!(me.sig.params, op.required_arg_types(), "sig.params for {name}");
+            assert_eq!(me.sig.return_type, op.result_type(&op.required_arg_types()), "sig.return for {name}");
+            for mi in &me.impls {
+                assert_eq!(
+                    mi.result_type_rep(&mi.dispatch),
+                    op.result_type_rep(&mi.dispatch),
+                    "impl result for {name} on {:?}", mi.dispatch
+                );
+                assert!(me.find_impl(&mi.dispatch).is_some(),
+                    "{name}'s own dispatch tuple {:?} must resolve", mi.dispatch);
+            }
         }
     }
 
@@ -165,11 +358,7 @@ mod method_table_tests {
 
     #[test]
     fn dispatch_match_requires_exact_arity() {
-        let mi = MethodImpl {
-            dispatch: vec![Type::Int, Type::Int],
-            return_type: TypeRep::of(Type::Int),
-            body: MethodBody::Intrinsic(Operator::Add),
-        };
+        let mi = intrinsic_impl(vec![Type::Int, Type::Int], Operator::Add);
         assert!(mi.dispatch_match(&[Type::Int, Type::Int]));
         assert!(!mi.dispatch_match(&[Type::Int]), "too few args must not match");
         assert!(!mi.dispatch_match(&[Type::Int, Type::Int, Type::Int]), "too many args must not match");
@@ -190,7 +379,8 @@ mod method_table_tests {
     #[test]
     fn mixed_numeric_args_match_no_impl() {
         // (+ 1 2.0) — neither the Int/Int nor the Float/Float impl accepts it.
-        // Resolution of mixed arithmetic is type inference's job, not dispatch's.
+        // Resolution of mixed arithmetic is coercion's job (`coercion_target`),
+        // not dispatch's.
         let me = entry(Operator::Add);
         assert!(me.find_impl(&[Type::Int, Type::Float]).is_none());
         assert!(me.find_impl(&[Type::Float, Type::Int]).is_none());
@@ -206,59 +396,102 @@ mod method_table_tests {
     }
 
     #[test]
-    fn protocol_method_never_matches_an_impl() {
-        let me = MethodEntry::ProtocolMethod {
-            sig: MethodSignature { params: vec![Type::Any], return_type: Type::Any },
-            protocol: TypeId(0),
-            dynamic_dispatch_stub: FunctionId(7),
-        };
+    fn protocol_method_with_no_impls_never_matches() {
+        let me = protocol_entry(vec![]);
         assert!(me.find_impl(&[Type::Any]).is_none());
     }
 
-    // --- signature / wrapper slot ----------------------------------------
+    // --- Resolution classification ---------------------------------------
+
+    #[test]
+    fn abstract_args_are_unresolved_concrete_misses_are_no_method() {
+        let me = entry(Operator::Add);
+        // `Any` args: inference hasn't refined yet — keep current behavior.
+        assert!(matches!(me.resolve(&[Type::Any, Type::Any]), Resolution::Unresolved));
+        assert!(matches!(me.resolve(&[Type::Int, Type::Numeric]), Resolution::Unresolved));
+        // Fully concrete args with no registered impl: Phase P's error case.
+        assert!(matches!(me.resolve(&[Type::String, Type::String]), Resolution::NoMethod));
+        assert!(matches!(me.resolve(&[Type::Int, Type::Float]), Resolution::NoMethod));
+    }
+
+    #[test]
+    fn most_specific_impl_wins_over_a_catch_all_row() {
+        // The exact shape `extend-type` will create: an (Any,Any) row
+        // coexisting with a narrower (Int,Int) row.
+        let me = protocol_entry(vec![
+            intrinsic_impl(vec![Type::Any, Type::Any], Operator::Add),
+            intrinsic_impl(vec![Type::Int, Type::Int], Operator::Mul),
+        ]);
+        let picked = me.find_impl(&[Type::Int, Type::Int]).expect("must resolve");
+        assert!(matches!(picked.body, MethodBody::Intrinsic(Operator::Mul)),
+            "the narrower (Int,Int) row must beat the (Any,Any) catch-all");
+        // Args only the catch-all accepts still resolve to it.
+        let general = me.find_impl(&[Type::String, Type::Bool]).expect("catch-all must apply");
+        assert!(matches!(general.body, MethodBody::Intrinsic(Operator::Add)));
+    }
+
+    #[test]
+    fn incomparable_maximal_matches_are_ambiguous() {
+        // (Int, Any) and (Any, Int) both accept (Int, Int); neither is more
+        // specific than the other.
+        let me = protocol_entry(vec![
+            intrinsic_impl(vec![Type::Int, Type::Any], Operator::Add),
+            intrinsic_impl(vec![Type::Any, Type::Int], Operator::Mul),
+        ]);
+        match me.resolve(&[Type::Int, Type::Int]) {
+            Resolution::Ambiguous(cands) => assert_eq!(cands.len(), 2),
+            _ => panic!("expected Ambiguous"),
+        }
+    }
+
+    // --- coercion_target (site 3) ----------------------------------------
+
+    #[test]
+    fn mixed_numeric_args_coerce_to_the_float_tuple() {
+        let me = entry(Operator::Add);
+        assert_eq!(me.coercion_target(&[Type::Int, Type::Float]), Some(&[Type::Float, Type::Float][..]));
+        assert_eq!(me.coercion_target(&[Type::Float, Type::Int]), Some(&[Type::Float, Type::Float][..]));
+    }
+
+    #[test]
+    fn homogeneous_args_need_no_coercion() {
+        let me = entry(Operator::Add);
+        assert_eq!(me.coercion_target(&[Type::Int, Type::Int]), None, "exact match: nothing to coerce");
+        assert_eq!(me.coercion_target(&[Type::Float, Type::Float]), None);
+    }
+
+    #[test]
+    fn abstract_or_foreign_args_have_no_coercion_target() {
+        let me = entry(Operator::Add);
+        // `Any` operands are codegen's unbox job, not the coercer's.
+        assert_eq!(me.coercion_target(&[Type::Int, Type::Any]), None);
+        assert_eq!(me.coercion_target(&[Type::Any, Type::Float]), None);
+        assert_eq!(me.coercion_target(&[Type::String, Type::Int]), None);
+        // Arity miss (n-ary `+`): nothing to coerce toward.
+        assert_eq!(me.coercion_target(&[Type::Int, Type::Int, Type::Float]), None);
+    }
+
+    #[test]
+    fn bottom_args_prefer_the_cheaper_tuple_and_stay_uncoerced() {
+        // (Bottom, Int): both tuples accept it, but [Int,Int] needs zero
+        // widenings — cost 0 means no coercion at all.
+        let me = entry(Operator::Lt);
+        assert_eq!(me.coercion_target(&[Type::Bottom, Type::Int]), None);
+    }
+
+    // --- signature / fallback slot ----------------------------------------
 
     #[test]
     fn signature_keeps_the_abstract_declared_types() {
         // The impls are monomorphic, but the *signature* stays abstract —
         // that's what documents the operator, and what backward inference reads.
-        match entry(Operator::Add) {
-            MethodEntry::Operator { sig, .. } => {
-                assert_eq!(sig.params, vec![Type::Numeric, Type::Numeric]);
-                assert_eq!(sig.return_type, Type::Numeric);
-            }
-            _ => panic!("expected an operator entry"),
-        }
+        let me = entry(Operator::Add);
+        assert_eq!(me.sig.params, vec![Type::Numeric, Type::Numeric]);
+        assert_eq!(me.sig.return_type, Type::Numeric);
     }
 
     #[test]
-    fn operator_entry_starts_without_a_wrapper_lambda() {
-        match entry(Operator::Add) {
-            MethodEntry::Operator { wrapper_lambda, .. } => assert_eq!(wrapper_lambda, None),
-            _ => panic!("expected an operator entry"),
-        }
-    }
-
-    #[test]
-    fn update_function_id_fills_the_operator_wrapper_slot() {
-        let mut me = entry(Operator::Add);
-        me.update_function_id(FunctionId(42));
-        match me {
-            MethodEntry::Operator { wrapper_lambda, .. } => assert_eq!(wrapper_lambda, Some(FunctionId(42))),
-            _ => panic!("expected an operator entry"),
-        }
-    }
-
-    #[test]
-    fn update_function_id_replaces_the_protocol_dispatch_stub() {
-        let mut me = MethodEntry::ProtocolMethod {
-            sig: MethodSignature { params: vec![Type::Any], return_type: Type::Any },
-            protocol: TypeId(0),
-            dynamic_dispatch_stub: FunctionId(1),
-        };
-        me.update_function_id(FunctionId(9));
-        match me {
-            MethodEntry::ProtocolMethod { dynamic_dispatch_stub, .. } => assert_eq!(dynamic_dispatch_stub, FunctionId(9)),
-            _ => panic!("expected a protocol entry"),
-        }
+    fn operator_entry_starts_without_a_fallback() {
+        assert_eq!(entry(Operator::Add).fallback, None);
     }
 }

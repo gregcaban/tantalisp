@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use anyhow::{Context, Result, bail};
 use crate::ir::compilation_state::{CompilationState, SpecKey};
 use crate::ir::ir_types::SpecAbi;
+use crate::ir::namespaces::{Namespaces, CORE_NAMESPACE_NAME};
 
 use super::instructions::{Function, Instruction, SsaInfo, Terminator};
 use super::ir_types::{BlockId, FunctionId, Operator, Rep, SsaId, Type, TypeRep, TypedValue};
@@ -268,18 +269,21 @@ impl TypeApplicator {
         Ok(())
     }
 
-    /// Insert `Coerce(Int → Float)` on the Int operands of a mixed-numeric
-    /// arithmetic/comparison PrimOp, so codegen sees homogeneous Float operands
-    /// and the abstract `Numeric` constraint never reaches it. Only statically
-    /// known `Int` operands are coerced; `Any`/`BoxedLispVal` operands are left
-    /// for codegen's unbox path (`get_float_operand`). Any non-mixed op (all Int,
-    /// all Float) is untouched — this is why all-Int programs' IR is unchanged.
+    /// Site 3 of the method-table funnel: coerce a PrimOp's arguments to the
+    /// dispatch tuple of the impl they can reach by numeric widening
+    /// (`MethodEntry::coercion_target`), so codegen sees homogeneous operands
+    /// and the abstract `Numeric` constraint never reaches it. For the
+    /// operator core this reproduces the old hardcoded rule exactly: only a
+    /// mixed known-Int/known-Float arithmetic or comparison op has a target
+    /// (the all-Float tuple); homogeneous ops have nothing to coerce, and
+    /// `Any` operands are left for codegen's unbox path (`get_float_operand`).
+    /// Ops with no method entry (no surface name) are untouched.
     ///
     /// Ordering: runs after `apply_types` (operand types are final) and before
     /// `normalize_call_args` (so a coerced arg's Float type is what call-boundary
     /// logic sees). Mirrors `normalize_call_args`' collect-then-apply-in-reverse
     /// shape to keep instruction indices valid while inserting.
-    pub fn insert_numeric_coercions(cs: &mut CompilationState, f: &mut Function) {
+    pub fn insert_numeric_coercions(cs: &mut CompilationState, nss: &Namespaces, f: &mut Function) {
         struct CoercionFixup {
             block_idx: usize,
             instr_idx: usize,
@@ -291,38 +295,32 @@ impl TypeApplicator {
         for (block_idx, bb) in f.blocks.iter().enumerate() {
             for (instr_idx, instr) in bb.instructions.iter().enumerate() {
                 let Instruction::PrimOp { op, args, .. } = instr else { continue };
-                if !matches!(op,
-                    Operator::Add | Operator::Sub | Operator::Mul | Operator::Div | Operator::Mod
-                    | Operator::Lt | Operator::Gt | Operator::Le | Operator::Ge)
-                {
-                    continue;
-                }
+                let Some(entry) = op.name()
+                    .and_then(|n| nss.resolve_fqs(CORE_NAMESPACE_NAME, n))
+                    .and_then(|id| nss.method_entry(id))
+                else { continue };
 
                 let arg_types: Vec<Type> = args.iter()
                     .map(|a| cs.lookup_ssa_type(a).cloned().unwrap_or(Type::Any))
                     .collect();
 
-                // Coerce only when operands actually mix a known Float with a
-                // known Int. Homogeneous ops (all Int, all Float) need nothing.
-                let has_float = arg_types.iter().any(|t| matches!(t, Type::Float));
-                let has_int = arg_types.iter().any(|t| matches!(t, Type::Int));
-                if !(has_float && has_int) {
-                    continue;
-                }
+                let Some(target) = entry.coercion_target(&arg_types) else { continue };
 
                 let mut coercions = Vec::new();
                 let mut new_args = args.clone();
                 let mut changed = false;
 
                 for (i, arg_ssa) in args.iter().enumerate() {
-                    // Leave Float as-is; Any/BoxedLispVal are codegen's unbox job.
-                    if !matches!(arg_types[i], Type::Int) {
+                    // Only positions the target actually WIDENS (the same
+                    // Int → Float rule `coercion_target` matched on); args
+                    // already subtyping their slot stay untouched, and
+                    // Any/boxed operands remain codegen's unbox job.
+                    if !(arg_types[i] == Type::Int && target[i] == Type::Float) {
                         continue;
                     }
-                    // Int → Float, both native: always the widening action.
                     let Ok(CoerceAction::Coerce { from, to }) = coerce(
                         &TypeRep { ty: arg_types[i].clone(), rep: Rep::Native },
-                        &TypeRep { ty: Type::Float, rep: Rep::Native })
+                        &TypeRep { ty: target[i].clone(), rep: Rep::Native })
                     else { continue };
                     let coerced_id = SsaId(cs.next_ssa_id);
                     cs.next_ssa_id += 1;
@@ -704,6 +702,7 @@ impl TypeApplicator {
     /// entry functions and clones get full rewrite_calls + apply_types.
     pub fn apply_all(
         ns: &mut CompilationState,
+        nss: &Namespaces,
         spec_cache: &HashMap<SpecKey, FunctionId>,
     ) -> Result<()> {
         let func_ids: Vec<FunctionId> = ns.functions.keys().copied().collect();
@@ -717,7 +716,7 @@ impl TypeApplicator {
                 let mut function = ns.functions.get(&func_id).unwrap().clone();
                 Self::rewrite_calls(ns, &mut function, spec_cache);
                 Self::apply_types(ns, &mut function, SpecAbi::Canonical);
-                Self::insert_numeric_coercions(ns, &mut function);
+                Self::insert_numeric_coercions(ns, nss, &mut function);
                 Self::normalize_call_args(ns, &mut function)?;
                 Self::lower_type_asserts(ns, &mut function)?;
                 ns.functions.insert(func_id, function);
@@ -863,7 +862,7 @@ mod lower_type_asserts_tests {
             SsaId(2),
         );
 
-        TypeApplicator::insert_numeric_coercions(&mut ns, &mut f);
+        TypeApplicator::insert_numeric_coercions(&mut ns, &Namespaces::new_default(), &mut f);
 
         let instrs = &f.blocks[0].instructions;
         assert_eq!(instrs.len(), 2, "expected Coerce + Add");
@@ -904,7 +903,7 @@ mod lower_type_asserts_tests {
             SsaId(2),
         );
 
-        TypeApplicator::insert_numeric_coercions(&mut ns, &mut f);
+        TypeApplicator::insert_numeric_coercions(&mut ns, &Namespaces::new_default(), &mut f);
 
         assert_eq!(f.blocks[0].instructions.len(), 1, "no coercion for a homogeneous op");
         assert!(matches!(&f.blocks[0].instructions[0],

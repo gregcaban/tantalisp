@@ -1,9 +1,9 @@
 use std::collections::HashMap;
 
-use crate::{ir::{ir_types::{FunctionId, Operator, SymbolId, Type, ground_types}, method_table::{MethodEntry, MethodId, MethodImpl}}, macro_expander::MacroDef};
+use crate::{ir::{ir_types::{Operator, SymbolId, Type, ground_types}, method_table::{MethodEntry, MethodId}}, macro_expander::MacroDef};
 
 pub const DEFAULT_NAMESPACE_NAME: &str = "user";
-pub const CORE_NAMESPACE_NAME: &str = "core"; 
+pub const CORE_NAMESPACE_NAME: &str = "core";
 
 pub struct Namespace {
     pub name: String,
@@ -13,7 +13,6 @@ pub struct Namespace {
     pub referred_syms: HashMap<String, String>,
     pub macros: HashMap<String, MacroDef>,
     pub referred_nss: Vec<String>,
-    pub method_table: HashMap<MethodId, MethodEntry>
 }
 
 impl Namespace {
@@ -26,30 +25,7 @@ impl Namespace {
             referred_syms: HashMap::new(),
             macros: HashMap::new(),
             referred_nss: Vec::new(),
-            method_table: HashMap::new()
         }
-    }
-
-    fn resolve_with_owner(&self, name: &str, namespaces: &HashMap<String, Namespace> ) -> Option<(&str, SymbolId)> {
-         // Symbol resolution order
-        // 1. Namespace's own symbols
-        if let Some(&id) = self.defs.get(name) { return Some((&self.name, id)); }
-
-        // 2. explicit symbol referrs 
-        if let Some(source_ns) = self.referred_syms.get(name) {
-            if let Some(&id) = namespaces.get(source_ns)?.defs.get(name) { 
-                return Some((source_ns, id));
-            }
-        }
-
-        // 3. all referred namespaces, iterate in reverse to give last referred namespace wins 
-        for ns_name in self.referred_nss.iter().rev() {
-            if let Some(&id) = namespaces.get(ns_name).and_then(|n| n.defs.get(name)) {
-                return Some((ns_name, id));
-            }
-        }
-
-        None       
     }
 
     pub fn resolve(&self, name: &str, namespaces: &HashMap<String, Namespace>) -> Option<SymbolId> { 
@@ -171,6 +147,12 @@ pub struct Namespaces {
     pub(crate) current_name: String,
     symbol_names: HashMap<String, SymbolId>,
     next_symbol_id: u32,
+    /// Method DEFINITIONS, flat and id-keyed (§8.1.1): `SymbolId` already
+    /// encodes `(ns, name)`, and the runtime dispatch path holds a bare
+    /// `MethodId` with no namespace context — a per-namespace map could only
+    /// answer that with a scan. Scoping/visibility stay in `Namespace::defs`,
+    /// which name-based resolution already walks.
+    methods: HashMap<MethodId, MethodEntry>,
 }
 
 impl Namespaces {
@@ -179,7 +161,8 @@ impl Namespaces {
             namespaces: HashMap::new(),
             current_name: current.to_string(),
             symbol_names: HashMap::new(),
-            next_symbol_id: 0
+            next_symbol_id: 0,
+            methods: HashMap::new(),
         };
         // Auto-create the core namespace (special forms + primops registered as
         // sentinels) so resolve fallthroughs to core succeed.
@@ -194,35 +177,24 @@ impl Namespaces {
     }
 
 
-    pub fn resolve_method_impl(&self, ns: &str, name: &str, param_types: &[Type]) -> Option<&MethodImpl> {
-        let (ns, sym_id) = self.resolve_with_owner(ns, name)?;
-        let ns =  self.namespaces.get(ns)?;
-        ns.method_table.get(&sym_id)?.find_impl(param_types)
+    /// By id — the runtime dispatch path and any site already holding a
+    /// `SymbolId` (e.g. the `Operator → core symbol` step at the inference
+    /// sites). One hash hit; no namespace context needed.
+    pub fn method_entry(&self, id: MethodId) -> Option<&MethodEntry> {
+        self.methods.get(&id)
     }
 
-    fn resolve_with_owner(&self, ns: &str, name: &str) -> Option<(&str, SymbolId)> {
-        let current_ns = if ns.is_empty() { self.current_name.as_str() } else { ns }; 
-        let current_ns =  self.namespaces.get(current_ns)?;
-        current_ns.resolve_with_owner(name, &self.namespaces)        
+    pub fn method_entry_mut(&mut self, id: MethodId) -> Option<&mut MethodEntry> {
+        self.methods.get_mut(&id)
     }
 
-    pub fn resolve_method(&self, ns: &str, name: &str) -> Option<&MethodEntry> {
-        let (ns, sym_id) = self.resolve_with_owner(ns, name)?;
-        let ns =  self.namespaces.get(ns)?;
-        ns.method_table.get(&sym_id)
-    }
-
-    pub fn update_method_function_id(&mut self,  ns: &str,  name: &str, function_id: FunctionId) {
-        if let Some((owner_ns, sym_id)) = self.resolve_with_owner(ns, name) {
-            let owner_ns = owner_ns.to_string();
-
-            if let Some(ns) =  self.namespaces.get_mut(&owner_ns) {
-                match ns.method_table.get_mut(&sym_id) {
-                    Some(me) => me.update_function_id(function_id),
-                    None => debug_assert!(false, "method entry vanished for {sym_id} in {owner_ns}")
-                }
-            };
-        }
+    /// By name — 3-tier namespace resolution, then the id lookup. The id is
+    /// returned alongside the entry so callers can come back for a `&mut`
+    /// (e.g. to cache the fallback wrapper) without re-resolving.
+    pub fn resolve_method(&self, ns: &str, name: &str) -> Option<(MethodId, &MethodEntry)> {
+        let ns = if ns.is_empty() { self.current_name.as_str() } else { ns };
+        let sym_id = self.resolve_fqs(ns, name)?;
+        Some((sym_id, self.methods.get(&sym_id)?))
     }
 
     pub fn create_namespace(&mut self, name: &str) -> &mut Namespace {
@@ -365,12 +337,9 @@ impl Namespaces {
                 .resolve_or_intern(CORE_NAMESPACE_NAME, name)
                 .expect("{CORE_NAMESPACE_NAME} ns was just inserted");
 
-            self.namespaces
-                .get_mut(CORE_NAMESPACE_NAME)
-                .unwrap()
-                .method_table
-                .insert(sym_id, op.into());
-            
+            // Aliases ("first"/"head"/"car") intern distinct core symbols but
+            // all map to the same operator entry shape.
+            self.methods.insert(sym_id, op.into());
         }
     }
     
@@ -432,17 +401,11 @@ mod method_resolution_tests {
     use crate::ir::method_table::MethodBody;
 
     fn op_of(me: &MethodEntry) -> Operator {
-        match me {
-            MethodEntry::Operator { op, .. } => *op,
-            MethodEntry::ProtocolMethod { .. } => panic!("expected an operator entry"),
-        }
+        me.operator().expect("expected an operator entry")
     }
 
-    fn wrapper_of(nss: &Namespaces, ns: &str, name: &str) -> Option<FunctionId> {
-        match nss.resolve_method(ns, name).expect("method entry must exist") {
-            MethodEntry::Operator { wrapper_lambda, .. } => *wrapper_lambda,
-            MethodEntry::ProtocolMethod { .. } => panic!("expected an operator entry"),
-        }
+    fn fallback_of(nss: &Namespaces, ns: &str, name: &str) -> Option<FunctionId> {
+        nss.resolve_method(ns, name).expect("method entry must exist").1.fallback
     }
 
     // --- population ------------------------------------------------------
@@ -451,7 +414,7 @@ mod method_resolution_tests {
     fn core_namespace_is_populated_with_every_builtin_operator() {
         let nss = Namespaces::new_default();
         for (name, op) in Operator::primop_names() {
-            let me = nss
+            let (_, me) = nss
                 .resolve_method(CORE_NAMESPACE_NAME, name)
                 .unwrap_or_else(|| panic!("core/{name} missing from the method table"));
             assert_eq!(op_of(me), *op, "core/{name} mapped to the wrong operator");
@@ -459,10 +422,15 @@ mod method_resolution_tests {
     }
 
     #[test]
-    fn method_entries_live_only_in_core() {
+    fn method_ids_are_core_symbols() {
+        // The flat table is keyed by interned core ids — every key must be a
+        // symbol that core's defs can produce, and a user def must not add one.
         let nss = Namespaces::new_default();
-        let user = nss.namespaces.get(DEFAULT_NAMESPACE_NAME).unwrap();
-        assert!(user.method_table.is_empty(), "user ns must own no methods of its own");
+        let core = nss.namespaces.get(CORE_NAMESPACE_NAME).unwrap();
+        let core_ids: std::collections::HashSet<_> = core.defs.values().copied().collect();
+        for id in nss.methods.keys() {
+            assert!(core_ids.contains(id), "method id {id} is not a core symbol");
+        }
     }
 
     // --- resolution ------------------------------------------------------
@@ -470,14 +438,23 @@ mod method_resolution_tests {
     #[test]
     fn unqualified_operator_resolves_from_user_through_the_core_refer() {
         let nss = Namespaces::new_default();
-        assert_eq!(op_of(nss.resolve_method("", "+").expect("+ must resolve")), Operator::Add);
-        assert_eq!(op_of(nss.resolve_method("user", "*").expect("* must resolve")), Operator::Mul);
+        assert_eq!(op_of(nss.resolve_method("", "+").expect("+ must resolve").1), Operator::Add);
+        assert_eq!(op_of(nss.resolve_method("user", "*").expect("* must resolve").1), Operator::Mul);
     }
 
     #[test]
     fn fully_qualified_operator_resolves() {
         let nss = Namespaces::new_default();
-        assert_eq!(op_of(nss.resolve_method("core", "-").expect("core/- must resolve")), Operator::Sub);
+        assert_eq!(op_of(nss.resolve_method("core", "-").expect("core/- must resolve").1), Operator::Sub);
+    }
+
+    #[test]
+    fn resolve_method_and_method_entry_agree() {
+        // The two-step contract: name resolution hands out the id that the
+        // by-id lookup answers for.
+        let nss = Namespaces::new_default();
+        let (id, me) = nss.resolve_method("", "+").expect("+ must resolve");
+        assert_eq!(op_of(nss.method_entry(id).expect("id lookup must hit")), op_of(me));
     }
 
     #[test]
@@ -485,7 +462,6 @@ mod method_resolution_tests {
         let nss = Namespaces::new_default();
         assert!(nss.resolve_method("", "not-an-operator").is_none());
         assert!(nss.resolve_method("no-such-ns", "+").is_none());
-        assert!(nss.resolve_method_impl("no-such-ns", "+", &[Type::Int, Type::Int]).is_none());
     }
 
     #[test]
@@ -502,65 +478,54 @@ mod method_resolution_tests {
         let mut nss = Namespaces::new_default();
         nss.create_namespace("app");
         nss.set_current("app");
-        assert_eq!(op_of(nss.resolve_method("", "+").expect("+ must resolve in app")), Operator::Add);
+        assert_eq!(op_of(nss.resolve_method("", "+").expect("+ must resolve in app").1), Operator::Add);
     }
 
     // --- impl selection --------------------------------------------------
 
     #[test]
-    fn resolve_method_impl_selects_by_argument_types() {
+    fn resolved_entry_selects_impls_by_argument_types() {
         let nss = Namespaces::new_default();
-        let int_impl = nss.resolve_method_impl("", "+", &[Type::Int, Type::Int]).expect("Int impl");
-        assert_eq!(int_impl.return_type.ty, Type::Int);
-        let float_impl = nss.resolve_method_impl("", "+", &[Type::Float, Type::Float]).expect("Float impl");
-        assert_eq!(float_impl.return_type.ty, Type::Float);
+        let (_, me) = nss.resolve_method("", "+").expect("+ must resolve");
+        let int_impl = me.find_impl(&[Type::Int, Type::Int]).expect("Int impl");
+        assert_eq!(int_impl.result_type_rep(&[Type::Int, Type::Int]).ty, Type::Int);
+        let float_impl = me.find_impl(&[Type::Float, Type::Float]).expect("Float impl");
+        assert_eq!(float_impl.result_type_rep(&[Type::Float, Type::Float]).ty, Type::Float);
         assert!(matches!(int_impl.body, MethodBody::Intrinsic(Operator::Add)));
     }
 
     #[test]
-    fn resolve_method_impl_misses_on_unrefined_args_but_the_entry_still_resolves() {
+    fn impl_misses_on_unrefined_args_but_the_entry_still_resolves() {
         // This is the pairing the IR builder depends on: no impl for `Any` args,
         // yet the entry proves the symbol is a primop and must lower as one.
         let nss = Namespaces::new_default();
-        assert!(nss.resolve_method_impl("", "+", &[Type::Any, Type::Any]).is_none());
-        assert!(nss.resolve_method("", "+").is_some());
+        let (_, me) = nss.resolve_method("", "+").expect("+ must resolve");
+        assert!(me.find_impl(&[Type::Any, Type::Any]).is_none());
     }
 
     #[test]
-    fn resolve_method_impl_misses_on_variadic_arity_but_the_entry_still_resolves() {
+    fn impl_misses_on_variadic_arity_but_the_entry_still_resolves() {
         let nss = Namespaces::new_default();
-        assert!(nss.resolve_method_impl("", "list", &[Type::Int, Type::Int, Type::Int]).is_none());
-        assert!(nss.resolve_method("", "list").is_some());
+        let (_, me) = nss.resolve_method("", "list").expect("list must resolve");
+        assert!(me.find_impl(&[Type::Int, Type::Int, Type::Int]).is_none());
     }
 
-    // --- wrapper caching -------------------------------------------------
+    // --- fallback caching -------------------------------------------------
 
     #[test]
-    fn update_method_function_id_writes_through_to_the_owning_namespace() {
-        // Called with the *referring* ns ("user"), the update must land on the
-        // core entry — otherwise the wrapper is re-created on every reference.
+    fn fallback_written_through_the_referring_ns_id_is_globally_visible() {
+        // Resolution from the *referring* ns ("user") yields the same core id,
+        // so a fallback cached through it is seen from every namespace —
+        // otherwise the wrapper would be re-created on every reference.
         let mut nss = Namespaces::new_default();
-        assert_eq!(wrapper_of(&nss, "", "+"), None);
+        assert_eq!(fallback_of(&nss, "", "+"), None);
 
-        nss.update_method_function_id("", "+", FunctionId(11));
+        let (id, _) = nss.resolve_method("", "+").expect("+ must resolve");
+        nss.method_entry_mut(id).expect("entry must exist").fallback = Some(FunctionId(11));
 
-        assert_eq!(wrapper_of(&nss, "", "+"), Some(FunctionId(11)), "visible via the referring ns");
-        assert_eq!(wrapper_of(&nss, "core", "+"), Some(FunctionId(11)), "stored on the owning ns");
-    }
-
-    #[test]
-    fn update_method_function_id_is_per_operator() {
-        let mut nss = Namespaces::new_default();
-        nss.update_method_function_id("", "+", FunctionId(11));
-        assert_eq!(wrapper_of(&nss, "", "-"), None, "unrelated operators must be untouched");
-    }
-
-    #[test]
-    fn update_method_function_id_on_an_unknown_symbol_is_a_noop() {
-        let mut nss = Namespaces::new_default();
-        nss.update_method_function_id("", "not-an-operator", FunctionId(3));
-        nss.update_method_function_id("no-such-ns", "+", FunctionId(3));
-        assert_eq!(wrapper_of(&nss, "", "+"), None);
+        assert_eq!(fallback_of(&nss, "", "+"), Some(FunctionId(11)), "visible via the referring ns");
+        assert_eq!(fallback_of(&nss, "core", "+"), Some(FunctionId(11)), "visible fully qualified");
+        assert_eq!(fallback_of(&nss, "", "-"), None, "unrelated operators must be untouched");
     }
 }
 

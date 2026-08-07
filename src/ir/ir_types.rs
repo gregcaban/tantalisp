@@ -990,6 +990,15 @@ impl Operator {
         PRIMOP_NAMES
     }
 
+    /// Canonical surface name — the reverse of `primop_names()`; the first
+    /// row wins, so aliases (`first`/`head`/`car`) all report `"first"`.
+    /// `None` for operators with no surface name (`And`, `Not`, `ListHead`,
+    /// the mono collection ops emitted by lowering) — those have no method
+    /// entry, and every table consumer falls back to the operator's own rule.
+    pub(crate) fn name(&self) -> Option<&'static str> {
+        PRIMOP_NAMES.iter().find(|(_, op)| op == self).map(|(n, _)| *n)
+    }
+
     pub(crate) fn parse_primop(ns: &str, name: &str) -> Option<Operator> {
         if !ns.is_empty() && ns != CORE_NAMESPACE_NAME {
             return None;

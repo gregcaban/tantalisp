@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use crate::ir::{instructions::{BasicBlock, Function, GlobalBinding, SsaInfo}, ir_types::{BlockId, FunctionId, Operator, Rep, SpecAbi, SsaId, SymbolId, Type, TypeRep, TypedValue}};
+use crate::ir::{instructions::{BasicBlock, Function, GlobalBinding, SsaInfo}, ir_types::{BlockId, FunctionId, Rep, SpecAbi, SsaId, SymbolId, Type, TypeRep, TypedValue}};
 
 
 pub struct CompilationState {
@@ -22,11 +22,6 @@ pub struct CompilationState {
     /// Type specialization cache: SpecKey → clone_id
     pub specialization_cache: HashMap<SpecKey, FunctionId>,
 
-    /// Eta-expansion cache for primops referenced in value position:
-    /// `Operator::Add` → a `(fn [a b] (+ a b))` wrapper's FunctionId.
-    /// Lazily populated by the IR builder the first time a primop flows as a value.
-    pub primop_wrappers: HashMap<Operator, FunctionId>,
-
     pub next_function_id: u32,
     pub next_ssa_id: u32,  // Global SSA ID counter (unique across all functions)
 
@@ -45,7 +40,6 @@ impl CompilationState {
             closure_targets: HashSet::new(),
             clone_origins: HashMap::new(),
             specialization_cache: HashMap::new(),
-            primop_wrappers: HashMap::new(),
             next_function_id: 0,
             next_ssa_id: 0,
             entry_fn_id: None,

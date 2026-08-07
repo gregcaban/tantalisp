@@ -1269,12 +1269,9 @@ mod method_table_funnel_tests {
         assert_eq!(closures.len(), 2, "both references must produce a closure");
         assert_eq!(closures[0], closures[1], "the wrapper must be created once and cached");
 
-        // The cache lives on the method entry, in the *owning* (core) namespace.
-        match nss.resolve_method("", "+").expect("+ must resolve") {
-            crate::ir::method_table::MethodEntry::Operator { wrapper_lambda, .. } =>
-                assert_eq!(*wrapper_lambda, Some(closures[0]), "entry must record the wrapper it handed out"),
-            _ => panic!("expected an operator entry"),
-        }
+        // The cache lives on the method entry's fallback slot, in the flat table.
+        let (_, me) = nss.resolve_method("", "+").expect("+ must resolve");
+        assert_eq!(me.fallback, Some(closures[0]), "entry must record the wrapper it handed out");
 
         // And the wrapper is a real binary function containing the PrimOp.
         let wrapper = cs.functions.get(&closures[0]).expect("wrapper function must exist");

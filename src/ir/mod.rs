@@ -37,7 +37,7 @@ pub fn lower_to_ir(cs: &mut CompilationState, ns: &mut Namespaces, ast: &[SExpr]
     }
 
     // Three-pass type inference: forward analysis → backward constraints → apply to IR
-    type_inference::infer_namespace(cs)?;
+    type_inference::infer_namespace(cs, ns)?;
 
     // Then run ref count optimizer with accurate type information
     let mut ref_count_opto = RefCountOptimizer::new();
