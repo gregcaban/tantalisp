@@ -2232,7 +2232,7 @@ impl<'ctx> CodeGen<'ctx> {
                     [xs_ssa_id] => {
                         let (TypeRep { ty, .. }, val) = self.lookup_ssa_id_with_type(xs_ssa_id)?;
                         match ty {
-                            Type::List(..) | Type::Any | Type::Union(_) => {
+                            Type::List(..) | Type::Nil | Type::Any | Type::Union(_) => {
                                 let lst_ptr = self.unbox_list(val.into_pointer_value())?;
                                 let head_elem_ptr = self.emit_list_car(lst_ptr)?;
                                 self.call_retain(head_elem_ptr.as_basic_value_enum())?;
@@ -2265,7 +2265,7 @@ impl<'ctx> CodeGen<'ctx> {
                         let lst_val = *lst_val;
                         let lst_ty = lst_ty.clone();
                             match lst_ty {
-                                Type::List(..) | Type::Any | Type::Union(_) => {
+                                Type::List(..) | Type::Nil | Type::Any | Type::Union(_) => {
                                     // box_value checks if it needs to box or not
                                     let new_elem_ptr = self.box_value(new_elem_val, &new_elem_ty, new_elem_rep)?;
 
@@ -2296,7 +2296,7 @@ impl<'ctx> CodeGen<'ctx> {
                     [xs_ssa_id] => {
                         let (TypeRep { ty, .. }, val) = self.lookup_ssa_id_with_type(xs_ssa_id)?;
                         match ty {
-                            Type::List(..) | Type::Any | Type::Union(_) => {
+                            Type::List(..) | Type::Nil | Type::Any | Type::Union(_) => {
                                 let lst_ptr = self.unbox_list(val.into_pointer_value())?;
                                 let lst_tail_ptr = self.emit_list_cdr(lst_ptr)?;
                                 self.call_retain(lst_tail_ptr.as_basic_value_enum())?;

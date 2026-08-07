@@ -479,6 +479,10 @@ impl Type {
             Type::List(ty) => Type::list(ty.join(other)),
             Type::Vector(ty) => Type::vector(ty.join(other)),
             Type::Set(ty) => Type::set(ty.join(other)),
+            // Consing/conjing onto nil builds a fresh list of exactly that
+            // element — nil IS the empty list, and this is the recursion base
+            // case every list-builder loop bottoms out on.
+            Type::Nil => Type::list(other.clone()),
             // "Not known YET" is not "not knowable". A Bottom container is a
             // recursive call whose return type has not been derived yet (the
             // recursion guard's answer), so stay Bottom: join's identity keeps
