@@ -33,11 +33,14 @@ fn specialize_trampoline(
     }
     unsafe {
         let t = &mut *(tantalisp_ptr as *mut Tantalisp);
-        let Backend::Jit { codegen, cs } = &mut t.backend else {
+        // Split borrow: the specialization pipeline mutates the backend while
+        // reading the method table (inference sites 1–3) from namespaces.
+        let Tantalisp { namespaces, backend, .. } = t;
+        let Backend::Jit { codegen, cs } = backend else {
             return std::ptr::null();
-        }; 
+        };
         let arg_tags = std::slice::from_raw_parts(arg_tags_ptr, arg_count as usize);
-        codegen.runtime_specialize(cs, function_id, arg_tags)
+        codegen.runtime_specialize(cs, namespaces, function_id, arg_tags)
     }
 }
 
@@ -356,7 +359,7 @@ impl<'ctx> CodeGen<'ctx> {
         }
     }
 
-    fn runtime_specialize_inner(&mut self, cs: &mut CompilationState,  function_id: u32, arg_tags: &[u8]) -> Result<usize> {
+    fn runtime_specialize_inner(&mut self, cs: &mut CompilationState, nss: &Namespaces, function_id: u32, arg_tags: &[u8]) -> Result<usize> {
         let func_id = FunctionId(function_id);
 
         // Tag-typed specialization: the runtime tags become the clone's param
@@ -369,7 +372,7 @@ impl<'ctx> CodeGen<'ctx> {
         let no_fn_ids: Vec<Option<FunctionId>> = vec![None; param_count];
 
         // Create specialized clone and analyze
-        let mut ai = AbstractInterpreter::new(cs);
+        let mut ai = AbstractInterpreter::new(cs, nss);
         ai.analyze_function(func_id, &param_types, &no_fn_ids, SpecAbi::AllBoxed)?;
 
 
@@ -412,7 +415,7 @@ impl<'ctx> CodeGen<'ctx> {
                 // body now computes a native scalar (see normalize_boxed_return).
                 TypeApplicator::normalize_boxed_return(cs, &mut clone_fn);
             }
-            TypeApplicator::insert_numeric_coercions(cs, &mut clone_fn);
+            TypeApplicator::insert_numeric_coercions(cs, nss, &mut clone_fn);
             TypeApplicator::normalize_call_args(cs, &mut clone_fn)?;
             RefCountOptimizer::run(&mut clone_fn)?;
             cs.functions.insert(*id, clone_fn);
@@ -445,8 +448,8 @@ impl<'ctx> CodeGen<'ctx> {
     /// Runtime specialization: compile a new version of a function for specific arg types.
     /// Called from the JitCompilerHandle callback during JIT execution.
     /// Returns the function pointer for the new specialization, or null on failure.
-    fn runtime_specialize(&mut self, cs: &mut CompilationState,  function_id: u32, arg_tags: &[u8]) -> *const u8 {
-        match self.runtime_specialize_inner(cs, function_id, arg_tags) {
+    fn runtime_specialize(&mut self, cs: &mut CompilationState, nss: &Namespaces, function_id: u32, arg_tags: &[u8]) -> *const u8 {
+        match self.runtime_specialize_inner(cs, nss, function_id, arg_tags) {
             Ok(addr) => addr as *const u8,
             Err(e) => {
                 // Null tells the caller to fall back to the all-Any function-table

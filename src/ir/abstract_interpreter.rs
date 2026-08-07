@@ -1,7 +1,9 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use anyhow::{anyhow, bail, Result};
 use crate::ir::compilation_state::{CompilationState, SpecKey};
-use crate::ir::ir_types::{SpecAbi, TypeRep};
+use crate::ir::ir_types::{Operator, SpecAbi, TypeRep};
+use crate::ir::method_table::Resolution;
+use crate::ir::namespaces::{Namespaces, CORE_NAMESPACE_NAME};
 
 use super::instructions::{BasicBlock, Function, Instruction, SsaInfo, Terminator};
 use super::ir_types::{BlockId, FunctionId, Rep, SsaId, Type};
@@ -50,13 +52,16 @@ impl AnalysisState {
 
 pub(crate) struct AbstractInterpreter<'n> {
     pub(crate) cs: &'n mut CompilationState,
+    /// Read-only: the method table (site 1 of the funnel) lives here.
+    pub(crate) nss: &'n Namespaces,
     specs: HashMap<SpecKey, AnalysisState>,
 }
 
 impl<'n> AbstractInterpreter<'n> {
-    pub fn new(cs: &'n mut CompilationState) -> Self {
+    pub fn new(cs: &'n mut CompilationState, nss: &'n Namespaces) -> Self {
         Self {
             cs,
+            nss,
             specs: HashMap::new()
         }
     }
@@ -445,6 +450,28 @@ impl<'n> AbstractInterpreter<'n> {
         Ok(type_changed)
     }
 
+    /// Site 1 of the method-table funnel: "what does this operator do with
+    /// these types?" is answered by the resolved method impl. `Intrinsic`
+    /// impls delegate back to the operator's own typing rule (a return type is
+    /// a *function* of the arg types — `(first xs)` projects the element type —
+    /// which a per-tuple constant cannot express), so the operator core is
+    /// behavior-preserving by construction. A `Function` impl (Phase P's
+    /// `extend-type`) contributes its declared return type. `Unresolved`,
+    /// no entry, or an unnamed operator → the operator rule, exactly as
+    /// before the table existed. `Ambiguous` also falls back for now; it
+    /// becomes a compile error when user registration exists.
+    fn method_result_type(&self, op: &Operator, arg_types: &[Type]) -> Type {
+        if let Some(entry) = op.name()
+            .and_then(|n| self.nss.resolve_fqs(CORE_NAMESPACE_NAME, n))
+            .and_then(|id| self.nss.method_entry(id))
+        {
+            if let Resolution::One(mi) = entry.resolve(arg_types) {
+                return mi.result_type_rep(arg_types).ty;
+            }
+        }
+        op.result_type(arg_types)
+    }
+
     fn infer_instruction(&mut self, i: &Instruction, _bb: &BasicBlock) -> Result<TypeRep> {
         let ty = self.infer_instruction_type(i, _bb)?;
         let rep = i.dest_rep(&ty);
@@ -460,7 +487,7 @@ impl<'n> AbstractInterpreter<'n> {
                                             .map(|a| self.cs.lookup_ssa_type(a).unwrap_or(&Type::Any))
                                             .cloned()
                                             .collect();
-                Ok(op.result_type(&arg_types))
+                Ok(self.method_result_type(op, &arg_types))
             },
             Instruction::LoadGlobal { dest, sym_id, expected_type } => {
                 if let Some(bnd) = self.cs.lookup_global_binding(sym_id).cloned() {

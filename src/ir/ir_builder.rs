@@ -2,7 +2,6 @@ use std::collections::{HashMap, HashSet};
 
 use anyhow::{anyhow, bail, Result};
 use crate::ir::compilation_state::CompilationState;
-use crate::ir::method_table::{MethodBody, MethodEntry};
 use crate::ir::special_forms::{is_at_op, is_def, is_defmacro, is_do, is_fn, is_if, is_in_ns, is_let, is_nil, is_prim_op, is_quote, is_special_form};
 use crate::ir::type_applicator::{coerce, CoerceAction};
 use crate::ir::type_reader::read_type;
@@ -440,14 +439,21 @@ impl<'n> IrLoweringContext<'n> {
         // FunctionId so monomorphization threads it through HOF params and DirectCalls
         // it; type inference specializes it to unboxed arithmetic at call sites.
         // Local shadowing was already handled above, so by here we know `sym` isn't
-        // bound as a local — safe to dispatch the method entry.
-        match self.namespaces.resolve_method(ns, sym).cloned() {
-            Some(MethodEntry::Operator { wrapper_lambda: Some(fn_id), .. }) => {
+        // bound as a local — safe to dispatch the method entry. The wrapper caches
+        // on the entry's `fallback` slot — the flat table is the single owner, so
+        // writing through the id resolved from ANY referring namespace lands on
+        // the same entry.
+        let method_hit = self.namespaces.resolve_method(ns, sym)
+            .map(|(id, me)| (id, me.fallback, me.operator()));
+        match method_hit {
+            Some((_, Some(fn_id), _)) => {
                 return self.emit_primop_wrapper_closure(&fn_id);
             }
-            Some(MethodEntry::Operator { op, wrapper_lambda: None, .. }) if is_binary_primop(op) => {
-                let fn_id = get_or_create_primop_wrapper(&mut self.compilation_state, &op);
-                self.namespaces.update_method_function_id(ns, sym, fn_id);
+            Some((id, None, Some(op))) if is_binary_primop(op) => {
+                let fn_id = create_primop_wrapper(&mut self.compilation_state, &op);
+                if let Some(entry) = self.namespaces.method_entry_mut(id) {
+                    entry.fallback = Some(fn_id);
+                }
                 return self.emit_primop_wrapper_closure(&fn_id);
             }
             // Non-binary primops have no wrapper yet; fall through to the global load.
@@ -855,11 +861,23 @@ impl<'n> IrLoweringContext<'n> {
                 .collect::<Result<Vec<Type>>>()?;
 
         // A symbol in call position that names a method resolves through the
-        // method table — unless a local binding shadows it.
+        // method table — unless a local binding shadows it. The ENTRY alone
+        // decides that the call is a primop; impl selection happens later, in
+        // inference, where argument types are actually known. The operator's
+        // own typing rule seeds the result TypeRep and inference refines it —
+        // which is why an unrefined `(fn [x] (+ x 1))`, a variadic `(list ...)`
+        // or mixed numerics must all still lower to a PrimOp here.
         if let SExpr::Symbol(ns, sym) = fun {
             if !self.env.contains_key(sym) {
-                if let Some(me) = self.namespaces.resolve_method(ns, sym).cloned() {
-                    return self.lower_method_call(&me, arg_vals, &arg_types);
+                let method_op = self.namespaces.resolve_method(ns, sym)
+                    .map(|(_, me)| me.operator());
+                match method_op {
+                    Some(Some(op)) => {
+                        let ret = op.result_type_rep(&arg_types);
+                        return self.lower_primop(op, arg_vals, &ret);
+                    }
+                    Some(None) => todo!("protocol dynamic dispatch"),
+                    None => {}
                 }
             }
         }
@@ -883,26 +901,6 @@ impl<'n> IrLoweringContext<'n> {
         Ok(dest_id)
     }
     
-    /// Lower a call that resolved to a method-table entry.
-    ///
-    /// The matching `MethodImpl` supplies the return TypeRep when the actual arg
-    /// types pin one down. Early in lowering they usually don't (params are still
-    /// `Any`, and variadic ops have no fixed-arity impl), so we fall back to the
-    /// operator's own typing rule and let type inference refine it later.
-    fn lower_method_call(&mut self, me: &MethodEntry, arg_vals: Vec<SsaId>, arg_types: &[Type]) -> Result<SsaId> {
-        match me.find_impl(arg_types).map(|mi| (&mi.body, mi.return_type.clone())) {
-            Some((MethodBody::Intrinsic(op), ret)) => self.lower_primop(*op, arg_vals, &ret),
-            Some((MethodBody::Function(_), _)) => todo!("user-defined method bodies"),
-            None => match me {
-                MethodEntry::Operator { op, .. } => {
-                    let ret = op.result_type_rep(arg_types);
-                    self.lower_primop(*op, arg_vals, &ret)
-                }
-                MethodEntry::ProtocolMethod { .. } => todo!("protocol dynamic dispatch"),
-            },
-        }
-    }
-
     fn lower_primop(&mut self, prim_op: Operator, arg_vals: Vec<SsaId>, result_type: &TypeRep) -> Result<SsaId> {
 
         let dest = self.builder.fresh_ssa_with_rep(&mut self.compilation_state.next_ssa_id, result_type.clone());
@@ -971,7 +969,9 @@ fn is_binary_primop(op: Operator) -> bool {
     )
 }
 
-/// Lazily build a binary wrapper function for `op` and cache it on the namespace.
+/// Build a binary wrapper function for `op`. The caller caches the returned
+/// FunctionId on the method entry's `fallback` slot — the single owner of
+/// "the callable form of this operator" — so this runs once per operator.
 /// Wrapper shape:
 ///   fn primop_<op>(x: Any, y: Any) -> BoxedLispVal {
 ///     bb0:
@@ -982,11 +982,7 @@ fn is_binary_primop(op: Operator) -> bool {
 /// Stays as an ORIGINAL (generic). When a monomorphizing caller resolves
 /// `param_fn_ids` to this wrapper, the specialization machinery clones it
 /// with concrete param types, and the PrimOp lowers to an inlinable instruction.
-fn get_or_create_primop_wrapper(namespace: &mut CompilationState, op: &Operator) -> FunctionId {
-    if let Some(&id) = namespace.primop_wrappers.get(op) {
-        return id;
-    }
-
+fn create_primop_wrapper(namespace: &mut CompilationState, op: &Operator) -> FunctionId {
     let fn_id = FunctionId(namespace.next_function_id);
     namespace.next_function_id += 1;
 
@@ -1032,6 +1028,5 @@ fn get_or_create_primop_wrapper(namespace: &mut CompilationState, op: &Operator)
         lowered_ir: None,
     };
     namespace.add_function(func);
-    namespace.primop_wrappers.insert(op, fn_id);
     fn_id
 }

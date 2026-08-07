@@ -1,18 +1,31 @@
 use std::collections::HashMap;
 
 use super::instructions::{Function, Instruction};
-use super::ir_types::{SsaId, Type};
+use super::ir_types::{Operator, SsaId, Type};
+use super::namespaces::{Namespaces, CORE_NAMESPACE_NAME};
 
 pub struct ConstraintSolver;
 
 impl ConstraintSolver {
+    /// Site 2 of the method-table funnel: what backward inference reads is the
+    /// method's DECLARED signature (`Numeric` for arithmetic — the join of its
+    /// registered dispatch tuples). The operator's hardcoded rule remains for
+    /// operators with no surface name, which have no entry.
+    fn required_arg_types(op: &Operator, nss: &Namespaces) -> Vec<Type> {
+        op.name()
+            .and_then(|n| nss.resolve_fqs(CORE_NAMESPACE_NAME, n))
+            .and_then(|id| nss.method_entry(id))
+            .map(|entry| entry.sig.params.clone())
+            .unwrap_or_else(|| op.required_arg_types())
+    }
+
     /// Walk a function's PrimOp usages and `TypeAssert` annotations, map the
     /// constrained SSAs back to parameter indices, and narrow param types via
     /// `Type::meet()`. PrimOps constrain a param to the op's required arg type;
     /// a `TypeAssert` on a param-valued SSA constrains it to the asserted type
     /// (backward-to-params, §7.2 of the type-annotations proposal).
     /// Returns `Some(refined_params)` if any parameter was narrowed, else `None`.
-    pub fn solve_function(f: &Function) -> Option<Vec<Type>> {
+    pub fn solve_function(f: &Function, nss: &Namespaces) -> Option<Vec<Type>> {
         let param_ids: HashMap<SsaId, usize> = f
             .params
             .iter()
@@ -40,7 +53,7 @@ impl ConstraintSolver {
             for instr in &bb.instructions {
                 match instr {
                     Instruction::PrimOp { op, args, .. } =>      {
-                        let required = op.required_arg_types();
+                        let required = Self::required_arg_types(op, nss);
                         for (i, arg) in args.iter().enumerate() {
                             if let Some(&pidx) = param_ids.get(arg) {
                                 if let Some(req) = required.get(i) {
@@ -107,7 +120,7 @@ mod constraint_solver_tests {
             }],
             SsaId(0),
         );
-        assert_eq!(ConstraintSolver::solve_function(&f), Some(vec![Type::Int]));
+        assert_eq!(ConstraintSolver::solve_function(&f, &Namespaces::new_default()), Some(vec![Type::Int]));
     }
 
     #[test]
@@ -122,6 +135,6 @@ mod constraint_solver_tests {
             }],
             SsaId(0),
         );
-        assert_eq!(ConstraintSolver::solve_function(&f), None);
+        assert_eq!(ConstraintSolver::solve_function(&f, &Namespaces::new_default()), None);
     }
 }
