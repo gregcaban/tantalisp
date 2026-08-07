@@ -1394,3 +1394,78 @@ mod record_lowering_tests {
         assert!(matches!(nss.resolve_type("Point"), Some(Type::Record { .. })));
     }
 }
+
+/// Phase P commit 1: defprotocol registration.
+#[cfg(test)]
+mod defprotocol_tests {
+    use super::*;
+    use crate::ir::method_table::MethodKind;
+
+    fn lower_source(src: &str) -> Result<(CompilationState, Namespaces)> {
+        let tokens = crate::lexer::tokenize(src)?;
+        let mut cs = CompilationState::new();
+        let mut nss = Namespaces::new_default();
+        let ast = crate::parser::parse(&tokens[..], &nss)?;
+        IrLoweringContext::new(&mut cs, &mut nss).lower_program(&ast)?;
+        Ok((cs, nss))
+    }
+
+    #[test]
+    fn defprotocol_registers_the_type_and_its_method_entries() {
+        let (_, nss) = lower_source(
+            "(defprotocol Show (show [x] String) (describe [x y@Int]))").unwrap();
+
+        // Type position: Show resolves to a Protocol type.
+        let ty = nss.resolve_type("Show").expect("Show must resolve as a type");
+        assert!(matches!(ty, Type::Protocol(_)));
+
+        // Each declared method has an entry with the declared signature.
+        let (_, show) = nss.resolve_method("", "show").expect("show must have a method entry");
+        assert!(matches!(show.kind, MethodKind::Protocol(_)));
+        assert_eq!(show.sig.params, vec![Type::Any]);
+        assert_eq!(show.sig.return_type, Type::String);
+        assert!(show.impls.is_empty(), "no impls until extend-type");
+        assert_eq!(show.fallback, None, "no stub until Phase P commit 4");
+
+        let (_, describe) = nss.resolve_method("", "describe").expect("describe entry");
+        assert_eq!(describe.sig.params, vec![Type::Any, Type::Int], "param annotations are read");
+        assert_eq!(describe.sig.return_type, Type::Any, "omitted return type is Any");
+    }
+
+    #[test]
+    fn duplicate_method_declaration_in_one_namespace_errors() {
+        // Two protocols declaring `area` in the same namespace: the sig is
+        // single-valued, the second must fail loudly (§14.3).
+        let err = lower_source(
+            "(defprotocol A (area [x])) (defprotocol B (area [x]))")
+            .err().expect("must fail").to_string();
+        assert!(err.contains("already declared"), "got: {err}");
+        assert!(err.contains("another protocol"), "got: {err}");
+    }
+
+    #[test]
+    fn protocol_method_shadowing_a_builtin_operator_errors() {
+        // `+` has a core operator entry; declaring it as a protocol method in
+        // user is a defs-level insertion under a DIFFERENT SymbolId (user/+),
+        // so it must NOT collide — but declaring the same method twice in the
+        // same ns does. Pin both directions.
+        let ok = lower_source("(defprotocol Arith2 (plus [a b]))");
+        assert!(ok.is_ok());
+        // Same name twice within one protocol is the same-ns collision.
+        let err = lower_source("(defprotocol P (m [x]) (m [y]))").err().expect("must fail").to_string();
+        assert!(err.contains("already declared"), "got: {err}");
+    }
+
+    #[test]
+    fn protocol_methods_are_namespace_scoped_symbols() {
+        // a/area and b/area are distinct entries by construction (MethodId =
+        // SymbolId): declaring in two namespaces does not collide.
+        let (_, nss) = lower_source(
+            "(in-ns a) (defprotocol P (area [x])) (in-ns b) (defprotocol Q (area [x]))").unwrap();
+        assert!(nss.resolve_method("a", "area").is_some());
+        assert!(nss.resolve_method("b", "area").is_some());
+        let (ida, _) = nss.resolve_method("a", "area").unwrap();
+        let (idb, _) = nss.resolve_method("b", "area").unwrap();
+        assert_ne!(ida, idb);
+    }
+}

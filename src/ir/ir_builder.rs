@@ -2,12 +2,13 @@ use std::collections::{HashMap, HashSet};
 
 use anyhow::{anyhow, bail, Result};
 use crate::ir::compilation_state::CompilationState;
-use crate::ir::special_forms::{is_at_op, is_def, is_defmacro, is_deftype, is_do, is_fn, is_if, is_in_ns, is_let, is_nil, is_prim_op, is_quote, is_special_form};
+use crate::ir::special_forms::{is_at_op, is_def, is_defmacro, is_defprotocol, is_deftype, is_do, is_fn, is_if, is_in_ns, is_let, is_nil, is_prim_op, is_quote, is_special_form};
 use crate::ir::type_applicator::{coerce, CoerceAction};
 use crate::ir::type_reader::read_type;
 use crate::ir::ir_types::{Rep, TypeRep};
 use crate::{ir::{instructions::Terminator, ir_types::{Constant, SsaId, SymbolId}}, parser::SExpr};
 use crate::ir::namespaces::{Namespaces, TypeDef};
+use crate::ir::method_table::{MethodEntry, MethodKind, MethodSignature};
 use super::{
     instructions::{BasicBlock, Function, Instruction},
     ir_types::{BlockId, FunctionId, Operator, Type, TypedValue},
@@ -259,6 +260,8 @@ impl<'n> IrLoweringContext<'n> {
             [e, SExpr::Symbol(_, var_sym), val] if is_def(e) => self.lower_def(var_sym, val),
             [e, SExpr::Symbol(_, ty_name), SExpr::Vector(fields)] if is_deftype(e) =>
                 self.lower_deftype(ty_name, fields),
+            [e, SExpr::Symbol(_, proto_name), method_decls @ ..] if is_defprotocol(e) =>
+                self.lower_defprotocol(proto_name, method_decls),
             // (.x p) — record field access; `..` etc. are not field syntax.
             [SExpr::Symbol(_, dot), receiver]
                 if dot.len() > 1 && dot.starts_with('.') && !dot.starts_with("..") =>
@@ -530,6 +533,65 @@ impl<'n> IrLoweringContext<'n> {
         Ok(dest_id)
     }
 
+    /// `(defprotocol Show (show [x] String))` — register the protocol type
+    /// and one method entry per declaration (user-defined-types §9.1).
+    ///
+    /// Each method name is interned into the DEFINING namespace, so it lands
+    /// in `defs` and travels through `require`/`refer` by the same 3-tier
+    /// rule as any global. A same-namespace name that already has a method
+    /// entry (another protocol's, or a builtin operator's) is an error —
+    /// the sig is single-valued (§14.3).
+    ///
+    /// Phase P commit 4 adds the all-Any dynamic-dispatch fallback stub; until
+    /// then a protocol method is callable only where static dispatch resolves.
+    fn lower_defprotocol(&mut self, name: &str, method_decls: &[SExpr]) -> Result<SsaId> {
+        let tid = self.namespaces.add_type_def(TypeDef::Protocol {
+            name: name.to_string(),
+            params: vec![],
+            methods: vec![],
+        });
+        self.namespaces.define_type(name, Type::Protocol(tid));
+
+        let mut methods: Vec<(String, crate::ir::method_table::MethodId)> = vec![];
+        for decl in method_decls {
+            let SExpr::List(parts) = decl else {
+                bail!("defprotocol {name}: expected a method declaration list, found {decl}");
+            };
+            match parts.as_slice() {
+                [SExpr::Symbol(_, mname), SExpr::Vector(params), rest @ ..] => {
+                    if params.is_empty() {
+                        bail!("defprotocol {name}: method {mname} needs at least the dispatched-on parameter");
+                    }
+                    let param_types: Vec<Type> = params.iter()
+                        .map(|p| self.extract_type_annotation(p).map(|(_, t)| t.unwrap_or(Type::Any)))
+                        .collect::<Result<_>>()?;
+                    let return_type = match rest {
+                        [] => Type::Any,
+                        [ty_form] => self.extract_type(ty_form)?,
+                        _ => bail!("defprotocol {name}: method {mname} has extra forms after the return type"),
+                    };
+
+                    let mid = self.namespaces.resolve_or_intern("", mname)
+                        .ok_or_else(|| anyhow!("defprotocol: current namespace missing for '{mname}'"))?;
+                    self.namespaces.define_method(mid, MethodEntry {
+                        kind: MethodKind::Protocol(tid),
+                        sig: MethodSignature { params: param_types, return_type },
+                        impls: vec![],
+                        fallback: None,
+                    }).map_err(|e| anyhow!("defprotocol {name}: {e}"))?;
+                    methods.push((mname.clone(), mid));
+                }
+                _ => bail!("defprotocol {name}: method declaration must be (name [params] ReturnType?), found {decl}"),
+            }
+        }
+
+        match self.namespaces.type_def_mut(tid) {
+            Some(TypeDef::Protocol { methods: m, .. }) => *m = methods,
+            _ => bail!("defprotocol {name}: type def vanished during registration"),
+        }
+        self.emit_nil()
+    }
+
     /// `(deftype Point [x@Int y@Int])` — register the nominal type and
     /// synthesize its constructor (user-defined-types §5.3/§7.1).
     ///
@@ -555,7 +617,7 @@ impl<'n> IrLoweringContext<'n> {
 
         match self.namespaces.type_def_mut(tid) {
             Some(TypeDef::Record { fields, .. }) => *fields = field_defs.clone(),
-            None => bail!("deftype {name}: type def vanished during registration"),
+            _ => bail!("deftype {name}: type def vanished during registration"),
         }
 
         // Synthesize the constructor: a real IR function with the DECLARED
@@ -639,7 +701,7 @@ impl<'n> IrLoweringContext<'n> {
                             None => bail!("no field :{field} on {name}"),
                         }
                     }
-                    None => bail!("field access .{field}: unregistered record type"),
+                    _ => bail!("field access .{field}: unregistered record type"),
                 };
                 let dest = self.builder.fresh_ssa_with_rep(
                     &mut self.compilation_state.next_ssa_id,
@@ -1010,7 +1072,10 @@ impl<'n> IrLoweringContext<'n> {
                         let ret = op.result_type_rep(&arg_types);
                         return self.lower_primop(op, arg_vals, &ret);
                     }
-                    Some(None) => todo!("protocol dynamic dispatch"),
+                    // Protocol method calls land with Phase P commit 3
+                    // (Instruction::MethodCall + the applicator resolver).
+                    Some(None) => bail!(
+                        "protocol method calls are not dispatchable yet (Phase P in progress)"),
                     None => {}
                 }
             }

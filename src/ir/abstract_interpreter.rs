@@ -509,6 +509,7 @@ impl<'n> AbstractInterpreter<'n> {
                     .and_then(|def| match def {
                         crate::ir::namespaces::TypeDef::Record { fields, .. } =>
                             fields.get(*field_index as usize).map(|(_, ty)| ty.clone()),
+                        _ => None,
                     })
                     .unwrap_or(Type::Any))
             }
