@@ -1699,6 +1699,19 @@ mod codegen_test {
         assert_eq!(lisp.eval("(map zero-if-nil (list nil nil))").unwrap(), "(0 0)");
     }
 
+    #[test]
+    fn test_cons_onto_a_runtime_dispatched_nil() {
+        // Boyer regression: a clone runtime-specialized with a TAG_NIL arg has
+        // a Nil-typed param, and consing onto it is the empty-list base case —
+        // the ListCons/Head/Tail codegen gates must accept Nil (the value is a
+        // valid boxed TAG_NIL the runtime helpers already guard for). Before
+        // the fix this bailed "expects argument of type List! Got: Nil" and
+        // the failed specialization aborted the process.
+        let mut lisp = new_lisp();
+        lisp.eval("(def onto (fn [l] (cons 1 l)))").unwrap();
+        assert_eq!(lisp.eval("(map onto (list nil (list 2)))").unwrap(), "((1) (1 2))");
+    }
+
     /// The point of Phase 2: an annotation is a type source where inference has
     /// nothing to go on. Structural assertion, because the VALUES are identical
     /// either way — this is the only thing that can see the annotation working.
