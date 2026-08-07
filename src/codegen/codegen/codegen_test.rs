@@ -2060,4 +2060,95 @@ mod codegen_test {
     // reachable from ordinary source here — so there's no e2e test for its message.
     // The happy path (correct unboxes never trapping) is covered by the entire
     // arithmetic/list/HOF suite, which unboxes constantly.
+
+    // ============================================================================
+    // Records (deftype) — Phase R1
+    // ============================================================================
+
+    #[test]
+    fn test_deftype_define_construct_display() {
+        let mut lisp = new_bare();
+        lisp.eval("(deftype Point [x@Int y@Int])").unwrap();
+        assert_eq!(lisp.eval("(Point 1 2)").unwrap(), "#Point{:x 1 :y 2}",
+            "display must name the type and fields through the def table");
+    }
+
+    #[test]
+    fn test_deftype_cross_line_persistence() {
+        // Type AND constructor survive across REPL lines (separate eval calls).
+        let mut lisp = new_bare();
+        lisp.eval("(deftype Point [x@Int y@Int])").unwrap();
+        lisp.eval("(def p (Point 1 2))").unwrap();
+        assert_eq!(lisp.eval("p").unwrap(), "#Point{:x 1 :y 2}");
+    }
+
+    #[test]
+    fn test_record_equality_is_nominal_then_structural() {
+        let mut lisp = new_bare();
+        lisp.eval("(deftype Point [x@Int y@Int])").unwrap();
+        lisp.eval("(deftype Pair [x@Int y@Int])").unwrap();
+        lisp.eval("(def p (Point 1 2))").unwrap();
+        assert_eq!(lisp.eval("(= p (Point 1 2))").unwrap(), "true");
+        assert_eq!(lisp.eval("(= p (Point 1 3))").unwrap(), "false");
+        assert_eq!(lisp.eval("(= p (Pair 1 2))").unwrap(), "false",
+            "identical fields must not cross nominal types");
+        assert_eq!(lisp.eval("(!= p (Pair 1 2))").unwrap(), "true");
+    }
+
+    #[test]
+    fn test_record_constructor_reached_through_indirect_call() {
+        // The §7.5 both-compile-paths gate: a HOF param resolves to the
+        // constructor at RUNTIME, so runtime_specialize compiles a clone whose
+        // body is MakeRecord — the map-inc bug class for new instructions.
+        let mut lisp = new_bare();
+        lisp.eval("(deftype Point [x@Int y@Int])").unwrap();
+        lisp.eval("(def mk (fn [f] (f 7 8)))").unwrap();
+        assert_eq!(lisp.eval("(mk Point)").unwrap(), "#Point{:x 7 :y 8}");
+    }
+
+    #[test]
+    fn test_record_unannotated_fields_hold_anything() {
+        let mut lisp = new_bare();
+        lisp.eval("(deftype Box2 [a b])").unwrap();
+        assert_eq!(lisp.eval("(Box2 \"s\" (list 1 2))").unwrap(), "#Box2{:a s :b (1 2)}");
+    }
+
+    #[test]
+    fn test_recursive_deftype_constructs_nested_values() {
+        // (deftype Tree [value@Int kids@(list Tree)]) — the field type names
+        // the type being defined; instances nest structurally.
+        let mut lisp = new_bare();
+        lisp.eval("(deftype Tree [value@Int kids@(list Tree)])").unwrap();
+        lisp.eval("(def leaf (Tree 1 (list)))").unwrap();
+        assert_eq!(lisp.eval("(Tree 2 (list leaf))").unwrap(),
+            "#Tree{:value 2 :kids (#Tree{:value 1 :kids nil})}");
+    }
+
+    #[test]
+    fn test_records_nest_in_collections_and_equality_recurses() {
+        let mut lisp = new_bare();
+        lisp.eval("(deftype Point [x@Int y@Int])").unwrap();
+        assert_eq!(lisp.eval("(= (list (Point 1 2)) (list (Point 1 2)))").unwrap(), "true");
+        assert_eq!(lisp.eval("(count (list (Point 1 2) (Point 3 4)))").unwrap(), "2");
+    }
+
+    #[test]
+    fn test_deftype_redefinition_mints_a_new_identity() {
+        // Redefinition allocates a fresh TypeId; old instances keep the old id
+        // and are =-distinct from new ones (§4.1's honest-nominal-cost rule).
+        let mut lisp = new_bare();
+        lisp.eval("(deftype Point [x@Int y@Int])").unwrap();
+        lisp.eval("(def old (Point 1 2))").unwrap();
+        lisp.eval("(deftype Point [x@Int y@Int])").unwrap();
+        assert_eq!(lisp.eval("(= old (Point 1 2))").unwrap(), "false",
+            "old instances must not equal new-identity instances");
+        assert_eq!(lisp.eval("old").unwrap(), "#Point{:x 1 :y 2}", "old instances still print");
+    }
+
+    #[test]
+    fn test_record_is_truthy() {
+        let mut lisp = new_bare();
+        lisp.eval("(deftype Point [x@Int y@Int])").unwrap();
+        assert_eq!(lisp.eval("(if (Point 1 2) :yes :no)").unwrap(), ":yes");
+    }
 }

@@ -3197,6 +3197,10 @@ fn lisp_val_to_string(lisp_val_ptr: *mut LispValLayout) -> Result<String> {
             }).collect();
             Ok(format!("#{{{}}}", elems.join(" ")))
         }
+        // Records print through the shared display fn — #Point{:x 1 :y 2}
+        // when the def table is reachable (the REPL always runs inside an
+        // execution window), positional otherwise.
+        TAG_RECORD => Ok(runtime::lisp_val_to_display_string(lisp_val_ptr)),
         _ => bail!(
             "Returning other LispVal types not implemented yet, found: {}",
             lisp_val.tag
