@@ -8,14 +8,20 @@ use crate::{ir::{ir_types::{Operator, SymbolId, Type, TypeId, ground_types}, met
 /// what makes recursive types like `(deftype Tree [kids@(list Tree)])` work).
 pub enum TypeDef {
     Record { name: String, fields: Vec<(String, Type)> },
+    /// A protocol declaration. `params` are its type variables (empty for
+    /// non-parametric protocols like `Show`; kept an ordered list so
+    /// constructor-kinded params stay an additive extension — the HKT note).
+    /// `methods` are (name, id) pairs — the declared sigs live on the
+    /// `MethodEntry` the id resolves to, not duplicated here.
+    Protocol { name: String, params: Vec<String>, methods: Vec<(String, MethodId)> },
     // Phase S adds: Sum { name, variants: Vec<TypeId> }
-    // Phase P adds: Protocol { name, params: Vec<String>, methods: … }
 }
 
 impl TypeDef {
     pub fn name(&self) -> &str {
         match self {
             TypeDef::Record { name, .. } => name,
+            TypeDef::Protocol { name, .. } => name,
         }
     }
 }
@@ -211,6 +217,25 @@ impl Namespaces {
         self.methods.get_mut(&id)
     }
 
+    /// Register a method definition under an interned id. Erroring on an
+    /// existing entry is §14.3's same-namespace collision rule: two protocols
+    /// in one namespace declaring the same method name cannot both be
+    /// represented (the sig is single-valued), so the second must fail loudly
+    /// rather than silently win.
+    pub fn define_method(&mut self, id: MethodId, entry: MethodEntry) -> Result<(), String> {
+        if let Some(existing) = self.methods.get(&id) {
+            return Err(format!(
+                "method '{}' is already declared in this namespace ({})",
+                self.symbol_name(id).unwrap_or("?"),
+                match existing.kind {
+                    crate::ir::method_table::MethodKind::Operator(_) => "as a builtin operator",
+                    crate::ir::method_table::MethodKind::Protocol(_) => "by another protocol",
+                }));
+        }
+        self.methods.insert(id, entry);
+        Ok(())
+    }
+
     /// By name — 3-tier namespace resolution, then the id lookup. The id is
     /// returned alongside the entry so callers can come back for a `&mut`
     /// (e.g. to cache the fallback wrapper) without re-resolving.
@@ -263,6 +288,9 @@ impl Namespaces {
             Type::Record { tid, .. } => self.type_def(*tid)
                 .map(|d| d.name().to_string())
                 .unwrap_or_else(|| format!("#<record:{}>", tid.0)),
+            Type::Protocol(tid) => self.type_def(*tid)
+                .map(|d| d.name().to_string())
+                .unwrap_or_else(|| format!("#<protocol:{}>", tid.0)),
             Type::List(e) => format!("List<{}>", self.display_type(e)),
             Type::Vector(e) => format!("Vector<{}>", self.display_type(e)),
             Type::Set(e) => format!("Set<{}>", self.display_type(e)),
@@ -507,12 +535,14 @@ mod type_def_tests {
             TypeDef::Record { fields, .. } => {
                 *fields = vec![("value".to_string(), Type::Int), ("kids".to_string(), kids_ty.clone())];
             }
+            _ => panic!("expected a record def"),
         }
 
         match nss.type_def(tid).unwrap() {
             TypeDef::Record { fields, .. } => {
                 assert_eq!(fields[1].1, Type::list(tree_ty), "no infinite structure — the field holds the id");
             }
+            _ => panic!("expected a record def"),
         }
     }
 

@@ -202,6 +202,7 @@ fn record_def_info(type_id: u32) -> Option<(String, Vec<String>)> {
             name.clone(),
             fields.iter().map(|(n, _)| n.clone()).collect(),
         )),
+        _ => None,
     }
 }
 
@@ -642,6 +643,7 @@ pub extern "C" fn runtime_record_get_dyn(
             .and_then(|def| match def {
                 crate::ir::namespaces::TypeDef::Record { fields, .. } =>
                     fields.iter().position(|(n, _)| n == &name),
+                _ => None,
             });
 
         match index {

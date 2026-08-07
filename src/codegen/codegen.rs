@@ -2824,7 +2824,7 @@ impl<'ctx> CodeGen<'ctx> {
             Type::Bool | Type::List(..) | Type::Vector(..) | Type::Map(..) | Type::Set(..)
             | Type::Any | Type::Union(..) =>
                 self.lisp_val_to_truthy(pred_val.into_pointer_value()),
-            Type::Bottom | Type::Numeric=> unreachable!(),
+            Type::Bottom | Type::Numeric | Type::Protocol(_) => unreachable!(),
         }
     }
 

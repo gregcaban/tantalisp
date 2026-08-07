@@ -134,6 +134,10 @@ pub enum Type {
     /// `Namespaces::record_type`, never ad hoc, so structural `Eq`/`Hash`
     /// stay sound.
     Record { tid: TypeId, sum: Option<TypeId> },
+    /// A protocol used as a type (`x@Show`) — an inference-side CONSTRAINT,
+    /// like `Numeric`: not concrete, never keys a clone, sanitized to `Any`
+    /// before rep assignment, and must never reach codegen.
+    Protocol(TypeId),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -171,7 +175,10 @@ impl Rep {
             | Type::Any | Type::Union(_)
             | Type::Bottom
             // Records are heap LispVals (all fields boxed until Phase X).
-            | Type::Record { .. } => Rep::Boxed,
+            | Type::Record { .. }
+            // Protocol is sanitized to Any before rep assignment; Boxed is
+            // the harmless answer if one is ever asked about early.
+            | Type::Protocol(_) => Rep::Boxed,
         }
     }
 }
@@ -272,8 +279,9 @@ impl Type {
     /// Concreteness is a property of the container, not its element: `List<Any>`
     /// has a fully determined tag and ABI
     pub fn is_concrete(&self) -> bool {
-        !matches!(self, Type::Any | Type::Bottom | Type::Numeric | Type::Union(..))
-    } 
+        !matches!(self, Type::Any | Type::Bottom | Type::Numeric | Type::Union(..)
+            | Type::Protocol(_))
+    }
 
     /// Replace the abstract placeholders (`Bottom`, `Numeric`) with `Any` at
     /// EVERY depth — the normal form for anything that keys a specialization.
@@ -291,7 +299,7 @@ impl Type {
     /// carry one, and a `Union` is not concrete anyway.
     pub fn sanitize_abstract(&self) -> Type {
         match self {
-            Type::Bottom | Type::Numeric => Type::Any,
+            Type::Bottom | Type::Numeric | Type::Protocol(_) => Type::Any,
             Type::List(elem) => Type::list(elem.sanitize_abstract()),
             Type::Vector(elem) => Type::vector(elem.sanitize_abstract()),
             Type::Set(elem) => Type::set(elem.sanitize_abstract()),
@@ -456,7 +464,8 @@ impl Type {
                     | Type::Int | Type::Float | Type::Bool // boxed scalars are heap values
                     | Type::Any
                     | Type::Record { .. } => true,
-                Type::Map(..) | Type::Set(..) | Type::Bottom | Type::Numeric => false,
+                Type::Map(..) | Type::Set(..) | Type::Bottom | Type::Numeric
+                | Type::Protocol(_) => false,
             }
         }
     }
@@ -609,6 +618,13 @@ impl Type {
             // Numeric vs a union falls through to the union arms below
             // (keeps the numeric members); vs anything else it's inconsistent.
             (Numeric, ty) | (ty, Numeric) if !matches!(ty, Union(_)) => Bottom,
+            // A protocol constraint meeting a non-protocol type narrows
+            // OPTIMISTICALLY to that type — the "does it implement p?" check
+            // is inference-side (§9.4: it needs the method table) and reports
+            // its own error there. Two DIFFERENT protocols fall through to
+            // Bottom below (no intersection types).
+            (Protocol(_), ty) | (ty, Protocol(_))
+                if !matches!(ty, Union(_) | Protocol(_)) => ty.clone(),
             // Same concrete type - consistent
             (ty1, ty2) if ty1 == ty2 => ty1.clone(),
             // Typed Collections, return join of element type
@@ -712,6 +728,7 @@ impl fmt::Display for Type {
             // Bare Display has no access to the def table; IR dumps and error
             // messages that can reach a `&Namespaces` use `display_with`.
             Type::Record { tid, .. } => write!(f, "#<record:{}>", tid.0),
+            Type::Protocol(tid) => write!(f, "#<protocol:{}>", tid.0),
         }
     }
 }
@@ -745,6 +762,7 @@ impl Ord for Type {
             // Records - by id (the sum field is determined by the id, see the
             // variant's invariant, so it cannot affect ordering)
             (Record { tid: a, .. }, Record { tid: b, .. }) => a.cmp(b),
+            (Protocol(a), Protocol(b)) => a.cmp(b),
             
             // Different variants - order by discriminant
             // (Using the enum declaration order)
@@ -774,6 +792,9 @@ impl Ord for Type {
 
             (Record { .. }, _) => Ordering::Less,
             (_, Record { .. }) => Ordering::Greater,
+
+            (Protocol(_), _) => Ordering::Less,
+            (_, Protocol(_)) => Ordering::Greater,
 
             (Function { .. }, _) => Ordering::Less,
             (_, Function { .. }) => Ordering::Greater,
@@ -1356,6 +1377,23 @@ use super::*;
         assert_eq!(Rep::canonical(&rec(0)), Rep::Boxed, "records are heap LispVals");
         assert!(rec(0).needs_rc(Rep::Boxed));
         assert!(rec(0).cap_depth() == rec(0), "an id is not a level of nesting");
+    }
+
+
+    #[test]
+    fn protocol_type_is_an_abstract_constraint() {
+        let p = Type::Protocol(TypeId(0));
+        // Never keys a clone; scrubbed before rep assignment, like Numeric.
+        assert!(!p.is_concrete());
+        assert_eq!(p.sanitize_abstract(), Type::Any);
+        // Meeting a concrete type narrows OPTIMISTICALLY to it — the
+        // implements-check is inference-side (§9.4).
+        let point = Type::Record { tid: TypeId(1), sum: None };
+        assert_eq!(p.meet(&point), point);
+        assert_eq!(Type::Any.meet(&p), p);
+        // Two different protocols cannot meet (no intersection types).
+        assert_eq!(p.meet(&Type::Protocol(TypeId(2))), Type::Bottom);
+        assert_eq!(p.meet(&p), p);
     }
 
     #[test]
