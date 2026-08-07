@@ -1469,3 +1469,82 @@ mod defprotocol_tests {
         assert_ne!(ida, idb);
     }
 }
+
+/// Phase P commit 2: extend-type impl registration.
+#[cfg(test)]
+mod extend_type_tests {
+    use super::*;
+    use crate::ir::method_table::MethodBody;
+
+    fn lower_source(src: &str) -> Result<(CompilationState, Namespaces)> {
+        let tokens = crate::lexer::tokenize(src)?;
+        let mut cs = CompilationState::new();
+        let mut nss = Namespaces::new_default();
+        let ast = crate::parser::parse(&tokens[..], &nss)?;
+        IrLoweringContext::new(&mut cs, &mut nss).lower_program(&ast)?;
+        Ok((cs, nss))
+    }
+
+    const SETUP: &str = "(deftype Point [x@Int y@Int]) (defprotocol Show (show [s] String))";
+
+    #[test]
+    fn extend_type_registers_a_function_impl_with_the_right_dispatch() {
+        let (cs, nss) = lower_source(&format!("{SETUP} (extend-type Point Show (show [p] \"pt\"))")).unwrap();
+        let (_, entry) = nss.resolve_method("", "show").unwrap();
+        assert_eq!(entry.impls.len(), 1);
+        let mi = &entry.impls[0];
+        assert!(matches!(mi.dispatch[0], Type::Record { .. }), "dispatch[0] is the impl type");
+        let MethodBody::Function(fid) = mi.body else { panic!("impl body must be Function") };
+        // The impl lambda exists and its first param is typed with the impl type
+        // (via the synthesized annotation) — what makes bodies fully typed.
+        let f = cs.functions.get(&fid).expect("impl function must exist");
+        assert!(matches!(f.params[0].ty(), Type::Record { .. }),
+            "impl receiver must be typed as the implementing record");
+    }
+
+    #[test]
+    fn extend_type_resolution_picks_the_registered_impl() {
+        let (_, nss) = lower_source(&format!("{SETUP} (extend-type Point Show (show [p] \"pt\"))")).unwrap();
+        let (_, entry) = nss.resolve_method("", "show").unwrap();
+        let point_ty = nss.resolve_type("Point").unwrap();
+        assert!(entry.find_impl(&[point_ty]).is_some(), "concrete receiver must resolve");
+        assert!(entry.find_impl(&[Type::Int]).is_none(), "unimplemented type must not");
+        assert!(entry.find_impl(&[Type::Any]).is_none(), "abstract receiver stays unresolved");
+    }
+
+    #[test]
+    fn extend_type_re_registration_replaces_last_wins() {
+        let (_, nss) = lower_source(&format!(
+            "{SETUP} (extend-type Point Show (show [p] \"one\")) (extend-type Point Show (show [p] \"two\"))")).unwrap();
+        let (_, entry) = nss.resolve_method("", "show").unwrap();
+        assert_eq!(entry.impls.len(), 1, "override must replace, not accumulate");
+    }
+
+    #[test]
+    fn extend_type_error_paths() {
+        let e = lower_source(&format!("{SETUP} (extend-type Point Show (describe [p] 1))"))
+            .err().expect("undeclared method must fail").to_string();
+        assert!(e.contains("does not declare"), "got: {e}");
+
+        let e = lower_source(&format!("{SETUP} (extend-type Point Show (show [p q] 1))"))
+            .err().expect("arity must fail").to_string();
+        assert!(e.contains("takes 1 parameters"), "got: {e}");
+
+        let e = lower_source(&format!("{SETUP} (extend-type Nope Show (show [p] 1))"))
+            .err().expect("unknown type must fail").to_string();
+        assert!(e.contains("unknown type"), "got: {e}");
+
+        let e = lower_source(&format!("{SETUP} (extend-type Point Point (show [p] 1))"))
+            .err().expect("non-protocol must fail").to_string();
+        assert!(e.contains("not a protocol"), "got: {e}");
+    }
+
+    #[test]
+    fn extend_type_over_a_ground_type_registers() {
+        // Open extension covers builtin types too (the seq-protocol road).
+        let (_, nss) = lower_source(
+            "(defprotocol Show (show [s] String)) (extend-type Int Show (show [n] \"int\"))").unwrap();
+        let (_, entry) = nss.resolve_method("", "show").unwrap();
+        assert!(entry.find_impl(&[Type::Int]).is_some());
+    }
+}
