@@ -1046,7 +1046,11 @@ impl Operator {
                 let known: Vec<&Type> = arg_types.iter()
                     .filter(|t| !matches!(t, Type::Bottom))
                     .collect();
-                if known.iter().any(|t| matches!(t, Type::Float)) {
+                if known.is_empty() {
+                    // Every operand is ⊥ — this like is is F(⊥) of a recursive body, not
+                    // an integer | Float add, we need to return Bottom to let type_inference converge on this type in Kleen iteration
+                    Type::Bottom
+                } else if known.iter().any(|t| matches!(t, Type::Float)) {
                     Type::Float
                 } else if known.iter().all(|t| matches!(t, Type::Int)) {
                     Type::Int
@@ -1521,8 +1525,15 @@ use super::*;
             // so Numeric never leaks out of a recursive arithmetic body.
             assert_eq!(op.result_type(&[Type::Int, Type::Bottom]), Type::Int,
                 "{:?} [Int,Bottom] -> Int (Bottom ignored)", op);
-            assert_eq!(op.result_type(&[Type::Bottom, Type::Bottom]), Type::Int,
-                "{:?} [Bottom,Bottom] -> Int (all-Bottom defaults to Int)", op);
+            // ALL operands Bottom is F(⊥) of a recursive body — no operand is
+            // known, so the answer must be ⊥ (the identity the Kleene iteration
+            // climbs from), not Int. It used to default to Int (vacuous `all()`),
+            // which pinned `(+ (fib (- x 1.0)) (fib (- x 2.0)))` to Int and made
+            // the phi against the Float base case fail LLVM verification. The
+            // Int-recursion precision the old default aimed at survives: round 2
+            // sees the base case's Int and re-derives Int.
+            assert_eq!(op.result_type(&[Type::Bottom, Type::Bottom]), Type::Bottom,
+                "{:?} [Bottom,Bottom] -> Bottom (F(⊥), not Int)", op);
             assert_eq!(op.result_type(&[Type::Float, Type::Bottom]), Type::Float,
                 "{:?} [Float,Bottom] -> Float", op);
         }

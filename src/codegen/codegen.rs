@@ -3058,6 +3058,7 @@ pub fn lisp_val_to_sexpr(lisp_val_ptr: *mut LispValLayout) -> Result<SExpr> {
     let lisp_val = unsafe { &*lisp_val_ptr };
     match lisp_val.tag {
         TAG_INT => Ok(SExpr::Int(lisp_val.data)),
+        TAG_FLOAT => Ok(SExpr::Float(f64::from_bits(lisp_val.data as u64))),
         TAG_BOOL => Ok(SExpr::Bool(lisp_val.data != 0)),
         TAG_STRING => {
             let str_val = list_val_data_to_str(lisp_val.data)
