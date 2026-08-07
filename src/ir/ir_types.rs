@@ -867,6 +867,11 @@ pub enum Operator {
         NanoTime,
         // require ns
         Require,
+        // Dynamic `.field` on an Any receiver — args are (receiver,
+        // field-name-string-const); the typed path is Instruction::RecordGet.
+        // No surface name (lowered only by `.x` field-access syntax), so no
+        // method-table entry and no parse_primop row.
+        RecordGetDyn,
 }
 
 /// Surface name → `Operator`, transcribed row-for-row from the match in
@@ -986,6 +991,7 @@ impl Operator {
             Println => vec![Type::Any],
             NanoTime => vec![],
             Require => vec![Type::Any],
+            RecordGetDyn => vec![Type::Any, Type::String],
         }
     }
 
@@ -1203,6 +1209,7 @@ impl Operator {
             Println => Type::Any, // returns nil
             NanoTime => Type::Int,
             Require => Type::Any, // returns nil
+            RecordGetDyn => Type::Any, // unknown field of an unknown record
         }
     }
 
@@ -1211,7 +1218,8 @@ impl Operator {
         match self {
             // -> *mut LispValLayout
             Count | First | Rest | Seq | EmptyQ | Get | Nth | Conj | ContainsQ
-            | SetContains | MapGet | MapContains | ListHead | VectorGet => Rep::Boxed,
+            | SetContains | MapGet | MapContains | ListHead | VectorGet
+            | RecordGetDyn => Rep::Boxed,
             // everything else: rep follows the type
             _ => Rep::canonical(ty),
         }

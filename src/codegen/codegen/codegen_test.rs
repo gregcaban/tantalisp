@@ -2151,4 +2151,68 @@ mod codegen_test {
         lisp.eval("(deftype Point [x@Int y@Int])").unwrap();
         assert_eq!(lisp.eval("(if (Point 1 2) :yes :no)").unwrap(), ":yes");
     }
+
+    // --- (.x p) field access -------------------------------------------------
+
+    #[test]
+    fn test_field_access_on_static_record() {
+        // Receiver statically Record -> typed RecordGet, and the Int^boxed
+        // result participates in arithmetic (checked unbox).
+        let mut lisp = new_bare();
+        lisp.eval("(deftype Point [x@Int y@Int])").unwrap();
+        assert_eq!(lisp.eval("(.x (Point 1 2))").unwrap(), "1");
+        assert_eq!(lisp.eval("(.y (Point 1 2))").unwrap(), "2");
+        assert_eq!(lisp.eval("(+ (.x (Point 40 0)) 2)").unwrap(), "42");
+    }
+
+    #[test]
+    fn test_field_access_on_annotated_binding() {
+        let mut lisp = new_bare();
+        lisp.eval("(deftype Point [x@Int y@Int])").unwrap();
+        assert_eq!(lisp.eval("(let [q@Point (Point 5 6)] (.y q))").unwrap(), "6");
+        assert_eq!(lisp.eval("((fn [p@Point] (.x p)) (Point 7 8))").unwrap(), "7");
+    }
+
+    #[test]
+    fn test_field_access_on_any_receiver_goes_dynamic() {
+        // Unannotated fn param is Any at lowering -> RecordGetDyn through the
+        // compiler handle; still returns the right value.
+        let mut lisp = new_bare();
+        lisp.eval("(deftype Point [x@Int y@Int])").unwrap();
+        lisp.eval("(def getx (fn [p] (.x p)))").unwrap();
+        assert_eq!(lisp.eval("(getx (Point 41 0))").unwrap(), "41");
+    }
+
+    #[test]
+    fn test_field_access_error_paths() {
+        let mut lisp = new_bare();
+        lisp.eval("(deftype Point [x@Int y@Int])").unwrap();
+        lisp.eval("(deftype Pair [a@Int])").unwrap();
+
+        // Statically-known mistakes are COMPILE errors...
+        let err = lisp.eval("(.z (Point 1 2))").unwrap_err().to_string();
+        assert!(err.contains("no field :z on Point"), "got: {err}");
+        let err = lisp.eval("(.x 5)").unwrap_err().to_string();
+        assert!(err.contains("non-record type Int"), "got: {err}");
+
+        // ...dynamic mistakes are graceful RUNTIME errors, not crashes.
+        lisp.eval("(def getx (fn [p] (.x p)))").unwrap();
+        let err = lisp.eval("(getx 5)").unwrap_err().to_string();
+        assert!(err.contains("non-record value"), "got: {err}");
+        let err = lisp.eval("(getx (Pair 1))").unwrap_err().to_string();
+        assert!(err.contains("no field :x on Pair"), "got: {err}");
+
+        // And the session survives all of it (no compilation-state poisoning).
+        assert_eq!(lisp.eval("(.x (Point 1 2))").unwrap(), "1");
+    }
+
+    #[test]
+    fn test_field_access_nested_records() {
+        let mut lisp = new_bare();
+        lisp.eval("(deftype Point [x@Int y@Int])").unwrap();
+        lisp.eval("(deftype Line [a@Point b@Point])").unwrap();
+        // (.a l) is typed Record(Point), so the chained access stays typed.
+        assert_eq!(lisp.eval("(.x (.a (Line (Point 1 2) (Point 3 4))))").unwrap(), "1");
+        assert_eq!(lisp.eval("(.y (.b (Line (Point 1 2) (Point 3 4))))").unwrap(), "4");
+    }
 }

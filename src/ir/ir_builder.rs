@@ -259,6 +259,10 @@ impl<'n> IrLoweringContext<'n> {
             [e, SExpr::Symbol(_, var_sym), val] if is_def(e) => self.lower_def(var_sym, val),
             [e, SExpr::Symbol(_, ty_name), SExpr::Vector(fields)] if is_deftype(e) =>
                 self.lower_deftype(ty_name, fields),
+            // (.x p) — record field access; `..` etc. are not field syntax.
+            [SExpr::Symbol(_, dot), receiver]
+                if dot.len() > 1 && dot.starts_with('.') && !dot.starts_with("..") =>
+                self.lower_field_access(&dot[1..], receiver),
             [e, SExpr::Vector(bindings), body@..]
                 if is_let(e) => self.emit_let(bindings, body),
             [e, exprs @ ..] if is_do(e) => self.lower_block(exprs),
@@ -613,6 +617,45 @@ impl<'n> IrLoweringContext<'n> {
         let bb = self.current_block()?;
         bb.emit(Instruction::StoreGlobal { dest: store_dest, sym_id, val_id: closure_id, expected_type: Some(func_type) });
         Ok(store_id)
+    }
+
+    /// `(.field receiver)` — user-defined-types §7.3. A receiver statically
+    /// known to be a record gets the typed `RecordGet` (index + declared type
+    /// straight from the def table); an unknown receiver (`Any`/union/not yet
+    /// derived) goes through the dynamic accessor, the posture the
+    /// polymorphic collection ops take. A receiver statically known to be a
+    /// NON-record is a compile error — no runtime trap for a mistake the
+    /// types already expose.
+    fn lower_field_access(&mut self, field: &str, receiver: &SExpr) -> Result<SsaId> {
+        let recv_id = self.lower_expr(receiver)?;
+        let recv_ty = self.get_ssa_type(recv_id)?.ty;
+
+        match recv_ty {
+            Type::Record { tid, .. } => {
+                let (index, field_ty) = match self.namespaces.type_def(tid) {
+                    Some(TypeDef::Record { name, fields }) => {
+                        match fields.iter().position(|(n, _)| n == field) {
+                            Some(i) => (i as u32, fields[i].1.clone()),
+                            None => bail!("no field :{field} on {name}"),
+                        }
+                    }
+                    None => bail!("field access .{field}: unregistered record type"),
+                };
+                let dest = self.builder.fresh_ssa_with_rep(
+                    &mut self.compilation_state.next_ssa_id,
+                    TypeRep { ty: field_ty, rep: Rep::Boxed });
+                let dest_id = dest.id;
+                let bb = self.current_block()?;
+                bb.emit(Instruction::RecordGet { dest, value: recv_id, type_id: tid, field_index: index });
+                Ok(dest_id)
+            }
+            ty @ (Type::Any | Type::Union(_) | Type::Bottom) => {
+                let name_id = self.emit_constant(Type::String, Constant::String(field.to_string()))?;
+                let ret = Operator::RecordGetDyn.result_type_rep(&[ty, Type::String]);
+                self.lower_primop(Operator::RecordGetDyn, vec![recv_id, name_id], &ret)
+            }
+            ty => bail!("field access .{field} on non-record type {ty}"),
+        }
     }
 
     fn lower_def(&mut self,  sym: &str,  val_expr: &SExpr) -> Result<SsaId> {
