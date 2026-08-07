@@ -2258,4 +2258,61 @@ mod codegen_test {
         lisp.eval("(deftype Line [a@Point b@Point])").unwrap();
         assert_eq!(lisp.eval("(.y (.b (Line origin (Point 2 3))))").unwrap(), "3");
     }
+
+    // --- checked construction (Phase R2) -------------------------------------
+    // No TypeAssert machinery needed: the constructor's DECLARED signature is
+    // enforced at every call boundary by the existing pipeline — direct calls
+    // at compile time, indirect/dynamic calls by tag-typed specialization.
+    // These tests pin that guarantee (user-defined-types §7.1).
+
+    #[test]
+    fn test_checked_construction_rejects_wrong_scalar_types() {
+        let mut lisp = new_bare();
+        lisp.eval("(deftype Point [x@Int y@Int])").unwrap();
+
+        // Direct call, statically wrong.
+        let err = lisp.eval("(Point \"a\" 2)").unwrap_err().to_string();
+        assert!(err.contains("parameter 0 as Int"), "got: {err}");
+
+        // Indirect call: the constructor reaches the arg check at runtime.
+        lisp.eval("(def mk (fn [f] (f \"a\" 2)))").unwrap();
+        let err = lisp.eval("(mk Point)").unwrap_err().to_string();
+        assert!(err.contains("cannot be called with String"), "got: {err}");
+
+        // Session survives; correct construction still works.
+        assert_eq!(lisp.eval("(Point 1 2)").unwrap(), "#Point{:x 1 :y 2}");
+    }
+
+    #[test]
+    fn test_checked_construction_on_dynamic_values() {
+        // A value that is Any at compile time is checked by RUNTIME tag.
+        let mut lisp = new_bare();
+        lisp.eval("(deftype Point [x@Int y@Int])").unwrap();
+        lisp.eval("(def good (first (list 5)))").unwrap();
+        assert_eq!(lisp.eval("(Point good 2)").unwrap(), "#Point{:x 5 :y 2}");
+        lisp.eval("(def bad (first (list \"abc\")))").unwrap();
+        assert!(lisp.eval("(Point bad 2)").unwrap_err().to_string().contains("String"));
+    }
+
+    #[test]
+    fn test_checked_construction_of_record_typed_fields() {
+        // Nominal field types are enforced too, on both paths.
+        let mut lisp = new_bare();
+        lisp.eval("(deftype Point [x@Int y@Int])").unwrap();
+        lisp.eval("(deftype Line [a@Point b@Point])").unwrap();
+        assert!(lisp.eval("(Line 5 6)").is_err());
+        lisp.eval("(def mk (fn [f a b] (f a b)))").unwrap();
+        assert!(lisp.eval("(mk Line 5 6)").is_err());
+        assert_eq!(lisp.eval("(.x (.a (Line (Point 1 2) (Point 3 4))))").unwrap(), "1");
+    }
+
+    #[test]
+    fn test_unannotated_fields_are_not_checked() {
+        // An Any field constrains nothing — correctly.
+        let mut lisp = new_bare();
+        lisp.eval("(deftype Box2 [a b])").unwrap();
+        assert_eq!(lisp.eval("(Box2 \"s\" 1)").unwrap(), "#Box2{:a s :b 1}");
+        lisp.eval("(def mk (fn [f] (f (list 1) false)))").unwrap();
+        assert_eq!(lisp.eval("(mk Box2)").unwrap(), "#Box2{:a (1) :b false}");
+    }
 }
