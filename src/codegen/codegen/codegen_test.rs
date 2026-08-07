@@ -2215,4 +2215,47 @@ mod codegen_test {
         assert_eq!(lisp.eval("(.x (.a (Line (Point 1 2) (Point 3 4))))").unwrap(), "1");
         assert_eq!(lisp.eval("(.y (.b (Line (Point 1 2) (Point 3 4))))").unwrap(), "4");
     }
+
+    #[test]
+    fn test_records_through_prelude_hofs() {
+        // Records flow through map/filter/sum — the runtime-specialization
+        // path with record args and field access inside the lambda.
+        let mut lisp = new_lisp();
+        lisp.eval("(deftype Point [x@Int y@Int])").unwrap();
+        lisp.eval("(def pts (list (Point 1 2) (Point 3 4) (Point 5 6)))").unwrap();
+        assert_eq!(lisp.eval("(map (fn [p] (.x p)) pts)").unwrap(), "(1 3 5)");
+        assert_eq!(lisp.eval("(sum (map (fn [p] (.y p)) pts))").unwrap(), "12");
+        assert_eq!(lisp.eval("(count (filter (fn [p] (> (.x p) 2)) pts))").unwrap(), "2");
+    }
+
+    #[test]
+    fn test_deftype_in_another_namespace() {
+        let mut lisp = new_bare();
+        lisp.eval("(in-ns geo)").unwrap();
+        lisp.eval("(deftype P [v@Int])").unwrap();
+        assert_eq!(lisp.eval("(.v (P 9))").unwrap(), "9");
+    }
+
+    #[test]
+    fn test_constructor_arity_mismatch_errors_without_crashing() {
+        // Same behavior as any fn called with the wrong arity today
+        // (an LLVM verification error — a pre-existing general gap, records
+        // are not special). The bar here: an ERROR, not an abort, and the
+        // session survives.
+        let mut lisp = new_bare();
+        lisp.eval("(deftype Point [x@Int y@Int])").unwrap();
+        assert!(lisp.eval("(Point 1)").is_err());
+        assert_eq!(lisp.eval("(.x (Point 1 2))").unwrap(), "1", "session must survive");
+    }
+
+    #[test]
+    fn test_record_as_def_value_and_reload() {
+        let mut lisp = new_bare();
+        lisp.eval("(deftype Point [x@Int y@Int])").unwrap();
+        lisp.eval("(def origin (Point 0 0))").unwrap();
+        // Read it back across lines, in expressions and in constructors.
+        assert_eq!(lisp.eval("(.x origin)").unwrap(), "0");
+        lisp.eval("(deftype Line [a@Point b@Point])").unwrap();
+        assert_eq!(lisp.eval("(.y (.b (Line origin (Point 2 3))))").unwrap(), "3");
+    }
 }
