@@ -2513,6 +2513,78 @@ mod codegen_test {
         assert_eq!(lisp.eval("(area (Point 3 4))").unwrap(), "12", "record impls unaffected");
     }
 
+    // --- SP1 commit 0: specialization-failure containment --------------------
+
+    #[test]
+    fn test_hof_lambda_with_if_branches() {
+        // Bug #16 pin (open 2026-07-24, found fixed 2026-08-07 — the records/
+        // protocols series closed it unnoticed): a lambda containing `if`
+        // passed to a HOF used to produce invalid phi IR in the runtime-
+        // specialized clone and ABORT the process at Module::clone.
+        let mut lisp = new_lisp();
+        assert_eq!(
+            lisp.eval("(sum (map (fn [x] (if (> x 2) (* x 10) x)) (list 1 2 3 4)))").unwrap(),
+            "73");
+        assert_eq!(
+            lisp.eval("(filter (fn [x] (if (> x 2) true false)) (list 1 2 3 4))").unwrap(),
+            "(3 4)");
+        // Mixed-type branches (Int | Float phi) through the same path.
+        assert_eq!(
+            lisp.eval("(map (fn [x] (if (> x 2) 1.5 x)) (list 1 2 3 4))").unwrap(),
+            "(1 2 1.5 1.5)");
+        // Nested if, and nil-punning branches.
+        assert_eq!(
+            lisp.eval("(map (fn [x] (if (> x 2) (if (> x 3) 100 10) x)) (list 1 2 3 4))").unwrap(),
+            "(1 2 10 100)");
+    }
+
+    #[test]
+    fn test_int_plus_float_from_respecialized_call() {
+        // The respec.tlsp header bug (2026-07-23): (+ Int Float) where the
+        // Float arrives from a runtime-re-specialized indirect call used to
+        // panic codegen outright (get_int_operand: "Found FloatValue but
+        // expected IntValue"). Found fixed 2026-08-07 — pinned here; the
+        // respec benchmark's return-a-list workaround can be retired.
+        let mut lisp = new_bare();
+        lisp.eval("(def step (fn [a] (+ a 1)))").unwrap();
+        lisp.eval("(def gen-loop (fn [f n a] (if (<= n 0) a (gen-loop f (- n 1) (f a)))))").unwrap();
+        assert_eq!(lisp.eval("(+ (gen-loop step 20 0) (gen-loop step 20 0.0))").unwrap(), "40.0");
+    }
+
+    #[test]
+    fn test_failed_specialization_does_not_poison_the_module() {
+        // The boyer/Nil abort class, pinned structurally: an Err mid-emission
+        // must delete the half-built batch from the LLVM module. Without
+        // emit_function_batch's cleanup the NEXT eval aborts the whole
+        // process (inkwell Module::clone panics, non-unwinding, on a module
+        // holding an unterminated block) — so the assertions after the forced
+        // failure ARE the test.
+        let mut lisp = new_bare();
+        lisp.eval("(def brk (fn [x] (cons 1 x)))").unwrap();
+
+        {
+            let Tantalisp { namespaces, backend, .. } = &mut lisp;
+            let Backend::Jit { codegen, cs } = backend else { panic!("JIT expected") };
+            // The lambda ORIGINAL (what runtime_specialize is called with):
+            // not an entry point, and not itself a clone.
+            let fid = *cs.functions.iter()
+                .find(|(id, f)| !f.is_entry_point() && !cs.clone_origins.contains_key(id))
+                .map(|(id, _)| id)
+                .expect("brk's function must exist");
+            // Int is not a valid cons tail (unlike Nil) — inference tolerates
+            // it (NoMethod falls back to the operator rule) but the ListCons
+            // codegen gate bails mid-emission, exactly boyer's shape.
+            let err = codegen.specialize_for_types(cs, namespaces, fid, vec![Type::Int])
+                .expect_err("cons onto an Int-typed param must fail emission");
+            assert!(err.to_string().contains("expects argument of type List"), "got: {err}");
+        }
+
+        // Module survived the failed batch: the session keeps working…
+        assert_eq!(lisp.eval("(+ 1 2)").unwrap(), "3");
+        // …including the function whose specialization just failed.
+        assert_eq!(lisp.eval("(brk (list 5))").unwrap(), "(1 5)");
+    }
+
     // --- protocols: parametric (Phase P commit 5) ----------------------------
 
     const PSEQ_SETUP: [&str; 3] = [
