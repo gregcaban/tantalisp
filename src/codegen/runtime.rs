@@ -15,6 +15,11 @@ pub const TAG_SET: u8 = 8;
 pub const TAG_SYMBOL: u8 =  9;
 pub const TAG_KEYWORD: u8 =  10;
 pub const TAG_FLOAT: u8 = 11;
+// 12–14 reserved for FFI (Ptr/CStruct/CArray, ffi.md — not landed).
+/// ONE tag for all user record types (`deftype`); the per-type identity is
+/// `RecordLayout.type_id`, the same way TAG_LAMBDA's payload carries
+/// `function_id`. See user-defined-types §6.1.
+pub const TAG_RECORD: u8 = 15;
 
 // ┌─────────────────┐
 // │ LispVal         │
@@ -57,9 +62,29 @@ pub struct ClosureLayout {
     captures: [*mut LispValLayout; 0] // closure env, captured variables 
 }
 
-// index of `captures: [*mut LispValLayout; 0]`` in ClosureLayout, 
+// index of `captures: [*mut LispValLayout; 0]`` in ClosureLayout,
 // if you add more fields, make sure to update it or LLVM will generate bad loads
 pub(crate) const CLOSURE_CAPTURES_FIELD_INDEX: u32 = 2;
+
+// LispVal { tag: 15, data: ptr → RecordLayout, refcount: 1 }
+//                               │
+//                               ▼
+//                     ┌──────────────┬─────────────┬─────────┬─────────┐
+//                     │ type_id      │ field_count │ f[0]    │ f[1]    │
+//                     │ (u32)        │ (u32)       │ (*LV)   │ (*LV)   │
+//                     └──────────────┴─────────────┴─────────┴─────────┘
+/// A `deftype` instance — the `ClosureLayout` recipe with `type_id` where
+/// `function_id` was. All fields boxed until Phase X (unboxed inline scalars).
+#[repr(C)]
+pub struct RecordLayout {
+    pub(crate) type_id: u32,
+    pub(crate) field_count: u32,
+    fields: [*mut LispValLayout; 0],
+}
+
+// index of `fields` in RecordLayout — update on any field change or LLVM
+// will generate bad loads (same discipline as CLOSURE_CAPTURES_FIELD_INDEX).
+pub(crate) const RECORD_FIELDS_FIELD_INDEX: u32 = 2;
 
 /// Owning handle to a heap `LispVal` stored inside a collection.
 ///
@@ -145,6 +170,39 @@ thread_local! {
 
 pub fn take_runtime_error() -> Option<String> {
     RUNTIME_ERROR.with(|slot| slot.borrow_mut().take())
+}
+
+// The Tantalisp instance active during a JIT execution window, mirrored from
+// `JitCompilerHandle.tantalisp_ptr` by `CompilerHandleScope` (set on entry,
+// previous value restored on drop, so nested `require` compilation nests
+// correctly). Lets runtime helpers that have NO handle parameter — record
+// display needs `type_id → name/fields` — reach the def tables. Null outside
+// an execution window; every reader must degrade gracefully then.
+thread_local! {
+    static ACTIVE_TANTALISP: std::cell::Cell<*mut std::ffi::c_void> =
+        const { std::cell::Cell::new(std::ptr::null_mut()) };
+}
+
+/// Install the active Tantalisp for this thread, returning the previous value
+/// so scopes can nest. Called by `CompilerHandleScope` only.
+pub(crate) fn set_active_tantalisp(ptr: *mut std::ffi::c_void) -> *mut std::ffi::c_void {
+    ACTIVE_TANTALISP.with(|slot| slot.replace(ptr))
+}
+
+/// `(name, field names)` of a record type, if a Tantalisp is active and the
+/// id is registered. The graceful-degrade read used by display.
+fn record_def_info(type_id: u32) -> Option<(String, Vec<String>)> {
+    let ptr = ACTIVE_TANTALISP.with(|slot| slot.get());
+    if ptr.is_null() {
+        return None;
+    }
+    let tantalisp = unsafe { &*(ptr as *const Tantalisp<'_>) };
+    match tantalisp.namespaces.type_def(crate::ir::ir_types::TypeId(type_id))? {
+        crate::ir::namespaces::TypeDef::Record { name, fields } => Some((
+            name.clone(),
+            fields.iter().map(|(n, _)| n.clone()).collect(),
+        )),
+    }
 }
 
 fn set_runtime_error(msg: String) {
@@ -480,6 +538,113 @@ pub extern "C" fn alloc_closure(function_id: u32, captured_count: u32) -> *mut L
     }
 
     lisp_val
+}
+
+// ============================================================================
+// Record runtime FFI (user-defined-types §6.2)
+// ============================================================================
+
+/// Construct a `deftype` instance. `fields` are BORROWED from the caller —
+/// the record acquires its own reference to each (mirrors the update-op
+/// convention, not the constructor-adopt one: `MakeRecord` is deliberately
+/// not in the RefCountOptimizer's `consumes()` set, see §7.2).
+#[unsafe(no_mangle)]
+pub extern "C" fn runtime_record_new(
+    type_id: u32,
+    field_count: u32,
+    fields: *const *mut LispValLayout,
+) -> *mut LispValLayout {
+    let count = field_count as usize;
+    let obj_layout = record_layout(count);
+    let obj_ptr = unsafe { alloc(obj_layout) as *mut RecordLayout };
+
+    unsafe {
+        (*obj_ptr).type_id = type_id;
+        (*obj_ptr).field_count = field_count;
+        let dst = (*obj_ptr).fields.as_mut_ptr();
+        for i in 0..count {
+            let field = *fields.add(i);
+            lisp_val_incref(field);
+            *dst.add(i) = field;
+        }
+    }
+
+    let lisp_val = alloc_lisp_val();
+    unsafe {
+        (*lisp_val).tag = TAG_RECORD;
+        (*lisp_val).data = obj_ptr as i64;
+    }
+    lisp_val
+}
+
+/// The nominal identity, for `match` and dynamic dispatch. `u32::MAX` on a
+/// non-record — callers that can receive one must tag-check first.
+#[unsafe(no_mangle)]
+pub extern "C" fn runtime_record_type_id(rec: *mut LispValLayout) -> u32 {
+    unsafe {
+        if rec.is_null() || (*rec).tag != TAG_RECORD {
+            return u32::MAX;
+        }
+        (*((*rec).data as *const RecordLayout)).type_id
+    }
+}
+
+/// Dynamic `.x` on an `Any` receiver. Field-name→index resolution lives in
+/// `Namespaces::type_defs`, reached through the compiler handle (the
+/// `runtime_require` pattern). Unknown field / non-record: `set_runtime_error`
+/// + nil — the established graceful-trap shape, no new error machinery.
+#[unsafe(no_mangle)]
+pub extern "C" fn runtime_record_get_dyn(
+    handle: *mut JitCompilerHandle,
+    rec: *mut LispValLayout,
+    field_name: *const i8,
+) -> *mut LispValLayout {
+    unsafe {
+        let name = if field_name.is_null() {
+            String::new()
+        } else {
+            std::ffi::CStr::from_ptr(field_name).to_string_lossy().into_owned()
+        };
+
+        if rec.is_null() || (*rec).tag != TAG_RECORD {
+            set_runtime_error_if_unset(format!(
+                "field access .{name} on a non-record value"));
+            return alloc_nil();
+        }
+
+        let layout = (*rec).data as *const RecordLayout;
+        let type_id = (*layout).type_id;
+
+        let tantalisp_ptr = if handle.is_null() { std::ptr::null_mut() } else { (*handle).tantalisp_ptr };
+        if tantalisp_ptr.is_null() {
+            set_runtime_error("field access without Tantalisp context".into());
+            return alloc_nil();
+        }
+        let tantalisp = &*(tantalisp_ptr as *const Tantalisp<'_>);
+
+        let index = tantalisp.namespaces
+            .type_def(crate::ir::ir_types::TypeId(type_id))
+            .and_then(|def| match def {
+                crate::ir::namespaces::TypeDef::Record { fields, .. } =>
+                    fields.iter().position(|(n, _)| n == &name),
+            });
+
+        match index {
+            Some(i) if (i as u32) < (*layout).field_count => {
+                let field = *(*layout).fields.as_ptr().add(i);
+                lisp_val_incref(field);
+                field
+            }
+            _ => {
+                let type_name = tantalisp.namespaces
+                    .type_def(crate::ir::ir_types::TypeId(type_id))
+                    .map(|d| d.name().to_string())
+                    .unwrap_or_else(|| format!("#<record:{type_id}>"));
+                set_runtime_error(format!("no field :{name} on {type_name}"));
+                alloc_nil()
+            }
+        }
+    }
 }
 
 // ============================================================================
@@ -985,8 +1150,19 @@ fn lisp_val_equal(a: *mut LispValLayout, b: *mut LispValLayout) -> bool {
                                 lisp_val_equal(va.ptr(), vb.ptr())))
             },
             (TAG_LAMBDA, TAG_LAMBDA) => (*a).data == (*b).data, // lambdas are equal if data pointer refers to the same object
+            // Nominal-then-structural: same type_id, then fields pairwise.
+            // (= (Point 1 2) (Pair 1 2)) is false even with identical fields.
+            (TAG_RECORD, TAG_RECORD) => {
+                let ra = &*((*a).data as *const RecordLayout);
+                let rb = &*((*b).data as *const RecordLayout);
+                ra.type_id == rb.type_id
+                    && ra.field_count == rb.field_count
+                    && (0..ra.field_count as usize).all(|i| lisp_val_equal(
+                        *ra.fields.as_ptr().add(i),
+                        *rb.fields.as_ptr().add(i)))
+            }
             _ => false,
-            
+
         }
     }
 }
@@ -1692,6 +1868,26 @@ pub fn lisp_val_to_display_string(val: *mut LispValLayout) -> String {
                 }).collect();
                 format!("#{{{}}}", contents.join(" "))
             }
+            TAG_RECORD => {
+                let record = (*val).data as *const RecordLayout;
+                if record.is_null() { return "#<record>".to_string(); }
+                let type_id = (*record).type_id;
+                let count = (*record).field_count as usize;
+                let vals: Vec<String> = (0..count)
+                    .map(|i| lisp_val_to_display_string(*(*record).fields.as_ptr().add(i)))
+                    .collect();
+                // #Point{:x 1 :y 2} when the def table is reachable;
+                // positional fallback outside an execution window.
+                match record_def_info(type_id) {
+                    Some((name, field_names)) if field_names.len() == count => {
+                        let body = field_names.iter().zip(&vals)
+                            .map(|(n, v)| format!(":{n} {v}"))
+                            .collect::<Vec<_>>().join(" ");
+                        format!("#{name}{{{body}}}")
+                    }
+                    _ => format!("#<record:{type_id}>{{{}}}", vals.join(" ")),
+                }
+            }
             _ => format!("<unknown tag={}>", (*val).tag),
         }
     }
@@ -1701,6 +1897,12 @@ fn closure_layout(count: usize) -> Layout {
     let size = mem::size_of::<ClosureLayout>() + count * mem::size_of::<*mut LispValLayout>();
     Layout::from_size_align(size, mem::align_of::<ClosureLayout>())
         .expect("runtime::closure_layout: Invalid layout for ClosureLayout")
+}
+
+fn record_layout(count: usize) -> Layout {
+    let size = mem::size_of::<RecordLayout>() + count * mem::size_of::<*mut LispValLayout>();
+    Layout::from_size_align(size, mem::align_of::<RecordLayout>())
+        .expect("runtime::record_layout: Invalid layout for RecordLayout")
 }
 
 fn free_lisp_val(val: *mut LispValLayout) {
@@ -1769,6 +1971,16 @@ fn free_lisp_val(val: *mut LispValLayout) {
                 drop(Box::from_raw((*val).data as *mut TlSet));
             }
         }
+        TAG_RECORD => {
+            unsafe {
+                let record = (*val).data as *mut RecordLayout;
+                let count = (*record).field_count as usize;
+                for i in 0..count {
+                    lisp_val_decref(*(*record).fields.as_ptr().add(i));
+                }
+                dealloc(record as *mut u8, record_layout(count));
+            }
+        }
         TAG_INT | TAG_FLOAT | TAG_BOOL | TAG_NIL => {
             // No internal data to free
             // Note: LispVal wrapper is freed by caller (lisp_val_decref)
@@ -1792,12 +2004,129 @@ pub extern "C" fn lisp_val_print_refcount(val: *const LispValLayout) {
         match v.tag {
             TAG_NIL =>  println!("LispVal(tag={}, refcount={}, data=nil)", v.tag, v.refcount),
             TAG_INT | TAG_BOOL  =>  println!("LispVal(tag={}, refcount={}, data={})", v.tag, v.refcount, v.data),
-            TAG_LAMBDA | TAG_LIST | TAG_STRING | TAG_SYMBOL | TAG_VECTOR | TAG_MAP | TAG_SET =>  println!("LispVal(tag={}, refcount={}, data={:#x})", v.tag, v.refcount, v.data as usize),
+            TAG_LAMBDA | TAG_LIST | TAG_STRING | TAG_SYMBOL | TAG_VECTOR | TAG_MAP | TAG_SET | TAG_RECORD =>  println!("LispVal(tag={}, refcount={}, data={:#x})", v.tag, v.refcount, v.data as usize),
             _ => {
                 eprintln!("Warning: Unknown tag {} in lval_print_refcount", v.tag);
             }
         }
 
+    }
+}
+
+#[cfg(test)]
+mod record_tests {
+    use super::*;
+
+    fn int_val(n: i64) -> *mut LispValLayout {
+        let v = alloc_lisp_val();
+        unsafe { (*v).tag = TAG_INT; (*v).data = n; }
+        v
+    }
+
+    fn make_record(type_id: u32, fields: &[*mut LispValLayout]) -> *mut LispValLayout {
+        runtime_record_new(type_id, fields.len() as u32, fields.as_ptr())
+    }
+
+    #[test]
+    fn record_new_acquires_fields_and_free_releases_them() {
+        // Fields are BORROWED by runtime_record_new: caller's rc-1 refs must
+        // become rc-2 (record's own ref), then drop back to 1 when the record
+        // dies — the caller's ref must survive the record's whole lifetime.
+        let a = int_val(1);
+        let b = int_val(2);
+        let rec = make_record(7, &[a, b]);
+
+        unsafe {
+            assert_eq!((*rec).tag, TAG_RECORD);
+            assert_eq!((*a).refcount, 2, "record must acquire its own field ref");
+            assert_eq!((*b).refcount, 2);
+        }
+        assert_eq!(runtime_record_type_id(rec), 7);
+
+        lisp_val_decref(rec);
+        unsafe {
+            assert_eq!((*a).refcount, 1, "record death must release exactly its own ref");
+            assert_eq!((*b).refcount, 1);
+        }
+        lisp_val_decref(a);
+        lisp_val_decref(b);
+    }
+
+    #[test]
+    fn record_type_id_of_a_non_record_is_the_sentinel() {
+        let n = int_val(3);
+        assert_eq!(runtime_record_type_id(n), u32::MAX);
+        assert_eq!(runtime_record_type_id(std::ptr::null_mut()), u32::MAX);
+        lisp_val_decref(n);
+    }
+
+    #[test]
+    fn record_equality_is_nominal_then_structural() {
+        let mk = |tid: u32, x: i64, y: i64| {
+            let a = int_val(x);
+            let b = int_val(y);
+            let r = make_record(tid, &[a, b]);
+            lisp_val_decref(a);
+            lisp_val_decref(b);
+            r
+        };
+        let p1 = mk(1, 10, 20);
+        let p2 = mk(1, 10, 20);
+        let p3 = mk(1, 10, 99);
+        let q = mk(2, 10, 20); // same fields, different nominal type
+
+        assert!(lisp_val_equal(p1, p2), "same type, same fields");
+        assert!(!lisp_val_equal(p1, p3), "same type, different fields");
+        assert!(!lisp_val_equal(p1, q), "identical fields must not cross nominal types");
+
+        for r in [p1, p2, p3, q] { lisp_val_decref(r); }
+    }
+
+    #[test]
+    fn record_display_without_context_is_positional() {
+        // No ACTIVE_TANTALISP in unit tests — the graceful fallback shape.
+        let a = int_val(1);
+        let b = int_val(2);
+        let rec = make_record(9, &[a, b]);
+        assert_eq!(lisp_val_to_display_string(rec), "#<record:9>{1 2}");
+        lisp_val_decref(rec);
+        lisp_val_decref(a);
+        lisp_val_decref(b);
+    }
+
+    #[test]
+    fn record_get_dyn_without_context_errors_gracefully() {
+        let a = int_val(1);
+        let rec = make_record(3, &[a]);
+        let name = std::ffi::CString::new("x").unwrap();
+
+        let out = runtime_record_get_dyn(std::ptr::null_mut(), rec, name.as_ptr());
+        unsafe { assert_eq!((*out).tag, TAG_NIL, "no context → nil, not a crash"); }
+        assert!(take_runtime_error().expect("an error must be recorded").contains("context"));
+
+        // And a non-record receiver reports the field, not a crash.
+        let n = int_val(5);
+        let out2 = runtime_record_get_dyn(std::ptr::null_mut(), n, name.as_ptr());
+        unsafe { assert_eq!((*out2).tag, TAG_NIL); }
+        assert!(take_runtime_error().expect("error").contains(".x"));
+
+        for v in [out, out2, rec, a, n] { lisp_val_decref(v); }
+    }
+
+    #[test]
+    fn records_nest_structurally_in_equality_and_display() {
+        // A record holding a record just recurses (the §6.3 composition claim).
+        let inner_a = int_val(1);
+        let inner1 = make_record(1, &[inner_a]);
+        let inner_b = int_val(1);
+        let inner2 = make_record(1, &[inner_b]);
+        let outer1 = make_record(2, &[inner1]);
+        let outer2 = make_record(2, &[inner2]);
+
+        assert!(lisp_val_equal(outer1, outer2));
+        assert_eq!(lisp_val_to_display_string(outer1), "#<record:2>{#<record:1>{1}}");
+
+        for v in [outer1, outer2, inner1, inner2, inner_a, inner_b] { lisp_val_decref(v); }
     }
 }
 

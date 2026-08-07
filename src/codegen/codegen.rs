@@ -5,7 +5,7 @@ use std::{
 
 use crate::{
     Backend, Tantalisp, codegen::runtime::{
-        self, DispatchCache, JitCompilerHandle, TAG_FLOAT, TAG_KEYWORD, TAG_LIST, TAG_SYMBOL, alloc_closure, alloc_cons_cell, alloc_lisp_val, alloc_string, lisp_val_decref, lisp_val_incref, lisp_val_print_refcount, runtime_equals, runtime_get_var, runtime_list_concat, runtime_lookup_fn, runtime_map_assoc, runtime_map_contains, runtime_map_dissoc, runtime_map_get, runtime_map_keys, runtime_map_len, runtime_map_merge, runtime_map_new, runtime_map_vals, runtime_nano_time, runtime_poly_assoc, runtime_poly_conj, runtime_poly_contains, runtime_poly_count, runtime_poly_empty_q, runtime_poly_first, runtime_poly_get, runtime_poly_nth, runtime_poly_rest, runtime_poly_seq, runtime_println, runtime_register_fn, runtime_require, runtime_set_add, runtime_set_contains, runtime_set_difference, runtime_set_intersection, runtime_set_len, runtime_set_new, runtime_set_remove, runtime_set_union, runtime_set_var, runtime_specialize_and_call, runtime_vector_get, runtime_vector_len, runtime_vector_new, runtime_vector_push, runtime_vector_set, type_assert_error_handler, value_not_a_function_error_handler
+        self, DispatchCache, JitCompilerHandle, TAG_FLOAT, TAG_KEYWORD, TAG_LIST, TAG_RECORD, TAG_SYMBOL, alloc_closure, alloc_cons_cell, alloc_lisp_val, alloc_string, lisp_val_decref, lisp_val_incref, lisp_val_print_refcount, runtime_equals, runtime_get_var, runtime_list_concat, runtime_lookup_fn, runtime_map_assoc, runtime_map_contains, runtime_map_dissoc, runtime_map_get, runtime_map_keys, runtime_map_len, runtime_map_merge, runtime_map_new, runtime_map_vals, runtime_nano_time, runtime_poly_assoc, runtime_poly_conj, runtime_poly_contains, runtime_poly_count, runtime_poly_empty_q, runtime_poly_first, runtime_poly_get, runtime_poly_nth, runtime_poly_rest, runtime_poly_seq, runtime_println, runtime_register_fn, runtime_require, runtime_set_add, runtime_set_contains, runtime_set_difference, runtime_set_intersection, runtime_set_len, runtime_set_new, runtime_set_remove, runtime_set_union, runtime_set_var, runtime_specialize_and_call, runtime_vector_get, runtime_vector_len, runtime_vector_new, runtime_vector_push, runtime_vector_set, type_assert_error_handler, value_not_a_function_error_handler
     }, ir::{
         abstract_interpreter::AbstractInterpreter, compilation_state::{CompilationState, SpecKey}, instructions::{self, Function, Instruction, Terminator}, ir_types::{BlockId, Constant, FunctionId, FunctionSpecializationInterner, Operator, Rep, SpecAbi, SpecializationKey, SsaId, SymbolId, Type, TypeRep, TypedValue}, lower_to_ir, ref_count_optimizer::RefCountOptimizer, type_applicator::{CoerceAction, TypeApplicator, coerce}
     }, parser::SExpr
@@ -56,6 +56,9 @@ struct CompilerHandleScope {
     handle: *mut JitCompilerHandle,
     saved_specialize_fn: Option<fn(*mut std::ffi::c_void, u32, *const u8, u32) -> *const u8>,
     saved_tantalisp_ptr: *mut std::ffi::c_void,
+    /// Previous value of the thread-local mirror (`set_active_tantalisp`) —
+    /// restored on drop so nested execution windows nest like the handle does.
+    saved_active_tantalisp: *mut std::ffi::c_void,
 }
 
 impl Drop for CompilerHandleScope {
@@ -64,6 +67,7 @@ impl Drop for CompilerHandleScope {
             (*self.handle).specialize_fn = self.saved_specialize_fn;
             (*self.handle).tantalisp_ptr = self.saved_tantalisp_ptr;
         }
+        runtime::set_active_tantalisp(self.saved_active_tantalisp);
     }
 }
 
@@ -475,6 +479,7 @@ impl<'ctx> CodeGen<'ctx> {
                 handle: self.compiler_handle,
                 saved_specialize_fn: (*self.compiler_handle).specialize_fn,
                 saved_tantalisp_ptr: (*self.compiler_handle).tantalisp_ptr,
+                saved_active_tantalisp: runtime::set_active_tantalisp(tantalisp_ptr),
             };
             (*self.compiler_handle).specialize_fn = Some(specialize_trampoline);
             (*self.compiler_handle).tantalisp_ptr = tantalisp_ptr;
@@ -3109,6 +3114,12 @@ pub fn lisp_val_to_sexpr(lisp_val_ptr: *mut LispValLayout) -> Result<SExpr> {
         }
         TAG_NIL => Ok(SExpr::List(vec![])),
         TAG_LAMBDA => Ok(SExpr::symbol("#<lambda>")),
+        // Records have no syntax; mirror the lambda posture (an opaque symbol)
+        // rather than erroring, so a macro that merely passes one through
+        // still works. Every tag MUST have an arm here — a missing one broke
+        // macros silently when Float landed (fixed 2026-07-29).
+        TAG_RECORD => Ok(SExpr::symbol(&format!(
+            "#<record:{}>", runtime::runtime_record_type_id(lisp_val_ptr)))),
         TAG_VECTOR => {
             let tl_vec = unsafe { &*(lisp_val.data as *const runtime::TlVector) };
             let mut items = vec![];
