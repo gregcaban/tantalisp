@@ -1153,6 +1153,54 @@ mod type_inference_tests {
         }
     }
 
+    // --- Phase R2: typed field access must SURVIVE inference -----------------
+
+    fn all_instrs(cs: &CompilationState) -> Vec<&Instruction> {
+        cs.functions.values()
+            .flat_map(|f| f.blocks.iter())
+            .flat_map(|bb| bb.instructions.iter())
+            .collect()
+    }
+
+    #[test]
+    fn typed_field_access_stays_a_record_get_through_apply_all() {
+        // The R2 claim: `(.x p)` on a Record-typed param is a raw typed load
+        // end-to-end — apply_all must not degrade it, and the declared field
+        // type must survive as Int^boxed on the dest.
+        let cs = full_pipeline(
+            "(deftype Point [x@Int y@Int]) (def f (fn [p@Point] (.x p))) (f (Point 1 2))");
+        let instrs = all_instrs(&cs);
+
+        let gets: Vec<_> = instrs.iter().filter_map(|i| match i {
+            Instruction::RecordGet { dest, .. } => Some(dest.ty.clone()),
+            _ => None,
+        }).collect();
+        assert!(!gets.is_empty(), "the typed RecordGet must survive inference");
+        assert!(gets.iter().any(|tr| tr.ty == Type::Int && tr.rep == Rep::Boxed),
+            "the declared field type must survive as Int^boxed, got {gets:?}");
+
+        assert!(!instrs.iter().any(|i| matches!(i,
+            Instruction::PrimOp { op: crate::ir::ir_types::Operator::RecordGetDyn, .. })),
+            "the typed path must never fall back to the dynamic accessor");
+    }
+
+    #[test]
+    fn constructor_call_specializes_and_keeps_make_record() {
+        // (Point 1 2) with static Int args becomes a DirectCall to a clone
+        // whose body is still one MakeRecord with a Record-typed dest.
+        let cs = full_pipeline("(deftype Point [x@Int y@Int]) (Point 1 2)");
+        let instrs = all_instrs(&cs);
+
+        let makes: Vec<_> = instrs.iter().filter_map(|i| match i {
+            Instruction::MakeRecord { dest, .. } => Some(dest.ty.ty.clone()),
+            _ => None,
+        }).collect();
+        assert!(makes.iter().all(|t| matches!(t, Type::Record { .. })),
+            "MakeRecord dests must stay Record-typed, got {makes:?}");
+        assert!(instrs.iter().any(|i| matches!(i, Instruction::DirectCall { .. })),
+            "the statically-typed constructor call must monomorphize to a DirectCall");
+    }
+
     #[test]
     fn acceptance_mixed_arithmetic_coerces_exactly_the_int_operand() {
         let cs = full_pipeline("(+ 1 2.5)");
