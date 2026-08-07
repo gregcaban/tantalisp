@@ -288,9 +288,17 @@ impl Namespaces {
             Type::Record { tid, .. } => self.type_def(*tid)
                 .map(|d| d.name().to_string())
                 .unwrap_or_else(|| format!("#<record:{}>", tid.0)),
-            Type::Protocol(tid) => self.type_def(*tid)
-                .map(|d| d.name().to_string())
-                .unwrap_or_else(|| format!("#<protocol:{}>", tid.0)),
+            Type::Protocol(tid, args) => {
+                let name = self.type_def(*tid)
+                    .map(|d| d.name().to_string())
+                    .unwrap_or_else(|| format!("#<protocol:{}>", tid.0));
+                if args.is_empty() {
+                    name
+                } else {
+                    let shown: Vec<String> = args.iter().map(|a| self.display_type(a)).collect();
+                    format!("({} {})", name, shown.join(" "))
+                }
+            }
             Type::List(e) => format!("List<{}>", self.display_type(e)),
             Type::Vector(e) => format!("Vector<{}>", self.display_type(e)),
             Type::Set(e) => format!("Set<{}>", self.display_type(e)),

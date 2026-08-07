@@ -2436,6 +2436,37 @@ mod codegen_test {
         assert_eq!(lisp.eval("(area (Point 3 4))").unwrap(), "12", "record impls unaffected");
     }
 
+    // --- protocols: parametric (Phase P commit 5) ----------------------------
+
+    const PSEQ_SETUP: [&str; 3] = [
+        "(deftype Cnt [n@Int])",
+        "(defprotocol (Seq2 T) (first2 [s] (? T)) (rest2 [s] (Seq2 T)))",
+        "(extend-type Cnt (Seq2 Int) (first2 [c] (.n c)) (rest2 [c] (Cnt (- (.n c) 1))))",
+    ];
+
+    #[test]
+    fn test_parametric_protocol_static_dispatch_end_to_end() {
+        let mut lisp = new_bare();
+        for form in PSEQ_SETUP { lisp.eval(form).unwrap(); }
+        assert_eq!(lisp.eval("(first2 (Cnt 5))").unwrap(), "5");
+        // The §4.2 property through a parametric protocol: the caller sees
+        // the impl's INFERRED Int return (not the declared `(? T)` contract),
+        // so native arithmetic on the result compiles.
+        assert_eq!(lisp.eval("(+ (first2 (Cnt 5)) 1)").unwrap(), "6");
+        // Chained through rest2's declared (Seq2 T) contract — inference sees
+        // the impl's Cnt return and re-dispatches statically.
+        assert_eq!(lisp.eval("(first2 (rest2 (Cnt 5)))").unwrap(), "4");
+    }
+
+    #[test]
+    fn test_parametric_protocol_dynamic_dispatch_through_hof() {
+        // The method-as-value stub: per-element dynamic dispatch, with the
+        // declared (? T) return sanitized at the dynamic boundary.
+        let mut lisp = new_lisp();
+        for form in PSEQ_SETUP { lisp.eval(form).unwrap(); }
+        assert_eq!(lisp.eval("(map first2 (list (Cnt 1) (Cnt 2)))").unwrap(), "(1 2)");
+    }
+
     // --- protocols: dynamic dispatch (Phase P commit 4) ----------------------
 
     #[test]

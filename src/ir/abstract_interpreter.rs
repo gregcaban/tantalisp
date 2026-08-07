@@ -532,7 +532,10 @@ impl<'n> AbstractInterpreter<'n> {
                             Ok(self.method_result_type(op, &arg_types))
                         }
                     },
-                    _ => Ok(entry.sig.return_type.clone()),
+                    // sanitize: a parametric protocol's declared return may
+                    // mention type vars / protocol types — at a dynamic
+                    // boundary those are Any.
+                    _ => Ok(entry.sig.return_type.sanitize_abstract()),
                 }
             }
             // Field access is typed with no inference work at all (§7.2): the

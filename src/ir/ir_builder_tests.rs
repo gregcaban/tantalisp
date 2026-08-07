@@ -1417,7 +1417,7 @@ mod defprotocol_tests {
 
         // Type position: Show resolves to a Protocol type.
         let ty = nss.resolve_type("Show").expect("Show must resolve as a type");
-        assert!(matches!(ty, Type::Protocol(_)));
+        assert!(matches!(ty, Type::Protocol(..)));
 
         // Each declared method has an entry with the declared signature.
         let (_, show) = nss.resolve_method("", "show").expect("show must have a method entry");
@@ -1467,6 +1467,109 @@ mod defprotocol_tests {
         let (ida, _) = nss.resolve_method("a", "area").unwrap();
         let (idb, _) = nss.resolve_method("b", "area").unwrap();
         assert_ne!(ida, idb);
+    }
+}
+
+/// Phase P commit 5: parametric protocols — type variables in declared sigs,
+/// bound at extend-type.
+#[cfg(test)]
+mod parametric_protocol_tests {
+    use super::*;
+    use crate::ir::namespaces::TypeDef;
+
+    fn lower_source(src: &str) -> Result<(CompilationState, Namespaces)> {
+        let tokens = crate::lexer::tokenize(src)?;
+        let mut cs = CompilationState::new();
+        let mut nss = Namespaces::new_default();
+        let ast = crate::parser::parse(&tokens[..], &nss)?;
+        IrLoweringContext::new(&mut cs, &mut nss).lower_program(&ast)?;
+        Ok((cs, nss))
+    }
+
+    const SEQ: &str = "(defprotocol (Seq2 T) (first2 [s] (? T)) (rest2 [s] (Seq2 T)))";
+
+    #[test]
+    fn parametric_defprotocol_registers_params_and_var_sigs() {
+        let (_, nss) = lower_source(SEQ).unwrap();
+        let Some(Type::Protocol(tid, args)) = nss.resolve_type("Seq2") else {
+            panic!("Seq2 must resolve to a protocol type");
+        };
+        assert!(args.is_empty(), "a bare reference carries no args");
+        let Some(TypeDef::Protocol { params, .. }) = nss.type_def(tid) else {
+            panic!("type def must be a protocol");
+        };
+        assert_eq!(params, &["T".to_string()]);
+
+        // The declared sigs keep the type variable — substitution is
+        // extend-type's job, per impl.
+        let (_, first2) = nss.resolve_method("", "first2").unwrap();
+        assert_eq!(first2.sig.return_type,
+            Type::Union(vec![Type::Nil, Type::Var("T".into())]),
+            "(? T) must stay a raw union holding the var, not join to Any");
+        let (_, rest2) = nss.resolve_method("", "rest2").unwrap();
+        assert_eq!(rest2.sig.return_type, Type::Protocol(tid, vec![Type::Var("T".into())]));
+    }
+
+    #[test]
+    fn type_vars_scope_only_over_the_declaration() {
+        let err = lower_source(&format!("{SEQ} (def f (fn [x@T] x))"))
+            .err().expect("T must not leak past the defprotocol").to_string();
+        assert!(err.contains("T not found"), "got: {err}");
+    }
+
+    #[test]
+    fn parametric_name_form_is_validated() {
+        let err = lower_source("(defprotocol (P T T) (m [x]))").err().unwrap().to_string();
+        assert!(err.contains("duplicate type parameter"), "got: {err}");
+        let err = lower_source("(defprotocol (P) (m [x]))").err().unwrap().to_string();
+        assert!(err.contains("at least one type variable"), "got: {err}");
+    }
+
+    #[test]
+    fn extend_type_binds_vars_and_registers_ground_sigs() {
+        let src = format!("(deftype Cnt [n@Int]) {SEQ} \
+            (extend-type Cnt (Seq2 Int) (first2 [c] (.n c)) (rest2 [c] (Cnt (- (.n c) 1))))");
+        let (_, nss) = lower_source(&src).unwrap();
+        let Some(Type::Protocol(tid, _)) = nss.resolve_type("Seq2") else { panic!() };
+
+        let (_, first2) = nss.resolve_method("", "first2").unwrap();
+        assert_eq!(first2.impls.len(), 1);
+        let mi = &first2.impls[0];
+        assert!(matches!(mi.dispatch[0], Type::Record { .. }));
+        assert_eq!(mi.return_type.ty, Type::Union(vec![Type::Int, Type::Nil]),
+            "(? T) with T ↦ Int must register as Int | Nil");
+
+        let (_, rest2) = nss.resolve_method("", "rest2").unwrap();
+        assert_eq!(rest2.impls[0].return_type.ty, Type::Protocol(tid, vec![Type::Int]),
+            "(Seq2 T) with T ↦ Int must register as (Seq2 Int)");
+    }
+
+    #[test]
+    fn extend_type_arity_checks_protocol_type_args() {
+        let base = format!("(deftype Cnt [n@Int]) {SEQ} (defprotocol Show2 (show2 [x]))");
+        // Bare parametric protocol: nothing to bind T against.
+        let err = lower_source(&format!("{base} (extend-type Cnt Seq2 (first2 [c] 1))"))
+            .err().unwrap().to_string();
+        assert!(err.contains("takes 1 type argument"), "bare parametric: {err}");
+        // Over-applied.
+        let err = lower_source(&format!("{base} (extend-type Cnt (Seq2 Int Int) (first2 [c] 1))"))
+            .err().unwrap().to_string();
+        assert!(err.contains("takes 1 type argument"), "over-applied: {err}");
+        // Args on a non-parametric protocol.
+        let err = lower_source(&format!("{base} (extend-type Cnt (Show2 Int) (show2 [c] 1))"))
+            .err().unwrap().to_string();
+        assert!(err.contains("takes 0 type argument"), "non-parametric with args: {err}");
+    }
+
+    #[test]
+    fn parametric_head_ends_the_previous_impl_group() {
+        // group_is_impl must hand control back at the SECOND protocol head —
+        // both heads and impls are lists now.
+        let src = format!("(deftype Cnt [n@Int]) {SEQ} (defprotocol Show2 (show2 [x])) \
+            (extend-type Cnt (Seq2 Int) (first2 [c] (.n c)) (rest2 [c] c) Show2 (show2 [c] \"c\"))");
+        let (_, nss) = lower_source(&src).unwrap();
+        assert_eq!(nss.resolve_method("", "first2").unwrap().1.impls.len(), 1);
+        assert_eq!(nss.resolve_method("", "show2").unwrap().1.impls.len(), 1);
     }
 }
 
