@@ -604,19 +604,21 @@ pub extern "C" fn runtime_record_type_id(rec: *mut LispValLayout) -> u32 {
 
 /// Dynamic `.x` on an `Any` receiver. Field-name→index resolution lives in
 /// `Namespaces::type_defs`, reached through the compiler handle (the
-/// `runtime_require` pattern). Unknown field / non-record: `set_runtime_error`
-/// + nil — the established graceful-trap shape, no new error machinery.
+/// `runtime_require` pattern). The field name arrives as a boxed String
+/// LispVal (codegen lowers it as a `Const`, so no bespoke C-string plumbing).
+/// Unknown field / non-record: `set_runtime_error` + nil — the established
+/// graceful-trap shape, no new error machinery.
 #[unsafe(no_mangle)]
 pub extern "C" fn runtime_record_get_dyn(
     handle: *mut JitCompilerHandle,
     rec: *mut LispValLayout,
-    field_name: *const i8,
+    field_name: *mut LispValLayout,
 ) -> *mut LispValLayout {
     unsafe {
         let name = if field_name.is_null() {
             String::new()
         } else {
-            std::ffi::CStr::from_ptr(field_name).to_string_lossy().into_owned()
+            lisp_val_data_as_string(field_name).unwrap_or_default()
         };
 
         if rec.is_null() || (*rec).tag != TAG_RECORD {
@@ -2111,19 +2113,24 @@ mod record_tests {
     fn record_get_dyn_without_context_errors_gracefully() {
         let a = int_val(1);
         let rec = make_record(3, &[a]);
-        let name = std::ffi::CString::new("x").unwrap();
+        // The field name is a boxed String LispVal (how codegen passes it).
+        let name = alloc_lisp_val();
+        unsafe {
+            (*name).tag = TAG_STRING;
+            (*name).data = std::ffi::CString::new("x").unwrap().into_raw() as i64;
+        }
 
-        let out = runtime_record_get_dyn(std::ptr::null_mut(), rec, name.as_ptr());
+        let out = runtime_record_get_dyn(std::ptr::null_mut(), rec, name);
         unsafe { assert_eq!((*out).tag, TAG_NIL, "no context → nil, not a crash"); }
         assert!(take_runtime_error().expect("an error must be recorded").contains("context"));
 
         // And a non-record receiver reports the field, not a crash.
         let n = int_val(5);
-        let out2 = runtime_record_get_dyn(std::ptr::null_mut(), n, name.as_ptr());
+        let out2 = runtime_record_get_dyn(std::ptr::null_mut(), n, name);
         unsafe { assert_eq!((*out2).tag, TAG_NIL); }
         assert!(take_runtime_error().expect("error").contains(".x"));
 
-        for v in [out, out2, rec, a, n] { lisp_val_decref(v); }
+        for v in [out, out2, rec, a, n, name] { lisp_val_decref(v); }
     }
 
     #[test]

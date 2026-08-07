@@ -2033,6 +2033,28 @@ impl<'ctx> CodeGen<'ctx> {
                     _ => bail!("require expects 1 argument"),
                 }
             },
+            Operator::RecordGetDyn => {
+                match args {
+                    [recv_ssa, name_ssa] => {
+                        // Receiver may be a native scalar in a specialized
+                        // clone — box defensively; the runtime reports the
+                        // non-record gracefully.
+                        let (TypeRep { ty: recv_ty, rep: recv_rep }, recv_val) = self.lookup_ssa_id_with_type(recv_ssa)?;
+                        let (recv_ty, recv_rep, recv_val) = (recv_ty.clone(), *recv_rep, *recv_val);
+                        let recv_ptr = self.box_value_by_type(&recv_ty, recv_rep, recv_val)?;
+                        let name_ptr = self.lookup_ssa_id(name_ssa)?.into_pointer_value();
+                        let handle = self.compiler_handle_as_ptr()?;
+                        let result = self.builder.build_call(
+                            self.runtime_record_get_dyn_fn,
+                            &[handle.into(), recv_ptr.into(), name_ptr.into()],
+                            "record_get_dyn",
+                        )?.try_as_basic_value().left()
+                            .ok_or(anyhow!("runtime_record_get_dyn returned void"))?;
+                        Ok(result)
+                    }
+                    _ => bail!("RecordGetDyn expects (receiver, field-name)"),
+                }
+            },
             Operator::ListHead => {
                 match args {
                     [xs_ssa_id] => {
