@@ -374,6 +374,24 @@ mod codegen_test {
         assert_eq!(lisp.eval("(fib 10)").unwrap(), "89");
     }
 
+    #[test]
+    fn test_fibonacci_recursive_float() {
+        // Two bugs, both hit by the same one-liner (2026-08-07):
+        //
+        // 1. `lisp_val_to_sexpr` had no TAG_FLOAT arm, so any macro whose
+        //    expansion carries a float literal (here `defn`, whose body round-trips
+        //    through the runtime) died with "unsupported tag 11".
+        // 2. `Add.result_type([Bottom, Bottom])` answered Int instead of ⊥, so
+        //    F(⊥) of this body pinned the recursive branch to Int while the base
+        //    case returned the Float param — the phi then failed LLVM verification
+        //    ("PHI node operands are not the same type as the result").
+        let mut lisp = new_lisp();
+        lisp.eval("(defn fibf [x] (if (< x 2.0) x (+ (fibf (- x 1.0)) (fibf (- x 2.0)))))")
+            .expect("defn fibf failed");
+        assert_eq!(lisp.eval("(fibf 1.0)").unwrap(), "1.0");
+        assert_eq!(lisp.eval("(fibf 10.0)").unwrap(), "55.0");
+    }
+
     // ============================================================================
     // Truthy/Falsy Semantics
     // ============================================================================
