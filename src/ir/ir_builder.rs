@@ -4,8 +4,8 @@ use anyhow::{anyhow, bail, Result};
 use crate::ir::compilation_state::CompilationState;
 use crate::ir::special_forms::{is_at_op, is_def, is_defmacro, is_defprotocol, is_deftype, is_do, is_extend_type, is_fn, is_if, is_in_ns, is_let, is_nil, is_prim_op, is_quote, is_special_form};
 use crate::ir::type_applicator::{coerce, CoerceAction};
-use crate::ir::type_reader::read_type;
-use crate::ir::ir_types::{Rep, TypeRep};
+use crate::ir::type_reader::read_type_in_scope;
+use crate::ir::ir_types::{Rep, TypeId, TypeRep};
 use crate::{ir::{instructions::Terminator, ir_types::{Constant, SsaId, SymbolId}}, parser::SExpr};
 use crate::ir::namespaces::{Namespaces, TypeDef};
 use crate::ir::method_table::{MethodEntry, MethodKind, MethodSignature};
@@ -143,6 +143,9 @@ pub struct IrLoweringContext<'n> {
     current_function_id: FunctionId,
     pub compilation_state: &'n mut CompilationState,
     current_params: Vec<TypedValue>,
+    /// Protocol type variables in scope while reading `defprotocol` method
+    /// signatures (`T` in `(defprotocol (Seq T) …)`); empty everywhere else.
+    type_var_scope: Vec<String>,
     pub namespaces: &'n mut Namespaces
 }
 
@@ -179,7 +182,8 @@ impl<'n> IrLoweringContext<'n> {
             current_function_id: FunctionId(compilation_state.next_function_id),
             compilation_state: compilation_state,
             namespaces,
-            current_params: Vec::new()
+            current_params: Vec::new(),
+            type_var_scope: Vec::new(),
         }
     }
 
@@ -241,7 +245,7 @@ impl<'n> IrLoweringContext<'n> {
     }
 
     fn extract_type(&mut self, e: &SExpr) -> Result<Type> {
-        read_type(self.namespaces, e)
+        read_type_in_scope(self.namespaces, &self.type_var_scope, e)
     }
 
     fn lower_list(&mut self, items:&[SExpr]) -> Result<SsaId> {
@@ -261,7 +265,29 @@ impl<'n> IrLoweringContext<'n> {
             [e, SExpr::Symbol(_, ty_name), SExpr::Vector(fields)] if is_deftype(e) =>
                 self.lower_deftype(ty_name, fields),
             [e, SExpr::Symbol(_, proto_name), method_decls @ ..] if is_defprotocol(e) =>
-                self.lower_defprotocol(proto_name, method_decls),
+                self.lower_defprotocol(proto_name, &[], method_decls),
+            // Parametric form: (defprotocol (Seq T) (first [s] (? T)) …)
+            [e, SExpr::List(name_form), method_decls @ ..] if is_defprotocol(e) => {
+                let [SExpr::Symbol(_, proto_name), var_forms @ ..] = name_form.as_slice() else {
+                    bail!("defprotocol: parametric name must be (Name TypeVar …), found ({})",
+                        name_form.iter().map(|f| f.to_string()).collect::<Vec<_>>().join(" "));
+                };
+                if var_forms.is_empty() {
+                    bail!("defprotocol {proto_name}: parametric form needs at least one type variable — write a bare name instead");
+                }
+                let mut type_params: Vec<String> = Vec::with_capacity(var_forms.len());
+                for vf in var_forms {
+                    let SExpr::Symbol(_, v) = vf else {
+                        bail!("defprotocol {proto_name}: type parameter must be a bare symbol, found {vf}");
+                    };
+                    if type_params.contains(v) {
+                        bail!("defprotocol {proto_name}: duplicate type parameter '{v}'");
+                    }
+                    type_params.push(v.clone());
+                }
+                let proto_name = proto_name.clone();
+                self.lower_defprotocol(&proto_name, &type_params, method_decls)
+            }
             [e, SExpr::Symbol(_, ty_name), groups @ ..] if is_extend_type(e) =>
                 self.lower_extend_type(ty_name, groups),
             // (.x p) — record field access; `..` etc. are not field syntax.
@@ -546,14 +572,32 @@ impl<'n> IrLoweringContext<'n> {
     ///
     /// Phase P commit 4 adds the all-Any dynamic-dispatch fallback stub; until
     /// then a protocol method is callable only where static dispatch resolves.
-    fn lower_defprotocol(&mut self, name: &str, method_decls: &[SExpr]) -> Result<SsaId> {
+    fn lower_defprotocol(&mut self, name: &str, type_params: &[String], method_decls: &[SExpr]) -> Result<SsaId> {
         let tid = self.namespaces.add_type_def(TypeDef::Protocol {
             name: name.to_string(),
-            params: vec![],
+            params: type_params.to_vec(),
             methods: vec![],
         });
-        self.namespaces.define_type(name, Type::Protocol(tid));
+        self.namespaces.define_type(name, Type::Protocol(tid, vec![]));
 
+        // The protocol's type variables scope over the method signatures —
+        // and nothing else. Reset even on error so a failed declaration
+        // cannot leak `T` into later annotations of the same program.
+        self.type_var_scope = type_params.to_vec();
+        let methods = self.lower_defprotocol_methods(tid, name, method_decls);
+        self.type_var_scope.clear();
+        let methods = methods?;
+
+        match self.namespaces.type_def_mut(tid) {
+            Some(TypeDef::Protocol { methods: m, .. }) => *m = methods,
+            _ => bail!("defprotocol {name}: type def vanished during registration"),
+        }
+        self.emit_nil()
+    }
+
+    fn lower_defprotocol_methods(&mut self, tid: TypeId, name: &str, method_decls: &[SExpr])
+        -> Result<Vec<(String, crate::ir::method_table::MethodId)>>
+    {
         let mut methods: Vec<(String, crate::ir::method_table::MethodId)> = vec![];
         for decl in method_decls {
             let SExpr::List(parts) = decl else {
@@ -588,17 +632,15 @@ impl<'n> IrLoweringContext<'n> {
                     // global value — `(map show xs)` just works, and when a
                     // HOF runtime-specializes the stub for concrete arg tags,
                     // the MethodCall inside the clone resolves STATICALLY.
-                    self.synthesize_method_stub(mid, mname, param_types.len(), &return_type)?;
+                    // The stub sits at a dynamic-dispatch boundary, so an
+                    // unbound type var / protocol in the declared return is
+                    // sanitized (it never keys anything here anyway).
+                    self.synthesize_method_stub(mid, mname, param_types.len(), &return_type.sanitize_abstract())?;
                 }
                 _ => bail!("defprotocol {name}: method declaration must be (name [params] ReturnType?), found {decl}"),
             }
         }
-
-        match self.namespaces.type_def_mut(tid) {
-            Some(TypeDef::Protocol { methods: m, .. }) => *m = methods,
-            _ => bail!("defprotocol {name}: type def vanished during registration"),
-        }
-        self.emit_nil()
+        Ok(methods)
     }
 
     /// The callable value form of a protocol method: `fn (Any…) -> Any
@@ -668,12 +710,34 @@ impl<'n> IrLoweringContext<'n> {
     /// Clojure-style: you may extend a protocol you didn't define over a type
     /// you didn't define; re-registration warns and last wins.
     ///
+    /// A PARAMETRIC protocol is named applied to explicit type arguments —
+    /// `(extend-type Range3 (Seq Int) …)` — which bind its type variables:
+    /// every occurrence in the declared method signatures is substituted, so
+    /// this impl's registered dispatch tail and return type are ground
+    /// (`(? T)` with `T ↦ Int` registers as `Int | Nil`).
+    ///
     /// Each impl body lowers as an ordinary lambda whose FIRST param is
     /// annotated with the implementing type (so the body gets typed field
     /// access), and registers `MethodImpl { dispatch: [ImplType, declared
     /// rest…], body: Function(fid) }` on the method's entry. Return-type
     /// validation is subtyping, checked at dispatch/inference time — an impl
     /// may return something MORE specific than the declared contract (§4.2).
+    /// Impl form or next group head? Both are lists once protocols take type
+    /// arguments (`(Seq Int)` vs `(first [s] …)`), so discriminate by whether
+    /// the head symbol names a protocol TYPE. A method sharing a protocol's
+    /// name would confuse this — the Clojure capitalization convention keeps
+    /// them apart, and the failure mode is a clear per-form error either way.
+    fn group_is_impl(nss: &Namespaces, group: &SExpr) -> bool {
+        match group {
+            SExpr::List(parts) => match parts.first() {
+                Some(SExpr::Symbol(_, head)) =>
+                    !matches!(nss.resolve_type(head), Some(Type::Protocol(..))),
+                _ => true, // malformed impl — let the impl parser report it
+            },
+            _ => false,
+        }
+    }
+
     fn lower_extend_type(&mut self, ty_name: &str, groups: &[SExpr]) -> Result<SsaId> {
         let impl_ty = self.namespaces.resolve_type(ty_name)
             .ok_or_else(|| anyhow!("extend-type: unknown type '{ty_name}'"))?;
@@ -683,22 +747,41 @@ impl<'n> IrLoweringContext<'n> {
 
         let mut i = 0;
         while i < groups.len() {
-            let SExpr::Symbol(_, proto_name) = &groups[i] else {
-                bail!("extend-type {ty_name}: expected a protocol name, found {}", groups[i]);
+            // A group head is a bare protocol name (`Show`) or a parametric
+            // application (`(Seq Int)`).
+            let (proto_name, type_arg_forms): (&str, &[SExpr]) = match &groups[i] {
+                SExpr::Symbol(_, n) => (n.as_str(), &[]),
+                SExpr::List(parts) => match parts.as_slice() {
+                    [SExpr::Symbol(_, n), rest @ ..] => (n.as_str(), rest),
+                    _ => bail!("extend-type {ty_name}: expected a protocol name, found {}", groups[i]),
+                },
+                other => bail!("extend-type {ty_name}: expected a protocol name, found {other}"),
             };
             let proto_ty = self.namespaces.resolve_type(proto_name)
                 .ok_or_else(|| anyhow!("extend-type: unknown protocol '{proto_name}'"))?;
-            let Type::Protocol(ptid) = proto_ty else {
+            let Type::Protocol(ptid, _) = proto_ty else {
                 bail!("extend-type: '{proto_name}' is not a protocol");
             };
-            let proto_methods = match self.namespaces.type_def(ptid) {
-                Some(TypeDef::Protocol { methods, .. }) => methods.clone(),
+            let (proto_methods, proto_params) = match self.namespaces.type_def(ptid) {
+                Some(TypeDef::Protocol { methods, params, .. }) => (methods.clone(), params.clone()),
                 _ => bail!("extend-type: protocol def for '{proto_name}' vanished"),
             };
+            // Bind the protocol's type variables against the given arguments.
+            // Arity is exact: a parametric protocol cannot be extended bare
+            // (nothing to bind T against), a non-parametric one takes no args.
+            if proto_params.len() != type_arg_forms.len() {
+                bail!("extend-type {ty_name}: protocol {proto_name} takes {} type argument(s), found {} — write ({proto_name} {})",
+                    proto_params.len(), type_arg_forms.len(), proto_params.join(" "));
+            }
+            let type_args: Vec<Type> = type_arg_forms.iter()
+                .map(|f| self.extract_type(f))
+                .collect::<Result<_>>()?;
+            let bindings: HashMap<String, Type> =
+                proto_params.iter().cloned().zip(type_args).collect();
             i += 1;
 
             let mut any_impl = false;
-            while i < groups.len() && matches!(&groups[i], SExpr::List(_)) {
+            while i < groups.len() && Self::group_is_impl(self.namespaces, &groups[i]) {
                 let SExpr::List(parts) = &groups[i] else { unreachable!() };
                 let [SExpr::Symbol(_, mname), SExpr::Vector(params), mbody @ ..] = parts.as_slice() else {
                     bail!("extend-type {ty_name}: impl must be (method [params] body…), found {}", groups[i]);
@@ -714,6 +797,11 @@ impl<'n> IrLoweringContext<'n> {
                     bail!("extend-type {ty_name}: {mname} takes {} parameters, impl has {}",
                         declared_sig.params.len(), params.len());
                 }
+                // Ground this impl's view of the declared signature: protocol
+                // type variables are bound now, per impl.
+                let declared_params: Vec<Type> = declared_sig.params.iter()
+                    .map(|t| t.substitute(&bindings)).collect();
+                let declared_ret = declared_sig.return_type.substitute(&bindings);
 
                 // Annotate the dispatched-on first param with the impl type so
                 // the body lowers fully typed. An explicit annotation is left
@@ -729,7 +817,7 @@ impl<'n> IrLoweringContext<'n> {
                     .ok_or_else(|| anyhow!("extend-type: impl lambda produced no function id"))?;
 
                 let mut dispatch = vec![impl_ty.clone()];
-                dispatch.extend(declared_sig.params.iter().skip(1).cloned());
+                dispatch.extend(declared_params.iter().skip(1).cloned());
 
                 let method_display = format!("{proto_name}/{mname}");
                 let entry = self.namespaces.method_entry_mut(mid)
@@ -740,7 +828,7 @@ impl<'n> IrLoweringContext<'n> {
                 }
                 entry.impls.push(crate::ir::method_table::MethodImpl {
                     dispatch,
-                    return_type: TypeRep::boxed(declared_sig.return_type.clone()),
+                    return_type: TypeRep::boxed(declared_ret.clone()),
                     body: crate::ir::method_table::MethodBody::Function(fn_id),
                 });
                 any_impl = true;
@@ -1242,7 +1330,7 @@ impl<'n> IrLoweringContext<'n> {
                     // where argument types are known (§8.4's lesson, again).
                     Some(None) => {
                         let (mid, declared_ret) = self.namespaces.resolve_method(ns, sym)
-                            .map(|(mid, me)| (mid, me.sig.return_type.clone()))
+                            .map(|(mid, me)| (mid, me.sig.return_type.sanitize_abstract()))
                             .expect("entry existed a moment ago");
                         let dest = self.builder.fresh_ssa_with_rep(
                             &mut self.compilation_state.next_ssa_id,

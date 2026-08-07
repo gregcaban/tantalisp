@@ -139,10 +139,19 @@ pub enum Type {
     /// `Namespaces::record_type`, never ad hoc, so structural `Eq`/`Hash`
     /// stay sound.
     Record { tid: TypeId, sum: Option<TypeId> },
-    /// A protocol used as a type (`x@Show`) — an inference-side CONSTRAINT,
-    /// like `Numeric`: not concrete, never keys a clone, sanitized to `Any`
-    /// before rep assignment, and must never reach codegen.
-    Protocol(TypeId),
+    /// A protocol used as a type (`x@Show`, `(Seq Int)`) — an inference-side
+    /// CONSTRAINT, like `Numeric`: not concrete, never keys a clone, sanitized
+    /// to `Any` before rep assignment, and must never reach codegen. The args
+    /// instantiate a parametric protocol's type variables (`(Seq Int)` —
+    /// empty for a bare/non-parametric reference); SP1's occurrence narrowing
+    /// is their first real consumer.
+    Protocol(TypeId, Vec<Type>),
+    /// A protocol type VARIABLE (`T` in `(defprotocol (Seq T) …)`). Exists
+    /// only inside declared method signatures between `defprotocol` and the
+    /// `extend-type` that substitutes it; never inferred for a value, never
+    /// keys a clone, sanitized to `Any` at every dynamic-dispatch boundary.
+    /// Name-scoped to its declaring protocol.
+    Var(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -183,9 +192,9 @@ impl Rep {
             | Type::Nil
             // Records are heap LispVals (all fields boxed until Phase X).
             | Type::Record { .. }
-            // Protocol is sanitized to Any before rep assignment; Boxed is
-            // the harmless answer if one is ever asked about early.
-            | Type::Protocol(_) => Rep::Boxed,
+            // Protocol/Var are sanitized to Any before rep assignment; Boxed
+            // is the harmless answer if one is ever asked about early.
+            | Type::Protocol(..) | Type::Var(_) => Rep::Boxed,
         }
     }
 }
@@ -288,7 +297,7 @@ impl Type {
     /// has a fully determined tag and ABI
     pub fn is_concrete(&self) -> bool {
         !matches!(self, Type::Any | Type::Bottom | Type::Numeric | Type::Union(..)
-            | Type::Protocol(_))
+            | Type::Protocol(..) | Type::Var(_))
     }
 
     /// Replace the abstract placeholders (`Bottom`, `Numeric`) with `Any` at
@@ -307,7 +316,7 @@ impl Type {
     /// carry one, and a `Union` is not concrete anyway.
     pub fn sanitize_abstract(&self) -> Type {
         match self {
-            Type::Bottom | Type::Numeric | Type::Protocol(_) => Type::Any,
+            Type::Bottom | Type::Numeric | Type::Protocol(..) | Type::Var(_) => Type::Any,
             Type::List(elem) => Type::list(elem.sanitize_abstract()),
             Type::Vector(elem) => Type::vector(elem.sanitize_abstract()),
             Type::Set(elem) => Type::set(elem.sanitize_abstract()),
@@ -316,6 +325,41 @@ impl Type {
                 params: params.iter().map(Type::sanitize_abstract).collect(),
                 return_type: Box::new(return_type.sanitize_abstract()),
             },
+            // Union members sanitize too, then re-normalize through join: a
+            // raw `(? T)` signature is literally `Union[Nil, Var(T)]`, and the
+            // Var must not survive a sanitize (`join` absorbs the resulting
+            // Any). `join` never puts Bottom/Numeric INSIDE a union, so this
+            // is identity for every union the lattice itself builds.
+            Type::Union(members) =>
+                Type::join_all(members.iter().map(Type::sanitize_abstract)
+                    .collect::<Vec<_>>().iter()),
+            ty => ty.clone(),
+        }
+    }
+
+    /// Substitute protocol type variables by name — `extend-type`'s binding
+    /// step, turning a declared parametric signature into the ground signature
+    /// of one impl (`(? T)` with `T ↦ Int` becomes `Int | Nil`). An unbound
+    /// variable survives untouched (the caller decides whether that is an
+    /// error). Unions are re-normalized through `join`, so a substitution that
+    /// creates lattice-related members collapses them (`Nil | List(Int)` →
+    /// `List(Int)`) instead of minting a union `join` would never build.
+    pub fn substitute(&self, bindings: &HashMap<String, Type>) -> Type {
+        match self {
+            Type::Var(name) => bindings.get(name).cloned().unwrap_or_else(|| self.clone()),
+            Type::List(elem) => Type::list(elem.substitute(bindings)),
+            Type::Vector(elem) => Type::vector(elem.substitute(bindings)),
+            Type::Set(elem) => Type::set(elem.substitute(bindings)),
+            Type::Map(k_ty, v_ty) =>
+                Type::map(k_ty.substitute(bindings), v_ty.substitute(bindings)),
+            Type::Function { params, return_type } => Type::Function {
+                params: params.iter().map(|p| p.substitute(bindings)).collect(),
+                return_type: Box::new(return_type.substitute(bindings)),
+            },
+            Type::Union(members) =>
+                Type::join_all(members.iter().map(|m| m.substitute(bindings)).collect::<Vec<_>>().iter()),
+            Type::Protocol(tid, args) => Type::Protocol(
+                *tid, args.iter().map(|a| a.substitute(bindings)).collect()),
             ty => ty.clone(),
         }
     }
@@ -474,7 +518,7 @@ impl Type {
                     | Type::Nil // nil boxes are alloc_lisp_val'd like any other
                     | Type::Record { .. } => true,
                 Type::Map(..) | Type::Set(..) | Type::Bottom | Type::Numeric
-                | Type::Protocol(_) => false,
+                | Type::Protocol(..) | Type::Var(_) => false,
             }
         }
     }
@@ -647,8 +691,8 @@ impl Type {
             // is inference-side (§9.4: it needs the method table) and reports
             // its own error there. Two DIFFERENT protocols fall through to
             // Bottom below (no intersection types).
-            (Protocol(_), ty) | (ty, Protocol(_))
-                if !matches!(ty, Union(_) | Protocol(_)) => ty.clone(),
+            (Protocol(..), ty) | (ty, Protocol(..))
+                if !matches!(ty, Union(_) | Protocol(..)) => ty.clone(),
             // Same concrete type - consistent
             (ty1, ty2) if ty1 == ty2 => ty1.clone(),
             // A value that is both a list and nil is exactly nil (the empty
@@ -757,7 +801,19 @@ impl fmt::Display for Type {
             // Bare Display has no access to the def table; IR dumps and error
             // messages that can reach a `&Namespaces` use `display_with`.
             Type::Record { tid, .. } => write!(f, "#<record:{}>", tid.0),
-            Type::Protocol(tid) => write!(f, "#<protocol:{}>", tid.0),
+            Type::Protocol(tid, args) => {
+                write!(f, "#<protocol:{}", tid.0)?;
+                if !args.is_empty() {
+                    write!(f, "<")?;
+                    for (i, a) in args.iter().enumerate() {
+                        if i > 0 { write!(f, ", ")?; }
+                        write!(f, "{a}")?;
+                    }
+                    write!(f, ">")?;
+                }
+                write!(f, ">")
+            }
+            Type::Var(name) => write!(f, "{name}"),
         }
     }
 }
@@ -792,7 +848,8 @@ impl Ord for Type {
             // Records - by id (the sum field is determined by the id, see the
             // variant's invariant, so it cannot affect ordering)
             (Record { tid: a, .. }, Record { tid: b, .. }) => a.cmp(b),
-            (Protocol(a), Protocol(b)) => a.cmp(b),
+            (Protocol(a, a_args), Protocol(b, b_args)) => a.cmp(b).then_with(|| a_args.cmp(b_args)),
+            (Var(a), Var(b)) => a.cmp(b),
             
             // Different variants - order by discriminant
             // (Using the enum declaration order)
@@ -826,8 +883,11 @@ impl Ord for Type {
             (Record { .. }, _) => Ordering::Less,
             (_, Record { .. }) => Ordering::Greater,
 
-            (Protocol(_), _) => Ordering::Less,
-            (_, Protocol(_)) => Ordering::Greater,
+            (Protocol(..), _) => Ordering::Less,
+            (_, Protocol(..)) => Ordering::Greater,
+
+            (Var(_), _) => Ordering::Less,
+            (_, Var(_)) => Ordering::Greater,
 
             (Function { .. }, _) => Ordering::Less,
             (_, Function { .. }) => Ordering::Greater,
@@ -1415,7 +1475,7 @@ use super::*;
 
     #[test]
     fn protocol_type_is_an_abstract_constraint() {
-        let p = Type::Protocol(TypeId(0));
+        let p = Type::Protocol(TypeId(0), vec![]);
         // Never keys a clone; scrubbed before rep assignment, like Numeric.
         assert!(!p.is_concrete());
         assert_eq!(p.sanitize_abstract(), Type::Any);
@@ -1425,7 +1485,7 @@ use super::*;
         assert_eq!(p.meet(&point), point);
         assert_eq!(Type::Any.meet(&p), p);
         // Two different protocols cannot meet (no intersection types).
-        assert_eq!(p.meet(&Type::Protocol(TypeId(2))), Type::Bottom);
+        assert_eq!(p.meet(&Type::Protocol(TypeId(2), vec![])), Type::Bottom);
         assert_eq!(p.meet(&p), p);
     }
 
