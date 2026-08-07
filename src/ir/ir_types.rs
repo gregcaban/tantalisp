@@ -102,6 +102,11 @@ pub enum Type {
     Bool,
     // String (heap-allocated)
     String,
+    // The type of nil — a singleton, concrete, always-falsy boxed value
+    // (TAG_NIL at runtime). Exists so `(? T)` can denote `Union[Nil, T]` and
+    // so occurrence narrowing (SP1) has a member to discharge; nothing forces
+    // plain nil literals to be typed this narrowly.
+    Nil,
     // Lisp classic linked list of Cons cells  (heap-allocated )
     List(Box<Type>),
     // Vector (heap-allocated collection)
@@ -174,6 +179,8 @@ impl Rep {
             | Type::Function { .. }
             | Type::Any | Type::Union(_)
             | Type::Bottom
+            // Nil has no native form — it is the boxed TAG_NIL singleton.
+            | Type::Nil
             // Records are heap LispVals (all fields boxed until Phase X).
             | Type::Record { .. }
             // Protocol is sanitized to Any before rep assignment; Boxed is
@@ -250,6 +257,7 @@ pub(crate) fn ground_types() -> Vec<(&'static str, Type)>  {
         ("Float", Type::Float),
         ("Bool", Type::Bool),
         ("String", Type::String),
+        ("Nil", Type::Nil),
         ("List", Type::List(Box::new(Type::Any))),
         ("Vector", Type::Vector(Box::new(Type::Any))),
         ("Map", Type::Map(Box::new(Type::Any), Box::new(Type::Any))),
@@ -463,6 +471,7 @@ impl Type {
                     | Type::Union(_)
                     | Type::Int | Type::Float | Type::Bool // boxed scalars are heap values
                     | Type::Any
+                    | Type::Nil // nil boxes are alloc_lisp_val'd like any other
                     | Type::Record { .. } => true,
                 Type::Map(..) | Type::Set(..) | Type::Bottom | Type::Numeric
                 | Type::Protocol(_) => false,
@@ -481,6 +490,16 @@ impl Type {
             (_, Any) => true, // everything is a subtype of Any, it's the Top type like Object in Java
             (Bottom, _) => true, // Bottom is a subtype of every type
             (Int | Float, Numeric) => true, // Numeric is super type of numeric types
+            // Empty list IS nil in this runtime ('() lowers to box_nil, cons
+            // cells end in TAG_NIL), so nil inhabits every list type — like a
+            // null reference. This is what lets a TAG_NIL runtime-dispatch key
+            // (param typed Nil) flow into list-op dispatch rows, and nil-punning
+            // recursion bases keep typing.
+            (Nil, List(_)) => true,
+            // ...and conversely a List whose ELEMENT type is uninhabited can
+            // only ever be the empty list, i.e. nil — which is how a `nil`/`'()`
+            // literal (typed `List(Bottom)`) satisfies a `(? T)` annotation.
+            (List(elem), Nil) => **elem == Bottom,
             // Collections are covariant in their parameters - sound because they
             // are immutable (nobody can store a String into your List<Int>).
             (List(a), List(b)) | (Vector(a), Vector(b)) | (Set(a), Set(b)) =>
@@ -543,6 +562,11 @@ impl Type {
             (ty1, ty2) if ty1 == ty2 => ty1.clone(),
             (Numeric, Int | Float) => Numeric,
             (Int|Float, Numeric) => Numeric,
+            // nil ∈ every list type (empty list IS nil), so the LUB of Nil and
+            // a list is just the list — classic nil-punning: "a possibly-nil
+            // list" is not a distinct type. Nil unions with non-list types
+            // through the concrete-concrete arm below.
+            (Nil, List(t)) | (List(t), Nil) => List(t.clone()),
             // Note: why not (Int | Float) => Numeric
             // join feeds phi nodes. A phi merging an unboxed i64 (Int) and an unboxed f64 (Float) 
             // has no single native representation and needs to be boxed, this is handled by collape_union
@@ -627,6 +651,10 @@ impl Type {
                 if !matches!(ty, Union(_) | Protocol(_)) => ty.clone(),
             // Same concrete type - consistent
             (ty1, ty2) if ty1 == ty2 => ty1.clone(),
+            // A value that is both a list and nil is exactly nil (the empty
+            // list) — satisfiable, not a contradiction. Lets @Nil narrow a
+            // list, and a nil literal meet a `(? T)` union member.
+            (Nil, List(_)) | (List(_), Nil) => Nil,
             // Typed Collections, return join of element type
             (List(ty1), List(ty2)) => List(Box::new(ty1.meet(ty2))),
             (Vector(ty1), Vector(ty2)) => Vector(Box::new(ty1.meet(ty2))),
@@ -702,6 +730,7 @@ impl fmt::Display for Type {
             Type::Float => write!(f, "Float"),
             Type::Bool => write!(f, "Bool"),
             Type::String => write!(f, "String"),
+            Type::Nil => write!(f, "Nil"),
             Type::List(ty) => write!(f, "List<{ty}>"),
             Type::Vector(ty) => write!(f, "Vector<{ty}>"),
             Type::Map(k_ty, v_ty) => write!(f, "Map<{k_ty},{v_ty}>"),
@@ -745,6 +774,7 @@ impl Ord for Type {
             (Numeric, Numeric) => Ordering::Equal,
             (Bool, Bool) => Ordering::Equal,
             (String, String) => Ordering::Equal,
+            (Nil, Nil) => Ordering::Equal,
             (List(a), List(b)) | (Vector(a), Vector(b)) | (Set(a), Set(b)) => a.cmp(b),
             (Map(k1, v1), Map(k2, v2)) => k1.cmp(k2).then_with(|| v1.cmp(v2)),
             (Any, Any) => Ordering::Equal,
@@ -777,7 +807,10 @@ impl Ord for Type {
             
             (String, _) => Ordering::Less,
             (_, String) => Ordering::Greater,
-            
+
+            (Nil, _) => Ordering::Less,
+            (_, Nil) => Ordering::Greater,
+
             (List(..), _) => Ordering::Less,
             (_, List(..)) => Ordering::Greater,
 
@@ -2031,6 +2064,45 @@ use super::*;
         assert_eq!(Any, Type::map(String, Int).with_elem(&Int));
         // Non-collections likewise never claim "nothing changed".
         assert_eq!(Any, Int.with_elem(&Int));
+    }
+
+    // --- Type::Nil lattice arms (Phase P commit 5) ------------------------
+
+    #[test]
+    fn test_nil_is_a_concrete_boxed_lattice_member() {
+        use Type::*;
+        assert!(Nil.is_concrete(), "Nil keys dispatch rows (extend-type Nil …)");
+        assert_eq!(Nil, Nil.sanitize_abstract());
+        assert_eq!(Rep::Boxed, Rep::canonical(&Nil));
+        assert!(Nil.is_subtype_of(&Any));
+        assert!(!Nil.is_subtype_of(&Int));
+        // (? T)'s substrate: Nil unions with non-list concrete types…
+        assert_eq!(Union(vec![Int, Nil]), Nil.join(&Int));
+        // …and an @Int annotation on a nilable value narrows to Int.
+        assert_eq!(Int, Union(vec![Int, Nil]).meet(&Int));
+        assert_eq!(Bottom, Nil.meet(&Int));
+        assert!(Nil.is_subtype_of(&Union(vec![Int, Nil])));
+    }
+
+    #[test]
+    fn test_empty_list_is_nil_the_lattice_identification() {
+        use Type::*;
+        // nil inhabits every list type (a cons chain ends in TAG_NIL; '() IS
+        // box_nil), like a null reference…
+        assert!(Nil.is_subtype_of(&Type::list(Int)));
+        // …so "possibly-nil list" is not a distinct type: the union collapses.
+        assert_eq!(Type::list(Int), Nil.join(&Type::list(Int)));
+        // A List(Bottom) — the type of a nil/'() LITERAL — can only be empty,
+        // i.e. nil; that is how a literal satisfies a `(? T)` annotation.
+        assert!(Type::list(Bottom).is_subtype_of(&Nil));
+        assert!(!Type::list(Int).is_subtype_of(&Nil), "a possibly-inhabited list is not nil");
+        assert!(Type::list(Bottom).is_subtype_of(&Union(vec![Int, Nil])));
+        // Meeting a list claim with a nil claim is satisfiable — exactly nil.
+        assert_eq!(Nil, Type::list(Int).meet(&Nil));
+        assert!(!Type::list(Int).contradicts(&Nil));
+        // The identification stops at lists: an empty vector is NOT nil.
+        assert!(!Nil.is_subtype_of(&Type::vector(Int)));
+        assert_eq!(Bottom, Type::vector(Int).meet(&Nil));
     }
 
     #[test]

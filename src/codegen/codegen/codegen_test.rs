@@ -1678,6 +1678,27 @@ mod codegen_test {
         assert_result("(let [v@[Int] [1 2]] (+ 1 (first v)))", "2");
     }
 
+    #[test]
+    fn test_annot_nilable_accepts_both_value_and_nil() {
+        // (? Int) reads as (Int | Nil). An Int satisfies it via the Int member;
+        // a nil literal (typed List(Bottom)) satisfies it because a list of
+        // uninhabited elements can only BE nil — the empty-list-is-nil arm.
+        let mut lisp = new_bare();
+        lisp.eval("(def f (fn [x@(? Int)] (if x 1 0)))").unwrap();
+        assert_eq!(lisp.eval("(f 5)").unwrap(), "1");
+        assert_eq!(lisp.eval("(f nil)").unwrap(), "0");
+    }
+
+    #[test]
+    fn test_runtime_dispatch_keys_nil_args_as_nil() {
+        // A nil flowing through a HOF reaches runtime specialization as
+        // TAG_NIL, which now maps to Type::Nil (not Any): the clone's param is
+        // Nil, whose truthiness is statically false.
+        let mut lisp = new_lisp();
+        lisp.eval("(def zero-if-nil (fn [x] (if x 1 0)))").unwrap();
+        assert_eq!(lisp.eval("(map zero-if-nil (list nil nil))").unwrap(), "(0 0)");
+    }
+
     /// The point of Phase 2: an annotation is a type source where inference has
     /// nothing to go on. Structural assertion, because the VALUES are identical
     /// either way — this is the only thing that can see the annotation working.
