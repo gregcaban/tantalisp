@@ -662,6 +662,22 @@ pub extern "C" fn runtime_record_get_dyn(
     }
 }
 
+/// A `(get p :x)`-style key names a record field when it has a string payload
+/// (keyword / string / symbol) matching a declared field. Resolution needs the
+/// def table (`ACTIVE_TANTALISP`); `None` outside an execution window or for
+/// non-name keys — callers fall through to their miss behavior.
+unsafe fn record_field_index_by_key(rec: *mut LispValLayout, key: *mut LispValLayout) -> Option<usize> {
+    unsafe {
+        let layout = (*rec).data as *const RecordLayout;
+        let key_name = match (*key).tag {
+            TAG_KEYWORD | TAG_STRING | TAG_SYMBOL => lisp_val_data_as_string(key)?,
+            _ => return None,
+        };
+        let (_, fields) = record_def_info((*layout).type_id)?;
+        fields.iter().position(|n| n == &key_name)
+    }
+}
+
 // ============================================================================
 // Vector runtime FFI
 // ============================================================================
@@ -1227,6 +1243,7 @@ pub extern "C" fn runtime_poly_count(coll: *mut LispValLayout) -> *mut LispValLa
                     len
                 }
             }
+            TAG_RECORD => (*((*coll).data as *const RecordLayout)).field_count as i64,
             _ => 0,
         }
     };
@@ -1435,6 +1452,18 @@ pub extern "C" fn runtime_poly_get(coll: *mut LispValLayout, key: *mut LispValLa
                     alloc_lisp_val()
                 }
             }
+            // (get p :x) — field by name; nil on a non-field key, like maps.
+            TAG_RECORD => {
+                match record_field_index_by_key(coll, key) {
+                    Some(i) => {
+                        let layout = (*coll).data as *const RecordLayout;
+                        let field = *(*layout).fields.as_ptr().add(i);
+                        lisp_val_incref(field);
+                        field
+                    }
+                    None => alloc_lisp_val(),
+                }
+            }
             _ => alloc_lisp_val(),
         }
     };
@@ -1610,6 +1639,32 @@ pub extern "C" fn runtime_poly_assoc(coll: *mut LispValLayout, key: *mut LispVal
                     coll
                 }
             }
+            // (assoc p :x 10) — persistent update of a known field. Records
+            // are CLOSED: a key that isn't a declared field is a runtime
+            // error, not an insertion (the deftype/defrecord distinction
+            // collapsed into one construct, choosing closedness — §7.4).
+            TAG_RECORD => {
+                match record_field_index_by_key(coll, key) {
+                    Some(i) => {
+                        let layout = (*coll).data as *const RecordLayout;
+                        let count = (*layout).field_count as usize;
+                        // Copy all fields (acquiring), replace index i with val.
+                        let fields: Vec<*mut LispValLayout> = (0..count)
+                            .map(|j| if j == i { val } else { *(*layout).fields.as_ptr().add(j) })
+                            .collect();
+                        runtime_record_new((*layout).type_id, count as u32, fields.as_ptr())
+                    }
+                    None => {
+                        let key_str = lisp_val_to_display_string(key);
+                        let type_id = (*((*coll).data as *const RecordLayout)).type_id;
+                        let type_name = record_def_info(type_id).map(|(n, _)| n)
+                            .unwrap_or_else(|| format!("#<record:{type_id}>"));
+                        set_runtime_error(format!(
+                            "cannot assoc {key_str} — records are closed, no such field on {type_name}"));
+                        alloc_nil()
+                    }
+                }
+            }
             _ => {
                 lisp_val_incref(coll);
                 coll // unsupported, return unchanged
@@ -1650,6 +1705,7 @@ pub extern "C" fn runtime_poly_contains(coll: *mut LispValLayout, key: *mut Lisp
                     false
                 }
             }
+            TAG_RECORD => record_field_index_by_key(coll, key).is_some(),
             _ => false,
         }
     };
