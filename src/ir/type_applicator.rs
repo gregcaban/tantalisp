@@ -5,7 +5,9 @@ use crate::ir::ir_types::SpecAbi;
 use crate::ir::namespaces::{Namespaces, CORE_NAMESPACE_NAME};
 
 use super::instructions::{Function, Instruction, SsaInfo, Terminator};
-use super::ir_types::{BlockId, FunctionId, Operator, Rep, SsaId, Type, TypeRep, TypedValue};
+use super::ir_types::{BlockId, FunctionId, Rep, SsaId, Type, TypeRep, TypedValue};
+#[cfg(test)]
+use super::ir_types::Operator;
 
 /// What it takes to move a value from one `(Type, Rep)` state to another.
 /// Returned by [`coerce`]; each variant maps 1:1 to an IR instruction (or none).

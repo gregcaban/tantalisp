@@ -7,7 +7,7 @@ use crate::{
     Backend, Tantalisp, codegen::runtime::{
         self, DispatchCache, JitCompilerHandle, TAG_FLOAT, TAG_KEYWORD, TAG_LIST, TAG_RECORD, TAG_SYMBOL, alloc_closure, alloc_cons_cell, alloc_lisp_val, alloc_string, lisp_val_decref, lisp_val_incref, lisp_val_print_refcount, runtime_equals, runtime_get_var, runtime_list_concat, runtime_lookup_fn, runtime_map_assoc, runtime_map_contains, runtime_map_dissoc, runtime_map_get, runtime_map_keys, runtime_map_len, runtime_map_merge, runtime_map_new, runtime_map_vals, runtime_nano_time, runtime_poly_assoc, runtime_poly_conj, runtime_poly_contains, runtime_poly_count, runtime_poly_empty_q, runtime_poly_first, runtime_poly_get, runtime_poly_nth, runtime_poly_rest, runtime_poly_seq, runtime_println, runtime_register_fn, runtime_require, runtime_set_add, runtime_set_contains, runtime_set_difference, runtime_set_intersection, runtime_set_len, runtime_set_new, runtime_set_remove, runtime_set_union, runtime_set_var, runtime_specialize_and_call, runtime_vector_get, runtime_vector_len, runtime_vector_new, runtime_vector_push, runtime_vector_set, type_assert_error_handler, value_not_a_function_error_handler
     }, ir::{
-        abstract_interpreter::AbstractInterpreter, compilation_state::{CompilationState, SpecKey}, instructions::{self, Function, Instruction, Terminator}, ir_types::{BlockId, Constant, FunctionId, FunctionSpecializationInterner, Operator, Rep, SpecAbi, SpecializationKey, SsaId, SymbolId, Type, TypeRep, TypedValue}, lower_to_ir, ref_count_optimizer::RefCountOptimizer, type_applicator::{CoerceAction, TypeApplicator, coerce}
+        abstract_interpreter::AbstractInterpreter, compilation_state::{CompilationState, SpecKey}, instructions::{self, Function, Instruction, Terminator}, ir_types::{BlockId, Constant, FunctionId, FunctionSpecializationInterner, Operator, Rep, SpecAbi, SpecializationKey, SsaId, SymbolId, Type, TypeId as IrTypeId, TypeRep, TypedValue}, lower_to_ir, ref_count_optimizer::RefCountOptimizer, type_applicator::{CoerceAction, TypeApplicator, coerce}
     }, parser::SExpr
 };
 use crate::ir::namespaces::Namespaces;
@@ -85,8 +85,14 @@ pub struct CodeGen<'ctx> {
     //Cons cell type for constructing lisp lists
     cons_cell_type: StructType<'ctx>,
 
-    //Closure type 
+    //Closure type
     closure_val_type: StructType<'ctx>,
+
+    //Record type (deftype instances) — {type_id, field_count, fields[]}
+    record_val_type: StructType<'ctx>,
+    runtime_record_new_fn: FunctionValue<'ctx>,
+    runtime_record_get_dyn_fn: FunctionValue<'ctx>,
+    record_type_error_handler_fn: FunctionValue<'ctx>,
 
     //handle to ptr_type, because it's used all over the place
     ptr_type: PointerType<'ctx>,
@@ -359,6 +365,11 @@ impl<'ctx> CodeGen<'ctx> {
             TAG_VECTOR => Ok(Type::vector_of_any()),
             TAG_MAP => Ok(Type::map_of_any()),
             TAG_SET => Ok(Type::set_of_any()),
+            // The tag byte alone cannot name a specific Record(tid) — the id
+            // lives in the payload. `Any` is correct-but-unspecialized for the
+            // function-dispatch cache; the method-dispatch cache (Phase P)
+            // uses a two-level (tag, type_id) key instead.
+            TAG_RECORD => Ok(Type::Any),
             _ => Ok(Type::Any),
         }
     }
@@ -552,9 +563,27 @@ impl<'ctx> CodeGen<'ctx> {
 
         let alloc_closure_val_type = ptr_type.fn_type(
             &[
-                ctx.i32_type().into(), 
+                ctx.i32_type().into(),
                 ctx.i32_type().into()], false);
         let alloc_closure_val_fn = module.add_function("alloc_closure", alloc_closure_val_type, None);
+
+        let record_val_type = ctx.opaque_struct_type("RecordLayout");
+        record_val_type.set_body(&[
+            ctx.i32_type().into(), // type_id
+            ctx.i32_type().into(), // field_count
+            ptr_type.array_type(0).into() // fields — flat array of boxed *LispVals
+        ], false);
+
+        // runtime_record_new(type_id: i32, field_count: i32, fields: ptr) -> ptr
+        let runtime_record_new_fn = module.add_function("runtime_record_new",
+            ptr_type.fn_type(&[ctx.i32_type().into(), ctx.i32_type().into(), ptr_type.into()], false), None);
+        // runtime_record_get_dyn(handle: ptr, rec: ptr, field_name: ptr) -> ptr
+        let runtime_record_get_dyn_fn = module.add_function("runtime_record_get_dyn",
+            ptr_type.fn_type(&[ptr_type.into(), ptr_type.into(), ptr_type.into()], false), None);
+        // record_type_error_handler(actual_id: i32, expected_id: i32) -> void —
+        // the nominal analogue of the tag trap
+        let record_type_error_handler_fn = module.add_function("record_type_error_handler",
+            ctx.void_type().fn_type(&[ctx.i32_type().into(), ctx.i32_type().into()], false), None);
 
         let alloc_string_type = ptr_type.fn_type(&[ctx.i64_type().into()], false);
         let alloc_string_fn = module.add_function("alloc_string", alloc_string_type, None);
@@ -727,6 +756,10 @@ impl<'ctx> CodeGen<'ctx> {
             lisp_val_type,
             cons_cell_type,
             closure_val_type,
+            record_val_type,
+            runtime_record_new_fn,
+            runtime_record_get_dyn_fn,
+            record_type_error_handler_fn,
             alloc_lisp_val_fn,
             alloc_cons_cell_fn,
             alloc_closure_val_fn,
@@ -859,6 +892,10 @@ impl<'ctx> CodeGen<'ctx> {
         engine.add_global_mapping(&self.runtime_specialize_and_call_fn, runtime_specialize_and_call as *const () as usize);
         engine.add_global_mapping(&self.value_not_a_function_error_handler_fn, value_not_a_function_error_handler as *const () as usize);
         engine.add_global_mapping(&self.type_assert_error_handler_fn, type_assert_error_handler as *const () as usize);
+
+        engine.add_global_mapping(&self.runtime_record_new_fn, runtime::runtime_record_new as *const () as usize);
+        engine.add_global_mapping(&self.runtime_record_get_dyn_fn, runtime::runtime_record_get_dyn as *const () as usize);
+        engine.add_global_mapping(&self.record_type_error_handler_fn, runtime::record_type_error_handler as *const () as usize);
 
         // I/O FFI
         engine.add_global_mapping(&self.runtime_println_fn, runtime_println as *const () as usize);
@@ -1170,7 +1207,113 @@ impl<'ctx> CodeGen<'ctx> {
                     (from, to) => bail!("Instruction::Coerce {from} -> {to} reached codegen with no valid emit path.")
                 }
             },
+            Instruction::MakeRecord { dest, type_id, args } => {
+                // The MakeVector arg-array recipe: alloca an array of boxed
+                // pointers, hand it to the runtime constructor. Args are
+                // borrowed — runtime_record_new acquires its own field refs.
+                let count = args.len();
+                let tid_val = self.ctx.i32_type().const_int(type_id.0 as u64, false);
+                let count_val = self.ctx.i32_type().const_int(count as u64, false);
+                let arr_alloca = if count == 0 {
+                    self.ptr_type.const_null()
+                } else {
+                    let arr_type = self.ptr_type.array_type(count as u32);
+                    let alloca = self.builder.build_alloca(arr_type, "record_fields")?;
+                    for (i, arg_ssa) in args.iter().enumerate() {
+                        let (TypeRep { ty, rep }, val) = self.lookup_ssa_id_with_type(arg_ssa)?;
+                        let (ty, rep, val) = (ty.clone(), *rep, *val);
+                        let field_ptr = self.box_value_by_type(&ty, rep, val)?;
+                        let gep = unsafe {
+                            self.builder.build_gep(arr_type, alloca, &[
+                                self.ctx.i64_type().const_zero(),
+                                self.ctx.i64_type().const_int(i as u64, false),
+                            ], &format!("record_field_{}", i))?
+                        };
+                        self.builder.build_store(gep, field_ptr)?;
+                    }
+                    alloca
+                };
+                let result = self.builder.build_call(
+                    self.runtime_record_new_fn,
+                    &[tid_val.into(), count_val.into(), arr_alloca.into()],
+                    "record_new",
+                )?.try_as_basic_value().left().ok_or(anyhow!("runtime_record_new returned void"))?;
+                self.bind_ssa(dest, result);
+                Ok(())
+            },
+            Instruction::RecordGet { dest, value, type_id, field_index } =>
+                self.emit_record_get(dest, value, *type_id, *field_index),
         }
+    }
+
+    /// Typed field access: tag check (graceful trap), nominal type_id check
+    /// (its analogue), then a raw GEP + load + incref — no dynamic lookup.
+    fn emit_record_get(&mut self, dest: &TypedValue, value: &SsaId, type_id: IrTypeId, field_index: u32) -> Result<()> {
+        let rec_ptr = self.lookup_ssa_id(value)?.into_pointer_value();
+        self.lisp_val_check_tag(rec_ptr, TAG_RECORD)?;
+        let payload = self.lisp_val_data_as_ptr(rec_ptr)?;
+        self.check_record_type_id(payload, type_id)?;
+
+        let fields_base = self.builder.build_struct_gep(
+            self.record_val_type, payload,
+            runtime::RECORD_FIELDS_FIELD_INDEX, "record_fields_base")?;
+        let slot = unsafe {
+            self.builder.build_gep(
+                self.ptr_type, fields_base,
+                &[self.ctx.i32_type().const_int(field_index as u64, false)],
+                "record_field_ptr")?
+        };
+        let field = self.builder.build_load(self.ptr_type, slot, "record_field_load")?;
+        // +1 ref out, like `car` — the receiver keeps its own field refs.
+        self.builder.build_call(self.retain_fn, &[field.into()], "")?;
+        self.bind_ssa(dest, field);
+        Ok(())
+    }
+
+    /// The nominal half of RecordGet's guard, mirroring `lisp_val_check_tag`'s
+    /// split-block trap: on a type_id mismatch record the error and bail out
+    /// of the current function with its nil/zero.
+    fn check_record_type_id(&mut self, record_obj: PointerValue<'ctx>, expected: IrTypeId) -> Result<()> {
+        let id_ptr = self.builder.build_struct_gep(
+            self.record_val_type, record_obj, 0, "record_type_id_ptr")?;
+        let actual = self.builder.build_load(self.ctx.i32_type(), id_ptr, "record_type_id")?
+            .into_int_value();
+        let expected_val = self.ctx.i32_type().const_int(expected.0 as u64, false);
+        let is_ok = self.builder.build_int_compare(IntPredicate::EQ, actual, expected_val, "is_correct_record_type")?;
+        let current_fn = self.current_function
+            .ok_or(anyhow!("check_record_type_id called without current_function set"))?;
+
+        let ok_bb = self.ctx.append_basic_block(current_fn, "record_type_ok");
+        let trap_bb = self.ctx.append_basic_block(current_fn, "record_type_trap");
+        self.builder.build_conditional_branch(is_ok, ok_bb, trap_bb)?;
+
+        self.builder.position_at_end(trap_bb);
+        self.builder.build_call(self.record_type_error_handler_fn,
+            &[actual.into(), expected_val.into()],
+            "record_type_fail")?;
+        match current_fn.get_type().get_return_type() {
+            Some(t) if t.is_pointer_type() => {
+                let nil = self.box_nil()?;
+                self.builder.build_return(Some(&nil))?;
+            }
+            Some(t) if t.is_int_type() => {
+                let zero = t.into_int_type().const_zero();
+                self.builder.build_return(Some(&zero))?;
+            }
+            Some(t) if t.is_float_type() => {
+                let zero = t.into_float_type().const_zero();
+                self.builder.build_return(Some(&zero))?;
+            }
+            other => bail!("unexpected return type for record-type trap: {other:?}"),
+        }
+
+        self.builder.position_at_end(ok_bb);
+        // Same block-split bookkeeping as lisp_val_check_tag: successor Phis
+        // naming this IR block must resolve to the block that defines `dest`.
+        if let Some(bid) = self.current_block_id {
+            self.basic_blocks.insert(bid, ok_bb);
+        }
+        Ok(())
     }
 
     fn emit_int_to_float(&mut self, dest: &TypedValue, value: &SsaId) -> Result<()> {

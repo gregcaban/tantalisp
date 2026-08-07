@@ -234,6 +234,19 @@ pub extern "C" fn value_not_a_function_error_handler(tag: u8) -> *mut LispValLay
     alloc_lisp_val()
 }
 
+/// The nominal analogue of `type_assert_error_handler`: a RecordGet's
+/// receiver was a record of the WRONG type. Same graceful-trap contract —
+/// record the error, codegen bails out of the current function.
+#[unsafe(no_mangle)]
+pub extern "C" fn record_type_error_handler(actual_id: u32, expected_id: u32) {
+    let name = |id: u32| record_def_info(id)
+        .map(|(n, _)| n)
+        .unwrap_or_else(|| format!("#<record:{id}>"));
+    set_runtime_error_if_unset(format!(
+        "Runtime type error: expected record {}, found {}",
+        name(expected_id), name(actual_id)));
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn type_assert_error_handler(actual_tag: u8, expected_tag: u8) {
     set_runtime_error_if_unset(format!("Error: type assertion failed — value has tag {actual_tag}, expected tag {expected_tag}"));
