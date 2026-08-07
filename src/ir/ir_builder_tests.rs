@@ -1333,3 +1333,64 @@ mod method_table_funnel_tests {
         assert!(has_global_load(top));
     }
 }
+
+/// Phase R1 structural guards: the STATIC field-access path must emit the
+/// typed RecordGet (a value test cannot tell it apart from the dynamic
+/// accessor returning the same number — the funnel lesson).
+#[cfg(test)]
+mod record_lowering_tests {
+    use super::*;
+    use crate::ir::instructions::Function;
+
+    fn lower_source(src: &str) -> (CompilationState, crate::ir::namespaces::Namespaces) {
+        let tokens = crate::lexer::tokenize(src).expect("tokenize");
+        let mut cs = CompilationState::new();
+        let mut nss = crate::ir::namespaces::Namespaces::new_default();
+        let ast = crate::parser::parse(&tokens[..], &nss).expect("parse");
+        crate::ir::ir_builder::IrLoweringContext::new(&mut cs, &mut nss)
+            .lower_program(&ast).expect("lowering failed");
+        (cs, nss)
+    }
+
+    fn instrs_of<'a>(f: &'a Function) -> impl Iterator<Item = &'a Instruction> {
+        f.blocks.iter().flat_map(|bb| bb.instructions.iter())
+    }
+
+    fn any_fn_has(cs: &CompilationState, pred: impl Fn(&Instruction) -> bool) -> bool {
+        cs.functions.values().flat_map(instrs_of).any(pred)
+    }
+
+    #[test]
+    fn annotated_receiver_lowers_to_typed_record_get() {
+        let (cs, _) = lower_source("(deftype Point [x@Int y@Int]) (def f (fn [p@Point] (.x p)))");
+        assert!(any_fn_has(&cs, |i| matches!(i, Instruction::RecordGet { field_index: 0, .. })),
+            "annotated receiver must emit the typed RecordGet");
+        assert!(!any_fn_has(&cs, |i| matches!(i,
+            Instruction::PrimOp { op: Operator::RecordGetDyn, .. })),
+            "the typed path must not fall back to the dynamic accessor");
+    }
+
+    #[test]
+    fn unannotated_receiver_lowers_to_the_dynamic_accessor() {
+        let (cs, _) = lower_source("(deftype Point [x@Int y@Int]) (def f (fn [p] (.x p)))");
+        assert!(any_fn_has(&cs, |i| matches!(i,
+            Instruction::PrimOp { op: Operator::RecordGetDyn, .. })),
+            "an Any receiver must go through RecordGetDyn");
+        assert!(!any_fn_has(&cs, |i| matches!(i, Instruction::RecordGet { .. })));
+    }
+
+    #[test]
+    fn constructor_is_a_declared_signature_function_with_one_make_record() {
+        let (cs, nss) = lower_source("(deftype Point [x@Int y@Int])");
+        let ctor = cs.functions.values().find(|f| f.name == "Point")
+            .expect("constructor function named after the type");
+        assert_eq!(ctor.params.len(), 2);
+        assert_eq!(ctor.params[0].ty(), &Type::Int, "declared field types are the param types");
+        let makes: Vec<_> = instrs_of(ctor)
+            .filter(|i| matches!(i, Instruction::MakeRecord { .. })).collect();
+        assert_eq!(makes.len(), 1, "one-instruction body");
+        assert!(matches!(ctor.return_type, Type::Record { .. }));
+        // And the type name resolves in type position.
+        assert!(matches!(nss.resolve_type("Point"), Some(Type::Record { .. })));
+    }
+}
