@@ -1651,3 +1651,109 @@ mod extend_type_tests {
         assert!(entry.find_impl(&[Type::Int]).is_some());
     }
 }
+
+/// SP1 commit 1: occurrence narrowing — a bare-symbol scrutinee of `(if s …)`
+/// gets a branch-head `Narrow` def per branch, and branch-body uses resolve to
+/// the narrowed SSA through the builder env (new SSA defs, no flow-sensitive
+/// inference architecture).
+#[cfg(test)]
+mod occurrence_narrowing_tests {
+    use super::*;
+    use crate::ir::abstract_interpreter::AbstractInterpreter;
+    use crate::ir::ir_types::{SpecAbi, SsaId};
+
+    fn lower_source(src: &str) -> Result<(CompilationState, Namespaces)> {
+        let tokens = crate::lexer::tokenize(src)?;
+        let mut cs = CompilationState::new();
+        let mut nss = Namespaces::new_default();
+        let ast = crate::parser::parse(&tokens[..], &nss)?;
+        IrLoweringContext::new(&mut cs, &mut nss).lower_program(&ast)?;
+        Ok((cs, nss))
+    }
+
+    /// (truthy, dest, value) of every Narrow in the function.
+    fn narrows(f: &Function) -> Vec<(bool, SsaId, SsaId)> {
+        f.blocks.iter()
+            .flat_map(|bb| &bb.instructions)
+            .filter_map(|i| match i {
+                Instruction::Narrow { dest, value, truthy } =>
+                    Some((*truthy, dest.id, *value)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn if_on_a_local_symbol_narrows_both_branches() {
+        let (cs, _) = lower_source("(let [s (list 1 2)] (if s (car s) 0))").unwrap();
+        let top = cs.functions.get(&FunctionId(0)).unwrap();
+
+        let ns = narrows(top);
+        assert_eq!(ns.len(), 2, "one Narrow per branch, got:\n{top}");
+        let truthy = ns.iter().find(|(t, ..)| *t).expect("truthy-branch Narrow");
+        let falsy = ns.iter().find(|(t, ..)| !*t).expect("falsy-branch Narrow");
+        assert_eq!(truthy.2, falsy.2, "both narrow the same scrutinee SSA");
+
+        // The branch body's use is REBOUND: car reads the truthy narrow's
+        // dest, not the raw scrutinee.
+        let car_arg = top.blocks.iter()
+            .flat_map(|bb| &bb.instructions)
+            .find_map(|i| match i {
+                Instruction::PrimOp { op: Operator::First, args, .. } => Some(args[0]),
+                _ => None,
+            })
+            .expect("car must lower to a First PrimOp");
+        assert_eq!(car_arg, truthy.1, "branch-body use must resolve to the narrowed def");
+    }
+
+    #[test]
+    fn narrowing_does_not_leak_past_the_branch() {
+        // The use AFTER the if reads the original binding again.
+        let (cs, _) = lower_source("(let [s (list 1 2)] (if s 1 0) (car s))").unwrap();
+        let top = cs.functions.get(&FunctionId(0)).unwrap();
+        let narrow_dests: Vec<SsaId> = narrows(top).iter().map(|(_, d, _)| *d).collect();
+        let car_arg = top.blocks.iter()
+            .flat_map(|bb| &bb.instructions)
+            .find_map(|i| match i {
+                Instruction::PrimOp { op: Operator::First, args, .. } => Some(args[0]),
+                _ => None,
+            })
+            .expect("car must lower to a First PrimOp");
+        assert!(!narrow_dests.contains(&car_arg),
+            "post-if use must see the original binding, not a branch-scoped narrow");
+    }
+
+    #[test]
+    fn non_symbol_and_global_scrutinees_are_not_narrowed() {
+        // Computed predicate: nothing to rebind.
+        let (cs, _) = lower_source("(if (car (list 1)) 1 2)").unwrap();
+        assert!(narrows(cs.functions.get(&FunctionId(0)).unwrap()).is_empty());
+        // Global scrutinee: every use loads fresh via LoadGlobal — skipped.
+        let (cs, _) = lower_source("(def g 5) (if g 1 2)").unwrap();
+        assert!(narrows(cs.functions.get(&FunctionId(0)).unwrap()).is_empty());
+    }
+
+    #[test]
+    fn narrow_dest_types_follow_branch_polarity_through_inference() {
+        // s : Union[Int, List(Bottom)] (an if-join of 5 and nil). After
+        // forward inference the truthy narrow discharges the nil member to
+        // Int; the falsy narrow knows the value IS nil.
+        let (mut cs, nss) =
+            lower_source("(let [s (if true 5 nil)] (if s (+ s 1) 0))").unwrap();
+        let entry = cs.entry_fn_id.expect("entry fn");
+        let mut ai = AbstractInterpreter::new(&mut cs, &nss);
+        ai.analyze_function(entry, &[], &[], SpecAbi::Canonical).unwrap();
+
+        let top = cs.functions.get(&FunctionId(0)).unwrap();
+        let ns = narrows(top);
+        // The OUTER if (the join producing s) has no symbol scrutinee; only
+        // the inner (if s …) narrows.
+        assert_eq!(ns.len(), 2, "got:\n{top}");
+        let truthy = ns.iter().find(|(t, ..)| *t).unwrap();
+        let falsy = ns.iter().find(|(t, ..)| !*t).unwrap();
+        assert_eq!(cs.lookup_ssa_type(&truthy.1), Some(&Type::Int),
+            "truthy branch: Union[Int, nil] must discharge to Int");
+        assert_eq!(cs.lookup_ssa_type(&falsy.1), Some(&Type::Nil),
+            "falsy branch: the scrutinee IS nil");
+    }
+}

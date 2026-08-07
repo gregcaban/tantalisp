@@ -1776,6 +1776,59 @@ mod codegen_test {
         assert_eq!(lisp.eval("(map onto (list nil (list 2)))").unwrap(), "((1) (1 2))");
     }
 
+    // ====================================================================
+    // Occurrence narrowing (SP1 commit 1): `(if s …)` on a bare local symbol
+    // emits branch-head Narrow defs; uses inside each branch see the narrowed
+    // type. Structural assertions live in ir_builder_tests; these pin the
+    // end-to-end behavior on both compile paths.
+    // ====================================================================
+
+    #[test]
+    fn test_narrowing_union_local_discharges_nil_in_truthy_branch() {
+        // s : Union[Int, nil] (an if-join). The truthy branch's (+ s 1) sees
+        // Int; the falsy branch never touches s. Both runtime paths return.
+        let mut lisp = new_bare();
+        lisp.eval("(def pick (fn [b] (let [s (if b 5 nil)] (if s (+ s 1) 0))))").unwrap();
+        assert_eq!(lisp.eval("(pick true)").unwrap(), "6");
+        assert_eq!(lisp.eval("(pick false)").unwrap(), "0");
+    }
+
+    #[test]
+    fn test_narrowing_nilable_annotated_param_uses_value_in_branch() {
+        // Like test_annot_nilable_accepts_both_value_and_nil, but the truthy
+        // branch USES the scrutinee arithmetically — the (? Int) union must
+        // discharge to Int inside the branch.
+        let mut lisp = new_bare();
+        lisp.eval("(def f (fn [x@(? Int)] (if x (+ x 1) 0)))").unwrap();
+        assert_eq!(lisp.eval("(f 5)").unwrap(), "6");
+        assert_eq!(lisp.eval("(f nil)").unwrap(), "0");
+    }
+
+    #[test]
+    fn test_narrowing_lambda_through_hof_runtime_path() {
+        // Narrow instructions reach codegen through runtime specialization
+        // (map → specialize_for_types): its pipeline must lower them like
+        // apply_all does. Also exercises a TAG_NIL-keyed clone whose truthy
+        // branch does arithmetic on a Nil-typed operand (dead branch).
+        let mut lisp = new_lisp();
+        lisp.eval("(def bump (fn [x] (if x (+ x 1) 0)))").unwrap();
+        assert_eq!(lisp.eval("(map bump (list 1 2 3))").unwrap(), "(2 3 4)");
+        assert_eq!(lisp.eval("(map bump (list nil 5))").unwrap(), "(0 6)");
+    }
+
+    #[test]
+    fn test_annotated_lambda_through_hof_stays_correct() {
+        // Companion to specialize_for_types gaining lower_type_asserts: an
+        // annotated lambda param is a TypeAssert in the IR. NOTE this cannot
+        // pin the fix behaviorally — without it the failed specialization is
+        // caught by SP1c0's containment and the caller falls back gracefully,
+        // so only performance differs. The hard pin for the runtime-path
+        // lowering is test_narrowing_lambda_through_hof_runtime_path, which
+        // DOES fail (verified) when the pass is removed from the pipeline.
+        let mut lisp = new_lisp();
+        assert_eq!(lisp.eval("(map (fn [x@Int] (+ x 1)) (list 1 2 3))").unwrap(), "(2 3 4)");
+    }
+
     /// The point of Phase 2: an annotation is a type source where inference has
     /// nothing to go on. Structural assertion, because the VALUES are identical
     /// either way — this is the only thing that can see the annotation working.
@@ -2656,3 +2709,4 @@ mod codegen_test {
             "the negative cache entry must not outlive the extend-type");
     }
 }
+

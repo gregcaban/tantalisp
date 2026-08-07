@@ -579,8 +579,10 @@ impl TypeApplicator {
         }
     }
 
-    /// Lower every `TypeAssert` into a concrete instruction so it never reaches
-    /// codegen (§7.3 of the type-annotations proposal). `Rep::canonical` is the
+    /// Lower every `TypeAssert` — and every `Narrow`, which by this point is
+    /// just an assert whose expected type inference computed from the branch
+    /// polarity — into a concrete instruction so neither reaches codegen
+    /// (§7.3 of the type-annotations proposal). `Rep::canonical` is the
     /// representation discriminator — `Native` for unboxed scalars, `Boxed` for
     /// every pointer type (`Any`, `String`, `List`, …). A representation change
     /// happens iff `value` and `dest` disagree on it (resolved via `coerce`):
@@ -602,7 +604,8 @@ impl TypeApplicator {
 
         for (bi, bb) in f.blocks.iter().enumerate() {
             for (ii, instr) in bb.instructions.iter().enumerate() {
-                if let Instruction::TypeAssert { dest, value, .. } = instr {
+                if let Instruction::TypeAssert { dest, value, .. }
+                     | Instruction::Narrow { dest, value, .. } = instr {
                     let vty = ns.lookup_ssa_type(value).cloned().unwrap_or(Type::Any);
                     let dty = ns.lookup_ssa_type(&dest.id).cloned().unwrap_or(dest.ty.ty.clone());
                     let action = match coerce(
@@ -673,7 +676,8 @@ impl TypeApplicator {
             let empty_blocks: HashMap<BlockId, BlockId> = HashMap::new();
             for bb in &mut f.blocks {
                 bb.instructions.retain(|i| match i {
-                    Instruction::TypeAssert { dest, .. } => !resolved.contains_key(&dest.id),
+                    Instruction::TypeAssert { dest, .. }
+                    | Instruction::Narrow { dest, .. } => !resolved.contains_key(&dest.id),
                     _ => true,
                 });
                 for i in &mut bb.instructions {

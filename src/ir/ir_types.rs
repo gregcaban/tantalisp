@@ -773,6 +773,76 @@ impl Type {
             _ => Bottom,
         }
     }
+
+    /// Occurrence narrowing, truthy side (seq-protocol §Nil-Punning): the type
+    /// of a value that just passed a truthiness test. Only nil and false are
+    /// falsy, so dropping Nil-shaped members from a union is unconditionally
+    /// sound — `(? T)` = `Union[Nil, T]` discharges to `T`. Everything else
+    /// (including a lone `Nil`, which makes the branch unreachable) is left
+    /// alone: there is no "non-empty list" or "not-false Bool" type to narrow
+    /// into, and fabricating `Bottom` for an unreachable branch would poison
+    /// downstream defs that still get lowered.
+    pub fn narrow_truthy(&self) -> Type {
+        match self {
+            Type::Union(members) => {
+                let kept: Vec<Type> = members.iter()
+                    .filter(|m| !m.is_nil_shaped())
+                    .cloned()
+                    .collect();
+                if kept.is_empty() {
+                    self.clone()
+                } else {
+                    Type::join_all(kept.iter())
+                }
+            }
+            _ => self.clone(),
+        }
+    }
+
+    /// Occurrence narrowing, falsy side: the value IS nil or false. A falsy
+    /// list-typed value is exactly the empty list = nil (the P5 lattice
+    /// identification), a falsy Bool is still Bool; a union keeps only the
+    /// falsy-capable parts of its members. Types with no falsy inhabitant
+    /// (the branch is unreachable) are left alone, same rationale as
+    /// `narrow_truthy`.
+    pub fn narrow_falsy(&self) -> Type {
+        match self {
+            Type::Union(members) => {
+                let kept: Vec<Type> = members.iter()
+                    .filter_map(Type::falsy_part)
+                    .collect();
+                if kept.is_empty() {
+                    self.clone()
+                } else {
+                    Type::join_all(kept.iter())
+                }
+            }
+            _ => self.falsy_part().unwrap_or_else(|| self.clone()),
+        }
+    }
+
+    /// The subtype of `self` its falsy inhabitants have, if any. `Any` maps to
+    /// `Any` — `Union[Nil, Bool]` would be sound but turns every untyped else
+    /// branch into a union for no inference win.
+    fn falsy_part(&self) -> Option<Type> {
+        match self {
+            Type::Nil => Some(Type::Nil),
+            Type::Bool => Some(Type::Bool),
+            Type::List(_) => Some(Type::Nil),
+            Type::Any => Some(Type::Any),
+            _ => None,
+        }
+    }
+
+    /// nil under either of its two spellings: `Type::Nil`, or `List(Bottom)`
+    /// (the type of nil/`'()` LITERALS — see the P5 lattice notes).
+    fn is_nil_shaped(&self) -> bool {
+        match self {
+            Type::Nil => true,
+            Type::List(elem) => **elem == Type::Bottom,
+            _ => false,
+        }
+    }
 }
 
 impl fmt::Display for Type {
@@ -1490,6 +1560,55 @@ use super::*;
         assert!(rec(0).cap_depth() == rec(0), "an id is not a level of nesting");
     }
 
+
+    // --- Occurrence narrowing (SP1 commit 1) ------------------------------
+
+    #[test]
+    fn narrow_truthy_discharges_nil_from_unions() {
+        // (? Int) = Union[Nil, Int] — the headline case.
+        let nilable_int = Type::Union(vec![Type::Int, Type::Nil]);
+        assert_eq!(nilable_int.narrow_truthy(), Type::Int);
+        // (? (Seq T)) shape: protocol member survives, Nil goes.
+        let p = Type::Protocol(TypeId(0), vec![Type::Int]);
+        let nilable_seq = Type::Union(vec![Type::Nil, p.clone()]);
+        assert_eq!(nilable_seq.narrow_truthy(), p);
+        // A nil LITERAL member (List(Bottom)) is nil-shaped too.
+        let literal_nil = Type::list(Type::Bottom);
+        let u = Type::Union(vec![Type::Int, literal_nil]);
+        assert_eq!(u.narrow_truthy(), Type::Int);
+        // Bool stays: false is falsy but true is not.
+        let u = Type::Union(vec![Type::Bool, Type::Nil]);
+        assert_eq!(u.narrow_truthy(), Type::Bool);
+    }
+
+    #[test]
+    fn narrow_truthy_leaves_unnarrowable_types_alone() {
+        assert_eq!(Type::Any.narrow_truthy(), Type::Any);
+        assert_eq!(Type::list(Type::Int).narrow_truthy(), Type::list(Type::Int));
+        // Unreachable-branch shapes keep their type — never fabricate Bottom.
+        assert_eq!(Type::Nil.narrow_truthy(), Type::Nil);
+        let all_nil = Type::Union(vec![Type::Nil, Type::list(Type::Bottom)]);
+        assert_eq!(all_nil.narrow_truthy(), all_nil);
+    }
+
+    #[test]
+    fn narrow_falsy_knows_the_value_is_nil_or_false() {
+        // A falsy list IS the empty list = nil (P5 identification).
+        assert_eq!(Type::list(Type::Int).narrow_falsy(), Type::Nil);
+        assert_eq!(Type::Nil.narrow_falsy(), Type::Nil);
+        assert_eq!(Type::Bool.narrow_falsy(), Type::Bool);
+        // Union keeps only falsy-capable parts.
+        let nilable_int = Type::Union(vec![Type::Int, Type::Nil]);
+        assert_eq!(nilable_int.narrow_falsy(), Type::Nil);
+        let u = Type::Union(vec![Type::Bool, Type::Nil]);
+        assert_eq!(u.narrow_falsy(), Type::Union(vec![Type::Bool, Type::Nil]));
+        // No falsy inhabitant → unreachable branch → type kept as-is.
+        assert_eq!(Type::Int.narrow_falsy(), Type::Int);
+        let rec_t = rec(0);
+        assert_eq!(rec_t.narrow_falsy(), rec_t);
+        // Any stays Any (deliberate: no union fabrication for untyped code).
+        assert_eq!(Type::Any.narrow_falsy(), Type::Any);
+    }
 
     #[test]
     fn protocol_type_is_an_abstract_constraint() {

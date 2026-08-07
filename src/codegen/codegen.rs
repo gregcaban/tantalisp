@@ -502,6 +502,11 @@ impl<'ctx> CodeGen<'ctx> {
             }
             TypeApplicator::insert_numeric_coercions(cs, nss, &mut clone_fn);
             TypeApplicator::normalize_call_args(cs, &mut clone_fn)?;
+            // Was MISSING from this path until SP1 commit 1: a TypeAssert (an
+            // annotated param) or Narrow (occurrence narrowing — present in
+            // every `(if s …)` body a HOF pulls through here) surviving into
+            // codegen hits its unreachable! arm. apply_all order.
+            TypeApplicator::lower_type_asserts(cs, &mut clone_fn)?;
             RefCountOptimizer::run(&mut clone_fn)?;
             cs.functions.insert(*id, clone_fn);
         }
@@ -1398,6 +1403,8 @@ the function batch was discarded and the session continues", f.name);
             Instruction::Unbox { dest, value, expected_type } => self.emit_unbox(dest, value, expected_type),
             Instruction::TypeAssert { .. } =>
                 unreachable!("TypeAssert must be lowered to Box/Unbox/elide by TypeApplicator::lower_type_asserts before codegen"),
+            Instruction::Narrow { .. } =>
+                unreachable!("Narrow must be lowered to Box/Unbox/elide by TypeApplicator::lower_type_asserts before codegen"),
             Instruction::Coerce { dest, value, from, to } => {
                 match (from, to) {
                     (Type::Int, Type::Float) => {
@@ -2044,7 +2051,13 @@ the function batch was discarded and the session continues", f.name);
         match (rep, ty) {
             (Rep::Native, Type::Int) => Ok(op_val.into_int_value()),
             // A boxed value that could hold an Int: checked unbox (tag trap).
-            (Rep::Boxed, Type::Int | Type::Any | Type::Union(_)) => {
+            // Nil is here for DEAD branches, not because nil holds an i64: the
+            // truthy arm of `(if x …)` on a Nil-typed scrutinee is unreachable
+            // but still code-generated (occurrence narrowing types it Nil), and
+            // a compile-time bail on it would fail the whole specialization —
+            // the c907b58 ListCons/Nil trap, int-flavored. The unbox traps
+            // gracefully at runtime in the impossible case it ever executes.
+            (Rep::Boxed, Type::Int | Type::Any | Type::Union(_) | Type::Nil) => {
                 self.unbox_int(op_val.into_pointer_value())
             },
             _ => bail!("Unexpected value {}{} in get_int_operand — cannot produce an i64 from it", ty, rep)
@@ -2055,7 +2068,8 @@ the function batch was discarded and the session continues", f.name);
         let (TypeRep { ty, rep }, op_val) = self.lookup_ssa_id_with_type(&op_id)?;
         match (rep, ty) {
             (Rep::Native, Type::Float) => Ok(op_val.into_float_value()),
-            (Rep::Boxed, Type::Float | Type::Any | Type::Union(_)) => {
+            // Nil: dead-branch operand, same rationale as get_int_operand.
+            (Rep::Boxed, Type::Float | Type::Any | Type::Union(_) | Type::Nil) => {
                 self.unbox_float(op_val.into_pointer_value())
             },
             _ => bail!("Unexpected value {}{} in get_float_operand — cannot produce an f64 from it", ty, rep)

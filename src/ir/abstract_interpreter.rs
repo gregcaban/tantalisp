@@ -621,7 +621,17 @@ impl<'n> AbstractInterpreter<'n> {
             Instruction::Box { .. } => Ok(Type::Any),
             Instruction::Unbox { expected_type, .. } => Ok(expected_type.clone()),
             Instruction::Coerce { to, ..} => Ok(to.clone()),
-            Instruction::TypeAssert { value, expected_type, .. } => { 
+            // Occurrence narrowing: the dest type is a pure function of the
+            // value's CURRENT type and the branch polarity — recomputed on
+            // every inference pass, so a clone whose param refined to
+            // `(? Int)` = Union[Nil, Int] discharges the Nil here. Never
+            // bails: an unnarrowable (or unreachable-branch) type passes
+            // through unchanged.
+            Instruction::Narrow { value, truthy, .. } => {
+                let current = self.cs.lookup_ssa_type(value).cloned().unwrap_or(Type::Any);
+                Ok(if *truthy { current.narrow_truthy() } else { current.narrow_falsy() })
+            }
+            Instruction::TypeAssert { value, expected_type, .. } => {
                 let current = self.cs.lookup_ssa_type(value).cloned().unwrap_or(Type::Any);
                 if current.coerces_to(expected_type) {
                     return Ok(expected_type.clone())
