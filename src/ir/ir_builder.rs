@@ -1164,10 +1164,21 @@ impl<'n> IrLoweringContext<'n> {
                         let ret = op.result_type_rep(&arg_types);
                         return self.lower_primop(op, arg_vals, &ret);
                     }
-                    // Protocol method calls land with Phase P commit 3
-                    // (Instruction::MethodCall + the applicator resolver).
-                    Some(None) => bail!(
-                        "protocol method calls are not dispatchable yet (Phase P in progress)"),
+                    // A protocol method call: emit MethodCall with the
+                    // DECLARED return type; resolution happens in inference
+                    // where argument types are known (§8.4's lesson, again).
+                    Some(None) => {
+                        let (mid, declared_ret) = self.namespaces.resolve_method(ns, sym)
+                            .map(|(mid, me)| (mid, me.sig.return_type.clone()))
+                            .expect("entry existed a moment ago");
+                        let dest = self.builder.fresh_ssa_with_rep(
+                            &mut self.compilation_state.next_ssa_id,
+                            TypeRep::of(declared_ret));
+                        let dest_id = dest.id;
+                        let bb = self.current_block()?;
+                        bb.emit(Instruction::MethodCall { dest, method: mid, args: arg_vals });
+                        return Ok(dest_id);
+                    }
                     None => {}
                 }
             }

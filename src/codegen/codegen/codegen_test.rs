@@ -2350,4 +2350,64 @@ mod codegen_test {
         assert!(err.contains("Point"), "error must name the type; got: {err}");
         assert_eq!(lisp.eval("(count (Point 1 2))").unwrap(), "2", "session survives");
     }
+
+    // --- protocols: static dispatch (Phase P commit 3) -----------------------
+
+    const PROTO_SETUP: [&str; 5] = [
+        "(deftype Point [x@Int y@Int])",
+        "(deftype Circ [r@Int])",
+        "(defprotocol Area (area [s]))",
+        "(extend-type Point Area (area [p] (* (.x p) (.y p))))",
+        "(extend-type Circ Area (area [c] (* 3 (* (.r c) (.r c)))))",
+    ];
+
+    fn proto_lisp() -> Tantalisp<'static> {
+        let mut lisp = new_bare();
+        for form in PROTO_SETUP { lisp.eval(form).unwrap(); }
+        lisp
+    }
+
+    #[test]
+    fn test_protocol_static_dispatch_selects_by_receiver_type() {
+        let mut lisp = proto_lisp();
+        assert_eq!(lisp.eval("(area (Point 3 4))").unwrap(), "12");
+        assert_eq!(lisp.eval("(area (Circ 2))").unwrap(), "12");
+    }
+
+    #[test]
+    fn test_protocol_impl_returns_participate_in_arithmetic() {
+        // The §4.2 property: the caller sees the impl's INFERRED return type
+        // (Int here), not the declared contract — native arithmetic follows.
+        let mut lisp = proto_lisp();
+        assert_eq!(lisp.eval("(+ (area (Point 2 5)) 1)").unwrap(), "11");
+    }
+
+    #[test]
+    fn test_protocol_no_method_is_a_compile_error() {
+        let mut lisp = proto_lisp();
+        let err = lisp.eval("(area 5)").unwrap_err().to_string();
+        assert!(err.contains("no method"), "got: {err}");
+        assert!(err.contains("Int"), "must name the failing type; got: {err}");
+        assert_eq!(lisp.eval("(area (Point 1 1))").unwrap(), "1", "session survives");
+    }
+
+    #[test]
+    fn test_protocol_impl_bodies_are_fully_typed() {
+        // The impl receiver is typed as the implementing record, so nested
+        // field access and recursion through protocol methods work.
+        let mut lisp = new_bare();
+        lisp.eval("(deftype Point [x@Int y@Int])").unwrap();
+        lisp.eval("(deftype Line [a@Point b@Point])").unwrap();
+        lisp.eval("(defprotocol Width (width [s]))").unwrap();
+        lisp.eval("(extend-type Line Width (width [l] (- (.x (.b l)) (.x (.a l)))))").unwrap();
+        assert_eq!(lisp.eval("(width (Line (Point 1 0) (Point 9 0)))").unwrap(), "8");
+    }
+
+    #[test]
+    fn test_protocol_open_extension_over_ground_types() {
+        let mut lisp = proto_lisp();
+        lisp.eval("(extend-type Int Area (area [n] n))").unwrap();
+        assert_eq!(lisp.eval("(area 7)").unwrap(), "7", "ground-type impl dispatches");
+        assert_eq!(lisp.eval("(area (Point 3 4))").unwrap(), "12", "record impls unaffected");
+    }
 }

@@ -124,6 +124,18 @@ pub enum Instruction {
         value: SsaId,
         type_id: TypeId,
         field_index: u32
+    },
+    // A call to a protocol method, resolved WHERE TYPES ARE KNOWN — the
+    // abstract interpreter picks the impl (§8.4's lesson) and the applicator
+    // rewrites: One(Function) → DirectCall to the impl's specialized clone,
+    // One(Intrinsic) → PrimOp; Unresolved stays MethodCall and codegen emits
+    // the dynamic-dispatch call (§9.3). Deliberately its own instruction, NOT
+    // a Call to the fallback stub: method calls must never ride the
+    // indirect-Call path that M2/M3 worked to get things off of.
+    MethodCall {
+        dest: TypedValue,
+        method: SymbolId,
+        args: Vec<SsaId>
     }
 }
 
@@ -148,6 +160,7 @@ impl Instruction {
                     | Instruction::TypeAssert { dest, .. }
                     | Instruction::MakeRecord { dest, .. }
                     | Instruction::RecordGet { dest, .. }
+                    | Instruction::MethodCall { dest, .. }
                     | Instruction::Coerce { dest, ..  } => Some(dest),
             Instruction::Retain { .. } | Instruction::Release { .. }  => None
         }
@@ -173,6 +186,7 @@ impl Instruction {
             | Instruction::TypeAssert { dest, .. }
             | Instruction::MakeRecord { dest, .. }
             | Instruction::RecordGet { dest, .. }
+            | Instruction::MethodCall { dest, .. }
             | Instruction::Coerce { dest, ..  } => Some(dest),
             Instruction::Retain { .. } | Instruction::Release { .. } => None,
         }
@@ -186,6 +200,11 @@ impl Instruction {
             // A field load is a boxed LispVal even when the declared field
             // type is a native scalar (Int^boxed) — Phase X changes this.
             Instruction::RecordGet { .. } => Rep::Boxed,
+            // MethodCall falls through to canonical, like DirectCall: a
+            // statically-resolved impl clone returns the type's native form.
+            // The DYNAMIC path returns a boxed ptr, and its codegen (§9.3)
+            // unboxes to the canonical rep after the call — same contract as
+            // every other runtime helper boundary.
             _ => Rep::canonical(ty)
         }
     }
@@ -412,6 +431,13 @@ impl Instruction {
                     type_id: *type_id,
                     field_index: *field_index,
                 },
+
+            Instruction::MethodCall { dest, method, args } =>
+                Instruction::MethodCall {
+                    dest: remap_tv(dest),
+                    method: *method,
+                    args: args.iter().map(&remap_ssa).collect(),
+                },
         }
     }
 
@@ -447,6 +473,7 @@ impl Instruction {
             Instruction::Coerce { value, .. } => vec![*value],
             Instruction::MakeRecord { args, .. } => args.clone(),
             Instruction::RecordGet { value, .. } => vec![*value],
+            Instruction::MethodCall { args, .. } => args.clone(),
         }
     }
 }
@@ -793,6 +820,14 @@ impl fmt::Display for Instruction {
             }
             Instruction::RecordGet { dest, value, type_id, field_index } =>
                 write!(f, "  {} = recordget {}.#{}[{}]", dest, value, type_id.0, field_index),
+            Instruction::MethodCall { dest, method, args } => {
+                write!(f, "  {} = methodcall {}(", dest, method)?;
+                for (i, arg) in args.iter().enumerate() {
+                    if i > 0 { write!(f, ", ")?; }
+                    write!(f, "{}", arg)?;
+                }
+                write!(f, ")")
+            }
         }
     }
 }
