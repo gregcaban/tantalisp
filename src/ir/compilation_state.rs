@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use crate::ir::{instructions::{BasicBlock, Function, GlobalBinding, SsaInfo}, ir_types::{BlockId, FunctionId, Rep, SpecAbi, SsaId, SymbolId, Type, TypeRep, TypedValue}};
+use crate::ir::{instructions::{BasicBlock, Function, GlobalBinding, Instruction, SsaInfo}, ir_types::{BlockId, FunctionId, Rep, SpecAbi, SsaId, SymbolId, Type, TypeRep, TypedValue}};
 
 
 pub struct CompilationState {
@@ -151,6 +151,23 @@ impl CompilationState {
     }
     
     
+    /// Invalidate compile-time specializations whose bodies still contain an
+    /// unresolved `MethodCall` — an `extend-type` can change what those
+    /// resolve to, and the cache otherwise hands back a stale clone whose
+    /// EMITTED LLVM body (frozen) no longer matches a re-analysis of its IR.
+    /// Evicted clones stay in `functions` (already-emitted callers remain
+    /// self-consistent); the next line simply mints a fresh clone under the
+    /// same key against the updated table.
+    pub(crate) fn purge_method_call_specializations(&mut self) {
+        let dynamic_clones: std::collections::HashSet<FunctionId> = self.functions.iter()
+            .filter(|(_, f)| f.blocks.iter()
+                .flat_map(|bb| bb.instructions.iter())
+                .any(|i| matches!(i, Instruction::MethodCall { .. })))
+            .map(|(id, _)| *id)
+            .collect();
+        self.specialization_cache.retain(|_, clone_id| !dynamic_clones.contains(clone_id));
+    }
+
     /// Has any specialization of this ORIGINAL been created (at any arg types
     /// or ABI)? Distinct from `clone_origins`, which answers the reverse.
     pub(crate) fn has_specialization_of(&self, original: FunctionId) -> bool {

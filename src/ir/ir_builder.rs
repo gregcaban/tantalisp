@@ -577,11 +577,18 @@ impl<'n> IrLoweringContext<'n> {
                         .ok_or_else(|| anyhow!("defprotocol: current namespace missing for '{mname}'"))?;
                     self.namespaces.define_method(mid, MethodEntry {
                         kind: MethodKind::Protocol(tid),
-                        sig: MethodSignature { params: param_types, return_type },
+                        sig: MethodSignature { params: param_types.clone(), return_type: return_type.clone() },
                         impls: vec![],
                         fallback: None,
                     }).map_err(|e| anyhow!("defprotocol {name}: {e}"))?;
                     methods.push((mname.clone(), mid));
+
+                    // The generic fallback STUB (§9.1): an all-Any function
+                    // whose body is one MethodCall, bound as the method's
+                    // global value — `(map show xs)` just works, and when a
+                    // HOF runtime-specializes the stub for concrete arg tags,
+                    // the MethodCall inside the clone resolves STATICALLY.
+                    self.synthesize_method_stub(mid, mname, param_types.len(), &return_type)?;
                 }
                 _ => bail!("defprotocol {name}: method declaration must be (name [params] ReturnType?), found {decl}"),
             }
@@ -592,6 +599,68 @@ impl<'n> IrLoweringContext<'n> {
             _ => bail!("defprotocol {name}: type def vanished during registration"),
         }
         self.emit_nil()
+    }
+
+    /// The callable value form of a protocol method: `fn (Any…) -> Any
+    /// { methodcall }`, mirroring the deftype-constructor binding shape.
+    fn synthesize_method_stub(&mut self, mid: crate::ir::method_table::MethodId, mname: &str, arity: usize, declared_ret: &Type) -> Result<()> {
+        let old_builder = std::mem::replace(&mut self.builder, FunctionIrBuilder::new());
+        let old_env = std::mem::replace(&mut self.env, HashMap::new());
+        let old_params = std::mem::replace(&mut self.current_params, vec![]);
+
+        let fun_id = FunctionId(self.compilation_state.next_function_id);
+        self.compilation_state.next_function_id += 1;
+        self.current_function_id = fun_id;
+
+        let typed_params: Vec<TypedValue> = (0..arity)
+            .map(|_| self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, Type::Any))
+            .collect();
+        self.current_params = typed_params.clone();
+
+        let dest = self.builder.fresh_ssa_with_rep(
+            &mut self.compilation_state.next_ssa_id, TypeRep::of(declared_ret.clone()));
+        let dest_id = dest.id;
+        let args = typed_params.iter().map(|p| p.id).collect();
+        let bb = self.current_block()?;
+        bb.emit(Instruction::MethodCall { dest, method: mid, args });
+
+        // Originals return boxed (uniform ptr ABI) — box a native result.
+        let ret_val = if Rep::canonical(declared_ret) == Rep::Native {
+            let box_dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, Type::Any);
+            let box_id = box_dest.id;
+            let bb = self.current_block()?;
+            bb.emit(Instruction::Box { dest: box_dest, value: dest_id });
+            box_id
+        } else {
+            dest_id
+        };
+        let bb = self.current_block()?;
+        bb.terminate(Terminator::Return { value: ret_val });
+
+        let mut stub_builder = std::mem::replace(&mut self.builder, old_builder);
+        self.env = old_env;
+        self.current_params = old_params;
+
+        stub_builder.re_arrange_blocks();
+        let func = stub_builder.finish(
+            fun_id, format!("{mname}_stub"), typed_params, Type::Any, false);
+        self.compilation_state.add_function(func);
+
+        let func_type = Type::Function {
+            params: vec![Type::Any; arity],
+            return_type: Box::new(Type::Any),
+        };
+        let closure_dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, func_type.clone());
+        let closure_id = closure_dest.id;
+        let bb = self.current_block()?;
+        bb.emit(Instruction::MakeClosure { dest: closure_dest, func: fun_id, captures: vec![] });
+        self.compilation_state.add_ssa_info(closure_id, func_type.clone(), Some(fun_id));
+        self.compilation_state.add_fn_def(mid, mname, &func_type, fun_id);
+
+        let store_dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, Type::Any);
+        let bb = self.current_block()?;
+        bb.emit(Instruction::StoreGlobal { dest: store_dest, sym_id: mid, val_id: closure_id, expected_type: Some(func_type) });
+        Ok(())
     }
 
     /// `(extend-type Point Show (show [p] …) OtherProto (m [p] …))` — register
@@ -681,6 +750,10 @@ impl<'n> IrLoweringContext<'n> {
                 bail!("extend-type {ty_name}: protocol {proto_name} listed with no method impls");
             }
         }
+        // The registrations above can change what an existing specialization's
+        // MethodCall resolves to — evict those from the compile-time cache
+        // (the static sibling of the per-line MethodDispatchCache clear).
+        self.compilation_state.purge_method_call_specializations();
         self.emit_nil()
     }
 

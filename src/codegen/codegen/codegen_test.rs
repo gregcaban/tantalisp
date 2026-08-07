@@ -2383,7 +2383,11 @@ mod codegen_test {
     }
 
     #[test]
-    fn test_protocol_no_method_is_a_compile_error() {
+    fn test_protocol_no_method_is_a_graceful_error() {
+        // A statically-visible miss stays a DYNAMIC call that errors cleanly
+        // at runtime — deliberately NOT a compile-time bail: an error thrown
+        // mid-analysis poisons the persistent specialization cache (the
+        // half-analyzed clone survives into the next line).
         let mut lisp = proto_lisp();
         let err = lisp.eval("(area 5)").unwrap_err().to_string();
         assert!(err.contains("no method"), "got: {err}");
@@ -2409,5 +2413,45 @@ mod codegen_test {
         lisp.eval("(extend-type Int Area (area [n] n))").unwrap();
         assert_eq!(lisp.eval("(area 7)").unwrap(), "7", "ground-type impl dispatches");
         assert_eq!(lisp.eval("(area (Point 3 4))").unwrap(), "12", "record impls unaffected");
+    }
+
+    // --- protocols: dynamic dispatch (Phase P commit 4) ----------------------
+
+    #[test]
+    fn test_protocol_method_as_a_value_through_hofs() {
+        // The fallback stub bound as the method's global value: (map area xs)
+        // dispatches per element across DIFFERENT receiver types at runtime.
+        let mut lisp = new_lisp();
+        for form in PROTO_SETUP { lisp.eval(form).unwrap(); }
+        assert_eq!(lisp.eval("(map area (list (Point 3 4) (Circ 2)))").unwrap(), "(12 12)");
+    }
+
+    #[test]
+    fn test_protocol_dynamic_dispatch_through_any_param() {
+        let mut lisp = new_bare();
+        for form in PROTO_SETUP { lisp.eval(form).unwrap(); }
+        lisp.eval("(def dyn (fn [x] (area x)))").unwrap();
+        assert_eq!(lisp.eval("(dyn (Point 2 3))").unwrap(), "6");
+        assert_eq!(lisp.eval("(dyn (Circ 1))").unwrap(), "3");
+
+        // A runtime miss is a graceful error naming the method...
+        let err = lisp.eval("(dyn 7)").unwrap_err().to_string();
+        assert!(err.contains("no method"), "got: {err}");
+        // ...and the session survives.
+        assert_eq!(lisp.eval("(dyn (Point 1 1))").unwrap(), "1");
+    }
+
+    #[test]
+    fn test_extend_type_invalidates_the_dispatch_cache() {
+        // A key that FAILED to resolve must succeed after a later extend-type
+        // registers an impl for it (per-line cache invalidation, §9.3).
+        let mut lisp = new_bare();
+        for form in PROTO_SETUP { lisp.eval(form).unwrap(); }
+        lisp.eval("(def dyn (fn [x] (area x)))").unwrap();
+        assert!(lisp.eval("(dyn 7)").is_err(), "Int has no impl yet");
+
+        lisp.eval("(extend-type Int Area (area [n] (* n n)))").unwrap();
+        assert_eq!(lisp.eval("(dyn 7)").unwrap(), "49",
+            "the negative cache entry must not outlive the extend-type");
     }
 }

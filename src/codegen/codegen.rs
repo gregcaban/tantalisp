@@ -55,6 +55,7 @@ fn specialize_trampoline(
 struct CompilerHandleScope {
     handle: *mut JitCompilerHandle,
     saved_specialize_fn: Option<fn(*mut std::ffi::c_void, u32, *const u8, u32) -> *const u8>,
+    saved_resolve_method_fn: Option<fn(*mut std::ffi::c_void, u32, *const u64, u32) -> *const u8>,
     saved_tantalisp_ptr: *mut std::ffi::c_void,
     /// Previous value of the thread-local mirror (`set_active_tantalisp`) —
     /// restored on drop so nested execution windows nest like the handle does.
@@ -65,9 +66,32 @@ impl Drop for CompilerHandleScope {
     fn drop(&mut self) {
         unsafe {
             (*self.handle).specialize_fn = self.saved_specialize_fn;
+            (*self.handle).resolve_method_fn = self.saved_resolve_method_fn;
             (*self.handle).tantalisp_ptr = self.saved_tantalisp_ptr;
         }
         runtime::set_active_tantalisp(self.saved_active_tantalisp);
+    }
+}
+
+/// §9.3's second trampoline, beside `specialize_trampoline`: resolve a
+/// protocol method against RUNTIME type keys and compile the chosen impl.
+fn method_resolve_trampoline(
+    tantalisp_ptr: *mut std::ffi::c_void,
+    method_id: u32,
+    type_keys_ptr: *const u64,
+    arg_count: u32,
+) -> *const u8 {
+    if tantalisp_ptr.is_null() {
+        return std::ptr::null();
+    }
+    unsafe {
+        let t = &mut *(tantalisp_ptr as *mut Tantalisp);
+        let Tantalisp { namespaces, backend, .. } = t;
+        let Backend::Jit { codegen, cs } = backend else {
+            return std::ptr::null();
+        };
+        let keys = std::slice::from_raw_parts(type_keys_ptr, arg_count as usize);
+        codegen.runtime_resolve_method(cs, namespaces, method_id, keys)
     }
 }
 
@@ -175,6 +199,9 @@ pub struct CodeGen<'ctx> {
     function_table: *mut Vec<*const u8>,
     // Dispatch cache for runtime specialization
     dispatch_cache: *mut DispatchCache,
+    // Dynamic protocol dispatch cache (§9.3) — two-level type keys
+    method_dispatch_cache: *mut runtime::MethodDispatchCache,
+    runtime_method_dispatch_fn: FunctionValue<'ctx>,
     // Compiler handle for runtime specialization callbacks
     compiler_handle: *mut JitCompilerHandle,
     
@@ -253,6 +280,10 @@ impl<'ctx> CodeGen<'ctx> {
         // A new eval line may define globals a previously-failed runtime
         // specialization was missing — give those tag tuples a fresh attempt.
         unsafe { (*self.dispatch_cache).purge_failures(); }
+        // Method dispatch is invalidated wholesale: an extend-type on this
+        // line can change what ANY cached (method, type-key) resolves to.
+        // Coarse but correct; refine to per-method purging if profiles care.
+        unsafe { (*self.method_dispatch_cache).clear(); }
 
         // Delete old entry function from LLVM module and our tracking maps
         if let Some(entry_fn) = cs.get_entry_fn() {
@@ -375,16 +406,21 @@ impl<'ctx> CodeGen<'ctx> {
     }
 
     fn runtime_specialize_inner(&mut self, cs: &mut CompilationState, nss: &Namespaces, function_id: u32, arg_tags: &[u8]) -> Result<usize> {
-        let func_id = FunctionId(function_id);
-
         // Tag-typed specialization: the runtime tags become the clone's param
         // types, with the AllBoxed ABI (every param (T, Boxed), boxed return)
         // required by the universal indirect call site.
-        let param_count = arg_tags.len();
         let param_types: Vec<Type> = arg_tags.iter()
             .map(|&tag| CodeGen::lisp_val_tag_to_type(tag))
             .collect::<Result<Vec<Type>>>()?;
-        let no_fn_ids: Vec<Option<FunctionId>> = vec![None; param_count];
+        self.specialize_for_types(cs, nss, FunctionId(function_id), param_types)
+    }
+
+    /// The type-driven core of runtime specialization, shared by the
+    /// tag-keyed function path above and method dispatch (§9.3), whose keys
+    /// carry MORE than a tag — a record's nominal identity — so its param
+    /// types can be precise `Record(tid)`s rather than tag-erased `Any`s.
+    fn specialize_for_types(&mut self, cs: &mut CompilationState, nss: &Namespaces, func_id: FunctionId, param_types: Vec<Type>) -> Result<usize> {
+        let no_fn_ids: Vec<Option<FunctionId>> = vec![None; param_types.len()];
 
         // Create specialized clone and analyze
         let mut ai = AbstractInterpreter::new(cs, nss);
@@ -460,6 +496,64 @@ impl<'ctx> CodeGen<'ctx> {
 
     }
 
+    /// §9.3's resolve-and-compile: map runtime type keys back to `Type`s
+    /// (records by nominal id — `record_type` keeps the sum invariant),
+    /// resolve the method entry, and compile the chosen impl with the
+    /// AllBoxed ABI the dispatch call site uses. Null (cached as a negative
+    /// entry by the caller) on any miss, with the specific error recorded.
+    fn runtime_resolve_method(&mut self, cs: &mut CompilationState, nss: &Namespaces, method_id: u32, type_keys: &[u64]) -> *const u8 {
+        use crate::ir::method_table::{MethodBody, Resolution};
+        let mid = SymbolId(method_id);
+        let method_name = nss.symbol_name(mid).unwrap_or("?").to_string();
+
+        let arg_types: Result<Vec<Type>> = type_keys.iter().map(|&key| {
+            let tag = (key & 0xff) as u8;
+            if tag == TAG_RECORD {
+                Ok(nss.record_type(IrTypeId((key >> 8) as u32)))
+            } else {
+                CodeGen::lisp_val_tag_to_type(tag)
+            }
+        }).collect();
+        let arg_types = match arg_types {
+            Ok(t) => t,
+            Err(e) => {
+                runtime::set_runtime_error(format!("method dispatch: {e}"));
+                return std::ptr::null();
+            }
+        };
+
+        let Some(entry) = nss.method_entry(mid) else {
+            runtime::set_runtime_error(format!("method dispatch: unknown method '{method_name}'"));
+            return std::ptr::null();
+        };
+        let impl_fid = match entry.resolve(&arg_types) {
+            Resolution::One(mi) => match &mi.body {
+                MethodBody::Function(fid) => *fid,
+                MethodBody::Intrinsic(_) => {
+                    runtime::set_runtime_error(format!(
+                        "method dispatch: intrinsic impls are not dynamically dispatchable yet ('{method_name}')"));
+                    return std::ptr::null();
+                }
+            },
+            _ => {
+                runtime::set_runtime_error(format!(
+                    "no method '{}' for ({})",
+                    method_name,
+                    arg_types.iter().map(|t| nss.display_type(t)).collect::<Vec<_>>().join(", ")));
+                return std::ptr::null();
+            }
+        };
+
+        match self.specialize_for_types(cs, nss, impl_fid, arg_types) {
+            Ok(addr) => addr as *const u8,
+            Err(e) => {
+                runtime::set_runtime_error(format!(
+                    "method dispatch: failed to compile impl of '{method_name}': {e}"));
+                std::ptr::null()
+            }
+        }
+    }
+
     /// Runtime specialization: compile a new version of a function for specific arg types.
     /// Called from the JitCompilerHandle callback during JIT execution.
     /// Returns the function pointer for the new specialization, or null on failure.
@@ -489,10 +583,12 @@ impl<'ctx> CodeGen<'ctx> {
             let scope = CompilerHandleScope {
                 handle: self.compiler_handle,
                 saved_specialize_fn: (*self.compiler_handle).specialize_fn,
+                saved_resolve_method_fn: (*self.compiler_handle).resolve_method_fn,
                 saved_tantalisp_ptr: (*self.compiler_handle).tantalisp_ptr,
                 saved_active_tantalisp: runtime::set_active_tantalisp(tantalisp_ptr),
             };
             (*self.compiler_handle).specialize_fn = Some(specialize_trampoline);
+            (*self.compiler_handle).resolve_method_fn = Some(method_resolve_trampoline);
             (*self.compiler_handle).tantalisp_ptr = tantalisp_ptr;
             scope
         }
@@ -584,6 +680,16 @@ impl<'ctx> CodeGen<'ctx> {
         // the nominal analogue of the tag trap
         let record_type_error_handler_fn = module.add_function("record_type_error_handler",
             ctx.void_type().fn_type(&[ctx.i32_type().into(), ctx.i32_type().into()], false), None);
+
+        // runtime_method_dispatch(cache, handle, method_id, args, argc) -> ptr
+        let runtime_method_dispatch_fn = module.add_function("runtime_method_dispatch",
+            ptr_type.fn_type(&[
+                ptr_type.into(),       // method dispatch cache
+                ptr_type.into(),       // compiler handle
+                ctx.i32_type().into(), // method_id (SymbolId)
+                ptr_type.into(),       // args array
+                ctx.i32_type().into(), // arg count
+            ], false), None);
 
         let alloc_string_type = ptr_type.fn_type(&[ctx.i64_type().into()], false);
         let alloc_string_fn = module.add_function("alloc_string", alloc_string_type, None);
@@ -760,6 +866,7 @@ impl<'ctx> CodeGen<'ctx> {
             runtime_record_new_fn,
             runtime_record_get_dyn_fn,
             record_type_error_handler_fn,
+            runtime_method_dispatch_fn,
             alloc_lisp_val_fn,
             alloc_cons_cell_fn,
             alloc_closure_val_fn,
@@ -820,8 +927,10 @@ impl<'ctx> CodeGen<'ctx> {
             dispatch_cache: Box::into_raw(Box::new(DispatchCache::new())),
             compiler_handle: Box::into_raw(Box::new(JitCompilerHandle {
                 specialize_fn: None,
+                resolve_method_fn: None,
                 tantalisp_ptr: std::ptr::null_mut(),
             })),
+            method_dispatch_cache: Box::into_raw(Box::new(runtime::MethodDispatchCache::new())),
             debug: debug_mode,
             ssa_values: HashMap::new(),
             basic_blocks: HashMap::new(),
@@ -896,6 +1005,7 @@ impl<'ctx> CodeGen<'ctx> {
         engine.add_global_mapping(&self.runtime_record_new_fn, runtime::runtime_record_new as *const () as usize);
         engine.add_global_mapping(&self.runtime_record_get_dyn_fn, runtime::runtime_record_get_dyn as *const () as usize);
         engine.add_global_mapping(&self.record_type_error_handler_fn, runtime::record_type_error_handler as *const () as usize);
+        engine.add_global_mapping(&self.runtime_method_dispatch_fn, runtime::runtime_method_dispatch as *const () as usize);
 
         // I/O FFI
         engine.add_global_mapping(&self.runtime_println_fn, runtime_println as *const () as usize);
@@ -1207,9 +1317,59 @@ impl<'ctx> CodeGen<'ctx> {
                     (from, to) => bail!("Instruction::Coerce {from} -> {to} reached codegen with no valid emit path.")
                 }
             },
-            Instruction::MethodCall { .. } => bail!(
-                "dynamic protocol dispatch is not implemented yet (Phase P commit 4) — \
-                 this call site's argument types did not resolve statically"),
+            // A MethodCall that reached codegen is the dynamic-dispatch
+            // boundary (§9.3): static resolution rewrote the rest. Box the
+            // args into an array, call runtime_method_dispatch, and coerce
+            // the boxed result to the dest's rep (the standard runtime-helper
+            // boundary contract).
+            Instruction::MethodCall { dest, method, args } => {
+                let arg_count = args.len();
+                let args_array = self.builder.build_array_alloca(
+                    self.ptr_type,
+                    self.ctx.i32_type().const_int(arg_count as u64, false),
+                    "method_args_array")?;
+                for (i, a) in args.iter().enumerate() {
+                    let (TypeRep { ty, rep }, val) = self.lookup_ssa_id_with_type(a)?;
+                    let (ty, rep, val) = (ty.clone(), *rep, *val);
+                    let boxed = self.box_value_by_type(&ty, rep, val)?;
+                    let slot = unsafe {
+                        self.builder.build_gep(self.ptr_type, args_array, &[
+                            self.ctx.i32_type().const_int(i as u64, false)
+                        ], &format!("method_arg_{}", i))?
+                    };
+                    self.builder.build_store(slot, boxed)?;
+                }
+
+                let cache_ptr = self.method_dispatch_cache_as_ptr()?;
+                let handle_ptr = self.compiler_handle_as_ptr()?;
+                let result = self.builder.build_call(
+                    self.runtime_method_dispatch_fn,
+                    &[
+                        cache_ptr.into(),
+                        handle_ptr.into(),
+                        self.ctx.i32_type().const_int(method.0 as u64, false).into(),
+                        args_array.into(),
+                        self.ctx.i32_type().const_int(arg_count as u64, false).into(),
+                    ],
+                    "method_dispatch",
+                )?.try_as_basic_value().left()
+                    .ok_or(anyhow!("runtime_method_dispatch returned void"))?;
+
+                // Boxed ptr out of the runtime; unbox if the dest is native.
+                let bound: BasicValueEnum = if dest.rep() == Rep::Native {
+                    let ptr = result.into_pointer_value();
+                    match &dest.ty.ty {
+                        Type::Int => self.unbox_int(ptr)?.into(),
+                        Type::Float => self.unbox_float(ptr)?.into(),
+                        Type::Bool => self.unbox_bool(ptr)?.into(),
+                        other => bail!("MethodCall dest {other} has no native form"),
+                    }
+                } else {
+                    result
+                };
+                self.bind_ssa(dest, bound);
+                Ok(())
+            },
             Instruction::MakeRecord { dest, type_id, args } => {
                 // The MakeVector arg-array recipe: alloca an array of boxed
                 // pointers, hand it to the runtime constructor. Args are
@@ -1415,6 +1575,15 @@ impl<'ctx> CodeGen<'ctx> {
             "fn_table_ptr"
         )?;
         Ok(fn_table_ptr)
+    }
+
+    fn method_dispatch_cache_as_ptr(&mut self) -> Result<PointerValue<'ctx>> {
+        let addr = self.method_dispatch_cache as u64;
+        Ok(self.builder.build_int_to_ptr(
+            self.ctx.i64_type().const_int(addr, false),
+            self.ptr_type,
+            "method_dispatch_cache_ptr"
+        )?)
     }
 
     fn dispatch_cache_as_ptr(&mut self) -> Result<PointerValue<'ctx>> {
