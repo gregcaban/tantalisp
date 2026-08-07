@@ -122,10 +122,22 @@ pub enum Type {
     Union(Vec<Type>),
     // Bottom type ( never returns - infinite loop, panic)
     Bottom,
+    /// User-defined nominal record type (`deftype`) — concrete, final,
+    /// pointer-shaped. `tid` indexes `Namespaces::type_defs`; `sum` is the
+    /// owning sum type when this record was born a `defsum` variant (Phase S),
+    /// `None` for plain `deftype` records. Denormalized on purpose: carrying
+    /// sum membership in the value keeps `join`/`meet`/`is_subtype_of`
+    /// context-free (no `&TypeDefs` threading into lattice ops).
+    ///
+    /// INVARIANT: `sum` is fixed at definition time and identical for every
+    /// `Type::Record` with the same `tid` — construct via
+    /// `Namespaces::record_type`, never ad hoc, so structural `Eq`/`Hash`
+    /// stay sound.
+    Record { tid: TypeId, sum: Option<TypeId> },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct TypeId(pub u32) ; 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct TypeId(pub u32) ;
 
 
 /// How a value is materialized in an SSA register, orthogonal to its semantic
@@ -157,7 +169,9 @@ impl Rep {
             Type::String | Type::List(..) | Type::Vector(..) | Type::Map(..) | Type::Set(..)
             | Type::Function { .. }
             | Type::Any | Type::Union(_)
-            | Type::Bottom => Rep::Boxed,
+            | Type::Bottom
+            // Records are heap LispVals (all fields boxed until Phase X).
+            | Type::Record { .. } => Rep::Boxed,
         }
     }
 }
@@ -440,7 +454,8 @@ impl Type {
                 Type::String | Type::List(..) | Type::Vector(..) | Type::Function { .. }
                     | Type::Union(_)
                     | Type::Int | Type::Float | Type::Bool // boxed scalars are heap values
-                    | Type::Any => true,
+                    | Type::Any
+                    | Type::Record { .. } => true,
                 Type::Map(..) | Type::Set(..) | Type::Bottom | Type::Numeric => false,
             }
         }
@@ -694,6 +709,9 @@ impl fmt::Display for Type {
                 write!(f, ")")
             }
             Type::Bottom => write!(f, "Bottom"),
+            // Bare Display has no access to the def table; IR dumps and error
+            // messages that can reach a `&Namespaces` use `display_with`.
+            Type::Record { tid, .. } => write!(f, "#<record:{}>", tid.0),
         }
     }
 }
@@ -723,6 +741,10 @@ impl Ord for Type {
             
             // Union - lexicographic comparison of vectors
             (Union(v1), Union(v2)) => v1.cmp(v2),
+
+            // Records - by id (the sum field is determined by the id, see the
+            // variant's invariant, so it cannot affect ordering)
+            (Record { tid: a, .. }, Record { tid: b, .. }) => a.cmp(b),
             
             // Different variants - order by discriminant
             // (Using the enum declaration order)
@@ -749,6 +771,9 @@ impl Ord for Type {
 
             (Set(..), _) => Ordering::Less,
             (_, Set(..)) => Ordering::Greater,
+
+            (Record { .. }, _) => Ordering::Less,
+            (_, Record { .. }) => Ordering::Greater,
 
             (Function { .. }, _) => Ordering::Less,
             (_, Function { .. }) => Ordering::Greater,
@@ -1276,11 +1301,59 @@ impl Constant {
     }
 }
 
-#[cfg(test)] 
+#[cfg(test)]
 mod ir_types_tests {
     use crate::ir::compilation_state::SpecKey;
 
 use super::*;
+
+    // --- Type::Record lattice arms (Phase R1 commit 1) --------------------
+
+    fn rec(tid: u32) -> Type {
+        Type::Record { tid: TypeId(tid), sum: None }
+    }
+
+    #[test]
+    fn record_lattice_is_nominal_and_final() {
+        // Reflexive; subtype of Any; NEVER of another record.
+        assert!(rec(0).is_subtype_of(&rec(0)));
+        assert!(rec(0).is_subtype_of(&Type::Any));
+        assert!(!rec(0).is_subtype_of(&rec(1)), "records are final — no record-to-record subtyping");
+        assert!(!rec(0).is_subtype_of(&Type::Int));
+        assert!(Type::Bottom.is_subtype_of(&rec(0)));
+    }
+
+    #[test]
+    fn record_join_behaves_like_any_concrete_pair() {
+        assert_eq!(rec(3).join(&rec(3)), rec(3));
+        // Distinct records (no shared sum) union like mixed concrete types.
+        assert_eq!(rec(0).join(&rec(1)), Type::Union(vec![rec(0), rec(1)]));
+        assert_eq!(rec(0).join(&Type::Any), Type::Any);
+        assert_eq!(rec(0).join(&Type::Bottom), rec(0));
+    }
+
+    #[test]
+    fn record_meet_narrows_from_any_and_rejects_cross_type() {
+        assert_eq!(Type::Any.meet(&rec(2)), rec(2));
+        assert_eq!(rec(2).meet(&rec(2)), rec(2));
+        assert_eq!(rec(0).meet(&rec(1)), Type::Bottom, "distinct nominal types cannot meet");
+        assert_eq!(rec(0).meet(&Type::Int), Type::Bottom);
+        assert!(rec(0).contradicts(&rec(1)));
+    }
+
+    #[test]
+    fn record_is_concrete_boxed_and_rc_managed() {
+        assert!(rec(0).is_concrete(), "Record must key specializations");
+        assert_eq!(rec(0).sanitize_abstract(), rec(0));
+        assert_eq!(Rep::canonical(&rec(0)), Rep::Boxed, "records are heap LispVals");
+        assert!(rec(0).needs_rc(Rep::Boxed));
+        assert!(rec(0).cap_depth() == rec(0), "an id is not a level of nesting");
+    }
+
+    #[test]
+    fn record_display_without_the_def_table_is_the_opaque_form() {
+        assert_eq!(rec(7).to_string(), "#<record:7>");
+    }
 
     #[test]
     fn test_type_join(){

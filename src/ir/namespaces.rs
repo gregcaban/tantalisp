@@ -1,6 +1,24 @@
 use std::collections::HashMap;
 
-use crate::{ir::{ir_types::{Operator, SymbolId, Type, ground_types}, method_table::{MethodEntry, MethodId}}, macro_expander::MacroDef};
+use crate::{ir::{ir_types::{Operator, SymbolId, Type, TypeId, ground_types}, method_table::{MethodEntry, MethodId}}, macro_expander::MacroDef};
+
+/// A user type definition (`deftype`, later `defsum`/`defprotocol`). Indexed
+/// by `TypeId` in `Namespaces::type_defs`; names live in `Namespace::types`
+/// as stored `Type` values (the indirection is inside the `Type`, which is
+/// what makes recursive types like `(deftype Tree [kids@(list Tree)])` work).
+pub enum TypeDef {
+    Record { name: String, fields: Vec<(String, Type)> },
+    // Phase S adds: Sum { name, variants: Vec<TypeId> }
+    // Phase P adds: Protocol { name, params: Vec<String>, methods: … }
+}
+
+impl TypeDef {
+    pub fn name(&self) -> &str {
+        match self {
+            TypeDef::Record { name, .. } => name,
+        }
+    }
+}
 
 pub const DEFAULT_NAMESPACE_NAME: &str = "user";
 pub const CORE_NAMESPACE_NAME: &str = "core";
@@ -153,6 +171,10 @@ pub struct Namespaces {
     /// answer that with a scan. Scoping/visibility stay in `Namespace::defs`,
     /// which name-based resolution already walks.
     methods: HashMap<MethodId, MethodEntry>,
+    /// Type DEFINITIONS, a `TypeId`-indexed arena (user-defined-types §5.1,
+    /// ownership decided 2026-08-07: here beside the interner, not on
+    /// `CompilationState`). Definitions only — scoping is `Namespace::types`.
+    type_defs: Vec<TypeDef>,
 }
 
 impl Namespaces {
@@ -163,6 +185,7 @@ impl Namespaces {
             symbol_names: HashMap::new(),
             next_symbol_id: 0,
             methods: HashMap::new(),
+            type_defs: Vec::new(),
         };
         // Auto-create the core namespace (special forms + primops registered as
         // sentinels) so resolve fallthroughs to core succeed.
@@ -195,6 +218,62 @@ impl Namespaces {
         let ns = if ns.is_empty() { self.current_name.as_str() } else { ns };
         let sym_id = self.resolve_fqs(ns, name)?;
         Some((sym_id, self.methods.get(&sym_id)?))
+    }
+
+    // --- type definitions (the TypeId arena) -----------------------------
+
+    /// Allocate a fresh `TypeId` for a definition. Scoping is separate: the
+    /// caller inserts the name into `Namespace::types` (via `define_type`).
+    pub fn add_type_def(&mut self, def: TypeDef) -> TypeId {
+        let tid = TypeId(self.type_defs.len() as u32);
+        self.type_defs.push(def);
+        tid
+    }
+
+    pub fn type_def(&self, tid: TypeId) -> Option<&TypeDef> {
+        self.type_defs.get(tid.0 as usize)
+    }
+
+    /// For the recursive-deftype two-step: register the name with empty
+    /// fields, read the field types (which may mention it), then patch.
+    pub fn type_def_mut(&mut self, tid: TypeId) -> Option<&mut TypeDef> {
+        self.type_defs.get_mut(tid.0 as usize)
+    }
+
+    /// The ONE constructor for `Type::Record` values — upholds the variant's
+    /// invariant that `sum` is a function of `tid` (fixed at definition time;
+    /// always `None` for `deftype` records, `Some` only for `defsum` variants
+    /// once Phase S exists).
+    pub fn record_type(&self, tid: TypeId) -> Type {
+        debug_assert!(self.type_def(tid).is_some(), "record_type for unregistered {tid:?}");
+        Type::Record { tid, sum: None }
+    }
+
+    /// Register a type name in the CURRENT namespace (mirrors `define_symbol`).
+    pub fn define_type(&mut self, name: &str, ty: Type) {
+        if let Some(ns) = self.current_mut() {
+            ns.types.insert(name.to_string(), ty);
+        }
+    }
+
+    /// `Display` for types that can name records — bare `Display` prints
+    /// `#<record:N>` because it cannot see the def table.
+    pub fn display_type(&self, ty: &Type) -> String {
+        match ty {
+            Type::Record { tid, .. } => self.type_def(*tid)
+                .map(|d| d.name().to_string())
+                .unwrap_or_else(|| format!("#<record:{}>", tid.0)),
+            Type::List(e) => format!("List<{}>", self.display_type(e)),
+            Type::Vector(e) => format!("Vector<{}>", self.display_type(e)),
+            Type::Set(e) => format!("Set<{}>", self.display_type(e)),
+            Type::Map(k, v) => format!("Map<{},{}>", self.display_type(k), self.display_type(v)),
+            Type::Union(ts) => format!("({})",
+                ts.iter().map(|t| self.display_type(t)).collect::<Vec<_>>().join(" | ")),
+            Type::Function { params, return_type } => format!("({}) -> {}",
+                params.iter().map(|t| self.display_type(t)).collect::<Vec<_>>().join(", "),
+                self.display_type(return_type)),
+            other => other.to_string(),
+        }
     }
 
     pub fn create_namespace(&mut self, name: &str) -> &mut Namespace {
@@ -391,6 +470,61 @@ mod namespaces_tests {
         let b = nss.resolve_or_intern("", "b").unwrap();
         assert_eq!(b.0, a.0 + 1, "failed intern must not consume an id");
         assert_eq!(nss.symbol_name(SymbolId(b.0 + 1)), None, "failed intern must not leave an interner entry");
+    }
+}
+
+#[cfg(test)]
+mod type_def_tests {
+    use super::*;
+
+    #[test]
+    fn register_lookup_and_display_a_record_type() {
+        let mut nss = Namespaces::new_default();
+        let tid = nss.add_type_def(TypeDef::Record {
+            name: "Point".to_string(),
+            fields: vec![("x".to_string(), Type::Int), ("y".to_string(), Type::Int)],
+        });
+        let ty = nss.record_type(tid);
+        nss.define_type("Point", ty.clone());
+
+        assert_eq!(nss.type_def(tid).unwrap().name(), "Point");
+        assert_eq!(nss.resolve_type("Point"), Some(ty.clone()), "name resolves through Namespace::types");
+        assert_eq!(nss.display_type(&ty), "Point");
+        assert_eq!(nss.display_type(&Type::list(ty)), "List<Point>", "containers display through");
+    }
+
+    #[test]
+    fn recursive_two_step_patches_fields_after_registration() {
+        // (deftype Tree [value@Int kids@(list Tree)]) — the name must exist
+        // before its own field types can be read.
+        let mut nss = Namespaces::new_default();
+        let tid = nss.add_type_def(TypeDef::Record { name: "Tree".to_string(), fields: vec![] });
+        let tree_ty = nss.record_type(tid);
+        nss.define_type("Tree", tree_ty.clone());
+
+        let kids_ty = Type::list(nss.resolve_type("Tree").expect("self-reference must resolve"));
+        match nss.type_def_mut(tid).unwrap() {
+            TypeDef::Record { fields, .. } => {
+                *fields = vec![("value".to_string(), Type::Int), ("kids".to_string(), kids_ty.clone())];
+            }
+        }
+
+        match nss.type_def(tid).unwrap() {
+            TypeDef::Record { fields, .. } => {
+                assert_eq!(fields[1].1, Type::list(tree_ty), "no infinite structure — the field holds the id");
+            }
+        }
+    }
+
+    #[test]
+    fn distinct_registrations_get_distinct_ids() {
+        // REPL redefinition semantics build on this: re-registering a name
+        // allocates a fresh TypeId; old instances keep the old identity.
+        let mut nss = Namespaces::new_default();
+        let a = nss.add_type_def(TypeDef::Record { name: "P".to_string(), fields: vec![] });
+        let b = nss.add_type_def(TypeDef::Record { name: "P".to_string(), fields: vec![] });
+        assert_ne!(a, b);
+        assert_ne!(nss.record_type(a), nss.record_type(b), "nominal identity is the id, not the name");
     }
 }
 

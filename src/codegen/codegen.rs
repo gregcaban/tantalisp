@@ -2645,8 +2645,9 @@ impl<'ctx> CodeGen<'ctx> {
           let rep = *rep;
           match ty {
             // Statically truthy types — regardless of rep (a boxed Int is
-            // still an Int, still truthy).
-            Type::Int | Type::Float | Type::String | Type::Function { .. } =>
+            // still an Int, still truthy; a record is never nil/false).
+            Type::Int | Type::Float | Type::String | Type::Function { .. }
+            | Type::Record { .. } =>
                 Ok(self.ctx.bool_type().const_int(1, false)),
             Type::Bool if rep == Rep::Native => Ok(pred_val.into_int_value()),
             // Everything boxed with a possibly-falsy runtime value (nil, false):
