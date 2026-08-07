@@ -206,7 +206,7 @@ fn record_def_info(type_id: u32) -> Option<(String, Vec<String>)> {
     }
 }
 
-fn set_runtime_error(msg: String) {
+pub(crate) fn set_runtime_error(msg: String) {
     RUNTIME_ERROR.with(|slot| *slot.borrow_mut() = Some(msg));
 }
 
@@ -366,9 +366,124 @@ pub struct JitCompilerHandle {
     /// Function that performs specialization. Called on dispatch cache miss.
     /// Args: (handle_ptr, function_id, arg_tags_ptr, arg_count) -> fn_ptr
     pub specialize_fn: Option<fn(*mut std::ffi::c_void, u32, *const u8, u32) -> *const u8>,
-    /// Opaque pointer to Tantalisp; specialize_fn and runtime_require reach
+    /// Method resolution + compile-on-miss for dynamic protocol dispatch
+    /// (§9.3). Args: (tantalisp_ptr, method_id, type_keys_ptr, arg_count).
+    pub resolve_method_fn: Option<fn(*mut std::ffi::c_void, u32, *const u64, u32) -> *const u8>,
+    /// Opaque pointer to Tantalisp; the callbacks and runtime_require reach
     /// the compiler/namespaces through it
     pub tantalisp_ptr: *mut std::ffi::c_void,
+}
+
+/// The dynamic-dispatch cache for protocol methods (§9.3) — the
+/// `DispatchCache` pattern with a TWO-LEVEL key: per-arg `type_key` is the
+/// tag byte, except records dispatch by nominal identity
+/// (`TAG_RECORD | type_id << 8`). Negative (null) entries cache resolution
+/// failures; the whole cache is cleared per REPL line (an `extend-type` can
+/// change what any key resolves to — coarse but correct, refine when
+/// profiles complain).
+pub struct MethodDispatchCache {
+    cache: HashMap<(u32, Vec<u64>), *const u8>,
+}
+
+impl MethodDispatchCache {
+    pub fn new() -> Self {
+        Self { cache: HashMap::new() }
+    }
+    pub fn lookup(&self, method_id: u32, keys: &[u64]) -> Option<*const u8> {
+        self.cache.get(&(method_id, keys.to_vec())).copied()
+    }
+    pub fn insert(&mut self, method_id: u32, keys: Vec<u64>, fn_ptr: *const u8) {
+        self.cache.insert((method_id, keys), fn_ptr);
+    }
+    pub fn clear(&mut self) {
+        self.cache.clear();
+    }
+}
+
+/// The runtime half of a dispatch key: tag byte, or nominal record identity.
+fn method_type_key(arg: *mut LispValLayout) -> u64 {
+    unsafe {
+        let tag = (*arg).tag;
+        if tag == TAG_RECORD {
+            let layout = (*arg).data as *const RecordLayout;
+            (tag as u64) | (((*layout).type_id as u64) << 8)
+        } else {
+            tag as u64
+        }
+    }
+}
+
+/// Dynamic protocol dispatch (§9.3): key on `(method_id, per-arg type keys)`,
+/// compile-on-miss through `handle.resolve_method_fn`, cache, call. The
+/// resolved impl uses the same `(env, args…) -> ptr` all-boxed ABI as
+/// `runtime_specialize_and_call`'s clones; env is null (impls that capture
+/// enclosing locals are not supported through the dynamic path).
+#[unsafe(no_mangle)]
+pub extern "C" fn runtime_method_dispatch(
+    cache_ptr: *mut std::ffi::c_void,
+    compiler_handle_ptr: *mut std::ffi::c_void,
+    method_id: u32,
+    args: *const *mut LispValLayout,
+    arg_count: u32,
+) -> *mut LispValLayout {
+    unsafe {
+        let cache = &mut *(cache_ptr as *mut MethodDispatchCache);
+        let count = arg_count as usize;
+
+        let keys: Vec<u64> = (0..count).map(|i| method_type_key(*args.add(i))).collect();
+
+        let fn_ptr = if let Some(cached) = cache.lookup(method_id, &keys) {
+            cached
+        } else {
+            let handle = &*(compiler_handle_ptr as *const JitCompilerHandle);
+            let new_ptr = match handle.resolve_method_fn {
+                Some(resolve) => resolve(handle.tantalisp_ptr, method_id, keys.as_ptr(), arg_count),
+                None => std::ptr::null(),
+            };
+            cache.insert(method_id, keys, new_ptr);
+            new_ptr
+        };
+
+        if fn_ptr.is_null() {
+            set_runtime_error_if_unset(format!(
+                "no method (id {method_id}) for the runtime argument types"));
+            return alloc_nil();
+        }
+
+        // (env, args…) all-ptr ABI — the specialize_and_call transmute ladder.
+        let mut call_args: Vec<*mut LispValLayout> = Vec::with_capacity(1 + count);
+        call_args.push(std::ptr::null_mut()); // env
+        for i in 0..count {
+            call_args.push(*args.add(i));
+        }
+        match count {
+            0 => {
+                let f: extern "C" fn(*mut LispValLayout) -> *mut LispValLayout = mem::transmute(fn_ptr);
+                f(call_args[0])
+            }
+            1 => {
+                let f: extern "C" fn(*mut LispValLayout, *mut LispValLayout) -> *mut LispValLayout = mem::transmute(fn_ptr);
+                f(call_args[0], call_args[1])
+            }
+            2 => {
+                let f: extern "C" fn(*mut LispValLayout, *mut LispValLayout, *mut LispValLayout) -> *mut LispValLayout = mem::transmute(fn_ptr);
+                f(call_args[0], call_args[1], call_args[2])
+            }
+            3 => {
+                let f: extern "C" fn(*mut LispValLayout, *mut LispValLayout, *mut LispValLayout, *mut LispValLayout) -> *mut LispValLayout = mem::transmute(fn_ptr);
+                f(call_args[0], call_args[1], call_args[2], call_args[3])
+            }
+            4 => {
+                let f: extern "C" fn(*mut LispValLayout, *mut LispValLayout, *mut LispValLayout, *mut LispValLayout, *mut LispValLayout) -> *mut LispValLayout = mem::transmute(fn_ptr);
+                f(call_args[0], call_args[1], call_args[2], call_args[3], call_args[4])
+            }
+            _ => {
+                set_runtime_error_if_unset(format!(
+                    "dynamic method dispatch supports up to 4 arguments, got {count}"));
+                alloc_nil()
+            }
+        }
+    }
 }
 
 /// Runtime function called by JIT'd code for indirect calls.

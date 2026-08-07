@@ -504,9 +504,15 @@ impl<'n> AbstractInterpreter<'n> {
             // resolvable argument types analyzes the chosen impl like any
             // DirectCall — the caller sees the impl's INFERRED return type
             // (which may be more specific than the declared contract, the
-            // §4.2 property). Unresolved keeps the declared return and stays
-            // a dynamic-dispatch boundary; concrete-args misses and
-            // ambiguities are compile errors.
+            // §4.2 property). EVERY other outcome keeps the declared return
+            // and stays a dynamic-dispatch boundary — including NoMethod and
+            // Ambiguous. Bailing here is NOT an option: an error thrown
+            // mid-analyze_function leaves a half-analyzed clone in the
+            // persistent specialization cache, and the next line reuses the
+            // poisoned clone (found the hard way — a failed `(dyn 7)` then
+            // extend-type then retry called a stale clone with the wrong
+            // return ABI). runtime_method_dispatch reports the miss
+            // gracefully with the same "no method …" message.
             Instruction::MethodCall { method, args, .. } => {
                 let arg_types: Vec<Type> = args.iter()
                     .map(|a| self.cs.lookup_ssa_type(a).cloned().unwrap_or(Type::Any))
@@ -526,16 +532,7 @@ impl<'n> AbstractInterpreter<'n> {
                             Ok(self.method_result_type(op, &arg_types))
                         }
                     },
-                    Resolution::Unresolved => Ok(entry.sig.return_type.clone()),
-                    Resolution::Ambiguous(cands) => bail!(
-                        "ambiguous method call '{}' for ({}): {} impls match with no most-specific winner",
-                        self.nss.symbol_name(*method).unwrap_or("?"),
-                        arg_types.iter().map(|t| self.nss.display_type(t)).collect::<Vec<_>>().join(", "),
-                        cands.len()),
-                    Resolution::NoMethod => bail!(
-                        "no method '{}' for ({})",
-                        self.nss.symbol_name(*method).unwrap_or("?"),
-                        arg_types.iter().map(|t| self.nss.display_type(t)).collect::<Vec<_>>().join(", ")),
+                    _ => Ok(entry.sig.return_type.clone()),
                 }
             }
             // Field access is typed with no inference work at all (§7.2): the
