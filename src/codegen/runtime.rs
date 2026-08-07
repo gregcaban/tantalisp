@@ -20,6 +20,7 @@ pub const TAG_FLOAT: u8 = 11;
 /// `RecordLayout.type_id`, the same way TAG_LAMBDA's payload carries
 /// `function_id`. See user-defined-types §6.1.
 pub const TAG_RECORD: u8 = 15;
+pub const TAG_CHAR: u8 = 16;
 
 // ┌─────────────────┐
 // │ LispVal         │
@@ -151,6 +152,7 @@ pub struct TlSet(pub imbl::HashSet<MapKey>);
 pub enum MapKey {
     Int(i64),
     Bool(bool),
+    Char(char),
     String(String),
     Keyword(String)
 }
@@ -922,6 +924,7 @@ fn lisp_val_to_map_key(val: *mut LispValLayout) -> Option<MapKey> {
         match (*val).tag {
             TAG_INT => Some(MapKey::Int((*val).data)),
             TAG_BOOL => Some(MapKey::Bool((*val).data != 0)),
+            TAG_CHAR => char::from_u32((*val).data as u32).map(MapKey::Char),
             TAG_STRING | TAG_SYMBOL => {
                 lisp_val_data_as_string(val).map(|s| MapKey::String(s))
             }
@@ -941,6 +944,7 @@ pub fn map_key_to_sexpr(key: &MapKey) -> SExpr {
     match key {
         MapKey::Int(i) => SExpr::Int(*i),
         MapKey::Bool(b) => SExpr::Bool(*b),
+        MapKey::Char(c) => SExpr::Char(*c),
         MapKey::String(s) => SExpr::String(s.clone()),
         MapKey::Keyword(k) => match k.split_once('/') {
                 Some((ns, sym)) if !ns.is_empty() && !sym.is_empty() =>
@@ -1270,6 +1274,7 @@ fn lisp_val_equal(a: *mut LispValLayout, b: *mut LispValLayout) -> bool {
             // Value comparison via from_bits, NOT raw bits: IEEE gives
             // NaN != NaN and 0.0 == -0.0, which bit equality would invert.
             (TAG_FLOAT, TAG_FLOAT) => f64::from_bits((*a).data as u64) == f64::from_bits((*b).data as u64),
+            (TAG_CHAR, TAG_CHAR) => (*a).data == (*b).data,
             (TAG_SYMBOL, TAG_SYMBOL) =>  lisp_val_data_as_string(a) == lisp_val_data_as_string(b),
             (TAG_KEYWORD, TAG_KEYWORD) =>  lisp_val_data_as_string(a) == lisp_val_data_as_string(b),
             (TAG_STRING, TAG_STRING) =>  lisp_val_data_as_string(a) == lisp_val_data_as_string(b),
@@ -1886,6 +1891,10 @@ fn map_key_to_lisp_val(key: &MapKey) -> *mut LispValLayout {
                 (*lisp_val).tag = TAG_BOOL;
                 (*lisp_val).data = *b as i64;
             }
+            MapKey::Char(c) => {
+                (*lisp_val).tag = TAG_CHAR;
+                (*lisp_val).data = *c as i64;
+            }
             MapKey::String(s) => {
                 (*lisp_val).tag = TAG_STRING;
                 let c_str = std::ffi::CString::new(s.as_str()).unwrap();
@@ -1996,6 +2005,8 @@ pub fn lisp_val_to_display_string(val: *mut LispValLayout) -> String {
         match (*val).tag {
             TAG_INT => format!("{}", (*val).data),
             TAG_FLOAT => format!("{:?}", f64::from_bits((*val).data as u64)),
+            TAG_CHAR => crate::parser::char_display(
+                char::from_u32((*val).data as u32).unwrap_or('\u{FFFD}')),
             TAG_BOOL => if (*val).data != 0 { "true".to_string() } else { "false".to_string() },
             TAG_STRING => {
                 let str_ptr = (*val).data as *const i8;
@@ -2037,6 +2048,7 @@ pub fn lisp_val_to_display_string(val: *mut LispValLayout) -> String {
                     let key_str = match k {
                         MapKey::Int(i) => format!("{}", i),
                         MapKey::Bool(b) => if *b { "true".to_string() } else { "false".to_string() },
+                        MapKey::Char(c) => crate::parser::char_display(*c),
                         MapKey::String(s) => format!("\"{}\"", s),
                         MapKey::Keyword(k) => format!(":{}", k),
                     };
@@ -2050,6 +2062,7 @@ pub fn lisp_val_to_display_string(val: *mut LispValLayout) -> String {
                     match k {
                         MapKey::Int(i) => format!("{}", i),
                         MapKey::Bool(b) => if *b { "true".to_string() } else { "false".to_string() },
+                        MapKey::Char(c) => crate::parser::char_display(*c),
                         MapKey::String(s) => format!("\"{}\"", s),
                         MapKey::Keyword(k) => format!(":{}", k),
                     }
@@ -2169,7 +2182,7 @@ fn free_lisp_val(val: *mut LispValLayout) {
                 dealloc(record as *mut u8, record_layout(count));
             }
         }
-        TAG_INT | TAG_FLOAT | TAG_BOOL | TAG_NIL => {
+        TAG_INT | TAG_FLOAT | TAG_CHAR | TAG_BOOL | TAG_NIL => {
             // No internal data to free
             // Note: LispVal wrapper is freed by caller (lisp_val_decref)
         }
@@ -2191,7 +2204,7 @@ pub extern "C" fn lisp_val_print_refcount(val: *const LispValLayout) {
         let v = &*val;
         match v.tag {
             TAG_NIL =>  println!("LispVal(tag={}, refcount={}, data=nil)", v.tag, v.refcount),
-            TAG_INT | TAG_BOOL  =>  println!("LispVal(tag={}, refcount={}, data={})", v.tag, v.refcount, v.data),
+            TAG_INT | TAG_BOOL | TAG_CHAR  =>  println!("LispVal(tag={}, refcount={}, data={})", v.tag, v.refcount, v.data),
             TAG_LAMBDA | TAG_LIST | TAG_STRING | TAG_SYMBOL | TAG_VECTOR | TAG_MAP | TAG_SET | TAG_RECORD =>  println!("LispVal(tag={}, refcount={}, data={:#x})", v.tag, v.refcount, v.data as usize),
             _ => {
                 eprintln!("Warning: Unknown tag {} in lval_print_refcount", v.tag);

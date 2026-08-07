@@ -98,6 +98,9 @@ pub enum Type {
     Int,
     // Float (f64)
     Float,
+    // Character (unicode scalar; native rep is i64, boxed tag TAG_CHAR).
+    // Deliberately OUTSIDE the numeric tower: no arithmetic, no coercions.
+    Char,
     // Boolean (i1)
     Bool,
     // String (heap-allocated)
@@ -183,7 +186,7 @@ impl Rep {
     /// guarantees no `Numeric` survives to rep assignment.
     pub fn canonical(ty: &Type) -> Rep {
         match ty {
-            Type::Int | Type::Float | Type::Bool | Type::Numeric => Rep::Native,
+            Type::Int | Type::Float | Type::Char | Type::Bool | Type::Numeric => Rep::Native,
             Type::String | Type::List(..) | Type::Vector(..) | Type::Map(..) | Type::Set(..)
             | Type::Function { .. }
             | Type::Any | Type::Union(_)
@@ -264,6 +267,7 @@ pub(crate) fn ground_types() -> Vec<(&'static str, Type)>  {
     vec![
         ("Int", Type::Int),
         ("Float", Type::Float),
+        ("Char", Type::Char),
         ("Bool", Type::Bool),
         ("String", Type::String),
         ("Nil", Type::Nil),
@@ -517,7 +521,7 @@ impl Type {
             Rep::Boxed => match self {
                 Type::String | Type::List(..) | Type::Vector(..) | Type::Function { .. }
                     | Type::Union(_)
-                    | Type::Int | Type::Float | Type::Bool // boxed scalars are heap values
+                    | Type::Int | Type::Float | Type::Char | Type::Bool // boxed scalars are heap values
                     | Type::Any
                     | Type::Nil // nil boxes are alloc_lisp_val'd like any other
                     | Type::Record { .. } => true,
@@ -776,6 +780,7 @@ impl fmt::Display for Type {
         match self {
             Type::Int => write!(f, "Int"),
             Type::Float => write!(f, "Float"),
+            Type::Char => write!(f, "Char"),
             Type::Bool => write!(f, "Bool"),
             Type::String => write!(f, "String"),
             Type::Nil => write!(f, "Nil"),
@@ -831,6 +836,7 @@ impl Ord for Type {
             // Same variant - compare contents
             (Int, Int) => Ordering::Equal,
             (Float, Float) => Ordering::Equal,
+            (Char, Char) => Ordering::Equal,
             (Numeric, Numeric) => Ordering::Equal,
             (Bool, Bool) => Ordering::Equal,
             (String, String) => Ordering::Equal,
@@ -862,6 +868,9 @@ impl Ord for Type {
 
             (Float, _) => Ordering::Less,
             (_, Float) => Ordering::Greater,
+
+            (Char, _) => Ordering::Less,
+            (_, Char) => Ordering::Greater,
 
             (Bool, _) => Ordering::Less,
             (_, Bool) => Ordering::Greater,
@@ -974,6 +983,7 @@ pub enum Operator {
         IsNumber,
         IsInt,
         IsFloat,
+        IsChar,
         IsBool,
         IsFn,
         IsMap,
@@ -1034,6 +1044,7 @@ pub(crate) const PRIMOP_NAMES: &[(&str, Operator)] = &[
     ("number?", Operator::IsNumber),
     ("int?", Operator::IsInt),
     ("float?", Operator::IsFloat),
+    ("char?", Operator::IsChar),
     ("bool?", Operator::IsBool),
     ("fn?", Operator::IsFn),
     ("map?", Operator::IsMap),
@@ -1105,7 +1116,7 @@ impl Operator {
             Get | ContainsQ | Nth => vec![Type::Any, Type::Any],
             Assoc => vec![Type::Any, Type::Any, Type::Any],
             IsSymbol | IsKeyword | IsString | IsList | IsNil | IsNumber | IsInt
-            | IsFloat | IsBool | IsFn | IsMap | IsVector | IsSet => vec![Type::Any],
+            | IsFloat | IsChar | IsBool | IsFn | IsMap | IsVector | IsSet => vec![Type::Any],
             Println => vec![Type::Any],
             NanoTime => vec![],
             Require => vec![Type::Any],
@@ -1187,6 +1198,7 @@ impl Operator {
             "number?" => Some(Operator::IsNumber),
             "int?" => Some(Operator::IsInt),
             "float?" => Some(Operator::IsFloat),
+            "char?" => Some(Operator::IsChar),
             "bool?" => Some(Operator::IsBool),
             "fn?" => Some(Operator::IsFn),
             "map?" => Some(Operator::IsMap),
@@ -1323,7 +1335,7 @@ impl Operator {
             Count => Type::Int, 
             EmptyQ | ContainsQ | SetContains => Type::Bool, 
             IsSymbol | IsKeyword | IsString | IsList | IsNil | IsNumber | IsInt
-            | IsFloat | IsBool | IsFn | IsMap | IsVector | IsSet => Type::Bool,
+            | IsFloat | IsChar | IsBool | IsFn | IsMap | IsVector | IsSet => Type::Bool,
             Println => Type::Any, // returns nil
             NanoTime => Type::Int,
             Require => Type::Any, // returns nil
@@ -1404,6 +1416,7 @@ impl fmt::Display for TypedValue {
 pub enum Constant {
     Int(i64),
     Float(f64),
+    Char(char),
     Bool(bool),
     String(String),
     Symbol(String),
@@ -1423,6 +1436,7 @@ impl Constant {
             Constant::Symbol(_) => Type::Any,
             Constant::Keyword(_) => Type::Any,
             Constant::Float(_) => Type::Float,
+            Constant::Char(_) => Type::Char,
         }
     }
 }

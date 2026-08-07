@@ -148,6 +148,7 @@ fn builtin_is_nil(a: &[SExpr]) -> Result<SExpr> { type_pred(a, "nil?", |v| match
 fn builtin_is_number(a: &[SExpr]) -> Result<SExpr> { type_pred(a, "number?", |v| matches!(v, SExpr::Int(_) | SExpr::Float(_))) }
 fn builtin_is_int(a: &[SExpr]) -> Result<SExpr> { type_pred(a, "int?", |v| matches!(v, SExpr::Int(_))) }
 fn builtin_is_float(a: &[SExpr]) -> Result<SExpr> { type_pred(a, "float?", |v| matches!(v, SExpr::Float(_))) }
+fn builtin_is_char(a: &[SExpr]) -> Result<SExpr> { type_pred(a, "char?", |v| matches!(v, SExpr::Char(_))) }
 fn builtin_is_bool(a: &[SExpr]) -> Result<SExpr> { type_pred(a, "bool?", |v| matches!(v, SExpr::Bool(_))) }
 fn builtin_is_fn(a: &[SExpr]) -> Result<SExpr> { type_pred(a, "fn?", |v| matches!(v, SExpr::BuiltinFn(_, _))) }
 fn builtin_is_map(a: &[SExpr]) -> Result<SExpr> { type_pred(a, "map?", |v| matches!(v, SExpr::Map(_))) }
@@ -346,6 +347,7 @@ impl Interpreter {
             ("number?", builtin_is_number),
             ("int?", builtin_is_int),
             ("float?", builtin_is_float),
+            ("char?", builtin_is_char),
             ("bool?", builtin_is_bool),
             ("fn?", builtin_is_fn),
             ("map?", builtin_is_map),
@@ -372,6 +374,7 @@ impl Interpreter {
         match expr {
             SExpr::Int(n) => Ok(SExpr::Int(n)),
             SExpr::Float(f) => Ok(SExpr::Float(f)),
+            SExpr::Char(c) => Ok(SExpr::Char(c)),
             SExpr::Bool(b) => Ok(SExpr::Bool(b)),
             SExpr::String(s) => Ok(SExpr::String(s)),
             SExpr::Keyword(ns, s) => Ok(SExpr::Keyword(ns, s)),
