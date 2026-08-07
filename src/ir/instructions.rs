@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use crate::ir::compilation_state::CompilationState;
 
-use super::ir_types::{BlockId, Constant, FunctionId, Operator, Rep, SsaId, SymbolId, Type, TypedValue};
+use super::ir_types::{BlockId, Constant, FunctionId, Operator, Rep, SsaId, SymbolId, Type, TypeId, TypedValue};
 
 
 #[derive(Debug, Clone)]
@@ -105,6 +105,25 @@ pub enum Instruction {
     LoadCapture {
         dest: TypedValue,
         index: u32
+    },
+    // Construct a `deftype` instance (user-defined-types §7.2). Args are the
+    // positional fields, BORROWED — `runtime_record_new` acquires its own ref
+    // per field, so MakeRecord is deliberately NOT in `consumes()` (contrast
+    // MakeVector, whose runtime adopts).
+    MakeRecord {
+        dest: TypedValue,
+        type_id: TypeId,
+        args: Vec<SsaId>
+    },
+    // Typed field load on a receiver statically known to be Record(type_id).
+    // field_index and the dest type come from `Namespaces::type_defs`, so the
+    // transfer function is a table lookup. Returns a +1 ref (like `car`),
+    // always boxed (record fields stay boxed until Phase X).
+    RecordGet {
+        dest: TypedValue,
+        value: SsaId,
+        type_id: TypeId,
+        field_index: u32
     }
 }
 
@@ -125,8 +144,10 @@ impl Instruction {
                     | Instruction::Unbox { dest,.. } 
                     | Instruction::LoadGlobal { dest, .. }
                     | Instruction::StoreGlobal { dest, ..}
-                    | Instruction::LoadCapture { dest, .. } 
-                    | Instruction::TypeAssert { dest, .. } 
+                    | Instruction::LoadCapture { dest, .. }
+                    | Instruction::TypeAssert { dest, .. }
+                    | Instruction::MakeRecord { dest, .. }
+                    | Instruction::RecordGet { dest, .. }
                     | Instruction::Coerce { dest, ..  } => Some(dest),
             Instruction::Retain { .. } | Instruction::Release { .. }  => None
         }
@@ -148,8 +169,10 @@ impl Instruction {
             | Instruction::Unbox { dest,.. }
             | Instruction::LoadGlobal { dest, ..}
             | Instruction::StoreGlobal { dest, .. }
-            | Instruction::LoadCapture { dest, .. } 
+            | Instruction::LoadCapture { dest, .. }
             | Instruction::TypeAssert { dest, .. }
+            | Instruction::MakeRecord { dest, .. }
+            | Instruction::RecordGet { dest, .. }
             | Instruction::Coerce { dest, ..  } => Some(dest),
             Instruction::Retain { .. } | Instruction::Release { .. } => None,
         }
@@ -160,9 +183,12 @@ impl Instruction {
             Instruction::PrimOp {  op, .. } => op.dest_rep(ty),
             Instruction::Box { .. } => Rep::Boxed,
             Instruction::LoadCapture { .. } => Rep::Boxed,
+            // A field load is a boxed LispVal even when the declared field
+            // type is a native scalar (Int^boxed) — Phase X changes this.
+            Instruction::RecordGet { .. } => Rep::Boxed,
             _ => Rep::canonical(ty)
         }
-    } 
+    }
 
     /// Returns the SSA values that this instruction **consumes** (takes ownership of).
     ///
@@ -243,6 +269,11 @@ impl Instruction {
 
             // StoreGlobal transfers ownership to the global environment
             Instruction::StoreGlobal { val_id, .. } => vec![*val_id],
+
+            // MakeRecord BORROWS its args (runtime_record_new increfs each
+            // field itself), RecordGet borrows its receiver — both covered by
+            // the catch-all, spelled out here because the asymmetry with
+            // MakeVector (which consumes) is deliberate. See §7.2.
 
             // All other instructions borrow their inputs
             _ => vec![],
@@ -366,6 +397,21 @@ impl Instruction {
                     dest: remap_tv(dest),
                     index: *index,
                 },
+
+            Instruction::MakeRecord { dest, type_id, args } =>
+                Instruction::MakeRecord {
+                    dest: remap_tv(dest),
+                    type_id: *type_id,
+                    args: args.iter().map(&remap_ssa).collect(),
+                },
+
+            Instruction::RecordGet { dest, value, type_id, field_index } =>
+                Instruction::RecordGet {
+                    dest: remap_tv(dest),
+                    value: remap_ssa(value),
+                    type_id: *type_id,
+                    field_index: *field_index,
+                },
         }
     }
 
@@ -399,6 +445,8 @@ impl Instruction {
             Instruction::LoadCapture { .. } => vec![],
             Instruction::TypeAssert { value, .. } => vec![*value],
             Instruction::Coerce { value, .. } => vec![*value],
+            Instruction::MakeRecord { args, .. } => args.clone(),
+            Instruction::RecordGet { value, .. } => vec![*value],
         }
     }
 }
@@ -735,6 +783,16 @@ impl fmt::Display for Instruction {
                  write!(f, "{} =  type_assert {}: {}", dest, value, expected_type),
             Instruction::Coerce { dest, value, from, to } =>
                  write!(f, "  {} = coerce {} ({} -> {})", dest, value, from, to),
+            Instruction::MakeRecord { dest, type_id, args } => {
+                write!(f, "  {} = makerecord #{}(", dest, type_id.0)?;
+                for (i, arg) in args.iter().enumerate() {
+                    if i > 0 { write!(f, ", ")?; }
+                    write!(f, "{}", arg)?;
+                }
+                write!(f, ")")
+            }
+            Instruction::RecordGet { dest, value, type_id, field_index } =>
+                write!(f, "  {} = recordget {}.#{}[{}]", dest, value, type_id.0, field_index),
         }
     }
 }
@@ -836,6 +894,70 @@ impl fmt::Display for CompilationState {
     }
 }
 
+
+#[cfg(test)]
+mod record_instruction_tests {
+    use super::*;
+
+    fn make_record(args: Vec<SsaId>) -> Instruction {
+        Instruction::MakeRecord {
+            dest: TypedValue::new(SsaId(9), Type::Record { tid: TypeId(0), sum: None }),
+            type_id: TypeId(0),
+            args,
+        }
+    }
+
+    fn record_get(value: SsaId) -> Instruction {
+        Instruction::RecordGet {
+            dest: TypedValue::new(SsaId(9), Type::Int),
+            value,
+            type_id: TypeId(0),
+            field_index: 1,
+        }
+    }
+
+    #[test]
+    fn make_record_borrows_its_args() {
+        // The deliberate asymmetry with MakeVector: runtime_record_new
+        // acquires its own field refs, so the optimizer must NOT retain args
+        // (that would leak one ref per field per construction).
+        let i = make_record(vec![SsaId(1), SsaId(2)]);
+        assert_eq!(i.uses(), vec![SsaId(1), SsaId(2)]);
+        assert!(i.consumes().is_empty(), "MakeRecord must borrow, not consume");
+    }
+
+    #[test]
+    fn record_get_borrows_its_receiver_and_dest_is_boxed() {
+        let i = record_get(SsaId(3));
+        assert_eq!(i.uses(), vec![SsaId(3)]);
+        assert!(i.consumes().is_empty());
+        // A declared-Int field is an honest Int^boxed until Phase X.
+        assert_eq!(i.dest_rep(&Type::Int), Rep::Boxed);
+    }
+
+    #[test]
+    fn record_instructions_remap_their_ssas_but_not_the_type_id() {
+        let ssa_map: HashMap<SsaId, SsaId> =
+            [(SsaId(1), SsaId(11)), (SsaId(2), SsaId(12)), (SsaId(3), SsaId(13)), (SsaId(9), SsaId(19))].into();
+        let blocks = HashMap::new();
+
+        match make_record(vec![SsaId(1), SsaId(2)]).remap(&ssa_map, &blocks) {
+            Instruction::MakeRecord { dest, type_id, args } => {
+                assert_eq!(dest.id, SsaId(19));
+                assert_eq!(type_id, TypeId(0), "type identity must survive cloning");
+                assert_eq!(args, vec![SsaId(11), SsaId(12)]);
+            }
+            _ => panic!("remap must preserve the variant"),
+        }
+        match record_get(SsaId(3)).remap(&ssa_map, &blocks) {
+            Instruction::RecordGet { value, field_index, .. } => {
+                assert_eq!(value, SsaId(13));
+                assert_eq!(field_index, 1);
+            }
+            _ => panic!("remap must preserve the variant"),
+        }
+    }
+}
 
 #[cfg(test)]
 mod instructions_tests {

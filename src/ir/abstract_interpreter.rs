@@ -500,6 +500,18 @@ impl<'n> AbstractInterpreter<'n> {
             // Captured vals are always boxed at runtime: (Any, Boxed).
             // type_applicator will inject Unbox if downstream usage needs a refined type
             Instruction::LoadCapture { .. } => Ok(Type::Any),
+            // Field access is typed with no inference work at all (§7.2): the
+            // declared field type is a def-table lookup. `dest_rep` forces
+            // Boxed, so a declared Int field is honest `Int^boxed`.
+            Instruction::MakeRecord { type_id, .. } => Ok(self.nss.record_type(*type_id)),
+            Instruction::RecordGet { type_id, field_index, .. } => {
+                Ok(self.nss.type_def(*type_id)
+                    .and_then(|def| match def {
+                        crate::ir::namespaces::TypeDef::Record { fields, .. } =>
+                            fields.get(*field_index as usize).map(|(_, ty)| ty.clone()),
+                    })
+                    .unwrap_or(Type::Any))
+            }
             Instruction::StoreGlobal { .. } => {
                 Ok(Type::Any)
             },
