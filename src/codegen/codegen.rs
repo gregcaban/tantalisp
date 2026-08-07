@@ -40,7 +40,32 @@ fn specialize_trampoline(
             return std::ptr::null();
         };
         let arg_tags = std::slice::from_raw_parts(arg_tags_ptr, arg_count as usize);
-        codegen.runtime_specialize(cs, namespaces, function_id, arg_tags)
+        // A panic in the specialization pipeline would unwind into the
+        // extern "C" runtime frame that called us and abort the process
+        // (the `(+ Int Float)` get_int_operand panic class). Contain it:
+        // record the panic as a runtime error and let the caller take the
+        // graceful null path. Compiler state may be mid-flight after a
+        // panic, but a degraded session beats no session — and the batch
+        // emitter has already kept the LLVM module itself consistent.
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            codegen.runtime_specialize(cs, namespaces, function_id, arg_tags)
+        })).unwrap_or_else(|payload| {
+            runtime::set_runtime_error(format!(
+                "internal compiler panic during runtime specialization of function {}: {}",
+                function_id, panic_message(&payload)));
+            std::ptr::null()
+        })
+    }
+}
+
+/// Best-effort extraction of a panic payload's message.
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "<non-string panic payload>".to_string()
     }
 }
 
@@ -91,7 +116,15 @@ fn method_resolve_trampoline(
             return std::ptr::null();
         };
         let keys = std::slice::from_raw_parts(type_keys_ptr, arg_count as usize);
-        codegen.runtime_resolve_method(cs, namespaces, method_id, keys)
+        // Same panic containment as specialize_trampoline — see there.
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            codegen.runtime_resolve_method(cs, namespaces, method_id, keys)
+        })).unwrap_or_else(|payload| {
+            runtime::set_runtime_error(format!(
+                "internal compiler panic during method dispatch of method {}: {}",
+                method_id, panic_message(&payload)));
+            std::ptr::null()
+        })
     }
 }
 
@@ -473,15 +506,10 @@ impl<'ctx> CodeGen<'ctx> {
             cs.functions.insert(*id, clone_fn);
         }
 
-        // Two-pass, mirroring emit_ns: declare ALL signatures first (a clone
-        // body may DirectCall a sibling from this batch), then emit bodies.
-        for (id, _) in &to_compile {
-            self.declare_function(cs, *id)?;
-        }
-        for (id, _) in &to_compile {
-            let f = &cs.functions[id];
-            self.emit_fn_body(f, cs)?;
-        }
+        // Two-pass via the guarded batch emitter: declare ALL signatures first
+        // (a clone body may DirectCall a sibling from this batch), then emit.
+        let batch: Vec<FunctionId> = to_compile.iter().map(|(id, _)| *id).collect();
+        self.emit_function_batch(cs, &batch)?;
 
         let fn_name = cs.functions.get(&clone_id)
             .map(|f| f.name.clone())
@@ -1073,25 +1101,16 @@ impl<'ctx> CodeGen<'ctx> {
                 new_functions.len(), ns.functions.len());
         }
 
-        // Pass 1: Declare new function signatures (skip originals — they're IR templates only)
-        for fid in &new_functions {
-            let f = &ns.functions[fid];
-            let is_original = !f.is_entry_point() && !ns.clone_origins.contains_key(fid);
-            if is_original {
-                continue;
-            }
-            self.declare_function(ns, *fid)?;
-        }
-
-        // Pass 2: Emit bodies for new functions (originals are skipped)
-        for fid in &new_functions {
-            let f = &ns.functions[fid];
-            let is_original = !f.is_entry_point() && !ns.clone_origins.contains_key(fid);
-            if is_original {
-                continue;
-            }
-            self.emit_fn_body(f, &ns)?;
-        }
+        // Declare-then-emit through the guarded batch emitter (originals are
+        // skipped — they're IR templates only).
+        let batch: Vec<FunctionId> = new_functions.iter()
+            .filter(|fid| {
+                let f = &ns.functions[fid];
+                f.is_entry_point() || ns.clone_origins.contains_key(fid)
+            })
+            .cloned()
+            .collect();
+        self.emit_function_batch(ns, &batch)?;
 
         let entry_fn = ns
             .get_entry_fn()
@@ -1100,6 +1119,69 @@ impl<'ctx> CodeGen<'ctx> {
         let entry_fn_name = entry_fn.name.clone();
 
         Ok(entry_fn_name)
+    }
+
+    /// Declare + emit a batch of functions with a poisoned-module guard,
+    /// shared by both compilation paths. Two layers:
+    ///
+    /// 1. An `Err` from declare/emit deletes every batch function from the
+    ///    LLVM module before propagating — a half-built body (unterminated
+    ///    block) makes the whole module invalid, and inkwell's `Module::clone`
+    ///    PANICS non-unwinding (process abort) on an invalid module. The
+    ///    boyer/Nil crash (2026-08-07) rode exactly that: `runtime_specialize`
+    ///    errored gracefully, but the next engine creation aborted.
+    /// 2. After emission each batch function runs LLVM verification, so
+    ///    invalid-but-successfully-emitted IR (the bug-#16 phi-mismatch
+    ///    class, where no step ever returned `Err`) becomes a recoverable
+    ///    error at its source instead of a later abort.
+    ///
+    /// Deleting the WHOLE batch on failure is sound: nothing emitted before
+    /// this batch can reference a batch function (older bodies were emitted
+    /// when these didn't exist), and intra-batch references die together.
+    fn emit_function_batch(&mut self, cs: &mut CompilationState, batch: &[FunctionId]) -> Result<()> {
+        let result = (|| -> Result<()> {
+            for fid in batch {
+                self.declare_function(cs, *fid)?;
+            }
+            for fid in batch {
+                let f = &cs.functions[fid];
+                self.emit_fn_body(f, cs)?;
+            }
+            for fid in batch {
+                let f = &cs.functions[fid];
+                if let Some(llvm_f) = self.module.get_function(&f.name) {
+                    if !llvm_f.verify(false) {
+                        bail!("emitted IR for '{}' failed LLVM verification — a compiler bug; \
+the function batch was discarded and the session continues", f.name);
+                    }
+                }
+            }
+            Ok(())
+        })();
+
+        if let Err(e) = result {
+            for fid in batch {
+                if let Some(f) = cs.functions.get(fid) {
+                    if let Some(llvm_f) = self.module.get_function(&f.name) {
+                        unsafe { llvm_f.delete(); }
+                    }
+                    let param_types: Vec<Type> = f.params.iter().map(|p| p.ty().clone()).collect();
+                    let key = self.function_key(*fid, &param_types);
+                    self.functions.remove(&key);
+                }
+                self.emitted_functions.remove(fid);
+                // The failed clones are junk at the IR level too: left in
+                // cs.functions unemitted, emit_ns would retry — and re-fail —
+                // them on EVERY subsequent line (a sticky session-wide error).
+                // Evict them and their spec-cache entries, so only an explicit
+                // re-request re-attempts (and re-reports) the failure.
+                cs.functions.remove(fid);
+                cs.specialization_cache.retain(|_, cid| cid != fid);
+                cs.clone_origins.remove(fid);
+            }
+            return Err(e);
+        }
+        Ok(())
     }
 
     /// Declare a function's LLVM signature from its IR params/return and
