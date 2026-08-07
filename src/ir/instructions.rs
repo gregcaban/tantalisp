@@ -63,11 +63,23 @@ pub enum Instruction {
     Release {
         value: SsaId
     },
-    // Runtime type assertion 
+    // Runtime type assertion
     TypeAssert {
         dest:TypedValue,
         value: SsaId,
         expected_type: Type
+    },
+    // Occurrence narrowing (SP1): a branch-head def of the scrutinee of an
+    // `(if s …)` truthiness test. Unlike TypeAssert it carries NO expected
+    // type — at build time the scrutinee's type is usually unknown; inference
+    // computes the dest type from the value's CURRENT type and the branch
+    // polarity (`narrow_truthy`/`narrow_falsy`), and recomputes it in every
+    // specialized clone. Lowered beside TypeAssert into Box/Unbox/elide;
+    // never reaches codegen.
+    Narrow {
+        dest: TypedValue,
+        value: SsaId,
+        truthy: bool
     },
     // Numeric coercion 
     Coerce { 
@@ -158,6 +170,7 @@ impl Instruction {
                     | Instruction::StoreGlobal { dest, ..}
                     | Instruction::LoadCapture { dest, .. }
                     | Instruction::TypeAssert { dest, .. }
+                    | Instruction::Narrow { dest, .. }
                     | Instruction::MakeRecord { dest, .. }
                     | Instruction::RecordGet { dest, .. }
                     | Instruction::MethodCall { dest, .. }
@@ -184,6 +197,7 @@ impl Instruction {
             | Instruction::StoreGlobal { dest, .. }
             | Instruction::LoadCapture { dest, .. }
             | Instruction::TypeAssert { dest, .. }
+            | Instruction::Narrow { dest, .. }
             | Instruction::MakeRecord { dest, .. }
             | Instruction::RecordGet { dest, .. }
             | Instruction::MethodCall { dest, .. }
@@ -375,6 +389,8 @@ impl Instruction {
                 Instruction::Release { value: remap_ssa(value) },
             Instruction::TypeAssert { dest, value, expected_type } =>
                 Instruction::TypeAssert { dest: remap_tv(dest),  value: remap_ssa(value), expected_type: expected_type.clone() },
+            Instruction::Narrow { dest, value, truthy } =>
+                Instruction::Narrow { dest: remap_tv(dest), value: remap_ssa(value), truthy: *truthy },
             Instruction::Coerce { dest, value, from, to } =>
                 Instruction::Coerce { dest: remap_tv(dest), value: remap_ssa(value), from: from.clone(), to: to.clone() },
                 
@@ -470,6 +486,7 @@ impl Instruction {
             Instruction::StoreGlobal { val_id, .. } => vec![val_id.clone()],
             Instruction::LoadCapture { .. } => vec![],
             Instruction::TypeAssert { value, .. } => vec![*value],
+            Instruction::Narrow { value, .. } => vec![*value],
             Instruction::Coerce { value, .. } => vec![*value],
             Instruction::MakeRecord { args, .. } => args.clone(),
             Instruction::RecordGet { value, .. } => vec![*value],
@@ -809,6 +826,9 @@ impl fmt::Display for Instruction {
                 write!(f, "  {} = load_capture {}", dest, index),
             Instruction::TypeAssert { dest, value, expected_type } =>
                  write!(f, "{} =  type_assert {}: {}", dest, value, expected_type),
+            Instruction::Narrow { dest, value, truthy } =>
+                 write!(f, "  {} = narrow[{}] {}", dest,
+                    if *truthy { "truthy" } else { "falsy" }, value),
             Instruction::Coerce { dest, value, from, to } =>
                  write!(f, "  {} = coerce {} ({} -> {})", dest, value, from, to),
             Instruction::MakeRecord { dest, type_id, args } => {

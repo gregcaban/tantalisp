@@ -1052,6 +1052,32 @@ impl<'n> IrLoweringContext<'n> {
         Ok(dest_id)
     }
 
+    /// Emit a branch-head `Narrow` def for `scrutinee` (if `emit_if` found a
+    /// narrowable one) and rebind it in the env; returns what `restore_binding`
+    /// needs to undo it after the branch body. The build-time dest type is the
+    /// narrow of the CURRENT static type (usually a no-op on `Any`) — inference
+    /// recomputes it per specialized clone, which is where the win lives.
+    fn bind_narrowed(&mut self, scrutinee: &Option<String>, value: SsaId, truthy: bool)
+        -> Result<Option<(String, SsaId)>>
+    {
+        let Some(name) = scrutinee else { return Ok(None) };
+        let vty = self.get_ssa_type(value)?.ty;
+        let ty = if truthy { vty.narrow_truthy() } else { vty.narrow_falsy() };
+        let dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, ty);
+        let dest_id = dest.id;
+        let bb = self.current_block()?;
+        bb.emit(Instruction::Narrow { dest, value, truthy });
+        let old = self.env.insert(name.clone(), dest_id)
+            .expect("bind_narrowed: scrutinee was checked to be a local binding");
+        Ok(Some((name.clone(), old)))
+    }
+
+    fn restore_binding(&mut self, saved: Option<(String, SsaId)>) {
+        if let Some((name, old)) = saved {
+            self.env.insert(name, old);
+        }
+    }
+
     fn lower_sequence(&mut self, exprs:&[SExpr]) -> Result<Vec<SsaId>> {
         if exprs.is_empty() {
             return    Ok(vec![self.emit_nil()?]); 
@@ -1064,7 +1090,19 @@ impl<'n> IrLoweringContext<'n> {
     
     fn emit_if(&mut self, pred: &SExpr, truthy_exprs: &SExpr, falsy_exprs: &SExpr) -> Result<SsaId> {
         let cond_val = self.lower_expr(pred)?;
-        
+
+        // Occurrence narrowing (SP1): a bare-symbol scrutinee bound to a LOCAL
+        // gets a `Narrow` def at each branch head, and the branch body's uses
+        // resolve to the narrowed SSA through the env — no IR rewriting. This
+        // also covers `if-let`, which macro-expands to (let [s e] (if s …)).
+        // Globals are skipped: each use loads them fresh via LoadGlobal.
+        let scrutinee = match pred {
+            SExpr::Symbol(ns, name)
+                if self.namespaces.is_current(ns) && self.env.contains_key(name) =>
+                    Some(name.clone()),
+            _ => None,
+        };
+
         //define Basic Blocks for the branch
         let truthy_bb = self.builder.fresh_bloc();
         let falsy_bb = self.builder.fresh_bloc();
@@ -1073,16 +1111,20 @@ impl<'n> IrLoweringContext<'n> {
         let entry_bb = self.current_block()?;
         entry_bb.terminate(Terminator::Branch { condition: cond_val, truthy_block: truthy_bb, falsy_block: falsy_bb });
 
-        // truthy (then) block 
+        // truthy (then) block
         self.builder.switch_block(truthy_bb);
+        let saved = self.bind_narrowed(&scrutinee, cond_val, true)?;
         let t_val = self.lower_expr(truthy_exprs)?;
+        self.restore_binding(saved);
         let t_end_block = self.current_block()?;
         t_end_block.terminate(Terminator::Jump { target: merge_bb });
         let t_end_block = self.builder.current_block;
 
         // falsy (else) block
         self.builder.switch_block(falsy_bb);
+        let saved = self.bind_narrowed(&scrutinee, cond_val, false)?;
         let f_val = self.lower_expr(falsy_exprs)?;
+        self.restore_binding(saved);
         let f_end_block = self.current_block()?;
         f_end_block.terminate(Terminator::Jump { target: merge_bb });
         let f_end_block = self.builder.current_block;
