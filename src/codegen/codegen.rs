@@ -618,22 +618,24 @@ impl<'ctx> CodeGen<'ctx> {
             // permanently, so no more information is coming.
             Resolution::NoMethod | Resolution::Unresolved if entry.fallback.is_some() =>
                 entry.fallback.unwrap(),
-            // Phase O: the seeded rows of an adopted-but-unextended operator
-            // are narrower than the operator itself — nothing matches
-            // `(+ 1 2.5)`, and answering "no method '+' for (Int, Float)"
-            // would be a lie. The wrapper collapses to the operator's own
-            // codegen, mixed-numeric coercion and all.
-            _ if entry.intrinsic_only().is_some() => {
-                let op = entry.intrinsic_only().unwrap();
-                crate::ir::ir_builder::intrinsic_wrapper(cs, &op, arg_types.len())
-            }
-            _ => {
-                runtime::set_runtime_error(format!(
-                    "no method '{}' for ({})",
-                    method_name,
-                    arg_types.iter().map(|t| nss.display_type(t)).collect::<Vec<_>>().join(", ")));
-                return std::ptr::null();
-            }
+            // Phase O: the seeded rows of an adopted operator are narrower
+            // than the operator itself — nothing matches `(+ 1 2.5)`, and
+            // answering "no method '+' for (Int, Float)" would be a lie. The
+            // wrapper collapses to the operator's own codegen, mixed-numeric
+            // coercion and all. Only the WIDENED reading rescues a miss here:
+            // runtime keys are concrete, so a miss the coercion cannot reach
+            // is a genuine "no method" and must be reported as one rather than
+            // compiled into a PrimOp that dies on the operand's tag.
+            _ => match entry.widened_intrinsic(&arg_types) {
+                Some(op) => crate::ir::ir_builder::intrinsic_wrapper(cs, &op, arg_types.len()),
+                None => {
+                    runtime::set_runtime_error(format!(
+                        "no method '{}' for ({})",
+                        method_name,
+                        arg_types.iter().map(|t| nss.display_type(t)).collect::<Vec<_>>().join(", ")));
+                    return std::ptr::null();
+                }
+            },
         };
 
         match self.specialize_for_types(cs, nss, impl_fid, arg_types) {

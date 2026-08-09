@@ -951,21 +951,40 @@ impl<'n> IrLoweringContext<'n> {
                     .map(|t| t.substitute(&bindings)).collect();
                 let declared_ret = declared_sig.return_type.substitute(&bindings);
 
-                // Annotate the dispatched-on first param with the impl type so
-                // the body lowers fully typed. An explicit annotation is left
-                // alone (it will be validated like any annotation).
+                // What this impl dispatches on, position by position — which is
+                // also what the body must see, so the two are decided together
+                // and the bare params get annotated with the answer.
+                //
+                // Receiver-first is the protocol convention: `(first [s] …)`
+                // dispatches on `s` alone and the declared sig types the rest.
+                // The OPERATOR core is different. `(+ [a b] …)` on Complex
+                // means Complex + Complex, not Complex + Numeric, because its
+                // declared sig summarizes what is registered rather than
+                // stating a contract this impl is filling in — so every bare
+                // position defaults to the impl type. A mixed row is then an
+                // explicit, separate registration: `(+ [a b@Int] …)`.
+                let homogeneous = self.namespaces.method_entry(mid)
+                    .map(|e| e.sig_is_a_summary()).unwrap_or(false);
                 let mut impl_params = params.clone();
-                if let SExpr::Symbol(_, _) = &impl_params[0] {
-                    impl_params[0] = SExpr::List(vec![
-                        SExpr::symbol("@"), impl_params[0].clone(), ty_form.clone()]);
+                let mut dispatch = Vec::with_capacity(params.len());
+                for (k, p) in params.iter().enumerate() {
+                    match self.extract_type_annotation(p)?.1 {
+                        // An explicit annotation is left alone — it will be
+                        // validated like any other.
+                        Some(annotated) => dispatch.push(annotated),
+                        None if k == 0 || homogeneous => {
+                            impl_params[k] = SExpr::List(vec![
+                                SExpr::symbol("@"), p.clone(), ty_form.clone()]);
+                            dispatch.push(impl_ty.clone());
+                        }
+                        None => dispatch.push(declared_params[k].clone()),
+                    }
                 }
+
                 let closure_ssa = self.emit_lambda(&impl_params, mbody)?;
                 let fn_id = self.compilation_state.lookup_ssa_info(&closure_ssa)
                     .and_then(|info| info.function_id)
                     .ok_or_else(|| anyhow!("extend-type: impl lambda produced no function id"))?;
-
-                let mut dispatch = vec![impl_ty.clone()];
-                dispatch.extend(declared_params.iter().skip(1).cloned());
 
                 let method_display = format!("{proto_name}/{mname}");
                 let entry = self.namespaces.method_entry_mut(mid)
@@ -987,6 +1006,19 @@ impl<'n> IrLoweringContext<'n> {
                             eprintln!("WARNING: overriding existing {method_display} impl for {ty_name}");
                         }
                         entry.impls.remove(pos);
+                    }
+                    // Phase O's sig-widening rule. For the operator core the
+                    // declared sig is a SUMMARY of the registered dispatch
+                    // types, and backward inference narrows unrefined params
+                    // against it: leaving `+` declared `(Numeric, Numeric)`
+                    // after a record registers would keep specializing
+                    // `(fn [x] (+ x 1))` to `(Int) -> Int` for an operator
+                    // that is no longer numeric-only. A protocol's sig is a
+                    // contract instead, and an arriving impl cannot move it.
+                    if entry.sig_is_a_summary() {
+                        for (slot, arg) in entry.sig.params.iter_mut().zip(&dispatch) {
+                            *slot = slot.join(arg);
+                        }
                     }
                     entry.impls.push(crate::ir::method_table::MethodImpl {
                         dispatch,
@@ -1609,7 +1641,7 @@ impl<'n> IrLoweringContext<'n> {
         if let SExpr::Symbol(ns, sym) = fun {
             if !self.env.contains_key(sym) {
                 let method_op = self.namespaces.resolve_method(ns, sym)
-                    .map(|(_, me)| me.operator().or_else(|| me.intrinsic_only()));
+                    .map(|(_, me)| me.operator().or_else(|| me.shortcut_for(&arg_types)));
                 match method_op {
                     Some(Some(op)) => {
                         let ret = op.result_type_rep(&arg_types);

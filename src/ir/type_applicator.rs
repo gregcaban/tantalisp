@@ -214,6 +214,16 @@ impl TypeApplicator {
                                                 };
                                             }
                                         }
+                                    } else if let Some(op) = entry.widened_intrinsic(&arg_types) {
+                                        // Mixed numerics: no row matches, but
+                                        // the PrimOp does once the coercion
+                                        // pass — which runs after this one, on
+                                        // PrimOps — widens the narrow operand.
+                                        *i = Instruction::PrimOp {
+                                            dest: dest.clone(),
+                                            op,
+                                            args: args.clone(),
+                                        };
                                     }
                                 }
                                 _ => {}
