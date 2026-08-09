@@ -171,6 +171,7 @@ impl TypeApplicator {
                             let arg_types: Vec<Type> = args.iter()
                                 .map(|a| ns.lookup_ssa_type(a).cloned().unwrap_or(Type::Any))
                                 .collect();
+                            let fallback = entry.fallback;
                             match entry.resolve(&arg_types) {
                                 crate::ir::method_table::Resolution::One(mi) => match &mi.body {
                                     crate::ir::method_table::MethodBody::Function(fid) => {
@@ -194,6 +195,27 @@ impl TypeApplicator {
                                         };
                                     }
                                 },
+                                // Top-type impl (`extend-type Any …`): a
+                                // NoMethod with a registered fallback
+                                // rewrites to a DirectCall to the fallback's
+                                // clone for these arg types — mirrors the
+                                // One(Function) path, including the
+                                // concrete-args gate.
+                                crate::ir::method_table::Resolution::NoMethod => {
+                                    if let Some(fid) = fallback {
+                                        if let Some(key) = SpecKey::for_concrete_call(
+                                            ns, fid, args, SpecAbi::Canonical)
+                                        {
+                                            if let Some(clone_id) = spec_cache.get(&key) {
+                                                *i = Instruction::DirectCall {
+                                                    dest: dest.clone(),
+                                                    func: *clone_id,
+                                                    args: args.clone(),
+                                                };
+                                            }
+                                        }
+                                    }
+                                }
                                 _ => {}
                             }
                         }

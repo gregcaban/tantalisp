@@ -32,8 +32,12 @@
     (reduce-helper f (f acc (first s)) (rest s))
     acc))
 
+;; SP3: reduce IS reduce-internal — the collection drives the loop.
+;; Types without a registered impl land on the Top-type (extend-type Any)
+;; seq-walk in core.tlsp, so this is total; registered impls (Vector,
+;; String, arrays) iterate internally with no per-step seq allocation.
 (defn reduce [f acc coll]
-  (reduce-helper f acc (seq coll)))
+  (reduce-internal coll f acc))
 
 (defn length [coll]
   (count coll))

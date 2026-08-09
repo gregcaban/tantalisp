@@ -541,6 +541,7 @@ impl<'n> AbstractInterpreter<'n> {
                     .collect();
                 let entry = self.nss.method_entry(*method)
                     .ok_or_else(|| anyhow!("MethodCall to unknown method {method}"))?;
+                let fallback = entry.fallback;
                 match entry.resolve(&arg_types) {
                     Resolution::One(mi) => match &mi.body {
                         crate::ir::method_table::MethodBody::Function(fid) => {
@@ -554,6 +555,17 @@ impl<'n> AbstractInterpreter<'n> {
                             Ok(self.method_result_type(op, &arg_types))
                         }
                     },
+                    // The Top-type impl (`extend-type Any …`, the fallback
+                    // slot): NoMethod with a registered fallback analyzes it
+                    // like a chosen impl — Julia-style, the "most general
+                    // method". It even specializes per concrete receiver.
+                    Resolution::NoMethod if fallback.is_some() => {
+                        let fid = fallback.unwrap();
+                        let arg_fn_ids: Vec<Option<FunctionId>> = args.iter()
+                            .map(|a| self.cs.lookup_ssa_info(a).and_then(|i| i.function_id))
+                            .collect();
+                        self.analyze_function(fid, &arg_types, &arg_fn_ids, SpecAbi::Canonical)
+                    }
                     // sanitize: a parametric protocol's declared return may
                     // mention type vars / protocol types — at a dynamic
                     // boundary those are Any.

@@ -2597,6 +2597,65 @@ mod codegen_test {
         assert_eq!(lisp.eval("(map first (list (VecSeq [7 8] 0) (list 9)))").unwrap(), "(7 9)");
     }
 
+    // --- SP3: Reducible + the Top-type impl (extend-type Any) --------------
+    // prelude reduce = (reduce-internal coll f acc). Registered impls
+    // (Vector index loop, String char-at loop, per-element array loops)
+    // iterate internally; everything else lands on the `extend-type Any`
+    // seq-walk — Clojure's CollReduce-extends-Object, routed internally to
+    // the entry's fallback slot (never a dispatch row).
+
+    #[test]
+    fn test_reduce_dispatches_per_receiver() {
+        let mut lisp = new_lisp();
+        assert_eq!(lisp.eval("(reduce + 0 (list 1 2 3))").unwrap(), "6");
+        assert_eq!(lisp.eval("(reduce + 0 [1 2 3])").unwrap(), "6");
+        assert_eq!(lisp.eval("(reduce + 0.0 (array Float 1.5 2.5))").unwrap(), "4.0");
+        assert_eq!(lisp.eval("(reduce + 0 (array Int 1 2 3))").unwrap(), "6");
+        assert_eq!(lisp.eval(r#"(reduce (fn [acc c] (+ acc (char-int c))) 0 "ab")"#).unwrap(), "195");
+        assert_eq!(lisp.eval("(reduce (fn [acc e] (+ acc (nth e 1))) 0 {:a 1 :b 2})").unwrap(), "3");
+        assert_eq!(lisp.eval("(reduce + 0 nil)").unwrap(), "0");
+        assert_eq!(lisp.eval("(sum [1 2 3 4])").unwrap(), "10");
+    }
+
+    #[test]
+    fn test_top_type_impl_is_the_fallback_slot() {
+        let mut lisp = new_lisp();
+        // A record implementing only Seqable+Seq reduces through the
+        // Top-type seq-walk — no Reducible impl of its own.
+        lisp.eval("(deftype R3 [n@Int limit@Int])").unwrap();
+        lisp.eval("(extend-type R3 (Seqable Int) (seq [r] (if (< (.n r) (.limit r)) r nil)))").unwrap();
+        lisp.eval("(extend-type R3 (Seq Int) (first [r] (.n r)) (rest [r] (if (< (+ (.n r) 3) (.limit r)) (R3. (+ (.n r) 3) (.limit r)) nil)))").unwrap();
+        assert_eq!(lisp.eval("(reduce + 0 (R3. 0 10))").unwrap(), "18");
+        assert_eq!(lisp.eval("(sum (R3. 0 10))").unwrap(), "18");
+
+        // Structurally: (extend-type Any …) landed in the FALLBACK slot,
+        // not as a dispatch row — no [Any] row exists to starve the
+        // dynamic tier (the SP1 c2 lesson).
+        let (_, entry) = lisp.namespaces.resolve_method("core", "reduce-internal")
+            .expect("reduce-internal entry must exist");
+        assert!(entry.fallback.is_some(), "the Any impl must occupy the fallback slot");
+        assert!(!entry.impls.iter().any(|m| m.dispatch[0] == Type::Any),
+            "no [Any] dispatch row may exist");
+
+        // Methods WITHOUT a Top-type impl keep their NoMethod error.
+        let e = lisp.eval("(first 42)").unwrap_err().to_string();
+        assert!(e.contains("no method"), "got: {e}");
+    }
+
+    #[test]
+    fn test_extend_type_any_is_userland_open() {
+        // The catch-all is ordinary open extension — a user protocol can
+        // register one at any time, and specific impls still beat it.
+        let mut lisp = new_bare();
+        lisp.eval("(defprotocol Describe (describe [x] String))").unwrap();
+        lisp.eval(r#"(extend-type Any Describe (describe [x] (str "some " x)))"#).unwrap();
+        lisp.eval("(deftype Pt [x@Int])").unwrap();
+        lisp.eval(r#"(extend-type Pt Describe (describe [p] (str "point " (.x p))))"#).unwrap();
+        assert_eq!(lisp.eval("(describe 42)").unwrap(), "some 42", "fallback for non-implementors");
+        assert_eq!(lisp.eval("(describe (Pt. 3))").unwrap(), "point 3", "specific impl wins");
+        assert_eq!(lisp.eval(r#"(describe "s")"#).unwrap(), "some s");
+    }
+
     // --- Native arrays (native-arrays.md Phase A) --------------------------
     // Fixed-length contiguous MUTABLE buffers of unboxed scalars — the
     // Java-arrays-in-Clojure role. Not a collection: identity equality, no

@@ -289,8 +289,10 @@ impl<'n> IrLoweringContext<'n> {
                 let proto_name = proto_name.clone();
                 self.lower_defprotocol(&proto_name, &type_params, method_decls)
             }
-            [e, SExpr::Symbol(_, ty_name), groups @ ..] if is_extend_type(e) =>
-                self.lower_extend_type(ty_name, groups),
+            // Target is a type FORM: a bare name (`Point`, `Vector`, `Any` —
+            // the Top-type catch-all) or a parametric form (`(Array Float)`).
+            [e, ty_form, groups @ ..] if is_extend_type(e) =>
+                self.lower_extend_type(ty_form, groups),
             // (.x p) — record field access; `..` etc. are not field syntax.
             [SExpr::Symbol(_, dot), receiver]
                 if dot.len() > 1 && dot.starts_with('.') && !dot.starts_with("..") =>
@@ -857,10 +859,21 @@ impl<'n> IrLoweringContext<'n> {
         }
     }
 
-    fn lower_extend_type(&mut self, ty_name: &str, groups: &[SExpr]) -> Result<SsaId> {
-        let impl_ty = self.namespaces.resolve_type(ty_name)
-            .ok_or_else(|| anyhow!("extend-type: unknown type '{ty_name}'"))?;
-        if !impl_ty.is_concrete() {
+    fn lower_extend_type(&mut self, ty_form: &SExpr, groups: &[SExpr]) -> Result<SsaId> {
+        let ty_name = format!("{ty_form}");
+        let ty_name = ty_name.as_str();
+        let impl_ty = self.extract_type(ty_form)
+            .map_err(|e| anyhow!("extend-type: unknown type '{ty_name}' ({e})"))?;
+        // `(extend-type Any …)` is the universal catch-all registration —
+        // Clojure's `extend-type Object` (CollReduce's own fallback is built
+        // this way), Elixir's `defimpl … for: Any`. Userland it is an
+        // ordinary Type => impl mapping entry at the Top type that every
+        // specific impl beats; internally it lands in the entry's FALLBACK
+        // slot rather than a dispatch row, so static resolution on abstract
+        // args stays Unresolved and the dynamic tier keeps specializing
+        // (the SP1 c2 starvation lesson — semantically invisible routing).
+        let is_universal = matches!(impl_ty, Type::Any);
+        if !is_universal && !impl_ty.is_concrete() {
             bail!("extend-type: '{ty_name}' is not a concrete type — only concrete types appear in dispatch tuples (Phases M/P)");
         }
 
@@ -928,7 +941,7 @@ impl<'n> IrLoweringContext<'n> {
                 let mut impl_params = params.clone();
                 if let SExpr::Symbol(_, _) = &impl_params[0] {
                     impl_params[0] = SExpr::List(vec![
-                        SExpr::symbol("@"), impl_params[0].clone(), SExpr::symbol(ty_name)]);
+                        SExpr::symbol("@"), impl_params[0].clone(), ty_form.clone()]);
                 }
                 let closure_ssa = self.emit_lambda(&impl_params, mbody)?;
                 let fn_id = self.compilation_state.lookup_ssa_info(&closure_ssa)
@@ -941,20 +954,30 @@ impl<'n> IrLoweringContext<'n> {
                 let method_display = format!("{proto_name}/{mname}");
                 let entry = self.namespaces.method_entry_mut(mid)
                     .ok_or_else(|| anyhow!("extend-type: method entry for '{mname}' vanished"))?;
-                if let Some(pos) = entry.impls.iter().position(|m| m.dispatch == dispatch) {
-                    // Replacing a USER impl warns (probable redefinition
-                    // mistake); replacing an Intrinsic row is upgrading a
-                    // default (e.g. deftype's auto-Counted row) — silent.
-                    if matches!(entry.impls[pos].body, crate::ir::method_table::MethodBody::Function(_)) {
-                        eprintln!("WARNING: overriding existing {method_display} impl for {ty_name}");
+                if is_universal {
+                    // The Top-type impl: the fallback slot, hit only when no
+                    // specific impl matched (NoMethod at every resolution
+                    // site). Never a row — see the routing note above.
+                    if entry.fallback.is_some() {
+                        eprintln!("WARNING: overriding existing {method_display} impl for Any");
                     }
-                    entry.impls.remove(pos);
+                    entry.fallback = Some(fn_id);
+                } else {
+                    if let Some(pos) = entry.impls.iter().position(|m| m.dispatch == dispatch) {
+                        // Replacing a USER impl warns (probable redefinition
+                        // mistake); replacing an Intrinsic row is upgrading a
+                        // default (e.g. deftype's auto-Counted row) — silent.
+                        if matches!(entry.impls[pos].body, crate::ir::method_table::MethodBody::Function(_)) {
+                            eprintln!("WARNING: overriding existing {method_display} impl for {ty_name}");
+                        }
+                        entry.impls.remove(pos);
+                    }
+                    entry.impls.push(crate::ir::method_table::MethodImpl {
+                        dispatch,
+                        return_type: TypeRep::boxed(declared_ret.clone()),
+                        body: crate::ir::method_table::MethodBody::Function(fn_id),
+                    });
                 }
-                entry.impls.push(crate::ir::method_table::MethodImpl {
-                    dispatch,
-                    return_type: TypeRep::boxed(declared_ret.clone()),
-                    body: crate::ir::method_table::MethodBody::Function(fn_id),
-                });
                 any_impl = true;
                 i += 1;
             }
