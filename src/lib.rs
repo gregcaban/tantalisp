@@ -111,7 +111,14 @@ impl<'l> Tantalisp<'l> {
     fn load_core(&mut self) {
         const CORE_SOURCE: &str = include_str!("../core.tlsp");
         let saved = self.namespaces.current_name.clone();
+        // The --print-ir pre-pass LOWERS the program a second time (it is a
+        // dry run over the same CompilationState/Namespaces), which core.tlsp
+        // cannot survive: `defprotocol` is not idempotent — the second
+        // declaration hits §14.3's same-namespace collision rule. Suppress it
+        // here; --print-ir exists to show the USER's IR anyway.
+        let saved_print_ir = std::mem::replace(&mut self.print_ir, false);
         let result = self.eval_source(CORE_SOURCE);
+        self.print_ir = saved_print_ir;
         self.namespaces.set_current(&saved);
         result.expect("core.tlsp failed to load — a build-level bug, not a user error");
     }
@@ -248,7 +255,11 @@ impl<'l> Tantalisp<'l> {
                     .map_err(|e| anyhow!("Failed to read prelude: {}", e))?;
                 //load prelude into CORE
                 let saved = self.namespaces.current_name.clone();
+                // Same reason as load_core: the pre-pass would lower the
+                // prelude a second time, and --print-ir is for the user's IR.
+                let saved_print_ir = std::mem::replace(&mut self.print_ir, false);
                 let result = self.eval_source(&prelude_source);
+                self.print_ir = saved_print_ir;
                 self.namespaces.set_current(&saved);
                 result?;
                 println!("Loaded standard library from {}", prelude_path);
