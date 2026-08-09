@@ -2801,6 +2801,7 @@ mod codegen_test {
         assert!(e.contains("no method"), "an unannotated param must fail as a method-miss, got: {e}");
     }
 
+
     // --- Native arrays (native-arrays.md Phase A) --------------------------
     // Fixed-length contiguous MUTABLE buffers of unboxed scalars — the
     // Java-arrays-in-Clojure role. Not a collection: identity equality, no
@@ -2918,6 +2919,28 @@ mod codegen_test {
         lisp.eval("(def g (fn [a@(Array Float) i@Int] (if (< i 2) (aget a i) 7.5)))").unwrap();
         assert_eq!(lisp.eval("(g (array Float 1.5 2.5) 0)").unwrap(), "1.5");
         assert_eq!(lisp.eval("(g (array Float 1.5 2.5) 5)").unwrap(), "7.5");
+    }
+
+    #[test]
+    fn test_phi_over_mixed_representations_of_one_type() {
+        // Regression for the mixed-REP phi (unmasked by the fix above): an
+        // `if` whose branches produce the SAME type in DIFFERENT machine
+        // forms — a boxed field/element load against a native literal. The
+        // phi-input pass keyed on types, saw a plain `Int` phi whose
+        // canonical rep is native, and skipped it; LLVM then rejected
+        // "PHI node operands are not the same type".
+        let mut lisp = new_bare();
+        lisp.eval("(deftype P [x@Int])").unwrap();
+        lisp.eval("(def g (fn [p@P i@Int] (if (< i 2) (.x p) 7)))").unwrap();
+        assert_eq!(lisp.eval("(g (P. 5) 0)").unwrap(), "5", "boxed RecordGet branch");
+        assert_eq!(lisp.eval("(g (P. 5) 9)").unwrap(), "7", "native literal branch");
+
+        // The same shape through a collection op — `(first xs)` is honest
+        // `Int^boxed`, the literal is native. This one is plain idiomatic
+        // Lisp, which is how long-lived the bug was.
+        lisp.eval("(def h (fn [xs] (if xs (first xs) 0)))").unwrap();
+        assert_eq!(lisp.eval("(h (list 3))").unwrap(), "3");
+        assert_eq!(lisp.eval("(h nil)").unwrap(), "0");
     }
 
     // --- SP2: strings are seqs (StrSeq), maps/sets seq as entries ---------
