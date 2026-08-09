@@ -1065,6 +1065,12 @@ pub enum Operator {
         NanoTime,
         // (str a b …) — variadic display-form concatenation (Show groundwork)
         Str,
+        // Low-level UTF-8 string primitives (SP2 StrSeq). (char-at s i) is
+        // the char starting at BYTE offset i — nil past the end or on a
+        // non-boundary offset; (char-int c) is the Unicode codepoint.
+        // core.tlsp derives char-width (the byte step) from the codepoint.
+        CharAt,
+        CharInt,
         // require ns
         Require,
         // Dynamic `.field` on an Any receiver — args are (receiver,
@@ -1126,6 +1132,8 @@ pub(crate) const PRIMOP_NAMES: &[(&str, Operator)] = &[
     ("println", Operator::Println),
     ("nano-time", Operator::NanoTime),
     ("str", Operator::Str),
+    ("char-at", Operator::CharAt),
+    ("char-int", Operator::CharInt),
     // require ns
     ("require", Operator::Require),
     // Collection constructors (list/cons already listed above)
@@ -1193,6 +1201,8 @@ impl Operator {
             Println => vec![Type::Any],
             NanoTime => vec![],
             Str => vec![],
+            CharAt => vec![Type::String, Type::Int],
+            CharInt => vec![Type::Char],
             Require => vec![Type::Any],
             RecordGetDyn => vec![Type::Any, Type::String],
         }
@@ -1282,6 +1292,8 @@ impl Operator {
             "println" => Some(Operator::Println),
             "nano-time" => Some(Operator::NanoTime),
             "str" => Some(Operator::Str),
+            "char-at" => Some(Operator::CharAt),
+            "char-int" => Some(Operator::CharInt),
             // require ns
             "require" => Some(Operator::Require),
             // Collection constructors (list/cons already matched above)
@@ -1414,6 +1426,8 @@ impl Operator {
             Println => Type::Any, // returns nil
             NanoTime => Type::Int,
             Str => Type::String,
+            CharAt => Type::Nil.join(&Type::Char), // (? Char) — nil past the end
+            CharInt => Type::Int,
             Require => Type::Any, // returns nil
             RecordGetDyn => Type::Any, // unknown field of an unknown record
         }
@@ -1425,7 +1439,7 @@ impl Operator {
             // -> *mut LispValLayout
             Count | First | Rest | Seq | EmptyQ | Get | Nth | Conj | ContainsQ
             | SetContains | MapGet | MapContains | ListHead | VectorGet
-            | RecordGetDyn => Rep::Boxed,
+            | RecordGetDyn | CharAt => Rep::Boxed,
             // everything else: rep follows the type
             _ => Rep::canonical(ty),
         }

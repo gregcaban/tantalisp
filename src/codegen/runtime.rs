@@ -1522,12 +1522,11 @@ pub extern "C" fn runtime_poly_count(coll: *mut LispValLayout) -> *mut LispValLa
                 tl_set.0.len() as i64
             }
             TAG_STRING => {
+                // CHARS, not bytes — count must agree with what (seq s)
+                // yields ("héllo" is 5, not 6). SP2 fix; was a byte strlen.
                 let cstr = (*coll).data as *const i8;
-                {
-                    let mut len = 0i64;
-                    let mut p = cstr;
-                    while *p != 0 { len += 1; p = p.add(1); }
-                    len
+                if cstr.is_null() { 0 } else {
+                    std::ffi::CStr::from_ptr(cstr).to_string_lossy().chars().count() as i64
                 }
             }
             TAG_RECORD => (*((*coll).data as *const RecordLayout)).field_count as i64,
@@ -1763,6 +1762,22 @@ pub extern "C" fn runtime_poly_nth(coll: *mut LispValLayout, index: *mut LispVal
     let idx = unsafe { (*index).data } as usize;
     let result = unsafe {
         match (*coll).tag {
+            TAG_STRING => {
+                // CHAR index (agrees with count/seq), not byte index.
+                let cstr = (*coll).data as *const i8;
+                let c = if cstr.is_null() { None } else {
+                    std::ffi::CStr::from_ptr(cstr).to_string_lossy().chars().nth(idx)
+                };
+                match c {
+                    Some(c) => {
+                        let v = alloc_lisp_val();
+                        (*v).tag = TAG_CHAR;
+                        (*v).data = c as i64;
+                        return v;
+                    }
+                    None => alloc_lisp_val(),
+                }
+            }
             TAG_VECTOR => {
                 let tl_vec = &*((*coll).data as *const TlVector);
                 match tl_vec.0.get(idx) {
@@ -2151,6 +2166,54 @@ pub extern "C" fn runtime_str(args: *const *mut LispValLayout, count: u64) -> *m
         (*result).data = c_str.into_raw() as i64;
     }
     result
+}
+
+/// `(char-at s i)` — the char starting at BYTE offset `i` of a UTF-8
+/// string; boxed Char, or nil past the end / on a non-boundary offset /
+/// on a non-string receiver. THE low-level primitive StrSeq steps on
+/// (byte offsets keep stepping O(1); the byte width derives from the
+/// codepoint in userland).
+#[unsafe(no_mangle)]
+pub extern "C" fn runtime_char_at(s: *mut LispValLayout, index: *mut LispValLayout) -> *mut LispValLayout {
+    let decoded = unsafe {
+        if s.is_null() || (*s).tag != TAG_STRING || index.is_null() {
+            None
+        } else {
+            let cstr = (*s).data as *const i8;
+            if cstr.is_null() { None } else {
+                let bytes = std::ffi::CStr::from_ptr(cstr).to_bytes();
+                let idx = (*index).data;
+                if idx < 0 || idx as usize >= bytes.len() {
+                    None
+                } else {
+                    std::str::from_utf8(&bytes[idx as usize..])
+                        .ok()
+                        .and_then(|rest| rest.chars().next())
+                }
+            }
+        }
+    };
+    let result = alloc_lisp_val();
+    unsafe {
+        match decoded {
+            Some(c) => {
+                (*result).tag = TAG_CHAR;
+                (*result).data = c as i64;
+            }
+            None => (*result).tag = TAG_NIL,
+        }
+    }
+    result
+}
+
+/// `(char-int c)` — the Unicode codepoint of a Char, as a raw i64
+/// (native Int dest, the NanoTime shape). 0 for a non-char receiver —
+/// required_arg_types gates the static paths.
+#[unsafe(no_mangle)]
+pub extern "C" fn runtime_char_int(c: *mut LispValLayout) -> i64 {
+    unsafe {
+        if !c.is_null() && (*c).tag == TAG_CHAR { (*c).data } else { 0 }
+    }
 }
 
 #[unsafe(no_mangle)]
