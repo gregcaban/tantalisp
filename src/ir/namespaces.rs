@@ -264,8 +264,8 @@ impl Namespaces {
     /// MethodCall), the declared sig replaces the operator sig, and the
     /// seeded rows are kept — except an all-`Any` catch-all shape, which is
     /// replaced by per-builtin-type rows (`builtin_dispatch_rows`) so the
-    /// dynamic tier stays reachable. The fallback slot (a lazily-built eta
-    /// wrapper) survives. Protocol-over-protocol stays a hard error (§14.3).
+    /// dynamic tier stays reachable. Any cached eta wrapper and Top-type impl
+    /// survive. Protocol-over-protocol stays a hard error (§14.3).
     pub fn define_or_adopt_method(&mut self, id: MethodId, entry: MethodEntry) -> Result<(), String> {
         use crate::ir::method_table::{MethodKind, builtin_dispatch_rows};
         let Some(existing) = self.methods.get(&id) else {
@@ -296,6 +296,15 @@ impl Namespaces {
             sig: entry.sig,
             impls,
             fallback: existing.fallback,
+            eta: existing.eta,
+            // Phase O: keeping the seeded rows means the OPERATOR is still the
+            // authority — those rows are incomplete next to the PrimOp they
+            // stand for (mixed numerics, boxed operands), so consumers must
+            // keep emitting it until a user registers something. Replacing
+            // them was a deliberate move to a per-receiver dispatch story
+            // whose unmatched arm is the dynamic tier; shortcutting past it
+            // would starve exactly the case it exists for.
+            intrinsic_core: (!is_catch_all).then_some(op),
         };
         // Seed the implements relation from the surviving builtin rows: the
         // types the operator already serves are exactly the types that
@@ -764,17 +773,75 @@ mod implements_registry_tests {
         let mut nss = Namespaces::new_default();
         let seq = proto(&mut nss, "Seq", &["T"]);
         let mid = nss.resolve_method(CORE_NAMESPACE_NAME, "first").expect("first must exist").0;
-        nss.define_or_adopt_method(mid, MethodEntry {
-            kind: MethodKind::Protocol(seq),
-            sig: MethodSignature { params: vec![Type::Any], return_type: Type::Any },
-            impls: vec![],
-            fallback: None,
-        }).expect("adoption must succeed");
+        nss.define_or_adopt_method(mid, MethodEntry::declared(
+            MethodKind::Protocol(seq),
+            MethodSignature { params: vec![Type::Any], return_type: Type::Any },
+        )).expect("adoption must succeed");
 
         assert!(nss.implements(&Type::list(Type::Int), seq).is_some(), "lists implement Seq");
         assert!(nss.implements(&Type::String, seq).is_some(), "strings implement Seq");
         assert!(nss.implements(&Type::Nil, seq).is_some(), "nil-punning gives nil real rows");
         assert!(nss.implements(&Type::Int, seq).is_none(), "Int has no row");
+    }
+
+    // --- adoption and the intrinsic shortcut (Phase O) --------------------
+
+    fn adopt(nss: &mut Namespaces, name: &str, arity: usize) -> MethodId {
+        use crate::ir::method_table::{MethodEntry, MethodKind, MethodSignature};
+        let ptid = proto(nss, &format!("P_{name}"), &[]);
+        let mid = nss.resolve_method(CORE_NAMESPACE_NAME, name)
+            .unwrap_or_else(|| panic!("{name} must exist")).0;
+        nss.define_or_adopt_method(mid, MethodEntry::declared(
+            MethodKind::Protocol(ptid),
+            MethodSignature { params: vec![Type::Any; arity], return_type: Type::Any },
+        )).expect("adoption must succeed");
+        mid
+    }
+
+    #[test]
+    fn adopting_an_arithmetic_operator_keeps_it_answering_as_the_operator() {
+        // The Phase O bootstrap: `(defprotocol Arith (+ [a b] …))` reroutes
+        // `+`'s call sites to MethodCall, and the seeded [Int,Int]/[Float,Float]
+        // rows are kept. Those rows are NARROWER than the PrimOp they stand for
+        // — nothing matches `(+ 1 2.5)` — so the operator has to stay the
+        // authority until a user registers something.
+        let mut nss = Namespaces::new_default();
+        let mid = adopt(&mut nss, "+", 2);
+        let me = nss.method_entry(mid).expect("entry must survive adoption");
+
+        assert_eq!(me.operator(), None, "the kind flipped to Protocol — call sites reroute");
+        assert_eq!(me.intrinsic_only(), Some(Operator::Add), "…but the operator still answers");
+    }
+
+    #[test]
+    fn adopting_a_collection_operator_opens_its_dispatch_instead() {
+        // The contrast that makes the flag necessary rather than derivable:
+        // `first`'s catch-all row was REPLACED by per-receiver rows precisely
+        // so an unmatched receiver falls through to the dynamic tier. A
+        // shortcut back to the PrimOp would starve the user seq types that
+        // exist for.
+        let mut nss = Namespaces::new_default();
+        let mid = adopt(&mut nss, "first", 1);
+        let me = nss.method_entry(mid).expect("entry must survive adoption");
+
+        assert_eq!(me.intrinsic_only(), None, "a rebuilt row set is the new authority");
+        assert!(me.find_impl(&[Type::list(Type::Int)]).is_some(), "…and it still serves lists");
+    }
+
+    #[test]
+    fn adoption_carries_a_cached_eta_wrapper_across() {
+        // `(reduce + 0 xs)` before `(defprotocol Arith …)` — the wrapper is a
+        // compilation cache keyed by nothing but the name, so losing it on
+        // adoption would silently mint a duplicate.
+        use crate::ir::ir_types::FunctionId;
+        let mut nss = Namespaces::new_default();
+        let mid = nss.resolve_method(CORE_NAMESPACE_NAME, "+").expect("+ must exist").0;
+        nss.method_entry_mut(mid).expect("entry must exist").eta = Some(FunctionId(42));
+
+        adopt(&mut nss, "+", 2);
+        let me = nss.method_entry(mid).expect("entry must survive adoption");
+        assert_eq!(me.eta, Some(FunctionId(42)), "the wrapper cache survives adoption");
+        assert_eq!(me.intrinsic_only(), Some(Operator::Add), "and does not count as an impl");
     }
 }
 

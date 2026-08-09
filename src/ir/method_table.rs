@@ -42,11 +42,27 @@ pub struct MethodEntry {
     /// AND protocol entries alike, which is why impls live on the shared
     /// struct rather than one variant of a kind enum.
     pub impls: Vec<MethodImpl>,
-    /// The callable value form of this method: the lazily-built eta wrapper
-    /// for operators referenced as values (`(reduce + 0 xs)`), the all-`Any`
-    /// dynamic-dispatch stub for protocol methods (Phase P). Same concept from
-    /// two directions; `None` until first needed.
+    /// The Top-type impl (`extend-type Any …`) — the last resort, hit only
+    /// when no row matched. A USER fact: its presence means this entry is no
+    /// longer purely the builtin core.
     pub fallback: Option<FunctionId>,
+    /// The eta wrapper for a builtin operator referenced as a VALUE
+    /// (`(reduce + 0 xs)`), built lazily and cached. Purely a compilation
+    /// cache — it implements nothing, which is why it is NOT `fallback`.
+    ///
+    /// The two shared one slot until Phase O, because no name could own both:
+    /// the eta wrapper only exists for `is_binary_primop` operators, and the
+    /// only adopted names were collection ops. Grouping `+` under `Arith`
+    /// makes `(reduce + 0 xs)` and `(extend-type Any Arith (+ …))` land on the
+    /// same entry, where a single slot let the second silently clobber the
+    /// first (and warn about "overriding" an impl that was never one).
+    pub eta: Option<FunctionId>,
+    /// The operator whose OWN behavior is still authoritative here — see
+    /// `intrinsic_only`, which is the accessor callers want. Set at seeding,
+    /// preserved by an adoption that KEEPS the seeded rows, cleared by one
+    /// that replaces them (`builtin_dispatch_rows`, where staying dynamic for
+    /// unmatched receivers is the whole design).
+    pub intrinsic_core: Option<Operator>,
 }
 
 /// The outcome of impl selection. `Unresolved` is a NORMAL answer, not an
@@ -62,6 +78,13 @@ pub enum Resolution<'a> {
 }
 
 impl MethodEntry {
+    /// A freshly DECLARED protocol method: nothing registered, nothing
+    /// cached, and no operator authority. When the name adopts a builtin,
+    /// `define_or_adopt_method` carries the rest over from the existing entry.
+    pub fn declared(kind: MethodKind, sig: MethodSignature) -> Self {
+        MethodEntry { kind, sig, impls: vec![], fallback: None, eta: None, intrinsic_core: None }
+    }
+
     pub fn operator(&self) -> Option<Operator> {
         match self.kind {
             MethodKind::Operator(op) => Some(op),
@@ -100,6 +123,32 @@ impl MethodEntry {
                 }
             }
         }
+    }
+
+    /// The operator this entry still delegates to WHOLESALE, or `None` once
+    /// anything has been registered that the operator cannot serve.
+    ///
+    /// This is what makes §10's headline claim — "a table entry the user never
+    /// touches changes nothing" — true by CONSTRUCTION rather than by hope.
+    /// Adopting `+` under `Arith` reroutes every `(+ a b)` from `PrimOp` to
+    /// `MethodCall`, and each consumer would then have to re-derive the
+    /// operator's behavior from `resolve` alone. It cannot: the seeded rows
+    /// are deliberately INCOMPLETE next to the PrimOp they stand for.
+    /// `[Int,Int]`/`[Float,Float]` do not cover mixed `(+ 1 2.5)` — that is
+    /// `coercion_target`'s job, and the coercion pass only walks PrimOps — nor
+    /// unrefined `(+ x y)`, whose PrimOp codegen already handles boxed
+    /// operands. So while this answers `Some`, callers emit exactly the IR
+    /// they emitted before the adoption, and the first real `extend-type`
+    /// flips it to `None` and hands over to full dispatch.
+    ///
+    /// The adopted COLLECTION ops answer `None` even with no user impl: their
+    /// rows were rebuilt per receiver type precisely so an unmatched receiver
+    /// stays dynamic (`builtin_dispatch_rows`), which a shortcut would starve.
+    pub fn intrinsic_only(&self) -> Option<Operator> {
+        let op = self.intrinsic_core?;
+        let untouched = self.fallback.is_none()
+            && self.impls.iter().all(|m| matches!(m.body, MethodBody::Intrinsic(_)));
+        untouched.then_some(op)
     }
 
     /// `resolve` collapsed to the one useful arm. A `None` is a normal
@@ -261,6 +310,8 @@ impl From<&Operator> for MethodEntry {
             sig: MethodSignature { params, return_type },
             impls,
             fallback: None,
+            eta: None,
+            intrinsic_core: Some(*op),
         }
     }
 }
@@ -284,10 +335,10 @@ mod method_table_tests {
 
     fn protocol_entry(impls: Vec<MethodImpl>) -> MethodEntry {
         MethodEntry {
-            kind: MethodKind::Protocol(TypeId(0)),
-            sig: MethodSignature { params: vec![Type::Any], return_type: Type::Any },
             impls,
-            fallback: None,
+            ..MethodEntry::declared(
+                MethodKind::Protocol(TypeId(0)),
+                MethodSignature { params: vec![Type::Any], return_type: Type::Any })
         }
     }
 
@@ -532,5 +583,62 @@ mod method_table_tests {
     #[test]
     fn operator_entry_starts_without_a_fallback() {
         assert_eq!(entry(Operator::Add).fallback, None);
+        assert_eq!(entry(Operator::Add).eta, None);
+    }
+
+    // --- intrinsic_only: the "user never touched it" shortcut (Phase O) ----
+
+    #[test]
+    fn a_seeded_operator_entry_is_still_the_operator() {
+        // The property every consumer leans on: until something registers,
+        // an entry answers with the operator it was seeded from.
+        for (name, op) in Operator::primop_names() {
+            assert_eq!(MethodEntry::from(op).intrinsic_only(), Some(*op),
+                "seeded entry for {name} must still be its own operator");
+        }
+    }
+
+    #[test]
+    fn a_declared_protocol_method_is_never_intrinsic_only() {
+        // `show` names no builtin — there is no operator to fall back on, and
+        // claiming one would emit a PrimOp for a call that has no primop.
+        let me = MethodEntry::declared(
+            MethodKind::Protocol(TypeId(0)),
+            MethodSignature { params: vec![Type::Any], return_type: Type::String });
+        assert_eq!(me.intrinsic_only(), None);
+    }
+
+    #[test]
+    fn a_user_function_row_ends_the_shortcut() {
+        // `(extend-type Complex Arith (+ [a b] …))` — from here the operator
+        // is no longer the whole story, so every consumer must dispatch.
+        let mut me = entry(Operator::Add);
+        assert!(me.intrinsic_only().is_some(), "precondition: untouched");
+        me.impls.push(MethodImpl {
+            dispatch: vec![Type::String, Type::String],
+            return_type: TypeRep::of(Type::String),
+            body: MethodBody::Function(FunctionId(7)),
+        });
+        assert_eq!(me.intrinsic_only(), None, "a registered impl ends the shortcut");
+    }
+
+    #[test]
+    fn a_top_type_impl_ends_the_shortcut_without_touching_the_rows() {
+        // `(extend-type Any Arith …)` registers no row at all — it fills the
+        // fallback slot. Reading only `impls` would miss it and keep emitting
+        // the intrinsic, silently ignoring the user's generic `+`.
+        let mut me = entry(Operator::Add);
+        me.fallback = Some(FunctionId(9));
+        assert_eq!(me.intrinsic_only(), None);
+    }
+
+    #[test]
+    fn a_cached_eta_wrapper_does_not_end_the_shortcut() {
+        // The other half of splitting the slot: `(reduce + 0 xs)` caches a
+        // wrapper, which implements nothing. Sharing one slot would have made
+        // merely MENTIONING `+` as a value turn every later `(+ a b)` dynamic.
+        let mut me = entry(Operator::Add);
+        me.eta = Some(FunctionId(3));
+        assert_eq!(me.intrinsic_only(), Some(Operator::Add));
     }
 }
