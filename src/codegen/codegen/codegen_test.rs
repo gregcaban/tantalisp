@@ -2735,6 +2735,72 @@ mod codegen_test {
         assert_eq!(lisp.eval("(satisfies? Seq (list 1))").unwrap(), "true");
     }
 
+    // Consumer 2: a protocol annotation is a BOUND. Checked at the call
+    // boundary against statically-concrete arguments, where the error can
+    // name the offending type — instead of surfacing as a method-miss deep
+    // in the callee's body.
+
+    #[test]
+    fn test_protocol_bound_rejects_a_non_implementor_at_the_call() {
+        let mut lisp = new_bare();
+        lisp.eval("(def f (fn [s@(Seq Int)] (first s)))").unwrap();
+        assert_eq!(lisp.eval("(f (list 1 2 3))").unwrap(), "1");
+        assert_eq!(lisp.eval(r#"(f "ab")"#).unwrap(), "\\a", "strings are seqs (SP2)");
+
+        let e = lisp.eval("(f 42)").unwrap_err().to_string();
+        assert!(e.contains("Int does not implement (Seq Int)"), "got: {e}");
+        // The rejected call must leave no half-analyzed clone behind.
+        assert_eq!(lisp.eval("(f (list 9))").unwrap(), "9");
+    }
+
+    #[test]
+    fn test_protocol_bound_reads_the_registry_including_later_impls() {
+        let mut lisp = new_bare();
+        lisp.eval("(defprotocol (Sized T) (sz [x] Int))").unwrap();
+        lisp.eval("(deftype B [n@Int])").unwrap();
+        lisp.eval("(def g (fn [x@(Sized Int)] (sz x)))").unwrap();
+        let e = lisp.eval("(g (B. 7))").unwrap_err().to_string();
+        assert!(e.contains("does not implement (Sized Int)"), "got: {e}");
+
+        lisp.eval("(extend-type B (Sized Int) (sz [b] (.n b)))").unwrap();
+        assert_eq!(lisp.eval("(g (B. 7))").unwrap(), "7", "the bound is a live registry read");
+        let e = lisp.eval("(g [1 2])").unwrap_err().to_string();
+        assert!(e.contains("Vector<Int> does not implement"), "got: {e}");
+    }
+
+    #[test]
+    fn test_protocol_bound_binds_container_elements() {
+        let mut lisp = new_bare();
+        lisp.eval("(def h (fn [xs@[(Seq Int)]] (count xs)))").unwrap();
+        assert_eq!(lisp.eval("(h [(list 1) (list 2)])").unwrap(), "2");
+        let e = lisp.eval("(h [1 2])").unwrap_err().to_string();
+        assert!(e.contains("Int does not implement (Seq Int)"), "got: {e}");
+    }
+
+    #[test]
+    fn test_protocol_bound_on_a_dynamic_arg_fails_gracefully() {
+        // Through a HOF the argument is abstract at the static site, so the
+        // bound is judged when the runtime keys arrive. It must stay a
+        // graceful error — no crash, and the session keeps working.
+        let mut lisp = new_lisp();
+        lisp.eval("(def f (fn [s@(Seq Int)] (first s)))").unwrap();
+        assert_eq!(lisp.eval("(map f (list (list 1 2) (list 3)))").unwrap(), "(1 3)");
+        let e = lisp.eval("(map f (list 7 8))").unwrap_err().to_string();
+        assert!(e.contains("does not implement") || e.contains("no method"), "got: {e}");
+        assert_eq!(lisp.eval("(map f (list (list 4)))").unwrap(), "(4)");
+    }
+
+    #[test]
+    fn test_protocol_bound_does_not_constrain_unannotated_params() {
+        // The north star: annotations stay optional. Without one, the same
+        // body keeps its dynamic behavior and only fails on a real miss.
+        let mut lisp = new_bare();
+        lisp.eval("(def f (fn [s] (first s)))").unwrap();
+        assert_eq!(lisp.eval("(f (list 1 2))").unwrap(), "1");
+        let e = lisp.eval("(f 42)").unwrap_err().to_string();
+        assert!(e.contains("no method"), "an unannotated param must fail as a method-miss, got: {e}");
+    }
+
     // --- Native arrays (native-arrays.md Phase A) --------------------------
     // Fixed-length contiguous MUTABLE buffers of unboxed scalars — the
     // Java-arrays-in-Clojure role. Not a collection: identity equality, no
