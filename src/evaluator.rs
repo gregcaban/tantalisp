@@ -155,6 +155,21 @@ fn builtin_is_map(a: &[SExpr]) -> Result<SExpr> { type_pred(a, "map?", |v| match
 fn builtin_is_vector(a: &[SExpr]) -> Result<SExpr> { type_pred(a, "vector?", |v| matches!(v, SExpr::Vector(_))) }
 fn builtin_is_set(a: &[SExpr]) -> Result<SExpr> { type_pred(a, "set?", |v| matches!(v, SExpr::Set(_))) }
 
+/// (str a b ...) — parity with Operator::Str: display forms concatenated,
+/// nil contributes "", a Char is its raw character, strings unquoted.
+fn builtin_str(args: &[SExpr]) -> Result<SExpr> {
+    let mut out = String::new();
+    for a in args {
+        match a {
+            SExpr::List(xs) if xs.is_empty() => {}
+            SExpr::Char(c) => out.push(*c),
+            SExpr::String(s) => out.push_str(s),
+            other => out.push_str(&other.to_string()),
+        }
+    }
+    Ok(SExpr::String(out))
+}
+
 fn builtin_nano_time(args: &[SExpr]) -> Result<SExpr> {
     if !args.is_empty() {
         bail!("nano-time expects no arguments");
@@ -339,6 +354,7 @@ impl Interpreter {
             // parity with the JIT's PrimOps (see backend-parity TODO)
             ("println", builtin_print),
             ("nano-time", builtin_nano_time),
+            ("str", builtin_str),
             ("symbol?", builtin_is_symbol),
             ("keyword?", builtin_is_keyword),
             ("string?", builtin_is_string),

@@ -5,7 +5,7 @@ use std::{
 
 use crate::{
     Backend, Tantalisp, codegen::runtime::{
-        self, DispatchCache, JitCompilerHandle, TAG_FLOAT, TAG_KEYWORD, TAG_LIST, TAG_RECORD, TAG_SYMBOL, alloc_closure, alloc_cons_cell, alloc_lisp_val, alloc_string, lisp_val_decref, lisp_val_incref, lisp_val_print_refcount, runtime_equals, runtime_get_var, runtime_list_concat, runtime_lookup_fn, runtime_map_assoc, runtime_map_contains, runtime_map_dissoc, runtime_map_get, runtime_map_keys, runtime_map_len, runtime_map_merge, runtime_map_new, runtime_map_vals, runtime_nano_time, runtime_poly_assoc, runtime_poly_conj, runtime_poly_contains, runtime_poly_count, runtime_poly_empty_q, runtime_poly_first, runtime_poly_get, runtime_poly_nth, runtime_poly_rest, runtime_poly_seq, runtime_println, runtime_register_fn, runtime_require, runtime_set_add, runtime_set_contains, runtime_set_difference, runtime_set_intersection, runtime_set_len, runtime_set_new, runtime_set_remove, runtime_set_union, runtime_set_var, runtime_specialize_and_call, runtime_vector_get, runtime_vector_len, runtime_vector_new, runtime_vector_push, runtime_vector_set, type_assert_error_handler, value_not_a_function_error_handler
+        self, DispatchCache, JitCompilerHandle, TAG_FLOAT, TAG_KEYWORD, TAG_LIST, TAG_RECORD, TAG_SYMBOL, alloc_closure, alloc_cons_cell, alloc_lisp_val, alloc_string, lisp_val_decref, lisp_val_incref, lisp_val_print_refcount, runtime_equals, runtime_get_var, runtime_list_concat, runtime_lookup_fn, runtime_map_assoc, runtime_map_contains, runtime_map_dissoc, runtime_map_get, runtime_map_keys, runtime_map_len, runtime_map_merge, runtime_map_new, runtime_map_vals, runtime_nano_time, runtime_poly_assoc, runtime_poly_conj, runtime_poly_contains, runtime_poly_count, runtime_poly_empty_q, runtime_poly_first, runtime_poly_get, runtime_poly_nth, runtime_poly_rest, runtime_poly_seq, runtime_println, runtime_register_fn, runtime_str, runtime_require, runtime_set_add, runtime_set_contains, runtime_set_difference, runtime_set_intersection, runtime_set_len, runtime_set_new, runtime_set_remove, runtime_set_union, runtime_set_var, runtime_specialize_and_call, runtime_vector_get, runtime_vector_len, runtime_vector_new, runtime_vector_push, runtime_vector_set, type_assert_error_handler, value_not_a_function_error_handler
     }, ir::{
         abstract_interpreter::AbstractInterpreter, compilation_state::{CompilationState, SpecKey}, instructions::{self, Function, Instruction, Terminator}, ir_types::{BlockId, Constant, FunctionId, FunctionSpecializationInterner, Operator, Rep, SpecAbi, SpecializationKey, SsaId, SymbolId, Type, TypeId as IrTypeId, TypeRep, TypedValue}, lower_to_ir, ref_count_optimizer::RefCountOptimizer, type_applicator::{CoerceAction, TypeApplicator, coerce}
     }, parser::SExpr
@@ -181,6 +181,7 @@ pub struct CodeGen<'ctx> {
     runtime_require_fn: FunctionValue<'ctx>,
     // Collection runtime FFI
     runtime_list_concat_fn: FunctionValue<'ctx>,
+    runtime_str_fn: FunctionValue<'ctx>,
     runtime_vector_new_fn: FunctionValue<'ctx>,
     runtime_vector_get_fn: FunctionValue<'ctx>,
     runtime_vector_set_fn: FunctionValue<'ctx>,
@@ -824,6 +825,9 @@ impl<'ctx> CodeGen<'ctx> {
         // List: runtime_list_concat(lists_ptr, count) -> ptr
         let runtime_list_concat_fn = module.add_function("runtime_list_concat",
             ptr_type.fn_type(&[ptr_type.into(), ctx.i64_type().into()], false), None);
+        // Str: runtime_str(args_ptr, count) -> ptr (variadic display concat)
+        let runtime_str_fn = module.add_function("runtime_str",
+            ptr_type.fn_type(&[ptr_type.into(), ctx.i64_type().into()], false), None);
         // Vector: runtime_vector_new(elements_ptr, count) -> ptr
         let runtime_vector_new_fn = module.add_function("runtime_vector_new",
             ptr_type.fn_type(&[ptr_type.into(), ctx.i64_type().into()], false), None);
@@ -924,6 +928,7 @@ impl<'ctx> CodeGen<'ctx> {
             runtime_equals_fn,
             runtime_require_fn,
             runtime_list_concat_fn,
+            runtime_str_fn,
             runtime_vector_new_fn,
             runtime_vector_get_fn,
             runtime_vector_set_fn,
@@ -1055,6 +1060,7 @@ impl<'ctx> CodeGen<'ctx> {
         engine.add_global_mapping(&self.runtime_require_fn, runtime_require as *const () as usize);
         // Collection FFI
         engine.add_global_mapping(&self.runtime_list_concat_fn, runtime_list_concat as *const () as usize);
+        engine.add_global_mapping(&self.runtime_str_fn, runtime_str as *const () as usize);
         engine.add_global_mapping(&self.runtime_vector_new_fn, runtime_vector_new as *const () as usize);
         engine.add_global_mapping(&self.runtime_vector_get_fn, runtime_vector_get as *const () as usize);
         engine.add_global_mapping(&self.runtime_vector_set_fn, runtime_vector_set as *const () as usize);
@@ -2269,6 +2275,34 @@ the function batch was discarded and the session continues", f.name);
                 };
                 let result = self.builder.build_call(self.runtime_list_concat_fn, &[arr_alloca.into(), count_val.into()], "list_concat")?
                     .try_as_basic_value().left().ok_or(anyhow!("runtime_list_concat returned void"))?;
+                Ok(result)
+            },
+            Operator::Str => {
+                // Box every operand by REPRESENTATION (the SP0 boxed_operand
+                // sweep — a native Int/Float/Char/Bool must not be minted as
+                // an Int box or reinterpreted), then hand the array to
+                // runtime_str.
+                let count = args.len();
+                let count_val = self.ctx.i64_type().const_int(count as u64, false);
+                let arr_alloca = if count == 0 {
+                    self.ptr_type.const_null()
+                } else {
+                    let arr_type = self.ptr_type.array_type(count as u32);
+                    let alloca = self.builder.build_alloca(arr_type, "str_args")?;
+                    for (i, elem_ssa) in args.iter().enumerate() {
+                        let elem_ptr = self.boxed_operand(elem_ssa)?;
+                        let gep = unsafe {
+                            self.builder.build_gep(arr_type, alloca, &[
+                                self.ctx.i64_type().const_zero(),
+                                self.ctx.i64_type().const_int(i as u64, false),
+                            ], &format!("str_arg_{}", i))?
+                        };
+                        self.builder.build_store(gep, elem_ptr)?;
+                    }
+                    alloca
+                };
+                let result = self.builder.build_call(self.runtime_str_fn, &[arr_alloca.into(), count_val.into()], "str_concat")?
+                    .try_as_basic_value().left().ok_or(anyhow!("runtime_str returned void"))?;
                 Ok(result)
             },
             Operator::Println => {
