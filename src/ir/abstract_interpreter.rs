@@ -331,6 +331,38 @@ impl<'n> AbstractInterpreter<'n> {
         Ok(clone_id)
     }
 
+    /// The declared return of a dynamically-dispatched method call, read
+    /// through the receiver (§9.4 consumer 3). A `Protocol(p, args)`-typed
+    /// receiver binds `p`'s type variables for the call, so a method DECLARED
+    /// by `p` returns its signature with those bindings substituted; anything
+    /// else keeps today's answer.
+    ///
+    /// The result still sanitizes: a protocol-valued return (`rest` promises
+    /// `(? (Seq T))`) is an abstract type at a dynamic boundary, so it lands
+    /// as `Any` exactly as before — substitution buys the ELEMENT-typed
+    /// returns (`first`, `nth`), which is where the payoff is.
+    fn declared_return_for(&self, entry: &crate::ir::method_table::MethodEntry, receiver: Option<&Type>) -> Type {
+        use crate::ir::method_table::MethodKind;
+        let declared = &entry.sig.return_type;
+        let (Some(Type::Protocol(rtid, rargs)), MethodKind::Protocol(ptid)) = (receiver, entry.kind)
+            else { return declared.sanitize_abstract() };
+        if *rtid != ptid {
+            // A method of a DIFFERENT protocol on this receiver: nothing here
+            // binds that protocol's variables (a `(Seq T)` says nothing about
+            // `Counted`'s parameter), so the declared sig stays abstract.
+            return declared.sanitize_abstract();
+        }
+        let Some(crate::ir::namespaces::TypeDef::Protocol { params, .. }) = self.nss.type_def(ptid) else {
+            return declared.sanitize_abstract();
+        };
+        if params.len() != rargs.len() {
+            return declared.sanitize_abstract();
+        }
+        let bindings: HashMap<String, Type> =
+            params.iter().cloned().zip(rargs.iter().cloned()).collect();
+        declared.substitute(&bindings).sanitize_abstract()
+    }
+
     /// Does `actual` satisfy every protocol bound `declared` states (§9.4
     /// consumer 2)? Only CONCRETE arguments are judged: an abstract one has
     /// no membership fact to check yet, and the dynamic tier's method-miss is
@@ -609,8 +641,15 @@ impl<'n> AbstractInterpreter<'n> {
                     }
                     // sanitize: a parametric protocol's declared return may
                     // mention type vars / protocol types — at a dynamic
-                    // boundary those are Any.
-                    _ => Ok(entry.sig.return_type.sanitize_abstract()),
+                    // boundary those are Any. Unless the RECEIVER is typed by
+                    // the very protocol that declares this method (§9.4
+                    // consumer 3, the typeclass payoff): then its type
+                    // arguments bind the protocol's variables and the
+                    // declared sig is a real type fact — `(first s@(Seq Int))`
+                    // is `(? Int)`, so `(+ (first s) 1)` types in the GENERIC
+                    // function without waiting for a specialized clone.
+                    // Dispatch is unaffected and stays dynamic.
+                    _ => Ok(self.declared_return_for(entry, arg_types.first())),
                 }
             }
             // Field access is typed with no inference work at all (§7.2): the

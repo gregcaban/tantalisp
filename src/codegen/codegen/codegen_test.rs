@@ -2802,6 +2802,79 @@ mod codegen_test {
     }
 
 
+    // Consumer 3: a protocol-typed receiver types a method call from the
+    // DECLARED signature with the protocol's variables bound — the typeclass
+    // payoff. Dispatch is untouched and stays dynamic.
+
+    /// The bounded GENERIC clone of a one-param function: keyed on the
+    /// protocol bound rather than a concrete type. `cs.functions` is a
+    /// HashMap, so pin the shape wanted rather than taking the first match.
+    fn bounded_clone_method_dests(lisp: &Tantalisp<'_>) -> Vec<String> {
+        use crate::ir::instructions::Instruction;
+        let Backend::Jit { cs, .. } = &lisp.backend else { panic!("JIT expected") };
+        let f = cs.functions.values()
+            .find(|f| cs.clone_origins.contains_key(&f.id)
+                && f.params.len() == 1
+                && matches!(f.params[0].ty(), Type::Protocol(..)))
+            .expect("a clone keyed on the protocol bound must exist");
+        f.blocks.iter().flat_map(|bb| bb.instructions.iter())
+            .filter_map(|i| match i {
+                Instruction::MethodCall { dest, .. } => Some(dest.ty().to_string()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_protocol_bound_types_the_generic_body_from_the_declared_sig() {
+        // (first s@(Seq Int)) is (? Int) — the declared `(? T)` with T bound
+        // by the annotation's type argument — where before it was Any.
+        let mut lisp = new_bare();
+        lisp.eval("(def f (fn [s@(Seq Int)] (first s)))").unwrap();
+        let dests = bounded_clone_method_dests(&lisp);
+        assert_eq!(dests, vec!["(Int | Nil)"],
+            "(first s) must type as (? Int), the declared (? T) with T bound");
+        // …and the dispatch it describes still works, both ways.
+        assert_eq!(lisp.eval("(f (list 1 2))").unwrap(), "1");
+        assert_eq!(lisp.eval(r#"(f "ab")"#).unwrap(), "\\a");
+    }
+
+    #[test]
+    fn test_only_the_declaring_protocols_variables_are_bound() {
+        // `nth` is declared by Indexed, not Seq: a (Seq Int) receiver binds
+        // nothing for it, so its return stays the sanitized Any. Getting this
+        // wrong would substitute Seq's Int into a variable that isn't Seq's.
+        let mut lisp = new_bare();
+        lisp.eval("(def f (fn [s@(Seq Int)] (nth s 0)))").unwrap();
+        let dests = bounded_clone_method_dests(&lisp);
+        assert_eq!(dests, vec!["Any"],
+            "an unrelated protocol's variable must not bind to Seq's argument");
+        assert_eq!(lisp.eval("(nth [7 8] 1)").unwrap(), "8", "nth itself still works");
+    }
+
+    #[test]
+    fn test_protocol_bound_typing_flows_downstream() {
+        // The point of the phase: the generic body types WITHOUT waiting for
+        // a concrete clone, so an arithmetic use of (first s) is checkable.
+        let mut lisp = new_bare();
+        lisp.eval("(def f (fn [s@(Seq Int)] (+ (first s) 1)))").unwrap();
+        assert_eq!(lisp.eval("(f (list 4 5))").unwrap(), "5");
+        let mut chars = new_bare();
+        chars.eval("(def g (fn [s@(Seq Char)] (first s)))").unwrap();
+        assert_eq!(chars.eval(r#"(g "hi")"#).unwrap(), "\\h");
+    }
+
+    #[test]
+    fn test_protocol_typed_receiver_is_truthiness_tested_at_runtime() {
+        // A bound says which methods resolve, never which tag arrived — and
+        // nil-punning means a (Seq T) may be nil. `(if s …)` in a bounded
+        // body must therefore emit the runtime test, not a static answer.
+        let mut lisp = new_bare();
+        lisp.eval("(def f (fn [s@(Seq Int)] (if s (first s) 0)))").unwrap();
+        assert_eq!(lisp.eval("(f (list 3))").unwrap(), "3");
+        assert_eq!(lisp.eval("(f nil)").unwrap(), "0");
+    }
+
     // --- Native arrays (native-arrays.md Phase A) --------------------------
     // Fixed-length contiguous MUTABLE buffers of unboxed scalars — the
     // Java-arrays-in-Clojure role. Not a collection: identity equality, no
