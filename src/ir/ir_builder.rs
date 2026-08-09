@@ -827,7 +827,12 @@ impl<'n> IrLoweringContext<'n> {
                 let entry = self.namespaces.method_entry_mut(mid)
                     .ok_or_else(|| anyhow!("extend-type: method entry for '{mname}' vanished"))?;
                 if let Some(pos) = entry.impls.iter().position(|m| m.dispatch == dispatch) {
-                    eprintln!("WARNING: overriding existing {method_display} impl for {ty_name}");
+                    // Replacing a USER impl warns (probable redefinition
+                    // mistake); replacing an Intrinsic row is upgrading a
+                    // default (e.g. deftype's auto-Counted row) — silent.
+                    if matches!(entry.impls[pos].body, crate::ir::method_table::MethodBody::Function(_)) {
+                        eprintln!("WARNING: overriding existing {method_display} impl for {ty_name}");
+                    }
                     entry.impls.remove(pos);
                 }
                 entry.impls.push(crate::ir::method_table::MethodImpl {
