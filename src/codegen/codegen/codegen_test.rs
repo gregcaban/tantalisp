@@ -2617,6 +2617,89 @@ mod codegen_test {
         assert_eq!(lisp.eval(r#"(map (fn [x] (str "n=" x)) (list 1 2))"#).unwrap(), "(n=1 n=2)");
     }
 
+    // --- Show protocol (commit 2) ------------------------------------------
+    // core.tlsp declares (defprotocol Show (show [x] String)); the TAG_RECORD
+    // display arm consults the method table (through ACTIVE_TANTALISP + the
+    // dispatch cache) before the default #Name{…} form. No catch-all row:
+    // types without an impl keep the Rust default.
+
+    #[test]
+    fn test_show_impl_drives_every_display_site() {
+        let mut lisp = new_bare();
+        lisp.eval("(deftype Point [x@Int y@Int])").unwrap();
+        lisp.eval(r#"(extend-type Point Show (show [p] (str "Point(" (.x p) ", " (.y p) ")")))"#).unwrap();
+        // REPL result display.
+        assert_eq!(lisp.eval("(Point 1 2)").unwrap(), "Point(1, 2)");
+        // str builds display forms — records included.
+        assert_eq!(lisp.eval(r#"(str "p=" (Point 5 6))"#).unwrap(), "p=Point(5, 6)");
+        // Nested inside a collection's display.
+        assert_eq!(lisp.eval("(list (Point 7 8) 9)").unwrap(), "(Point(7, 8) 9)");
+        // println routes through the same display fn (returns nil; stdout
+        // itself is covered by the shared lisp_val_to_display_string path).
+        assert_eq!(lisp.eval("(println (Point 3 4))").unwrap(), "nil");
+    }
+
+    #[test]
+    fn test_show_static_and_dynamic_calls() {
+        let mut lisp = new_lisp(); // map needs the prelude
+        lisp.eval("(deftype Pt [x@Int])").unwrap();
+        lisp.eval(r#"(extend-type Pt Show (show [p] (str "Pt" (.x p))))"#).unwrap();
+        // Direct call — static resolution to the impl.
+        assert_eq!(lisp.eval("(show (Pt 1))").unwrap(), "Pt1");
+        // As a value through a HOF — dynamic dispatch on the runtime type_id.
+        assert_eq!(lisp.eval("(map show (list (Pt 1) (Pt 2)))").unwrap(), "(Pt1 Pt2)");
+        // No impl for the arg type — graceful method error, not a crash.
+        let err = lisp.eval("(show 42)").unwrap_err().to_string();
+        assert!(err.contains("show"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn test_record_without_show_impl_keeps_default_display() {
+        let mut lisp = new_bare();
+        lisp.eval("(deftype Bare [a@Int])").unwrap();
+        assert_eq!(lisp.eval("(Bare 42)").unwrap(), "#Bare{:a 42}");
+        // An impl registered on a LATER line takes over (per-line method
+        // dispatch cache invalidation + per-display resolution check).
+        lisp.eval(r#"(extend-type Bare Show (show [b] (str "bare:" (.a b))))"#).unwrap();
+        assert_eq!(lisp.eval("(Bare 42)").unwrap(), "bare:42");
+    }
+
+    #[test]
+    fn test_show_impls_compose_across_nested_records() {
+        let mut lisp = new_bare();
+        lisp.eval("(deftype Inner [v@Int])").unwrap();
+        lisp.eval(r#"(extend-type Inner Show (show [x] (str "<" (.v x) ">")))"#).unwrap();
+        lisp.eval("(deftype Outer [i])").unwrap();
+        lisp.eval(r#"(extend-type Outer Show (show [x] (str "O[" (.i x) "]")))"#).unwrap();
+        // The outer impl's str of the inner record uses the INNER impl — the
+        // re-entrancy guard is per-value, not a global bool.
+        assert_eq!(lisp.eval("(Outer (Inner 5))").unwrap(), "O[<5>]");
+    }
+
+    #[test]
+    fn test_show_impl_that_prints_its_receiver_terminates() {
+        // (println x) inside x's own show would recurse through the display
+        // hook forever; the in-flight guard makes the inner display use the
+        // default form instead.
+        let mut lisp = new_bare();
+        lisp.eval("(deftype Loud [n@Int])").unwrap();
+        lisp.eval(r#"(extend-type Loud Show (show [x] (do (println x) (str "Loud-" (.n x)))))"#).unwrap();
+        assert_eq!(lisp.eval("(Loud 7)").unwrap(), "Loud-7");
+    }
+
+    #[test]
+    fn test_failing_show_impl_falls_back_and_does_not_poison_the_session() {
+        let mut lisp = new_bare();
+        lisp.eval("(deftype Odd [n])").unwrap();
+        // Compiles (n is Any) but fails at display time: car of an Int.
+        lisp.eval("(extend-type Odd Show (show [x] (car (.n x))))").unwrap();
+        // Fallback to the default form; the impl's runtime error is logged,
+        // not surfaced as this eval's error…
+        assert_eq!(lisp.eval("(Odd 42)").unwrap(), "#Odd{:n 42}");
+        // …and the error slot is clean for the next eval.
+        assert_eq!(lisp.eval("(+ 1 2)").unwrap(), "3");
+    }
+
     // --- fn-level varargs: (fn [x & xs] …) --------------------------------
     // The rest args pack into a list at the CALL boundary: build-time in
     // emit_call when the callee identity is known (inference then sees the

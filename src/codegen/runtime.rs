@@ -208,6 +208,105 @@ fn record_def_info(type_id: u32) -> Option<(String, Vec<String>)> {
     }
 }
 
+// Values currently inside their own `show` call. A show impl that prints or
+// strs its own receiver (directly, or through a cycle) would re-enter this
+// hook forever; inside a value's own show, that value displays through the
+// Rust default form instead. A stack rather than a bool so nested DIFFERENT
+// records inside one show impl still display through their own impls.
+thread_local! {
+    static SHOW_IN_FLIGHT: RefCell<Vec<*mut LispValLayout>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Display a record through its user `show` impl (core's Show protocol), if
+/// one exists. `None` ⇒ the caller uses the default `#Name{…}` form: outside
+/// an execution window, no impl registered for the type, re-entrant call, or
+/// the impl failed (logged; a pre-existing pending runtime error survives).
+fn record_show_string(val: *mut LispValLayout) -> Option<String> {
+    use crate::ir::method_table::{MethodBody, Resolution};
+
+    let ptr = ACTIVE_TANTALISP.with(|slot| slot.get());
+    if ptr.is_null() {
+        return None;
+    }
+    if SHOW_IN_FLIGHT.with(|s| s.borrow().contains(&val)) {
+        return None;
+    }
+    let type_id = unsafe {
+        let layout = (*val).data as *const RecordLayout;
+        if layout.is_null() {
+            return None;
+        }
+        (*layout).type_id
+    };
+
+    let (mid, cache_ptr, handle_ptr) = {
+        let t = unsafe { &mut *(ptr as *mut Tantalisp) };
+        let mid = t.namespaces.resolve_or_intern("core", "show")?;
+        let entry = t.namespaces.method_entry(mid)?;
+        let rec_type = t.namespaces.record_type(crate::ir::ir_types::TypeId(type_id));
+        // Only a registered Function row counts — no impl means the default
+        // form, silently (Show has no catch-all row by design).
+        match entry.resolve(&[rec_type]) {
+            Resolution::One(mi) if matches!(mi.body, MethodBody::Function(_)) => {}
+            _ => return None,
+        }
+        let crate::Backend::Jit { codegen, .. } = &t.backend else {
+            return None;
+        };
+        let (cache, handle) = codegen.method_dispatch_raw_parts();
+        (mid, cache, handle)
+    };
+
+    // Guard installed BEFORE the dispatch — the impl body may print/str its
+    // receiver. Drop-based pop survives panics unwinding through the call.
+    struct InFlight;
+    impl Drop for InFlight {
+        fn drop(&mut self) {
+            SHOW_IN_FLIGHT.with(|s| {
+                s.borrow_mut().pop();
+            });
+        }
+    }
+    SHOW_IN_FLIGHT.with(|s| s.borrow_mut().push(val));
+    let _guard = InFlight;
+
+    // A failure inside show must neither clobber an error already pending in
+    // this execution nor leave its own error to poison the NEXT eval's check.
+    let prior_error = take_runtime_error();
+    let args = [val];
+    let result = runtime_method_dispatch(
+        cache_ptr as *mut std::ffi::c_void,
+        handle_ptr as *mut std::ffi::c_void,
+        mid.0,
+        args.as_ptr(),
+        1,
+    );
+    let show_error = take_runtime_error();
+    if let Some(e) = prior_error {
+        set_runtime_error(e);
+    }
+    if let Some(e) = show_error {
+        eprintln!("show impl for record type {type_id} failed: {e}");
+    }
+
+    let shown = unsafe {
+        if !result.is_null() && (*result).tag == TAG_STRING {
+            let s = (*result).data as *const i8;
+            Some(if s.is_null() {
+                String::new()
+            } else {
+                std::ffi::CStr::from_ptr(s).to_string_lossy().into_owned()
+            })
+        } else {
+            None
+        }
+    };
+    if !result.is_null() {
+        lisp_val_decref(result);
+    }
+    shown
+}
+
 pub(crate) fn set_runtime_error(msg: String) {
     RUNTIME_ERROR.with(|slot| *slot.borrow_mut() = Some(msg));
 }
@@ -2165,6 +2264,10 @@ pub fn lisp_val_to_display_string(val: *mut LispValLayout) -> String {
                 format!("#{{{}}}", contents.join(" "))
             }
             TAG_RECORD => {
+                // A user Show impl wins over the default form (Show c2) —
+                // this covers every display site at once: REPL results,
+                // println, str, and records nested inside collections.
+                if let Some(s) = record_show_string(val) { return s; }
                 let record = (*val).data as *const RecordLayout;
                 if record.is_null() { return "#<record>".to_string(); }
                 let type_id = (*record).type_id;
