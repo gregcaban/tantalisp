@@ -642,7 +642,7 @@ impl<'n> AbstractInterpreter<'n> {
                     // Mixed numerics reach the PrimOp through the coercion
                     // pass, so they must TYPE as it does — `(+ 1 2.5)` is
                     // Float, not the declared summary sanitized to Any.
-                    Resolution::NoMethod => match entry.widened_intrinsic(&arg_types) {
+                    Resolution::NoMethod => match entry.intrinsic_fallback(&arg_types) {
                         Some(op) => Ok(self.method_result_type(&op, &arg_types)),
                         None => Ok(self.declared_return_for(entry, arg_types.first())),
                     },

@@ -84,13 +84,7 @@
 ;; registers `[Complex, Complex]`, so mixed `(+ complex 1)` is a separate
 ;; registration, not an implied one.
 ;;
-;; `=`/`!=` are deliberately NOT here: their seeded row is the catch-all
-;; [Any, Any], which `resolve` matches even on abstract args, so a user impl
-;; would never be reached from generic code. Opening them needs a
-;; last-resort slot rather than a row — the collection ops' per-receiver
-;; rebuild cannot work for equality, which dispatches on BOTH operands and
-;; must answer false for every cross-type pair. `mod` stays a bare operator
-;; for the same lack of a reason to group it.
+;; `mod` stays a bare operator — no reason to group it.
 (defprotocol Arith
   (+ [a@Numeric b@Numeric] Numeric)
   (- [a@Numeric b@Numeric] Numeric)
@@ -104,6 +98,24 @@
   (> [a@Numeric b@Numeric] Bool)
   (<= [a@Numeric b@Numeric] Bool)
   (>= [a@Numeric b@Numeric] Bool))
+
+;; Equality is the odd one out, and adoption treats it differently. `=` is
+;; TOTAL — defined for every pair of values, answering false across types —
+;; so unlike `first`/`count` it has no receiver set to enumerate into
+;; dispatch rows, and unlike `+` a miss is not an error. Its builtin lands in
+;; the entry's `default_intrinsic` slot instead of `impls`, where dispatch
+;; cannot see it: abstract operands stay unresolved and go dynamic (so a
+;; user impl is reached from generic code, which a catch-all ROW would have
+;; starved), while a concrete pair with no user row still falls through to
+;; `runtime_equals`.
+;;
+;; Law: an equivalence relation — reflexive, symmetric, transitive. Two
+;; values that are `=` must also `show` alike if both are shown.
+;; NOTE: implementing `=` does not give you `!=`; they are separate methods,
+;; and a partial impl leaves the other on the builtin. Declare both.
+(defprotocol Eq
+  (= [a b] Bool)
+  (!= [a b] Bool))
 
 ;; ---- VecSeq: index-stepping seq over a vector (SP1 c3, flipped in SP2) ----
 ;;

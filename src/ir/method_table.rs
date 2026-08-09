@@ -63,6 +63,23 @@ pub struct MethodEntry {
     /// that replaces them (`builtin_dispatch_rows`, where staying dynamic for
     /// unmatched receivers is the whole design).
     pub intrinsic_core: Option<Operator>,
+    /// The last resort: what this method does when NO row matched, for as long
+    /// as it lives — unlike `intrinsic_core`, which stops applying the moment
+    /// anything registers.
+    ///
+    /// Only TOTAL operators get one. `=` is defined for every pair of values
+    /// including cross-type ones, so a miss is not an error and never becomes
+    /// one; `+` is not, so `(+ c "x")` must stay a miss. This is the slot that
+    /// lets equality be adopted at all: its builtin row is the catch-all
+    /// `[Any, Any]`, which `resolve` matches even on abstract arguments, so
+    /// leaving it in `impls` would statically resolve every `=` to the builtin
+    /// and a user impl would never be reached from generic code. Moved here it
+    /// is invisible to dispatch, so abstract args stay `Unresolved` and go
+    /// dynamic, while a concrete pair with no user row falls through to it.
+    ///
+    /// Outranked by `fallback`: an explicit `(extend-type Any Eq …)` is a
+    /// user's decision and beats the builtin default.
+    pub default_intrinsic: Option<Operator>,
 }
 
 /// The outcome of impl selection. `Unresolved` is a NORMAL answer, not an
@@ -82,7 +99,8 @@ impl MethodEntry {
     /// cached, and no operator authority. When the name adopts a builtin,
     /// `define_or_adopt_method` carries the rest over from the existing entry.
     pub fn declared(kind: MethodKind, sig: MethodSignature) -> Self {
-        MethodEntry { kind, sig, impls: vec![], fallback: None, eta: None, intrinsic_core: None }
+        MethodEntry { kind, sig, impls: vec![], fallback: None, eta: None,
+                      intrinsic_core: None, default_intrinsic: None }
     }
 
     pub fn operator(&self) -> Option<Operator> {
@@ -189,7 +207,7 @@ impl MethodEntry {
     pub fn shortcut_for(&self, arg_types: &[Type]) -> Option<Operator> {
         let op = self.intrinsic_only()?;
         match self.resolve(arg_types) {
-            Resolution::NoMethod => self.widened_intrinsic(arg_types),
+            Resolution::NoMethod => self.intrinsic_fallback(arg_types),
             _ => Some(op),
         }
     }
@@ -216,6 +234,14 @@ impl MethodEntry {
             },
             _ => None,
         }
+    }
+
+    /// The intrinsic to fall back on when dispatch found no row: the widened
+    /// reading first (mixed numerics reach the PrimOp through coercion), then
+    /// a total operator's standing default. What every consumer wants on a
+    /// miss, after an explicit `fallback` has had its turn.
+    pub fn intrinsic_fallback(&self, arg_types: &[Type]) -> Option<Operator> {
+        self.widened_intrinsic(arg_types).or(self.default_intrinsic)
     }
 
     /// Site 3's question: which dispatch tuple should the call's arguments be
@@ -322,8 +348,18 @@ pub enum MethodBody {
 /// With per-type rows: concrete builtin args resolve to the intrinsic (the
 /// PrimOp, today's code), concrete record args hit user impls or NoMethod,
 /// abstract args stay Unresolved → runtime dispatch by (tag, type_id).
-pub fn builtin_dispatch_rows(op: &Operator, arity: usize) -> Vec<MethodImpl> {
+/// `None` when the operator has no receiver to enumerate — see below.
+pub fn builtin_dispatch_rows(op: &Operator, arity: usize) -> Option<Vec<MethodImpl>> {
     debug_assert!(arity >= 1, "a protocol method dispatches on a receiver");
+    // Equality is TOTAL, not receiver-dispatched. It is defined for every pair
+    // of values, answers `false` across types, and has no privileged first
+    // argument — so there is no receiver set to list, and per-type rows would
+    // be O(types²) with a miss that has to mean `false` rather than "no
+    // method". Its catch-all belongs in `default_intrinsic` instead, where it
+    // is invisible to dispatch. Everything else here dispatches on argument 0.
+    if matches!(op, Operator::Eq | Operator::Ne) {
+        return None;
+    }
     let mut receivers = vec![
         Type::list_of_any(),
         Type::vector_of_any(),
@@ -344,12 +380,12 @@ pub fn builtin_dispatch_rows(op: &Operator, arity: usize) -> Vec<MethodImpl> {
             receivers.push(Type::Array(Box::new(elem)));
         }
     }
-    receivers.into_iter().map(|recv| {
+    Some(receivers.into_iter().map(|recv| {
         let mut dispatch = vec![recv];
         dispatch.extend(std::iter::repeat(Type::Any).take(arity - 1));
         let return_type = op.result_type_rep(&dispatch);
         MethodImpl { dispatch, return_type, body: MethodBody::Intrinsic(*op) }
-    }).collect()
+    }).collect())
 }
 
 impl From<&Operator> for MethodEntry {
@@ -370,6 +406,10 @@ impl From<&Operator> for MethodEntry {
             fallback: None,
             eta: None,
             intrinsic_core: Some(*op),
+            // Seeded entries dispatch through their rows; a total operator only
+            // acquires a default when a protocol adopts it and the catch-all
+            // row has to leave `impls` (see `define_or_adopt_method`).
+            default_intrinsic: None,
         }
     }
 }
@@ -688,6 +728,34 @@ mod method_table_tests {
         let mut me = entry(Operator::Add);
         me.fallback = Some(FunctionId(9));
         assert_eq!(me.intrinsic_only(), None);
+    }
+
+    #[test]
+    fn a_total_operators_default_survives_registration() {
+        // `default_intrinsic` and `intrinsic_core` answer different questions,
+        // and Eq is where the difference shows. The core stops applying once
+        // anything registers; the default never does, because equality is
+        // defined for every pair and a miss can only mean `false`.
+        let mut me = entry(Operator::Eq);
+        me.impls.clear();
+        me.default_intrinsic = Some(Operator::Eq);
+
+        assert_eq!(me.intrinsic_fallback(&[Type::Int, Type::String]), Some(Operator::Eq));
+        me.impls.push(MethodImpl {
+            dispatch: vec![Type::String, Type::String],
+            return_type: TypeRep::of(Type::Bool),
+            body: MethodBody::Function(FunctionId(4)),
+        });
+        assert_eq!(me.intrinsic_only(), None, "a registered impl still ends the core");
+        assert_eq!(me.intrinsic_fallback(&[Type::Int, Type::Int]), Some(Operator::Eq),
+            "…but a pair no row claims must still reach the builtin");
+    }
+
+    #[test]
+    fn a_partial_operator_gets_no_default() {
+        // The contrast: `(+ c "x")` has no answer, so a miss must stay a miss.
+        assert_eq!(entry(Operator::Add).default_intrinsic, None);
+        assert_eq!(entry(Operator::Add).intrinsic_fallback(&[Type::Record { tid: TypeId(3), sum: None }, Type::String]), None);
     }
 
     #[test]
