@@ -2594,6 +2594,52 @@ mod codegen_test {
         assert_eq!(lisp.eval("(map first (list (VecSeq [7 8] 0) (list 9)))").unwrap(), "(7 9)");
     }
 
+    // --- SP1 c5: the headline tests --------------------------------------
+
+    #[test]
+    fn test_range3_flows_through_the_unmodified_prelude() {
+        // THE payoff the whole series aimed at: a userland record
+        // implementing Seqable+Seq works with the prelude's map/filter/
+        // reduce/sum/take EXACTLY as written — their (seq coll) entry and
+        // nil-punning (if s …) recursion resolve through the method table.
+        let mut lisp = new_lisp();
+        lisp.eval("(deftype Range3 [n@Int limit@Int])").unwrap();
+        lisp.eval("(extend-type Range3 (Seqable Int) (seq [r] (if (< (.n r) (.limit r)) r nil)))").unwrap();
+        lisp.eval("(extend-type Range3 (Seq Int) (first [r] (.n r)) (rest [r] (if (< (+ (.n r) 3) (.limit r)) (Range3 (+ (.n r) 3) (.limit r)) nil)))").unwrap();
+        assert_eq!(lisp.eval("(map (fn [x] (* x 10)) (Range3 0 10))").unwrap(), "(0 30 60 90)");
+        assert_eq!(lisp.eval("(filter (fn [x] (> x 2)) (Range3 0 10))").unwrap(), "(3 6 9)");
+        assert_eq!(lisp.eval("(reduce + 0 (Range3 0 10))").unwrap(), "18");
+        assert_eq!(lisp.eval("(sum (Range3 0 10))").unwrap(), "18");
+        // take bounds an unbounded-ish range — laziness not required, the
+        // nil-punning rest just stops the walk.
+        assert_eq!(lisp.eval("(take 2 (Range3 0 100))").unwrap(), "(0 3)");
+    }
+
+    #[test]
+    fn test_sum_ints_specializes_to_a_statically_dispatched_loop() {
+        // The c1+c2 composition, structurally: called on List(Int), the
+        // sum-ints clone must have (a) the concrete List<Int> param, (b) NO
+        // MethodCall left in its body — first/rest resolved statically to
+        // the intrinsic rows and were rewritten to PrimOps — and (c) a
+        // native Int return (the unboxed loop).
+        let mut lisp = new_bare();
+        lisp.eval("(def sum-ints (fn [xs] (if xs (+ (first xs) (sum-ints (rest xs))) 0)))").unwrap();
+        assert_eq!(lisp.eval("(sum-ints (list 1 2 3))").unwrap(), "6");
+
+        let Backend::Jit { cs, .. } = &lisp.backend else { panic!("JIT expected") };
+        let clone = cs.functions.values()
+            .find(|f| cs.clone_origins.contains_key(&f.id)
+                && f.params.len() == 1
+                && *f.params[0].ty() == Type::list(Type::Int))
+            .expect("a clone specialized on List<Int> must exist");
+        let has_method_call = clone.blocks.iter()
+            .flat_map(|bb| bb.instructions.iter())
+            .any(|i| matches!(i, crate::ir::instructions::Instruction::MethodCall { .. }));
+        assert!(!has_method_call,
+            "first/rest must resolve statically in the List<Int> clone:\n{clone}");
+        assert_eq!(clone.return_type, Type::Int, "the loop's return must be native Int");
+    }
+
     #[test]
     fn test_seq_on_vector_still_materializes_a_list() {
         // Deliberate (c3 option b): routing (seq v) through VecSeq waits for
