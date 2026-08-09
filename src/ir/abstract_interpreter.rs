@@ -639,6 +639,13 @@ impl<'n> AbstractInterpreter<'n> {
                             .collect();
                         self.analyze_function(fid, &arg_types, &arg_fn_ids, SpecAbi::Canonical)
                     }
+                    // Mixed numerics reach the PrimOp through the coercion
+                    // pass, so they must TYPE as it does — `(+ 1 2.5)` is
+                    // Float, not the declared summary sanitized to Any.
+                    Resolution::NoMethod => match entry.widened_intrinsic(&arg_types) {
+                        Some(op) => Ok(self.method_result_type(&op, &arg_types)),
+                        None => Ok(self.declared_return_for(entry, arg_types.first())),
+                    },
                     // sanitize: a parametric protocol's declared return may
                     // mention type vars / protocol types — at a dynamic
                     // boundary those are Any. Unless the RECEIVER is typed by

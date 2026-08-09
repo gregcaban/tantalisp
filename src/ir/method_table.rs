@@ -151,11 +151,69 @@ impl MethodEntry {
         untouched.then_some(op)
     }
 
+    /// Whether this entry's declared `sig` is a SUMMARY of what is registered
+    /// rather than a promise to callers.
+    ///
+    /// The operator core's is a summary: `+`'s `Numeric` params mean "the join
+    /// of registered arithmetic dispatch types" (`numeric-tower.md`'s own
+    /// words), which is why `extend-type` must widen it — backward inference
+    /// narrows unrefined params against `sig.params`, so registering `+` for a
+    /// record has to stop `(fn [x] (+ x 1))` assuming `x` is numeric.
+    /// A protocol's declared sig is the opposite: `(first [s] (? T))` is the
+    /// contract every impl owes, and an impl arriving cannot move it.
+    pub fn sig_is_a_summary(&self) -> bool {
+        self.intrinsic_core.is_some()
+    }
+
     /// `resolve` collapsed to the one useful arm. A `None` is a normal
     /// outcome, not an error — see `resolve`.
     pub fn find_impl(&self, arg_types: &[Type]) -> Option<&MethodImpl> {
         match self.resolve(arg_types) {
             Resolution::One(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    /// `intrinsic_only` asked at a CALL, where the argument types narrow it:
+    /// the operator to emit a PrimOp for, or `None` to leave a `MethodCall`
+    /// and let dispatch answer.
+    ///
+    /// The difference is the arguments the operator provably cannot serve.
+    /// `(- c1 c2)` on a record whose `Arith` impl covers only `+` and `*`
+    /// resolves `NoMethod` and no coercion rescues it; shortcutting anyway
+    /// emits `Sub` on two pointers and the user reads "cannot produce an i64
+    /// from #<record:11>" instead of "no method '-' for (Complex, Complex)".
+    /// Every other outcome still shortcuts — `One` is the intrinsic by
+    /// definition, and `Unresolved` is the unrefined operands whose PrimOp
+    /// codegen already handles boxing.
+    pub fn shortcut_for(&self, arg_types: &[Type]) -> Option<Operator> {
+        let op = self.intrinsic_only()?;
+        match self.resolve(arg_types) {
+            Resolution::NoMethod => self.widened_intrinsic(arg_types),
+            _ => Some(op),
+        }
+    }
+
+    /// The intrinsic this call reaches once the numeric widening the coercion
+    /// pass would insert is accounted for.
+    ///
+    /// `(+ 1 2.5)` matches no row — mixed arithmetic is `coercion_target`'s
+    /// job, not dispatch's — yet it is still one `fadd` by the time codegen
+    /// runs. `resolve` alone therefore has to answer `NoMethod` for a call
+    /// that works fine, which is invisible while `intrinsic_only` short-cuts
+    /// the whole entry and becomes "no method '+' for (Int, Float)" the moment
+    /// a user registers anything. Consumers that can rewrite to a PrimOp ask
+    /// this after `resolve` misses; `insert_numeric_coercions` runs later and
+    /// supplies the actual `Coerce`. Deliberately intrinsic-only: a widened
+    /// call into a user `Function` impl would need the coercion emitted at the
+    /// call boundary instead, which no pass does today.
+    pub fn widened_intrinsic(&self, arg_types: &[Type]) -> Option<Operator> {
+        let target = self.coercion_target(arg_types)?;
+        match self.resolve(target) {
+            Resolution::One(mi) => match mi.body {
+                MethodBody::Intrinsic(op) => Some(op),
+                MethodBody::Function(_) => None,
+            },
             _ => None,
         }
     }

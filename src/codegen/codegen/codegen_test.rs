@@ -3594,5 +3594,197 @@ mod codegen_test {
         assert_eq!(lisp.eval("(dyn 7)").unwrap(), "49",
             "the negative cache entry must not outlive the extend-type");
     }
-}
 
+    // ========================================================================
+    // Phase O: operators open up (§10)
+    // ========================================================================
+    // core.tlsp declares `Arith` (+ - * /) and `Ord` (< > <= >=), which ADOPTS
+    // those operator entries — every call site reroutes from PrimOp to
+    // MethodCall. The whole phase rests on that costing nothing until someone
+    // actually registers an impl.
+
+    #[test]
+    fn test_arith_adoption_leaves_the_builtins_untouched() {
+        let mut lisp = new_lisp();
+        // Concrete, mixed, n-ary, unrefined-then-called, and as a value.
+        assert_eq!(lisp.eval("(+ 1 2)").unwrap(), "3");
+        assert_eq!(lisp.eval("(+ 1 2.5)").unwrap(), "3.5");
+        assert_eq!(lisp.eval("(* 2.0 3)").unwrap(), "6.0");
+        assert_eq!(lisp.eval("(- 10 3)").unwrap(), "7");
+        assert_eq!(lisp.eval("(/ 7 2)").unwrap(), "3");
+        assert_eq!(lisp.eval("(< 1 2.5)").unwrap(), "true");
+        assert_eq!(lisp.eval("(>= 3 3)").unwrap(), "true");
+        assert_eq!(lisp.eval("(reduce + 0 (list 1 2 3))").unwrap(), "6");
+        assert_eq!(lisp.eval("(reduce + 0.0 (list 1.5 2.5))").unwrap(), "4.0");
+    }
+
+    #[test]
+    fn test_an_adopted_operator_still_lowers_to_its_primop() {
+        // The headline claim, checked on the IR rather than the answer: after
+        // adoption `+` is a protocol method, and `(+ 1 2)` must STILL be one
+        // Add PrimOp — not a MethodCall, not a call into the dispatcher.
+        use crate::ir::instructions::Instruction;
+        let mut lisp = new_lisp();
+        assert_eq!(lisp.eval("(def g (fn [a@Int b@Int] (+ a b)))").unwrap(), "#<lambda>");
+        assert_eq!(lisp.eval("(g 20 22)").unwrap(), "42");
+
+        let (plus_id, entry) = lisp.namespaces.resolve_method("core", "+").expect("+ must resolve");
+        assert!(entry.operator().is_none(), "precondition: Arith adopted the entry");
+        let Backend::Jit { cs, .. } = &lisp.backend else { panic!("JIT expected") };
+
+        // `g`'s own body, not the whole program: core.tlsp and the prelude are
+        // full of MethodCalls to the collection protocols, which SHOULD be
+        // dynamic, and `+`'s dispatch stub is a MethodCall by construction.
+        let g = cs.functions.values()
+            .find(|f| f.params.len() == 2 && f.params.iter().all(|p| *p.ty() == Type::Int))
+            .expect("the (Int, Int) specialization of g must exist");
+        let ops: Vec<&Instruction> = g.blocks.iter().flat_map(|bb| bb.instructions.iter()).collect();
+
+        assert!(ops.iter().any(|i| matches!(i,
+            Instruction::PrimOp { op: crate::ir::ir_types::Operator::Add, .. })),
+            "the adopted operator must still emit its PrimOp");
+        assert!(!ops.iter().any(|i| matches!(i,
+            Instruction::MethodCall { method, .. } if *method == plus_id)),
+            "no MethodCall to `+` may survive in a body the user never extended");
+    }
+
+    /// The one deftype the phase exists for. Both operands dispatch, so the
+    /// impl registers `[Complex, Complex]`.
+    const COMPLEX_SETUP: &[&str] = &[
+        "(deftype Complex [re@Float im@Float])",
+        r#"(extend-type Complex
+              Show  (show [c] (str "(" (.re c) "+" (.im c) "i)"))
+              Arith (+ [a b] (Complex. (+ (.re a) (.re b)) (+ (.im a) (.im b))))
+                    (* [a b] (Complex. (- (* (.re a) (.re b)) (* (.im a) (.im b)))
+                                       (+ (* (.re a) (.im b)) (* (.im a) (.re b))))))"#,
+    ];
+
+    #[test]
+    fn test_a_user_type_registers_arithmetic() {
+        let mut lisp = new_lisp();
+        for form in COMPLEX_SETUP { lisp.eval(form).unwrap(); }
+        lisp.eval("(def c1 (Complex. 1.0 2.0))").unwrap();
+        lisp.eval("(def c2 (Complex. 3.0 4.0))").unwrap();
+
+        assert_eq!(lisp.eval("(+ c1 c2)").unwrap(), "(4.0+6.0i)");
+        assert_eq!(lisp.eval("(* c1 c2)").unwrap(), "(-5.0+10.0i)");
+        // As a VALUE, through a HOF — the entry is no longer intrinsic-only,
+        // so `+` resolves to the dispatch stub instead of the eta wrapper.
+        assert_eq!(lisp.eval("(reduce + (Complex. 0.0 0.0) (list c1 c2))").unwrap(), "(4.0+6.0i)");
+        // Membership, and the un-registered operator's honest error.
+        assert_eq!(lisp.eval("(satisfies? Arith c1)").unwrap(), "true");
+        // A method of Arith the type did NOT implement misses by name rather
+        // than crashing inside the operator's codegen — the reason the
+        // build-time shortcut asks about the argument types (`shortcut_for`)
+        // instead of firing for every intrinsic-only entry.
+        let e = lisp.eval("(- c1 c2)").unwrap_err().to_string();
+        assert!(e.contains("no method"), "an unregistered Arith method must miss cleanly, got: {e}");
+    }
+
+    #[test]
+    fn test_registering_a_user_impl_does_not_break_builtin_arithmetic() {
+        // The regression the phase is most likely to cause: a registered impl
+        // ends the intrinsic shortcut, and from then on every builtin `+` has
+        // to survive real dispatch. Mixed numerics are the sharp case — they
+        // match NO row (coercion's job, not dispatch's), so a resolve-only
+        // consumer answers "no method '+' for (Int, Float)".
+        let mut lisp = new_lisp();
+        for form in COMPLEX_SETUP { lisp.eval(form).unwrap(); }
+
+        assert_eq!(lisp.eval("(+ 1 2)").unwrap(), "3");
+        assert_eq!(lisp.eval("(+ 1 2.5)").unwrap(), "3.5");
+        assert_eq!(lisp.eval("(* 2 1.5)").unwrap(), "3.0");
+        assert_eq!(lisp.eval("(reduce + 0 (list 1 2 3))").unwrap(), "6");
+        assert_eq!(lisp.eval("(sum [1 2 3 4])").unwrap(), "10");
+        assert_eq!(lisp.eval("(def h (fn [x] (+ x 1)))").unwrap(), "#<lambda>");
+        assert_eq!(lisp.eval("(h 41)").unwrap(), "42");
+    }
+
+    #[test]
+    fn test_a_competing_impl_widens_the_declared_arithmetic_signature() {
+        // Site 2 of the funnel: backward inference narrows an uncalled
+        // function's params against the DECLARED sig
+        // (`ConstraintSolver::required_arg_types` reads `entry.sig.params`).
+        // For the operator core that sig is a SUMMARY of what is registered,
+        // not a contract — so registering `+` for a record has to widen it, or
+        // the compiler keeps telling itself `x` is numeric in
+        // `(fn [x] (+ x 1))` for a `+` that is no longer numeric-only.
+        let mut lisp = new_lisp();
+        let before = lisp.namespaces.resolve_method("core", "+")
+            .expect("+ must resolve").1.sig.params.clone();
+        assert_eq!(before, vec![Type::Numeric, Type::Numeric],
+            "core.tlsp declares the sig arithmetic has always had implicitly");
+
+        for form in COMPLEX_SETUP { lisp.eval(form).unwrap(); }
+        let after = &lisp.namespaces.resolve_method("core", "+")
+            .expect("+ must resolve").1.sig.params;
+        assert!(after.iter().all(|t| !t.is_subtype_of(&Type::Numeric)),
+            "a Complex row must widen every dispatch position past Numeric, got {after:?}");
+        // …and the generic function still works when it IS called with an Int.
+        lisp.eval("(def f (fn [x] (+ x 1)))").unwrap();
+        assert_eq!(lisp.eval("(f 41)").unwrap(), "42");
+    }
+
+    #[test]
+    fn test_arith_declaration_widening_does_not_touch_protocol_contracts() {
+        // The other half of the rule: a protocol's declared sig is a promise
+        // to callers. `(first [s] (? T))` must not drift because an impl
+        // arrived — only the operator core's summary moves.
+        let mut lisp = new_lisp();
+        let before = lisp.namespaces.resolve_method("core", "first")
+            .expect("first must resolve").1.sig.clone();
+        lisp.eval("(deftype Two [a@Int b@Int])").unwrap();
+        lisp.eval("(extend-type Two (Seq Int) (first [t] (.a t)) (rest [t] nil))").unwrap();
+        assert_eq!(lisp.eval("(first (Two. 7 8))").unwrap(), "7");
+
+        let after = &lisp.namespaces.resolve_method("core", "first").expect("first must resolve").1.sig;
+        assert_eq!(&before, after, "a protocol's declared signature is a contract, not a summary");
+    }
+
+    #[test]
+    fn test_arithmetic_baked_in_before_the_impl_stays_baked_in() {
+        // The phase's known gap, pinned rather than left to be rediscovered.
+        //
+        // Originals keep their PrimOps on purpose: backward inference reads
+        // them to constrain uncalled params (site 2), so `+` cannot simply
+        // lower to a MethodCall everywhere. The cost is that a function
+        // compiled BEFORE the registration has `Add` baked into the IR every
+        // later specialization is cloned from, and passing it records runs the
+        // integer op on two pointers.
+        //
+        // Rewriting the PrimOp back to a MethodCall in the applicator is not
+        // enough — that pass runs after inference, so the dest type and the
+        // param coercions have already been decided for an Int op, and the
+        // call dies on a tag assertion instead. The real fix is for originals
+        // to carry the MethodCall and the constraint solver to read declared
+        // method sigs; until then the natural authoring order (define the type
+        // and its impls, then the code that uses them) avoids it entirely.
+        let mut lisp = new_lisp();
+        lisp.eval("(def add2 (fn [a b] (+ a b)))").unwrap();
+        assert_eq!(lisp.eval("(add2 1 2)").unwrap(), "3");
+
+        for form in COMPLEX_SETUP { lisp.eval(form).unwrap(); }
+        // Freshly-lowered code DOES see the new impl...
+        assert_eq!(lisp.eval("(+ (Complex. 1.0 2.0) (Complex. 3.0 4.0))").unwrap(), "(4.0+6.0i)");
+        // ...the function that predates it does not, and says so rather than
+        // returning a wrong answer.
+        let e = lisp.eval("(add2 (Complex. 1.0 2.0) (Complex. 3.0 4.0))").unwrap_err().to_string();
+        assert!(e.contains("get_int_operand") || e.contains("no method"),
+            "expected a hard failure from the baked-in PrimOp, got: {e}");
+    }
+
+    #[test]
+    fn test_an_explicit_annotation_registers_a_mixed_arithmetic_row() {
+        // Homogeneous-by-default is a DEFAULT, not a rule: annotating a
+        // non-receiver param writes that position into the dispatch tuple, so
+        // `Complex + Int` is its own registration.
+        let mut lisp = new_lisp();
+        for form in COMPLEX_SETUP { lisp.eval(form).unwrap(); }
+        lisp.eval("(extend-type Complex Arith (+ [a b@Int] (Complex. (+ (.re a) b) (.im a))))").unwrap();
+        lisp.eval("(def c (Complex. 1.0 2.0))").unwrap();
+
+        assert_eq!(lisp.eval("(+ c 10)").unwrap(), "(11.0+2.0i)", "the mixed row");
+        assert_eq!(lisp.eval("(+ c c)").unwrap(), "(2.0+4.0i)", "the homogeneous row still stands");
+        assert_eq!(lisp.eval("(+ 1 2.5)").unwrap(), "3.5", "and the builtins are still there");
+    }
+}

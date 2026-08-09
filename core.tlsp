@@ -65,6 +65,46 @@
 (defprotocol Show
   (show [x] String))
 
+;; ---- Arithmetic and ordering (Phase O) ----
+;;
+;; These adopt operator entries whose seeded rows are CONCRETE
+;; ([Int,Int]/[Float,Float]) rather than a catch-all, so adoption keeps them
+;; and the operator stays the authority until a user registers something —
+;; `(+ 1 2)` is still one `add i64`, `(+ 1 2.5)` still coerces, and
+;; `(reduce + 0 xs)` still hands out the eta wrapper. See
+;; `MethodEntry::intrinsic_only`.
+;;
+;; Params are annotated on purpose: the declared sig is what backward
+;; inference narrows unrefined params against, so an unannotated `[a b]`
+;; (which declares Any) would silently un-specialize every uncalled
+;; `(fn [x] (+ x 1))`. `extend-type` widens these as impls arrive.
+;;
+;; Non-parametric: arithmetic dispatches on its operands, not on an element
+;; type. Both operands are dispatch positions — `(extend-type Complex Arith …)`
+;; registers `[Complex, Complex]`, so mixed `(+ complex 1)` is a separate
+;; registration, not an implied one.
+;;
+;; `=`/`!=` are deliberately NOT here: their seeded row is the catch-all
+;; [Any, Any], which `resolve` matches even on abstract args, so a user impl
+;; would never be reached from generic code. Opening them needs a
+;; last-resort slot rather than a row — the collection ops' per-receiver
+;; rebuild cannot work for equality, which dispatches on BOTH operands and
+;; must answer false for every cross-type pair. `mod` stays a bare operator
+;; for the same lack of a reason to group it.
+(defprotocol Arith
+  (+ [a@Numeric b@Numeric] Numeric)
+  (- [a@Numeric b@Numeric] Numeric)
+  (* [a@Numeric b@Numeric] Numeric)
+  (/ [a@Numeric b@Numeric] Numeric))
+
+;; Law: a total order on the implementing type. Only `<` and `>` and their
+;; non-strict forms — equality is Eq's, and stays builtin for now.
+(defprotocol Ord
+  (< [a@Numeric b@Numeric] Bool)
+  (> [a@Numeric b@Numeric] Bool)
+  (<= [a@Numeric b@Numeric] Bool)
+  (>= [a@Numeric b@Numeric] Bool))
+
 ;; ---- VecSeq: index-stepping seq over a vector (SP1 c3, flipped in SP2) ----
 ;;
 ;; A USERLAND record implementing the core protocols — the deftype+protocols
