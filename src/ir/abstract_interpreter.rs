@@ -270,6 +270,15 @@ impl<'n> AbstractInterpreter<'n> {
                 if declared_ty.contradicts(param_ty) {
                     bail!("TypeError: FunctionId: {original_id} declares parameter {i} as {declared_ty}, cannot be called with {param_ty}");
                 }
+                // …and a PROTOCOL annotation is a bound, which `contradicts`
+                // cannot see: `meet` narrows a protocol to whatever it meets,
+                // optimistically, because the membership question needs the
+                // registry (§9.4 consumer 2). Answering it here means the
+                // error names the offending argument at the boundary instead
+                // of surfacing as a method-miss deep in the callee's body —
+                // and it fires BEFORE the clone is cached, so a rejected call
+                // leaves no half-analyzed specialization behind.
+                self.check_protocol_bound(&declared_ty, param_ty, original_id, i)?;
                 let clone_ty = declared_ty.meet(param_ty);
                 let param_rep = match abi {
                     SpecAbi::Canonical => Rep::canonical(&clone_ty),
@@ -320,6 +329,38 @@ impl<'n> AbstractInterpreter<'n> {
         self.cs.functions.insert(clone_id, cloned);
 
         Ok(clone_id)
+    }
+
+    /// Does `actual` satisfy every protocol bound `declared` states (§9.4
+    /// consumer 2)? Only CONCRETE arguments are judged: an abstract one has
+    /// no membership fact to check yet, and the dynamic tier's method-miss is
+    /// already the right runtime answer for it. Recurses into containers, so
+    /// `xs@[(Seq Int)]` binds the elements too.
+    ///
+    /// Note the asymmetry with `satisfies?`, which reads the same registry:
+    /// there a Top-type fallback deliberately does not count, and here it
+    /// cannot either — the bound promises the protocol's methods resolve for
+    /// this type, and a fallback is not that promise. A type that only
+    /// reduces through `(extend-type Any Reducible …)` is rejected by a
+    /// `(Reducible T)` bound, which is the honest reading of the annotation.
+    fn check_protocol_bound(&self, declared: &Type, actual: &Type, fid: FunctionId, idx: usize) -> Result<()> {
+        match (declared, actual) {
+            (Type::Protocol(ptid, _), a) if a.is_concrete() => {
+                if self.nss.implements(a, *ptid).is_none() {
+                    bail!("TypeError: {} does not implement {} — FunctionId: {fid} declares parameter {idx} with that bound",
+                        self.nss.display_type(a), self.nss.display_type(declared));
+                }
+                Ok(())
+            }
+            (Type::List(d), Type::List(a))
+            | (Type::Vector(d), Type::Vector(a))
+            | (Type::Set(d), Type::Set(a)) => self.check_protocol_bound(d, a, fid, idx),
+            (Type::Map(dk, dv), Type::Map(ak, av)) => {
+                self.check_protocol_bound(dk, ak, fid, idx)?;
+                self.check_protocol_bound(dv, av, fid, idx)
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Run worklist-based type inference on a single function (analysis only).
