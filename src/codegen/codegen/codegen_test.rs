@@ -2594,6 +2594,29 @@ mod codegen_test {
         assert_eq!(lisp.eval("(map first (list (VecSeq [7 8] 0) (list 9)))").unwrap(), "(7 9)");
     }
 
+    // --- str (Show groundwork, commit 1) ----------------------------------
+
+    #[test]
+    fn test_str_concatenates_display_forms() {
+        assert_result("(str)", "");
+        assert_result("(str 42)", "42");
+        // Clojure semantics: nil ⇒ "", Char is its raw character (not \\a),
+        // strings unquoted, keywords keep the colon.
+        assert_result(r#"(str 1 "-" 2.5 " " :k nil \a true)"#, "1-2.5 :katrue");
+        assert_result("(str (list 1 2) [3])", "(1 2)[3]");
+        // The result is a real string: ops compose.
+        assert_result(r#"(count (str \a \b))"#, "2");
+        // Native operands box by representation (the SP0 boxed_operand rule —
+        // a native Float/Char must not be minted as an Int box).
+        assert_result("(str (+ 1 2) (+ 0.5 1.0))", "31.5");
+    }
+
+    #[test]
+    fn test_str_through_a_hof() {
+        let mut lisp = new_lisp();
+        assert_eq!(lisp.eval(r#"(map (fn [x] (str "n=" x)) (list 1 2))"#).unwrap(), "(n=1 n=2)");
+    }
+
     // --- fn-level varargs: (fn [x & xs] …) --------------------------------
     // The rest args pack into a list at the CALL boundary: build-time in
     // emit_call when the callee identity is known (inference then sees the

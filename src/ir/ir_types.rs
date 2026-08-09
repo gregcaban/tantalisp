@@ -1063,6 +1063,8 @@ pub enum Operator {
         Println,
         // Monotonic clock in nanoseconds (benchmarking/timing)
         NanoTime,
+        // (str a b …) — variadic display-form concatenation (Show groundwork)
+        Str,
         // require ns
         Require,
         // Dynamic `.field` on an Any receiver — args are (receiver,
@@ -1123,6 +1125,7 @@ pub(crate) const PRIMOP_NAMES: &[(&str, Operator)] = &[
     // I/O
     ("println", Operator::Println),
     ("nano-time", Operator::NanoTime),
+    ("str", Operator::Str),
     // require ns
     ("require", Operator::Require),
     // Collection constructors (list/cons already listed above)
@@ -1189,6 +1192,7 @@ impl Operator {
             | IsFloat | IsChar | IsBool | IsFn | IsMap | IsVector | IsSet => vec![Type::Any],
             Println => vec![Type::Any],
             NanoTime => vec![],
+            Str => vec![],
             Require => vec![Type::Any],
             RecordGetDyn => vec![Type::Any, Type::String],
         }
@@ -1277,6 +1281,7 @@ impl Operator {
             // I/O
             "println" => Some(Operator::Println),
             "nano-time" => Some(Operator::NanoTime),
+            "str" => Some(Operator::Str),
             // require ns
             "require" => Some(Operator::Require),
             // Collection constructors (list/cons already matched above)
@@ -1408,6 +1413,7 @@ impl Operator {
             | IsFloat | IsChar | IsBool | IsFn | IsMap | IsVector | IsSet => Type::Bool,
             Println => Type::Any, // returns nil
             NanoTime => Type::Int,
+            Str => Type::String,
             Require => Type::Any, // returns nil
             RecordGetDyn => Type::Any, // unknown field of an unknown record
         }

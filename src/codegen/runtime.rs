@@ -2025,6 +2025,35 @@ pub extern "C" fn runtime_nano_time() -> i64 {
     EPOCH.get_or_init(Instant::now).elapsed().as_nanos() as i64
 }
 
+/// `(str a b …)` — Clojure semantics: concatenate display forms, with the
+/// str-specific overrides (nil contributes "", a Char is its raw character —
+/// not the `\a` reader form; strings are already unquoted in display form).
+/// The Show-protocol groundwork: show impls build their output with this.
+#[unsafe(no_mangle)]
+pub extern "C" fn runtime_str(args: *const *mut LispValLayout, count: u64) -> *mut LispValLayout {
+    let mut out = String::new();
+    for i in 0..count as usize {
+        let v = unsafe { *args.add(i) };
+        if v.is_null() { continue; }
+        unsafe {
+            match (*v).tag {
+                TAG_NIL => {}
+                TAG_CHAR => {
+                    if let Some(c) = char::from_u32((*v).data as u32) { out.push(c); }
+                }
+                _ => out.push_str(&lisp_val_to_display_string(v)),
+            }
+        }
+    }
+    let result = alloc_lisp_val();
+    unsafe {
+        (*result).tag = TAG_STRING;
+        let c_str = std::ffi::CString::new(out).unwrap_or_default();
+        (*result).data = c_str.into_raw() as i64;
+    }
+    result
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn runtime_println(val: *mut LispValLayout) -> *mut LispValLayout {
     let s = lisp_val_to_display_string(val);
