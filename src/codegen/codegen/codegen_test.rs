@@ -2627,6 +2627,31 @@ mod codegen_test {
     // types without an impl keep the Rust default.
 
     #[test]
+    fn test_constructor_call_surfaces() {
+        // Clojure surface (user decision 2026-08-09): (Point. 1 2) is the
+        // canonical constructor call, (new Point 1 2) the explicit form.
+        // The bare (Point 1 2) binding stays as the value-position factory
+        // fn (Clojure's ->Point role) — (map Point xs) works.
+        let mut lisp = new_lisp();
+        lisp.eval("(deftype Pt2 [x@Int y@Int])").unwrap();
+        assert_eq!(lisp.eval("(Pt2. 1 2)").unwrap(), "#Pt2{:x 1 :y 2}");
+        assert_eq!(lisp.eval("(new Pt2 1 2)").unwrap(), "#Pt2{:x 1 :y 2}");
+        assert_eq!(lisp.eval("(Pt2 1 2)").unwrap(), "#Pt2{:x 1 :y 2}");
+        assert_eq!(lisp.eval("(.x (Pt2. 7 8))").unwrap(), "7");
+        assert_eq!(lisp.eval("(= (Pt2. 1 2) (new Pt2 1 2))").unwrap(), "true");
+        assert_eq!(lisp.eval("(map (fn [n] (Pt2. n n)) (list 1))").unwrap(), "(#Pt2{:x 1 :y 1})");
+        // Error shapes: unknown type, non-record, malformed new.
+        let e = lisp.eval("(Nope. 1)").unwrap_err().to_string();
+        assert!(e.contains("unknown type 'Nope'"), "got: {e}");
+        let e = lisp.eval("(new Nope 1)").unwrap_err().to_string();
+        assert!(e.contains("unknown type 'Nope'"), "got: {e}");
+        let e = lisp.eval("(Int. 1)").unwrap_err().to_string();
+        assert!(e.contains("not a record type"), "got: {e}");
+        let e = lisp.eval("(new 5 1)").unwrap_err().to_string();
+        assert!(e.contains("expected (new TypeName"), "got: {e}");
+    }
+
+    #[test]
     fn test_show_impl_drives_every_display_site() {
         let mut lisp = new_bare();
         lisp.eval("(deftype Point [x@Int y@Int])").unwrap();

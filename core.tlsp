@@ -81,7 +81,7 @@
                (nth (.v s) (.idx s))
                nil))
   (rest  [s] (if (< (+ (.idx s) 1) (count (.v s)))
-               (VecSeq (.v s) (+ (.idx s) 1))
+               (VecSeq. (.v s) (+ (.idx s) 1))
                nil)))
 
 ;; seq of a seq is the seq itself (or nil once exhausted) — what lets the
@@ -98,7 +98,7 @@
 ;; the Show impl that unblocked the (seq vector) flip.
 (def vecseq-elems-str (fn [s]
   (if (< (+ (.idx s) 1) (count (.v s)))
-    (str (nth (.v s) (.idx s)) " " (vecseq-elems-str (VecSeq (.v s) (+ (.idx s) 1))))
+    (str (nth (.v s) (.idx s)) " " (vecseq-elems-str (VecSeq. (.v s) (+ (.idx s) 1))))
     (str (nth (.v s) (.idx s))))))
 
 (extend-type VecSeq Show
@@ -110,4 +110,4 @@
 ;; Replaces the builtin Intrinsic Vector row on `seq` (silent upgrade —
 ;; same-dispatch Function row wins). O(1) instead of an O(n) list copy.
 (extend-type Vector (Seqable Any)
-  (seq [v] (if (< 0 (count v)) (VecSeq v 0) nil)))
+  (seq [v] (if (< 0 (count v)) (VecSeq. v 0) nil)))
