@@ -3545,10 +3545,15 @@ the function batch was discarded and the session continues", f.name);
             // Statically falsy: nil is the one always-false value.
             Type::Nil => Ok(self.ctx.bool_type().const_int(0, false)),
             // Everything boxed with a possibly-falsy runtime value (nil, false):
+            // …a protocol-BOUNDED value included. The bound says which methods
+            // resolve, never which tag arrived, and nil-punning means a
+            // `(Seq T)` may well be nil — so the test is the runtime one.
+            // (Reachable since Phase B c3 gives a bounded generic clone real
+            // Protocol-typed SSAs; `(if s …)` in such a body lands here.)
             Type::Bool | Type::List(..) | Type::Vector(..) | Type::Map(..) | Type::Set(..)
-            | Type::Any | Type::Union(..) =>
+            | Type::Any | Type::Union(..) | Type::Protocol(..) =>
                 self.lisp_val_to_truthy(pred_val.into_pointer_value()),
-            Type::Bottom | Type::Numeric | Type::Protocol(..) | Type::Var(_) => unreachable!(),
+            Type::Bottom | Type::Numeric | Type::Var(_) => unreachable!(),
         }
     }
 

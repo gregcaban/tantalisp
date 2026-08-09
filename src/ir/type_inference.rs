@@ -83,6 +83,13 @@ fn track_closures(cs: &mut CompilationState) -> Result<()> {
     Ok(())
 }
 
+/// Is this backward-inferred param type enough to analyze a clone against?
+/// Concrete types are; so is a protocol bound, which determines the body's
+/// method calls without determining a representation (§9.4).
+fn is_determined_param(t: &Type) -> bool {
+    t.is_concrete() || matches!(t, Type::Protocol(..))
+}
+
 /// Use operator constraints to backward-infer parameter types for uncalled
 /// original functions. If `(+ a b)` appears in a function body, we know
 /// `a` and `b` must be `Int` — even without a call site.
@@ -100,11 +107,30 @@ fn backward_refine(ai: &mut AbstractInterpreter) -> Result<()> {
             !ai.cs.has_specialization_of(**id)
         })
         .filter_map(|(id, f)| {
-            ConstraintSolver::solve_function(f, ai.nss).map(|params| (*id, params))
+            let declared: Vec<Type> = f.params.iter().map(|p| p.ty().clone()).collect();
+            ConstraintSolver::solve_function(f, ai.nss)
+                // A protocol-bounded signature needs no NARROWING to be worth
+                // analyzing — the bound is already on the param, so the solver
+                // reports "nothing changed", and yet the body can now be typed
+                // against the protocol's declared method sigs (§9.4 consumer
+                // 3). Without this arm the rule below would have no site to
+                // fire at: every other clone is keyed on concrete types, where
+                // dispatch resolves statically instead.
+                .or_else(|| declared.iter()
+                    .any(|t| matches!(t, Type::Protocol(..)))
+                    .then_some(declared))
+                .map(|params| (*id, params))
         })
-        // Only specialize when ALL params are concrete — partial specializations
-        // (with Any remaining) can create bad clones for HOFs with recursion
-        .filter(|(_, params)| params.iter().all(|t| t.is_concrete()))
+        // Only specialize when every param is fully determined — partial
+        // specializations (with Any remaining) can create bad clones for HOFs
+        // with recursion. A PROTOCOL bound counts as determined even though it
+        // is not concrete (§9.4 consumer 3): it names exactly the methods the
+        // body may call, which is what the analysis needs, and the resulting
+        // clone is the GENERIC version — Julia's model, where bounds serve the
+        // generic version and monomorphization serves the hot one. The key
+        // sanitizes the bound to `Any`, so this clone is also the one an
+        // abstract-argument call site reuses.
+        .filter(|(_, params)| params.iter().all(is_determined_param))
         .collect();
 
     for (orig_id, refined_params) in refinements {
