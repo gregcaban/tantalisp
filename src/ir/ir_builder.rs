@@ -600,23 +600,36 @@ impl<'n> IrLoweringContext<'n> {
         // it; type inference specializes it to unboxed arithmetic at call sites.
         // Local shadowing was already handled above, so by here we know `sym` isn't
         // bound as a local — safe to dispatch the method entry. The wrapper caches
-        // on the entry's `fallback` slot — the flat table is the single owner, so
+        // on the entry's `eta` slot — the flat table is the single owner, so
         // writing through the id resolved from ANY referring namespace lands on
         // the same entry.
+        //
+        // Order matters, and it is the reverse of the slots' history. A
+        // Top-type impl OUTRANKS the wrapper: once the user has written
+        // `(extend-type Any Arith (+ …))`, their `+` is what `(reduce + 0 xs)`
+        // must reduce with, and handing back the cached intrinsic wrapper
+        // would silently ignore it. `intrinsic_only` already excludes that
+        // case, so the arms cannot both fire — the ordering just says which
+        // question is asked first.
         let method_hit = self.namespaces.resolve_method(ns, sym)
-            .map(|(id, me)| (id, me.fallback, me.operator()));
+            .map(|(id, me)| (id, me.eta, me.fallback, me.intrinsic_only()));
         match method_hit {
-            Some((_, Some(fn_id), _)) => {
+            Some((_, Some(fn_id), _, Some(_))) => {
                 return self.emit_primop_wrapper_closure(&fn_id);
             }
-            Some((id, None, Some(op))) if is_binary_primop(op) => {
+            Some((id, None, _, Some(op))) if is_binary_primop(op) => {
                 let fn_id = intrinsic_wrapper(&mut self.compilation_state, &op, 2);
                 if let Some(entry) = self.namespaces.method_entry_mut(id) {
-                    entry.fallback = Some(fn_id);
+                    entry.eta = Some(fn_id);
                 }
                 return self.emit_primop_wrapper_closure(&fn_id);
             }
-            // Non-binary primops have no wrapper yet; fall through to the global load.
+            Some((_, _, Some(fn_id), _)) => {
+                return self.emit_primop_wrapper_closure(&fn_id);
+            }
+            // Non-binary primops have no wrapper yet; fall through to the
+            // global load — for a declared protocol method that is the
+            // dynamic-dispatch stub, which is the right value form anyway.
             _ => {}
         }
 
@@ -745,12 +758,10 @@ impl<'n> IrLoweringContext<'n> {
                     // define-or-ADOPT: declaring over a builtin operator name
                     // (core.tlsp's whole point) converts that entry in place —
                     // which is what reroutes its call sites to MethodCall.
-                    self.namespaces.define_or_adopt_method(mid, MethodEntry {
-                        kind: MethodKind::Protocol(tid),
-                        sig: MethodSignature { params: param_types.clone(), return_type: return_type.clone() },
-                        impls: vec![],
-                        fallback: None,
-                    }).map_err(|e| anyhow!("defprotocol {name}: {e}"))?;
+                    self.namespaces.define_or_adopt_method(mid, MethodEntry::declared(
+                        MethodKind::Protocol(tid),
+                        MethodSignature { params: param_types.clone(), return_type: return_type.clone() },
+                    )).map_err(|e| anyhow!("defprotocol {name}: {e}"))?;
                     methods.push((mname.clone(), mid));
 
                     // The generic fallback STUB (§9.1): an all-Any function
@@ -1589,10 +1600,16 @@ impl<'n> IrLoweringContext<'n> {
         // own typing rule seeds the result TypeRep and inference refines it —
         // which is why an unrefined `(fn [x] (+ x 1))`, a variadic `(list ...)`
         // or mixed numerics must all still lower to a PrimOp here.
+        //
+        // `intrinsic_only` is the second half of that same sentence (Phase O):
+        // an entry a protocol has adopted but nobody has extended is still
+        // just the operator, so `(+ 1 2)` keeps lowering to `PrimOp(Add)` and
+        // `(+ 1 2.5)` keeps reaching the numeric-coercion pass, which only
+        // walks PrimOps. A `MethodCall` here would strand both.
         if let SExpr::Symbol(ns, sym) = fun {
             if !self.env.contains_key(sym) {
                 let method_op = self.namespaces.resolve_method(ns, sym)
-                    .map(|(_, me)| me.operator());
+                    .map(|(_, me)| me.operator().or_else(|| me.intrinsic_only()));
                 match method_op {
                     Some(Some(op)) => {
                         let ret = op.result_type_rep(&arg_types);

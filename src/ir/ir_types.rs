@@ -288,6 +288,14 @@ pub(crate) fn ground_types() -> Vec<(&'static str, Type)>  {
         ("Map", Type::Map(Box::new(Type::Any), Box::new(Type::Any))),
         ("Set", Type::Set(Box::new(Type::Any))),
         ("Any", Type::Any),
+        // Writable so core.tlsp can DECLARE the arithmetic signature it has
+        // always had implicitly (Phase O): `(+ [a@Numeric b@Numeric] Numeric)`.
+        // A declared param type is what backward inference narrows against
+        // (`ConstraintSolver::required_arg_types` reads `entry.sig.params`),
+        // and an unannotated param declares `Any`, which narrows nothing.
+        // Abstract like `Any`: never concrete, always sanitized away before it
+        // can key a specialization.
+        ("Numeric", Type::Numeric),
     ]
 }
 

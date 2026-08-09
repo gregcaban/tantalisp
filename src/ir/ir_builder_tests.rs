@@ -1269,9 +1269,12 @@ mod method_table_funnel_tests {
         assert_eq!(closures.len(), 2, "both references must produce a closure");
         assert_eq!(closures[0], closures[1], "the wrapper must be created once and cached");
 
-        // The cache lives on the method entry's fallback slot, in the flat table.
+        // The cache lives on the method entry's `eta` slot, in the flat table —
+        // NOT `fallback`, which is reserved for a Top-type `extend-type Any`
+        // impl. An eta wrapper implements nothing.
         let (_, me) = nss.resolve_method("", "+").expect("+ must resolve");
-        assert_eq!(me.fallback, Some(closures[0]), "entry must record the wrapper it handed out");
+        assert_eq!(me.eta, Some(closures[0]), "entry must record the wrapper it handed out");
+        assert_eq!(me.fallback, None, "an eta wrapper is not a Top-type impl");
 
         // And the wrapper is a real binary function containing the PrimOp.
         let wrapper = cs.functions.get(&closures[0]).expect("wrapper function must exist");
