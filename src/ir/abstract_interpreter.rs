@@ -706,6 +706,10 @@ impl<'n> AbstractInterpreter<'n> {
                 }
             }
             Instruction::ArrayLen { .. } => Ok(Type::Int),
+            // A membership probe is a Bool whatever the receiver turns out to
+            // be — no transfer work, and deliberately no constant folding
+            // (see the instruction's comment).
+            Instruction::Satisfies { .. } => Ok(Type::Bool),
             // No dest; check the write is storable. Only a PROVEN
             // contradiction bails (meet = Bottom and not the Int→Float
             // widening) — abstract values mid-fixpoint must pass through.

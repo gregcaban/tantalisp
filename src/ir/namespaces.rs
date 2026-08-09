@@ -181,6 +181,26 @@ pub struct Namespaces {
     /// ownership decided 2026-08-07: here beside the interner, not on
     /// `CompilationState`). Definitions only — scoping is `Namespace::types`.
     type_defs: Vec<TypeDef>,
+    /// The `implements(T, protocol) -> bound type args` relation (§9.4) —
+    /// Phase B's one underlying fact, keyed by the protocol's `TypeId`.
+    /// EXPLICIT rather than reconstructed from dispatch rows: an adopted
+    /// entry mixes per-op builtin rows with user rows and the reconstruction
+    /// is fragile. Appended by `extend-type`, seeded where builtin rows are
+    /// created (protocol adoption, deftype's auto-`Counted`).
+    ///
+    /// The Top-type registration (`extend-type Any …`) deliberately does NOT
+    /// land here: it lives in the entry's fallback slot, so `satisfies?`
+    /// reads "has a SPECIFIC impl" rather than Clojure's
+    /// everything-satisfies-once-Object-is-extended.
+    implements: HashMap<TypeId, Vec<ProtocolImpl>>,
+}
+
+/// One row of the `implements` relation: the implementing type and the
+/// protocol type arguments bound for it (`(extend-type Range3 (Seq Int) …)`
+/// binds `[Int]`). Builtin seeds bind `Any` — they know no element type.
+pub struct ProtocolImpl {
+    pub ty: Type,
+    pub args: Vec<Type>,
 }
 
 impl Namespaces {
@@ -192,6 +212,7 @@ impl Namespaces {
             next_symbol_id: 0,
             methods: HashMap::new(),
             type_defs: Vec::new(),
+            implements: HashMap::new(),
         };
         // Auto-create the core namespace (special forms + primops registered as
         // sentinels) so resolve fallthroughs to core succeed.
@@ -276,6 +297,19 @@ impl Namespaces {
             impls,
             fallback: existing.fallback,
         };
+        // Seed the implements relation from the surviving builtin rows: the
+        // types the operator already serves are exactly the types that
+        // implement the protocol now adopting it (§9.4 — "seeded for builtins
+        // when core.tlsp's declarations adopt operator entries"). Element
+        // types are unknown here, so the bindings are `Any`.
+        if let MethodKind::Protocol(ptid) = adopted.kind {
+            let receivers: Vec<Type> = adopted.impls.iter()
+                .filter_map(|mi| mi.dispatch.first().cloned())
+                .collect();
+            for recv in receivers {
+                self.register_implements_unbound(ptid, recv);
+            }
+        }
         self.methods.insert(id, adopted);
         Ok(())
     }
@@ -316,6 +350,47 @@ impl Namespaces {
     pub fn record_type(&self, tid: TypeId) -> Type {
         debug_assert!(self.type_def(tid).is_some(), "record_type for unregistered {tid:?}");
         Type::Record { tid, sum: None }
+    }
+
+    // --- the implements relation (§9.4) -----------------------------------
+
+    /// Record `ty implements ptid` with the given bound protocol type args.
+    /// Re-registration of the same type replaces (last wins), mirroring
+    /// `extend-type`'s dispatch-row rule. `Any` targets are rejected by the
+    /// callers, not here — see the field comment.
+    pub fn register_implements(&mut self, ptid: TypeId, ty: Type, args: Vec<Type>) {
+        let rows = self.implements.entry(ptid).or_default();
+        if let Some(pos) = rows.iter().position(|r| r.ty == ty) {
+            rows[pos] = ProtocolImpl { ty, args };
+        } else {
+            rows.push(ProtocolImpl { ty, args });
+        }
+    }
+
+    /// `register_implements` for a seed that knows no element type: every
+    /// protocol parameter binds `Any`.
+    pub fn register_implements_unbound(&mut self, ptid: TypeId, ty: Type) {
+        let arity = match self.type_def(ptid) {
+            Some(TypeDef::Protocol { params, .. }) => params.len(),
+            _ => 0,
+        };
+        self.register_implements(ptid, ty, vec![Type::Any; arity]);
+    }
+
+    /// Does `ty` implement `ptid`, and with which type arguments? Matching is
+    /// subtyping (`List(Int)` satisfies a `List(Any)` registration), and the
+    /// MOST SPECIFIC registration answers — the same most-specific-wins rule
+    /// dispatch uses, so the answer agrees with what a call would select.
+    pub fn implements(&self, ty: &Type, ptid: TypeId) -> Option<&[Type]> {
+        let rows = self.implements.get(&ptid)?;
+        let mut best: Option<&ProtocolImpl> = None;
+        for row in rows.iter().filter(|r| ty.is_subtype_of(&r.ty)) {
+            best = match best {
+                Some(b) if b.ty.is_subtype_of(&row.ty) => Some(b),
+                _ => Some(row),
+            };
+        }
+        best.map(|r| r.args.as_slice())
     }
 
     /// Register a type name in the CURRENT namespace (mirrors `define_symbol`).
@@ -607,6 +682,99 @@ mod type_def_tests {
         let b = nss.add_type_def(TypeDef::Record { name: "P".to_string(), fields: vec![] });
         assert_ne!(a, b);
         assert_ne!(nss.record_type(a), nss.record_type(b), "nominal identity is the id, not the name");
+    }
+}
+
+#[cfg(test)]
+mod implements_registry_tests {
+    use super::*;
+
+    fn proto(nss: &mut Namespaces, name: &str, params: &[&str]) -> TypeId {
+        let tid = nss.add_type_def(TypeDef::Protocol {
+            name: name.to_string(),
+            params: params.iter().map(|s| s.to_string()).collect(),
+            methods: vec![],
+        });
+        nss.define_type(name, Type::Protocol(tid, vec![]));
+        tid
+    }
+
+    #[test]
+    fn registration_is_looked_up_by_subtyping_not_equality() {
+        // A `List(Any)` seed answers for every list — the same relation
+        // dispatch rows use, so the probe agrees with what a call selects.
+        let mut nss = Namespaces::new_default();
+        let seq = proto(&mut nss, "Seq", &["T"]);
+        nss.register_implements(seq, Type::list_of_any(), vec![Type::Any]);
+
+        assert_eq!(nss.implements(&Type::list(Type::Int), seq), Some(&[Type::Any][..]));
+        assert_eq!(nss.implements(&Type::Int, seq), None);
+        assert_eq!(nss.implements(&Type::vector_of_any(), seq), None);
+    }
+
+    #[test]
+    fn the_most_specific_registration_answers() {
+        // Registration order must not decide: `Array(Int)` beats a broader
+        // row whichever way round they were registered.
+        let mut nss = Namespaces::new_default();
+        let red = proto(&mut nss, "Reducible", &["T"]);
+        nss.register_implements(red, Type::Any, vec![Type::Bool]); // stand-in for a broad row
+        nss.register_implements(red, Type::list(Type::Int), vec![Type::Int]);
+        nss.register_implements(red, Type::list_of_any(), vec![Type::Any]);
+
+        assert_eq!(nss.implements(&Type::list(Type::Int), red), Some(&[Type::Int][..]),
+            "the narrower List(Int) row wins over List(Any)");
+        assert_eq!(nss.implements(&Type::list(Type::String), red), Some(&[Type::Any][..]));
+    }
+
+    #[test]
+    fn re_registration_replaces_rather_than_shadows() {
+        // `extend-type` last-wins, mirroring the dispatch-row rule — a stale
+        // binding must not survive to answer a later query.
+        let mut nss = Namespaces::new_default();
+        let p = proto(&mut nss, "P", &["T"]);
+        nss.register_implements(p, Type::String, vec![Type::Int]);
+        nss.register_implements(p, Type::String, vec![Type::Char]);
+        assert_eq!(nss.implements(&Type::String, p), Some(&[Type::Char][..]));
+    }
+
+    #[test]
+    fn unbound_seeds_bind_one_any_per_protocol_parameter() {
+        let mut nss = Namespaces::new_default();
+        let parametric = proto(&mut nss, "Two", &["K", "V"]);
+        let plain = proto(&mut nss, "Show", &[]);
+        nss.register_implements_unbound(parametric, Type::String);
+        nss.register_implements_unbound(plain, Type::String);
+        assert_eq!(nss.implements(&Type::String, parametric), Some(&[Type::Any, Type::Any][..]));
+        assert_eq!(nss.implements(&Type::String, plain), Some(&[][..]));
+    }
+
+    #[test]
+    fn an_unregistered_protocol_answers_nothing() {
+        let mut nss = Namespaces::new_default();
+        let p = proto(&mut nss, "P", &[]);
+        assert_eq!(nss.implements(&Type::Int, p), None);
+    }
+
+    #[test]
+    fn adopting_a_builtin_operator_seeds_its_receiver_types() {
+        // core.tlsp's bootstrap: `(defprotocol (Seq T) (first [s] …))` adopts
+        // core/first, and the rows it keeps ARE the membership facts.
+        use crate::ir::method_table::{MethodEntry, MethodKind, MethodSignature};
+        let mut nss = Namespaces::new_default();
+        let seq = proto(&mut nss, "Seq", &["T"]);
+        let mid = nss.resolve_method(CORE_NAMESPACE_NAME, "first").expect("first must exist").0;
+        nss.define_or_adopt_method(mid, MethodEntry {
+            kind: MethodKind::Protocol(seq),
+            sig: MethodSignature { params: vec![Type::Any], return_type: Type::Any },
+            impls: vec![],
+            fallback: None,
+        }).expect("adoption must succeed");
+
+        assert!(nss.implements(&Type::list(Type::Int), seq).is_some(), "lists implement Seq");
+        assert!(nss.implements(&Type::String, seq).is_some(), "strings implement Seq");
+        assert!(nss.implements(&Type::Nil, seq).is_some(), "nil-punning gives nil real rows");
+        assert!(nss.implements(&Type::Int, seq).is_none(), "Int has no row");
     }
 }
 
