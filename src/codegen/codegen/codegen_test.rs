@@ -2597,6 +2597,73 @@ mod codegen_test {
         assert_eq!(lisp.eval("(map first (list (VecSeq [7 8] 0) (list 9)))").unwrap(), "(7 9)");
     }
 
+    // --- SP2: strings are seqs (StrSeq), maps/sets seq as entries ---------
+    // A string is its OWN seq ((seq s) = s, like a list); stepping hands off
+    // to StrSeq, a byte-offset cursor over char-at/char-width. Chars are the
+    // elements. Maps/sets seq by materializing (entries as 2-vectors — the
+    // seq-protocol q3 lean); a true O(1) map cursor over imbl isn't
+    // representable as a userland record, so materializing is deliberate.
+
+    #[test]
+    fn test_char_primitives() {
+        assert_result(r#"(char-at "abc" 0)"#, r"\a");
+        assert_result(r#"(char-at "abc" 3)"#, "nil");
+        // Byte offsets: é is 2 bytes; offset 1 decodes it, offset 2 is
+        // mid-sequence → nil (the documented non-boundary contract).
+        assert_result(r#"(char-at "héllo" 1)"#, r"\é");
+        assert_result(r#"(char-at "héllo" 2)"#, "nil");
+        assert_result(r"(char-int \a)", "97");
+        assert_result(r#"(char-int (char-at "héllo" 1))"#, "233");
+        // count of a string is CHARS now, not bytes.
+        assert_result(r#"(count "héllo")"#, "5");
+        // nth on a string is char-indexed (agrees with count/seq).
+        assert_result(r#"(nth "héllo" 1)"#, r"\é");
+        assert_result(r#"(nth "abc" 9)"#, "nil");
+    }
+
+    #[test]
+    fn test_string_is_its_own_seq() {
+        let mut lisp = new_bare();
+        assert_eq!(lisp.eval(r#"(seq "abc")"#).unwrap(), "abc", "identity, no allocation");
+        assert_eq!(lisp.eval(r#"(seq "")"#).unwrap(), "nil");
+        assert_eq!(lisp.eval(r#"(first "abc")"#).unwrap(), r"\a");
+        // rest hands off to the StrSeq cursor, shown as remaining chars.
+        assert_eq!(lisp.eval(r#"(rest "abc")"#).unwrap(), r"(\b \c)");
+        assert_eq!(lisp.eval(r#"(first (rest (rest "abc")))"#).unwrap(), r"\c");
+        assert_eq!(lisp.eval(r#"(rest (rest (rest "abc")))"#).unwrap(), "nil", "nil-puns at the end");
+        // Multibyte stepping: count walks chars from the cursor.
+        assert_eq!(lisp.eval(r#"(count (rest "héllo"))"#).unwrap(), "4");
+        assert_eq!(lisp.eval(r#"(str (rest "abc"))"#).unwrap(), r"(\b \c)");
+    }
+
+    #[test]
+    fn test_sp2_exit_criterion_banana_through_the_generic_prelude() {
+        // THE SP2 exit gate from the plan doc.
+        let mut lisp = new_lisp();
+        assert_eq!(lisp.eval(r#"(count (filter (fn [c] (= c \a)) "banana"))"#).unwrap(), "3");
+        // And the rest of the prelude steppers over strings.
+        assert_eq!(lisp.eval(r#"(map (fn [c] (char-int c)) "héllo")"#).unwrap(),
+            "(104 233 108 108 111)");
+        assert_eq!(lisp.eval(r#"(take 2 "banana")"#).unwrap(), r"(\b \a)");
+        assert_eq!(lisp.eval(r#"(reverse "abc")"#).unwrap(), r"(\c \b \a)");
+    }
+
+    #[test]
+    fn test_maps_and_sets_seq_as_materialized_entries() {
+        let mut lisp = new_lisp();
+        // Entry ORDER is a per-process hash-seed artifact (imbl HashMap uses
+        // RandomState) — assert order-agnostically.
+        let entries = lisp.eval("(seq {:a 1 :b 2})").unwrap();
+        assert!(entries == "([:a 1] [:b 2])" || entries == "([:b 2] [:a 1])", "got: {entries}");
+        assert_eq!(lisp.eval("(first (seq {:a 1}))").unwrap(), "[:a 1]");
+        assert_eq!(lisp.eval("(seq {})").unwrap(), "nil");
+        assert_eq!(lisp.eval("(seq #{})").unwrap(), "nil");
+        // Entries are real 2-vectors: nth into them through a HOF; sum is
+        // order-independent by construction.
+        assert_eq!(lisp.eval("(sum (map (fn [e] (nth e 1)) {:a 1 :b 2}))").unwrap(), "3");
+        assert_eq!(lisp.eval("(sum (seq #{1 2 3}))").unwrap(), "6");
+    }
+
     // --- str (Show groundwork, commit 1) ----------------------------------
 
     #[test]

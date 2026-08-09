@@ -211,6 +211,8 @@ pub struct CodeGen<'ctx> {
     runtime_poly_seq_fn: FunctionValue<'ctx>,
     runtime_poly_get_fn: FunctionValue<'ctx>,
     runtime_poly_nth_fn: FunctionValue<'ctx>,
+    runtime_char_at_fn: FunctionValue<'ctx>,
+    runtime_char_int_fn: FunctionValue<'ctx>,
     runtime_poly_conj_fn: FunctionValue<'ctx>,
     runtime_poly_assoc_fn: FunctionValue<'ctx>,
     runtime_poly_contains_fn: FunctionValue<'ctx>,
@@ -890,6 +892,10 @@ impl<'ctx> CodeGen<'ctx> {
         let runtime_poly_seq_fn = module.add_function("runtime_poly_seq", poly_1_fn_type, None);
         let runtime_poly_get_fn = module.add_function("runtime_poly_get", poly_2_fn_type, None);
         let runtime_poly_nth_fn = module.add_function("runtime_poly_nth", poly_2_fn_type, None);
+        // (char-at s i) -> boxed Char|nil; (char-int c) -> raw i64 codepoint
+        let runtime_char_at_fn = module.add_function("runtime_char_at", poly_2_fn_type, None);
+        let runtime_char_int_fn = module.add_function("runtime_char_int",
+            ctx.i64_type().fn_type(&[ptr_type.into()], false), None);
         let runtime_poly_conj_fn = module.add_function("runtime_poly_conj", poly_2_fn_type, None);
         let runtime_poly_assoc_fn = module.add_function("runtime_poly_assoc", poly_3_fn_type, None);
         let runtime_poly_contains_fn = module.add_function("runtime_poly_contains", poly_2_fn_type, None);
@@ -957,6 +963,8 @@ impl<'ctx> CodeGen<'ctx> {
             runtime_poly_seq_fn,
             runtime_poly_get_fn,
             runtime_poly_nth_fn,
+            runtime_char_at_fn,
+            runtime_char_int_fn,
             runtime_poly_conj_fn,
             runtime_poly_assoc_fn,
             runtime_poly_contains_fn,
@@ -1089,6 +1097,8 @@ impl<'ctx> CodeGen<'ctx> {
         engine.add_global_mapping(&self.runtime_poly_seq_fn, runtime_poly_seq as *const () as usize);
         engine.add_global_mapping(&self.runtime_poly_get_fn, runtime_poly_get as *const () as usize);
         engine.add_global_mapping(&self.runtime_poly_nth_fn, runtime_poly_nth as *const () as usize);
+        engine.add_global_mapping(&self.runtime_char_at_fn, runtime::runtime_char_at as *const () as usize);
+        engine.add_global_mapping(&self.runtime_char_int_fn, runtime::runtime_char_int as *const () as usize);
         engine.add_global_mapping(&self.runtime_poly_conj_fn, runtime_poly_conj as *const () as usize);
         engine.add_global_mapping(&self.runtime_poly_assoc_fn, runtime_poly_assoc as *const () as usize);
         engine.add_global_mapping(&self.runtime_poly_contains_fn, runtime_poly_contains as *const () as usize);
@@ -2714,7 +2724,14 @@ the function batch was discarded and the session continues", f.name);
                 Ok(self.builder.build_call(func, &[coll.into()], name)?
                     .try_as_basic_value().left().ok_or(anyhow!("{} returned void", name))?)
             }
-            Operator::Get | Operator::Nth | Operator::Conj | Operator::ContainsQ => {
+            Operator::CharInt => {
+                if args.len() != 1 { bail!("char-int expects 1 argument"); }
+                let c = self.ensure_boxed(&args[0])?;
+                Ok(self.builder.build_call(self.runtime_char_int_fn, &[c.into()], "char_int")?
+                    .try_as_basic_value().left().ok_or(anyhow!("runtime_char_int returned void"))?)
+            }
+            Operator::Get | Operator::Nth | Operator::Conj | Operator::ContainsQ
+            | Operator::CharAt => {
                 let a0 = self.ensure_boxed(&args[0])?;
                 let a1 = self.ensure_boxed(&args[1])?;
                 let func = match op {
@@ -2722,12 +2739,14 @@ the function batch was discarded and the session continues", f.name);
                     Operator::Nth => self.runtime_poly_nth_fn,
                     Operator::Conj => self.runtime_poly_conj_fn,
                     Operator::ContainsQ => self.runtime_poly_contains_fn,
+                    Operator::CharAt => self.runtime_char_at_fn,
                     _ => unreachable!(),
                 };
                 let name = match op {
                     Operator::Get => "get",
                     Operator::Nth => "nth",
                     Operator::Conj => "conj",
+                    Operator::CharAt => "char_at",
                     Operator::ContainsQ => "contains_q",
                     _ => unreachable!(),
                 };

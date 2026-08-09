@@ -170,6 +170,31 @@ fn builtin_str(args: &[SExpr]) -> Result<SExpr> {
     Ok(SExpr::String(out))
 }
 
+/// (char-at s i) — parity with Operator::CharAt: char at BYTE offset i,
+/// nil past the end or on a non-boundary offset.
+fn builtin_char_at(args: &[SExpr]) -> Result<SExpr> {
+    match args {
+        [SExpr::String(s), SExpr::Int(i)] => {
+            let bytes = s.as_bytes();
+            let c = if *i < 0 || *i as usize >= bytes.len() {
+                None
+            } else {
+                std::str::from_utf8(&bytes[*i as usize..]).ok().and_then(|r| r.chars().next())
+            };
+            Ok(c.map(SExpr::Char).unwrap_or(SExpr::List(vec![])))
+        }
+        _ => bail!("char-at expects (char-at string int)"),
+    }
+}
+
+/// (char-int c) — parity with Operator::CharInt: the Unicode codepoint.
+fn builtin_char_int(args: &[SExpr]) -> Result<SExpr> {
+    match args {
+        [SExpr::Char(c)] => Ok(SExpr::Int(*c as i64)),
+        _ => bail!("char-int expects a char"),
+    }
+}
+
 fn builtin_nano_time(args: &[SExpr]) -> Result<SExpr> {
     if !args.is_empty() {
         bail!("nano-time expects no arguments");
@@ -355,6 +380,8 @@ impl Interpreter {
             ("println", builtin_print),
             ("nano-time", builtin_nano_time),
             ("str", builtin_str),
+            ("char-at", builtin_char_at),
+            ("char-int", builtin_char_int),
             ("symbol?", builtin_is_symbol),
             ("keyword?", builtin_is_keyword),
             ("string?", builtin_is_string),

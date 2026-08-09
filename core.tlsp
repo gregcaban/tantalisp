@@ -111,3 +111,68 @@
 ;; same-dispatch Function row wins). O(1) instead of an O(n) list copy.
 (extend-type Vector (Seqable Any)
   (seq [v] (if (< 0 (count v)) (VecSeq. v 0) nil)))
+
+;; ---- Strings as seqs (SP2): Char elements, byte-offset stepping ----
+;;
+;; A string is its OWN seq (like a list): (seq s) is the string itself, so
+;; entry costs nothing and (first "ab") just works. Stepping hands off to
+;; StrSeq, a byte-offset cursor — (char-at s i) decodes the char at BYTE
+;; offset i (nil past the end), and the step size derives from the
+;; codepoint, so stepping stays O(1) on multibyte text.
+
+;; UTF-8 byte width of a char, from its codepoint.
+(def char-width (fn [c]
+  (let [cp (char-int c)]
+    (if (< cp 128) 1 (if (< cp 2048) 2 (if (< cp 65536) 3 4))))))
+
+(deftype StrSeq [s@String idx@Int])
+
+(extend-type StrSeq (Seq Char)
+  (first [ss] (char-at (.s ss) (.idx ss)))
+  (rest  [ss] (let [c (char-at (.s ss) (.idx ss))]
+                (if c
+                  (let [j (+ (.idx ss) (char-width c))]
+                    (if (char-at (.s ss) j) (StrSeq. (.s ss) j) nil))
+                  nil))))
+
+(extend-type StrSeq (Seqable Char)
+  (seq [ss] (if (char-at (.s ss) (.idx ss)) ss nil)))
+
+;; Counted deviation from the O(1) law: a char count is a walk — but
+;; deftype's auto-Counted default (field count = 2) would be silently
+;; wrong, so a correct O(n) impl replaces it.
+(def strseq-count (fn [s i acc]
+  (let [c (char-at s i)]
+    (if c (strseq-count s (+ i (char-width c)) (+ acc 1)) acc))))
+
+(extend-type StrSeq (Counted Any)
+  (count [ss] (strseq-count (.s ss) (.idx ss) 0)))
+
+;; Shows as the remaining chars in reader form, (\b \c) — "\" is a literal
+;; backslash (the lexer does no escapes). Whitespace chars show as `\ `
+;; rather than Clojure's `\space`; revisit if it ever matters.
+(def strseq-elems (fn [s i]
+  (let [c (char-at s i)]
+    (if c
+      (let [j (+ i (char-width c))]
+        (if (char-at s j)
+          (str "\" c " " (strseq-elems s j))
+          (str "\" c)))
+      ""))))
+
+(extend-type StrSeq Show
+  (show [ss] (if (char-at (.s ss) (.idx ss))
+               (str "(" (strseq-elems (.s ss) (.idx ss)) ")")
+               "()")))
+
+;; The flip: String replaces its builtin Intrinsic rows for seq/first/rest.
+(extend-type String (Seqable Char)
+  (seq [s] (if (char-at s 0) s nil)))
+
+(extend-type String (Seq Char)
+  (first [s] (char-at s 0))
+  (rest  [s] (let [c (char-at s 0)]
+               (if c
+                 (let [j (char-width c)]
+                   (if (char-at s j) (StrSeq. s j) nil))
+                 nil))))
