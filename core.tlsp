@@ -50,3 +50,28 @@
 ;; natural insertion point (front for lists, back for vectors).
 (defprotocol (Conjable T)
   (conj [c x] (Conjable T)))
+
+;; ---- VecSeq: index-stepping seq over a vector (SP1 c3) ----
+;;
+;; A USERLAND record implementing the core protocols — the deftype+protocols
+;; dogfood. O(1) rest: stepping allocates one small record, never copies the
+;; vector. `rest` keeps its nominal identity (the per-impl return type is
+;; VecSeq, not the protocol join), so specialized callers step it statically.
+;; `rest` of an exhausted seq is an exhausted seq (the Seq law: rest is NEVER
+;; nil; (first s) is nil on exhaustion).
+;;
+;; NOTE (deliberate, SP1 c3 option b): (seq vector) still materializes a
+;; list — routing it through VecSeq changes how seqs print and compare, and
+;; that flip waits for the Show/printing protocol (roadmap Phase O).
+(deftype VecSeq [v@[Any] idx@Int])
+
+(extend-type VecSeq (Seq Any)
+  (first [s] (if (< (.idx s) (count (.v s)))
+               (nth (.v s) (.idx s))
+               nil))
+  (rest  [s] (VecSeq (.v s) (+ (.idx s) 1))))
+
+(extend-type VecSeq (Counted Any)
+  (count [s] (if (< (.idx s) (count (.v s)))
+               (- (count (.v s)) (.idx s))
+               0)))

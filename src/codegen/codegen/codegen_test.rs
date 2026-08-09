@@ -2556,6 +2556,51 @@ mod codegen_test {
         assert_eq!(lisp.eval("(conj (anyfy nil) 7)").unwrap(), "(7)");
     }
 
+    // --- SP1 c3: VecSeq — the userland index-stepping seq over a vector ----
+
+    #[test]
+    fn test_vecseq_steps_a_vector_with_o1_rest() {
+        let mut lisp = new_bare();
+        assert_eq!(lisp.eval("(first (VecSeq [7 8 9] 0))").unwrap(), "7");
+        assert_eq!(lisp.eval("(first (rest (VecSeq [7 8 9] 0)))").unwrap(), "8");
+        // Per-impl return type: rest keeps its NOMINAL identity (a VecSeq
+        // record, not a materialized list) — that's what makes it O(1) and
+        // what specialized callers step statically.
+        assert!(lisp.eval("(rest (VecSeq [1 2] 0))").unwrap().starts_with("#VecSeq"));
+        // Exhaustion: first is nil, rest of exhausted is exhausted, count 0.
+        assert_eq!(lisp.eval("(first (VecSeq [1] 1))").unwrap(), "nil");
+        assert_eq!(lisp.eval("(first (rest (VecSeq [1] 1)))").unwrap(), "nil");
+        assert_eq!(lisp.eval("(count (VecSeq [1] 5))").unwrap(), "0");
+    }
+
+    #[test]
+    fn test_vecseq_count_impl_overrides_the_record_default() {
+        // deftype auto-implements Counted as field count (closed-map view);
+        // VecSeq's explicit impl replaces that default with remaining
+        // elements — and the impl body itself calls (count (.v s)), i.e. the
+        // BUILTIN vector row, from inside the user row. Both dispatches in
+        // one expression.
+        let mut lisp = new_bare();
+        assert_eq!(lisp.eval("(count (VecSeq [1 2 3] 1))").unwrap(), "2");
+        assert_eq!(lisp.eval("(count (VecSeq [1 2 3] 0))").unwrap(), "3");
+    }
+
+    #[test]
+    fn test_vecseq_walks_through_recursion_and_hofs() {
+        let mut lisp = new_lisp(); // map needs the prelude
+        lisp.eval("(def vsum (fn [s] (if (first s) (+ (first s) (vsum (rest s))) 0)))").unwrap();
+        assert_eq!(lisp.eval("(vsum (VecSeq [1 2 3] 0))").unwrap(), "6");
+        // Dynamic dispatch by record type_id through a HOF, mixed with lists.
+        assert_eq!(lisp.eval("(map first (list (VecSeq [7 8] 0) (list 9)))").unwrap(), "(7 9)");
+    }
+
+    #[test]
+    fn test_seq_on_vector_still_materializes_a_list() {
+        // Deliberate (c3 option b): routing (seq v) through VecSeq waits for
+        // the Show/printing protocol — a seq must not print as a record.
+        assert_result("(seq [1 2 3])", "(1 2 3)");
+    }
+
     #[test]
     fn test_line_comments_lex() {
         // core.tlsp forced the long-standing TODO: `;` comments.
