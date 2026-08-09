@@ -3741,6 +3741,87 @@ mod codegen_test {
         assert_eq!(&before, after, "a protocol's declared signature is a contract, not a summary");
     }
 
+    // --- c3: Eq, the total operator -------------------------------------
+    // `=` cannot be adopted the way the collection ops were. Its builtin row
+    // is the catch-all [Any, Any], which `resolve` matches even on ABSTRACT
+    // arguments — so leaving it in `impls` resolves every `=` statically to
+    // the builtin and a user impl is never reached from generic code. And the
+    // per-receiver rebuild is unavailable: equality dispatches on both
+    // operands and must answer `false` for every cross-type pair. The builtin
+    // moves to `default_intrinsic`, invisible to dispatch.
+
+    const MONEY_SETUP: &[&str] = &[
+        "(deftype Money [cents@Int cur@String])",
+        r#"(extend-type Money
+              Show (show [m] (str (.cents m) (.cur m)))
+              Eq   (= [a b] (= (.cents a) (.cents b))))"#,
+    ];
+
+    #[test]
+    fn test_eq_adoption_leaves_the_builtin_equality_untouched() {
+        let mut lisp = new_lisp();
+        assert_eq!(lisp.eval("(= 1 1)").unwrap(), "true");
+        assert_eq!(lisp.eval("(= 1 2)").unwrap(), "false");
+        assert_eq!(lisp.eval(r#"(= "a" "a")"#).unwrap(), "true");
+        assert_eq!(lisp.eval("(= :k :k)").unwrap(), "true");
+        assert_eq!(lisp.eval(r#"(= 1 "a")"#).unwrap(), "false", "cross-type equality is false, not a miss");
+        assert_eq!(lisp.eval("(= (list 1 2) (list 1 2))").unwrap(), "true");
+        assert_eq!(lisp.eval("(!= 1 2)").unwrap(), "true");
+    }
+
+    #[test]
+    fn test_the_builtin_equality_row_left_dispatch() {
+        // Structural: the catch-all must NOT be a row. A row would match
+        // [Any, Any] and statically resolve every generic `=` to the builtin.
+        let lisp = new_lisp();
+        let (_, entry) = lisp.namespaces.resolve_method("core", "=").expect("= must resolve");
+        assert!(entry.impls.is_empty(), "no dispatch row may exist for a total operator");
+        assert_eq!(entry.default_intrinsic, Some(crate::ir::ir_types::Operator::Eq),
+            "the builtin belongs in the last-resort slot");
+        assert!(matches!(entry.resolve(&[Type::Any, Type::Any]),
+            crate::ir::method_table::Resolution::Unresolved),
+            "abstract operands must stay unresolved so the call goes dynamic");
+    }
+
+    #[test]
+    fn test_a_user_type_registers_equality() {
+        let mut lisp = new_lisp();
+        for form in MONEY_SETUP { lisp.eval(form).unwrap(); }
+        lisp.eval(r#"(def m1 (Money. 100 "USD"))"#).unwrap();
+        lisp.eval(r#"(def m2 (Money. 100 "EUR"))"#).unwrap();
+
+        // The impl compares cents only, so it is distinguishable from both
+        // pointer identity and structural equality.
+        assert_eq!(lisp.eval("(= m1 m2)").unwrap(), "true", "the user impl decides");
+        assert_eq!(lisp.eval(r#"(= m1 (Money. 7 "USD"))"#).unwrap(), "false");
+        assert_eq!(lisp.eval("(satisfies? Eq m1)").unwrap(), "true");
+        // Builtin equality survives the registration.
+        assert_eq!(lisp.eval("(= 1 1)").unwrap(), "true");
+        assert_eq!(lisp.eval(r#"(= "a" "b")"#).unwrap(), "false");
+    }
+
+    #[test]
+    fn test_a_user_equality_is_reached_from_generic_code() {
+        // THE reason for the last-resort slot. With the builtin as a
+        // catch-all row, both of these resolve statically to `runtime_equals`
+        // and the impl above may as well not exist.
+        let mut lisp = new_lisp();
+        for form in MONEY_SETUP { lisp.eval(form).unwrap(); }
+        lisp.eval(r#"(def m1 (Money. 100 "USD"))"#).unwrap();
+        lisp.eval(r#"(def m2 (Money. 100 "EUR"))"#).unwrap();
+
+        // Unrefined params — dispatch cannot be decided until runtime.
+        lisp.eval("(def eq2 (fn [a b] (= a b)))").unwrap();
+        assert_eq!(lisp.eval("(eq2 m1 m2)").unwrap(), "true", "user impl through a generic fn");
+        assert_eq!(lisp.eval("(eq2 1 2)").unwrap(), "false", "builtin through the same fn");
+        assert_eq!(lisp.eval(r#"(eq2 "a" "a")"#).unwrap(), "true");
+
+        // And fully tag-erased, through a HOF.
+        assert_eq!(
+            lisp.eval(r#"(filter (fn [x] (= x m1)) (list m2 (Money. 7 "USD")))"#).unwrap(),
+            "(100EUR)");
+    }
+
     #[test]
     fn test_arithmetic_baked_in_before_the_impl_stays_baked_in() {
         // The phase's known gap, pinned rather than left to be rediscovered.

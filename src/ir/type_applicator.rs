@@ -214,7 +214,7 @@ impl TypeApplicator {
                                                 };
                                             }
                                         }
-                                    } else if let Some(op) = entry.widened_intrinsic(&arg_types) {
+                                    } else if let Some(op) = entry.intrinsic_fallback(&arg_types) {
                                         // Mixed numerics: no row matches, but
                                         // the PrimOp does once the coercion
                                         // pass — which runs after this one, on

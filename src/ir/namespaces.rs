@@ -286,25 +286,38 @@ impl Namespaces {
         let arity = entry.sig.params.len();
         let is_catch_all = existing.impls.iter()
             .all(|mi| mi.dispatch.iter().all(|t| *t == crate::ir::ir_types::Type::Any));
-        let impls = if is_catch_all {
-            builtin_dispatch_rows(&op, arity)
+        // Three shapes, and the catch-all splits into two of them. A
+        // receiver-dispatched op (`first`, `count`) trades its catch-all for
+        // per-receiver rows, so an unmatched receiver falls through to the
+        // dynamic tier. A TOTAL op (`=`) has no receiver to enumerate: its
+        // catch-all moves to `default_intrinsic`, out of dispatch's sight, so
+        // abstract args go dynamic and concrete ones with no user row still
+        // land on the builtin. Concrete seeded rows (arithmetic) are kept.
+        let (impls, default_intrinsic) = if !is_catch_all {
+            (existing.impls.clone(), None)          // arithmetic: concrete rows kept
+        } else if let Some(rows) = builtin_dispatch_rows(&op, arity) {
+            (rows, None)                            // collections: rebuilt per receiver
         } else {
-            existing.impls.clone()
+            (vec![], Some(op))                      // equality: total, so no rows at all
         };
+        // The operator keeps its authority unless its rows were REBUILT. That
+        // rebuild is the deliberate move to a per-receiver dispatch story whose
+        // unmatched arm is the dynamic tier, and shortcutting past it would
+        // starve exactly the case it exists for. Rows kept and no-rows-at-all
+        // both leave the operator as the thing that answers.
+        let rebuilt_rows = is_catch_all && default_intrinsic.is_none();
         let adopted = MethodEntry {
             kind: entry.kind,
             sig: entry.sig,
             impls,
             fallback: existing.fallback,
             eta: existing.eta,
-            // Phase O: keeping the seeded rows means the OPERATOR is still the
-            // authority — those rows are incomplete next to the PrimOp they
-            // stand for (mixed numerics, boxed operands), so consumers must
-            // keep emitting it until a user registers something. Replacing
-            // them was a deliberate move to a per-receiver dispatch story
-            // whose unmatched arm is the dynamic tier; shortcutting past it
-            // would starve exactly the case it exists for.
-            intrinsic_core: (!is_catch_all).then_some(op),
+            // Phase O: the surviving rows are incomplete next to the PrimOp
+            // they stand for (mixed numerics, boxed operands), so consumers
+            // must keep emitting the operator until a user registers
+            // something — see `intrinsic_only`.
+            intrinsic_core: (!rebuilt_rows).then_some(op),
+            default_intrinsic,
         };
         // Seed the implements relation from the surviving builtin rows: the
         // types the operator already serves are exactly the types that

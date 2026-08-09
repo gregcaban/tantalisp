@@ -626,7 +626,7 @@ impl<'ctx> CodeGen<'ctx> {
             // runtime keys are concrete, so a miss the coercion cannot reach
             // is a genuine "no method" and must be reported as one rather than
             // compiled into a PrimOp that dies on the operand's tag.
-            _ => match entry.widened_intrinsic(&arg_types) {
+            _ => match entry.intrinsic_fallback(&arg_types) {
                 Some(op) => crate::ir::ir_builder::intrinsic_wrapper(cs, &op, arg_types.len()),
                 None => {
                     runtime::set_runtime_error(format!(
