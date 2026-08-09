@@ -601,6 +601,14 @@ impl<'ctx> CodeGen<'ctx> {
                     crate::ir::ir_builder::intrinsic_wrapper(cs, op, arg_types.len())
                 }
             },
+            // Top-type impl (`extend-type Any …`): a miss with a registered
+            // fallback compiles the fallback for THESE arg types — the
+            // seq-walk's Map clone is a Map-typed clone. Unresolved counts
+            // as a miss HERE (unlike the static sites): runtime keys are as
+            // concrete as they will ever get — a lambda arg keys as Any
+            // permanently, so no more information is coming.
+            Resolution::NoMethod | Resolution::Unresolved if entry.fallback.is_some() =>
+                entry.fallback.unwrap(),
             _ => {
                 runtime::set_runtime_error(format!(
                     "no method '{}' for ({})",

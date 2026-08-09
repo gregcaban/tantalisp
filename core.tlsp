@@ -176,3 +176,61 @@
                  (let [j (char-width c)]
                    (if (char-at s j) (StrSeq. s j) nil))
                  nil))))
+
+;; ---- Reducible impls (SP3): internal iteration, THE perf backbone ----
+;;
+;; The Top-type impl is the protocol's law made executable — Clojure's
+;; CollReduce-extends-Object seq-walk, verbatim: any type without a faster
+;; reduce-internal reduces by stepping its seq. Registered impls below are
+;; claims of "same answer, faster" (no per-step seq allocation); the
+;; benchmark suite holds them to it. (extend-type Any …) is an ordinary
+;; Type => impl entry at the Top type — every specific impl beats it.
+
+(def reduce-seq-walk (fn [f acc s]
+  (if s
+    (reduce-seq-walk f (f acc (first s)) (rest s))
+    acc)))
+
+(extend-type Any (Reducible Any)
+  (reduce-internal [c f init] (reduce-seq-walk f init (seq c))))
+
+;; NOTE: no List impl — the Top-type impl's List-specialized clone IS the
+;; optimal list walk (first/rest collapse to intrinsics), so a row would
+;; add nothing but a table entry.
+
+;; Vector: index loop — no VecSeq allocation per step.
+(def vec-reduce-loop (fn [v f acc i n]
+  (if (< i n)
+    (vec-reduce-loop v f (f acc (nth v i)) (+ i 1) n)
+    acc)))
+
+(extend-type Vector (Reducible Any)
+  (reduce-internal [c f init] (vec-reduce-loop c f init 0 (count c))))
+
+;; String: char-at byte stepping — no StrSeq allocation per step.
+(def str-reduce-loop (fn [s f acc i]
+  (let [ch (char-at s i)]
+    (if ch
+      (str-reduce-loop s f (f acc ch) (+ i (char-width ch)))
+      acc))))
+
+(extend-type String (Reducible Char)
+  (reduce-internal [c f init] (str-reduce-loop c f init 0)))
+
+;; Arrays: aget loop — the unboxed headline. Arrays are NOT seqable, so
+;; without these rows reduce over an array would die in the fallback's
+;; (seq c); with them, (reduce + 0.0 arr) is an unboxed loop. One row per
+;; element type — Array is invariant.
+(def arr-reduce-loop (fn [a f acc i n]
+  (if (< i n)
+    (arr-reduce-loop a f (f acc (aget a i)) (+ i 1) n)
+    acc)))
+
+(extend-type (Array Int) (Reducible Int)
+  (reduce-internal [c f init] (arr-reduce-loop c f init 0 (alength c))))
+(extend-type (Array Float) (Reducible Float)
+  (reduce-internal [c f init] (arr-reduce-loop c f init 0 (alength c))))
+(extend-type (Array Char) (Reducible Char)
+  (reduce-internal [c f init] (arr-reduce-loop c f init 0 (alength c))))
+(extend-type (Array Bool) (Reducible Bool)
+  (reduce-internal [c f init] (arr-reduce-loop c f init 0 (alength c))))
