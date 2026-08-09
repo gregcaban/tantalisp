@@ -256,6 +256,7 @@ impl CompilationState {
             entry_block: original.entry_block,
             entry_point: false,
             lowered_ir: None,
+            variadic: original.variadic,
         };
 
         Some((cloned, ssa_remap))

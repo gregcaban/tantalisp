@@ -337,11 +337,27 @@ pub extern "C" fn runtime_lookup_fn(table_ptr: *mut std::ffi::c_void, function_i
 /// Used by runtime_specialize_and_call to cache JIT-compiled specializations.
 pub struct DispatchCache {
     pub cache: HashMap<(u32, Vec<u8>), *const u8>,
+    /// ORIGINAL function_id → fixed arity, for variadic functions
+    /// (`(fn [x & xs] …)`). Consulted by `runtime_specialize_and_call`
+    /// BEFORE tag collection: rest args are packed into one list arg, so
+    /// callee ABI, dispatch keys, and specialization all see the packed
+    /// shape. Per-instance (lives beside the cache) — function ids are
+    /// per-CompilationState, so a process-global table would go stale
+    /// across Tantalisp instances (every test constructs its own).
+    pub vararg_fixed: HashMap<u32, u32>,
 }
 
 impl DispatchCache {
     pub fn new() -> Self {
-        Self { cache: HashMap::new() }
+        Self { cache: HashMap::new(), vararg_fixed: HashMap::new() }
+    }
+
+    pub fn register_vararg(&mut self, function_id: u32, fixed_arity: u32) {
+        self.vararg_fixed.insert(function_id, fixed_arity);
+    }
+
+    pub fn vararg_fixed_arity(&self, function_id: u32) -> Option<u32> {
+        self.vararg_fixed.get(&function_id).copied()
     }
 
     pub fn lookup(&self, function_id: u32, arg_tags: &[u8]) -> Option<*const u8> {
@@ -507,7 +523,50 @@ pub extern "C" fn runtime_specialize_and_call(
 ) -> *mut LispValLayout {
     unsafe {
         let dispatch_cache = &mut *(dispatch_cache_ptr as *mut DispatchCache);
-        let count = arg_count as usize;
+        let raw_count = arg_count as usize;
+
+        // Variadic callee: pack rest args into ONE list arg before anything
+        // else — tag collection, dispatch keys, specialization, and the call
+        // itself all see the packed shape (fixed…, rest-list). The packed
+        // list is a fresh +1 value owned by THIS frame (elements incref'd
+        // in); the callee borrows it like any arg, and it is decref'd after
+        // the call, releasing the elements back to their prior counts.
+        let mut packed: Vec<*mut LispValLayout>;
+        let mut packed_rest: *mut LispValLayout = std::ptr::null_mut();
+        let (argv, count): (*const *mut LispValLayout, usize) =
+            match dispatch_cache.vararg_fixed_arity(function_id) {
+                Some(fixed) => {
+                    let fixed = fixed as usize;
+                    if raw_count < fixed {
+                        set_runtime_error(format!(
+                            "variadic function (id {function_id}) takes at least {fixed} argument(s), got {raw_count}"));
+                        return alloc_nil();
+                    }
+                    // Build the rest list right-to-left (empty rest ⇒ nil —
+                    // Clojure's `& xs` with no extra args binds nil).
+                    let mut tail = alloc_nil();
+                    for i in (fixed..raw_count).rev() {
+                        let elem = *args.add(i);
+                        lisp_val_incref(elem);
+                        let cons = alloc_cons_cell();
+                        (*cons).head = elem;
+                        (*cons).tail = tail;
+                        let node = alloc_lisp_val();
+                        (*node).tag = TAG_LIST;
+                        (*node).data = cons as i64;
+                        tail = node;
+                    }
+                    packed_rest = tail;
+                    packed = Vec::with_capacity(fixed + 1);
+                    for i in 0..fixed {
+                        packed.push(*args.add(i));
+                    }
+                    packed.push(packed_rest);
+                    (packed.as_ptr(), fixed + 1)
+                }
+                None => (args, raw_count),
+            };
+        let args = argv;
 
         // Read type tags from boxed args
         let mut arg_tags = Vec::with_capacity(count);
@@ -547,6 +606,9 @@ pub extern "C" fn runtime_specialize_and_call(
         if fn_ptr.is_null() {
             set_runtime_error(
                 format!("runtime_specialize_and_call: no function found for function_id={}", function_id));
+            if !packed_rest.is_null() {
+                lisp_val_decref(packed_rest);
+            }
             return alloc_lisp_val();
         }
 
@@ -562,7 +624,7 @@ pub extern "C" fn runtime_specialize_and_call(
         // Call the function pointer
         // The function has signature: fn(ptr, ptr, ...) -> ptr (all-Any ABI with env)
         // We use a trampoline approach based on arg count
-        match count {
+        let result = match count {
             0 => {
                 let f: extern "C" fn(*mut LispValLayout) -> *mut LispValLayout =
                     mem::transmute(fn_ptr);
@@ -593,7 +655,11 @@ pub extern "C" fn runtime_specialize_and_call(
                     format!("runtime_specialize_and_call: unsupported arg_count={}", arg_count));
                 alloc_lisp_val()
             }
+        };
+        if !packed_rest.is_null() {
+            lisp_val_decref(packed_rest);
         }
+        result
     }
 }
 

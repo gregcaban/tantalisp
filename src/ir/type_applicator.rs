@@ -73,14 +73,22 @@ impl TypeApplicator {
         for bb in &mut f.blocks {
             for i in &mut bb.instructions {
                 match i {
-                    Instruction::Call { func, args, dest } => {
+                    Instruction::Call { func, args, dest, packed } => {
                         if let Some(SsaInfo { function_id: Some(f_id), .. }) =
                             ns.lookup_ssa_info(func).cloned()
                         {
                             let original = ns.clone_origins.get(&f_id).copied().unwrap_or(f_id);
                             let is_self_recursive = original == self_original;
 
-                            if is_self_recursive {
+                            // Raw-shape call to a variadic callee: stays an
+                            // indirect Call so runtime_specialize_and_call
+                            // packs the rest args (mirrors the AI's gate).
+                            let raw_variadic_call = ns.functions.get(&original)
+                                .map(|of| of.variadic && !*packed)
+                                .unwrap_or(false);
+                            if raw_variadic_call {
+                                // keep as-is
+                            } else if is_self_recursive {
                                 let dead_ssa = *func;
                                 *i = Instruction::DirectCall {
                                     dest: dest.clone(),
@@ -804,6 +812,7 @@ mod lower_type_asserts_tests {
             entry_block: BlockId(0),
             entry_point: false,
             lowered_ir: None,
+            variadic: false,
         }
     }
 
@@ -885,6 +894,7 @@ mod lower_type_asserts_tests {
             entry_block: BlockId(0),
             entry_point: false,
             lowered_ir: None,
+            variadic: false,
         }
     }
 

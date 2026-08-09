@@ -27,7 +27,12 @@ pub enum Instruction {
     Call {
         dest: TypedValue,
         func: SsaId,
-        args: Vec<SsaId>
+        args: Vec<SsaId>,
+        /// Args are in the callee's DECLARED shape. Set by emit_call's
+        /// build-time variadic packing; consulted only for variadic callees —
+        /// a raw-shape call must stay indirect (runtime packs), and guessing
+        /// packedness from arity is ambiguous for rest-only fns.
+        packed: bool
     },
     // Make closure (create lambda) - captures environment
     MakeClosure {
@@ -344,8 +349,9 @@ impl Instruction {
                     args: args.iter().map(&remap_ssa).collect(),
                 },
 
-            Instruction::Call { dest, func, args } =>
+            Instruction::Call { dest, func, args, packed } =>
                 Instruction::Call {
+                    packed: *packed,
                     dest: remap_tv(dest),
                     func: remap_ssa(func),
                     args: args.iter().map(&remap_ssa).collect(),
@@ -585,6 +591,11 @@ pub struct Function {
     /// Pristine copy of blocks before apply_types mutates them.
     /// Used by clone_function to produce clean clones for runtime specialization.
     pub lowered_ir: Option<Vec<BasicBlock>>,
+    /// `(fn [x & xs] …)` — the LAST param is the rest-list. The compiled body
+    /// always sees the packed shape; packing happens at the call boundary
+    /// (build-time for known callees in `emit_call`, runtime in
+    /// `runtime_specialize_and_call` via the DispatchCache vararg table).
+    pub variadic: bool,
 }
 
 impl Function {
@@ -748,7 +759,7 @@ impl fmt::Display for Instruction {
                 }
                 write!(f, ")")
             }
-            Instruction::Call { dest, func, args } => {
+            Instruction::Call { dest, func, args, .. } => {
                 write!(f, "  {} = call {}(", dest, func)?;
                 for (i, arg) in args.iter().enumerate() {
                     if i > 0 { write!(f, ", ")?; }
@@ -1089,6 +1100,7 @@ use super::*;
             entry_block: entry_block_id,
             entry_point: false,
             lowered_ir: None,
+            variadic: false,
         };
 
         f1.compute_predecessors();

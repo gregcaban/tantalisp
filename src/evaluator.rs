@@ -505,17 +505,38 @@ impl Interpreter {
                         .map(|e| self.eval_expr(ns, locals, e.clone()))
                         .collect();
                     let args = args?;
-                    if params.len() != args.len() {
-                        bail!("Arity mismatch: expected {} args, got {}", params.len(), args.len());
+                    // Variadic `[x & xs]` — same surface as the JIT: bind the
+                    // fixed params, pack the rest into a list (empty ⇒ nil,
+                    // which the evaluator spells as the empty list).
+                    let amp = params.iter().position(
+                        |p| matches!(p, SExpr::Symbol(_, s) if s == "&"));
+                    let (fixed_params, rest_param) = match amp {
+                        Some(i) if i + 2 == params.len() => (&params[..i], Some(&params[i + 1])),
+                        Some(_) => bail!("fn params: `&` must appear exactly once, directly before the final rest parameter"),
+                        None => (&params[..], None),
+                    };
+                    match rest_param {
+                        None if fixed_params.len() != args.len() =>
+                            bail!("Arity mismatch: expected {} args, got {}", fixed_params.len(), args.len()),
+                        Some(_) if args.len() < fixed_params.len() =>
+                            bail!("Arity mismatch: expected at least {} args, got {}", fixed_params.len(), args.len()),
+                        _ => {}
                     }
                     // Inherit caller's locals (matches existing dynamic-ish semantics).
                     let mut new_locals = locals.clone();
-                    for (i, p) in params.iter().enumerate() {
+                    for (i, p) in fixed_params.iter().enumerate() {
                         if let SExpr::Symbol(_, param_sym) = p {
                             new_locals.insert(param_sym.to_string(), args[i].clone());
                         } else {
                             bail!("Function parameter must be a symbol, got: {:?}", p);
                         }
+                    }
+                    if let Some(rp) = rest_param {
+                        let SExpr::Symbol(_, rest_sym) = rp else {
+                            bail!("Function rest parameter must be a symbol, got: {:?}", rp);
+                        };
+                        new_locals.insert(rest_sym.to_string(),
+                            SExpr::List(args[fixed_params.len()..].to_vec()));
                     }
                     self.eval_expr(ns, &mut new_locals, body.clone())
                 }

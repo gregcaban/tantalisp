@@ -97,6 +97,7 @@ impl FunctionIrBuilder {
             entry_block: BlockId(ENTRY_BLOCK_ID),
             entry_point: is_entry_point,
             lowered_ir: None,
+            variadic: false, // emit_lambda stamps the parsed flag after finish
         }
     }
 }
@@ -1264,6 +1265,25 @@ impl<'n> IrLoweringContext<'n> {
     }
     
     fn emit_lambda(&mut self, params: &[SExpr], body: &[SExpr]) -> Result<SsaId> {
+        // Variadic form `[x & xs]`: strip the `&`, remember the shape. The
+        // compiled function's LAST param IS the rest-list; packing happens at
+        // call boundaries (emit_call for known callees, the runtime vararg
+        // table for indirect calls) so the body never sees raw extra args.
+        let amp_positions: Vec<usize> = params.iter().enumerate()
+            .filter(|(_, p)| matches!(p, SExpr::Symbol(_, s) if s == "&"))
+            .map(|(i, _)| i)
+            .collect();
+        let (params, variadic): (Vec<SExpr>, bool) = match amp_positions.as_slice() {
+            [] => (params.to_vec(), false),
+            [i] if params.len() >= 2 && *i == params.len() - 2 => {
+                let mut fixed: Vec<SExpr> = params[..*i].to_vec();
+                fixed.push(params[*i + 1].clone());
+                (fixed, true)
+            }
+            _ => bail!("fn params: `&` must appear exactly once, directly before the final rest parameter"),
+        };
+        let params = &params[..];
+
         // need to store current state, as new function needs fresh env and builder
         let old_builder = std::mem::replace(&mut self.builder, FunctionIrBuilder::new());
         let old_env = std::mem::replace(&mut self.env, HashMap::new());
@@ -1298,9 +1318,13 @@ impl<'n> IrLoweringContext<'n> {
             bb.emit(Instruction::LoadCapture { dest, index: i as u32 });
             self.env.insert(var_name.clone(), dest_id);
         }
-        let typed_params: Vec<TypedValue> = params.iter().map(|p| {
+        let last = params.len().saturating_sub(1);
+        let typed_params: Vec<TypedValue> = params.iter().enumerate().map(|(i, p)| {
             let (sym, ty) = self.extract_type_annotation(p)?;
-            let param_type = ty.unwrap_or(Type::Any);
+            // The rest param always holds a packed list — default its type
+            // honestly instead of Any (an annotation may refine the elems).
+            let default = if variadic && i == last { Type::list_of_any() } else { Type::Any };
+            let param_type = ty.unwrap_or(default);
             let id = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, param_type);
                 self.env.insert(sym, id.id);
             Ok(id)
@@ -1335,13 +1359,14 @@ impl<'n> IrLoweringContext<'n> {
          // then-branch, the merge block isn't jump-targeted yet and vanished,
          // crashing emit_if with "current_block not found" (bug #15).
          lambda_builder.re_arrange_blocks();
-        let func = lambda_builder.finish(
+        let mut func = lambda_builder.finish(
              fun_id,
              format!("lambda_{}", fun_id.0),  // Auto-generated name
              typed_params.clone(),
              return_type.clone(),
-             false,  
+             false,
          );
+         func.variadic = variadic;
          let func_id = func.id;
          self.compilation_state.add_function(func);
 
@@ -1443,10 +1468,56 @@ impl<'n> IrLoweringContext<'n> {
             _ => bail!("Cannot call non-function type: {}", func_type)
         };
 
+        // Variadic callee with a known identity: pack rest args into one list
+        // AT BUILD TIME, so inference sees the packed shape (and can
+        // specialize the rest-list's element type). Unknown identities pack
+        // at runtime via the DispatchCache vararg table.
+        let mut arg_vals = arg_vals;
+        // Identity: the SSA info (same-line lambdas), or the global binding —
+        // a cross-line `(f …)`'s LoadGlobal dest only gains its function_id
+        // during inference, but the binding has it at build time already.
+        let callee_fid = self.compilation_state.lookup_ssa_info(&func_val)
+            .and_then(|i| i.function_id)
+            .or_else(|| match fun {
+                SExpr::Symbol(ns, sym) if !self.env.contains_key(sym) => {
+                    self.resolve_symbol(ns, sym).ok()
+                        .and_then(|sid| self.compilation_state.lookup_global_binding(&sid))
+                        .and_then(|b| b.function_id)
+                }
+                _ => None,
+            });
+        let callee_shape = callee_fid
+            .and_then(|fid| self.compilation_state.functions.get(&fid))
+            .filter(|f| f.variadic)
+            .map(|f| (f.params.len().saturating_sub(1), f.name.clone()));
+        let packed = callee_shape.is_some();
+        if let Some((fixed, callee_name)) = callee_shape {
+            if arg_vals.len() < fixed {
+                bail!("{callee_name} takes at least {fixed} argument(s), got {}", arg_vals.len());
+            }
+            let rest_elems: Vec<SsaId> = arg_vals.split_off(fixed);
+            let rest = if rest_elems.is_empty() {
+                self.emit_nil()?
+            } else {
+                let elem_ty = Type::join_all(
+                    rest_elems.iter()
+                        .map(|id| self.get_ssa_type(*id).map(|tr| tr.ty))
+                        .collect::<Result<Vec<Type>>>()?
+                        .iter());
+                let rest_dest = self.builder.fresh_ssa(
+                    &mut self.compilation_state.next_ssa_id, Type::list(elem_ty));
+                let rest_id = rest_dest.id;
+                let bb = self.current_block()?;
+                bb.emit(Instruction::MakeList { dest: rest_dest, elements: rest_elems });
+                rest_id
+            };
+            arg_vals.push(rest);
+        }
+
         let dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, return_type);
         let dest_id = dest.id;
         let bb = self.current_block()?;
-        bb.emit(Instruction::Call { dest, func: func_val, args: arg_vals });
+        bb.emit(Instruction::Call { dest, func: func_val, args: arg_vals, packed });
 
         Ok(dest_id)
     }
@@ -1597,6 +1668,7 @@ fn create_primop_wrapper(namespace: &mut CompilationState, op: &Operator, arity:
         entry_block: BlockId(0),
         entry_point: false,
         lowered_ir: None,
+        variadic: false,
     };
     namespace.add_function(func);
     fn_id

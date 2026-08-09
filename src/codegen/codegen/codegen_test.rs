@@ -2594,6 +2594,65 @@ mod codegen_test {
         assert_eq!(lisp.eval("(map first (list (VecSeq [7 8] 0) (list 9)))").unwrap(), "(7 9)");
     }
 
+    // --- fn-level varargs: (fn [x & xs] …) --------------------------------
+    // The rest args pack into a list at the CALL boundary: build-time in
+    // emit_call when the callee identity is known (inference then sees the
+    // packed shape and can specialize the rest-list), at runtime in
+    // runtime_specialize_and_call via the DispatchCache vararg table for
+    // indirect calls. Raw-shape calls to variadic callees are never
+    // monomorphized (the Call's `packed` flag is the discriminator — arity
+    // guessing is ambiguous for rest-only fns).
+
+    #[test]
+    fn test_varargs_direct_calls_pack_at_build_time() {
+        let mut lisp = new_bare();
+        lisp.eval("(def f (fn [x & xs] (cons x xs)))").unwrap();
+        assert_eq!(lisp.eval("(f 1 2 3)").unwrap(), "(1 2 3)");
+        assert_eq!(lisp.eval("(f 1)").unwrap(), "(1)", "empty rest binds nil; cons onto nil");
+        lisp.eval("(def h (fn [a b & r] (count r)))").unwrap();
+        assert_eq!(lisp.eval("(h 1 2)").unwrap(), "0", "count nil = 0");
+        assert_eq!(lisp.eval("(h 1 2 3 4 5)").unwrap(), "3");
+        // Rest-only.
+        lisp.eval("(def g (fn [& xs] xs))").unwrap();
+        assert_eq!(lisp.eval("(g)").unwrap(), "nil");
+        assert_eq!(lisp.eval("(g 7 8)").unwrap(), "(7 8)");
+    }
+
+    #[test]
+    fn test_varargs_through_hofs_pack_at_runtime() {
+        // Indirect calls (unknown identity in the HOF body): the runtime
+        // packs by the callee's registered fixed arity. Rest-only lambdas
+        // are the ambiguous shape that killed arity-guessing.
+        let mut lisp = new_lisp();
+        assert_eq!(lisp.eval("(map (fn [& xs] (first xs)) (list 10 20))").unwrap(), "(10 20)");
+        assert_eq!(lisp.eval("(map (fn [x & xs] x) (list 10 20))").unwrap(), "(10 20)");
+        lisp.eval("(def vs (fn [& xs] xs))").unwrap();
+        assert_eq!(lisp.eval("(map vs (list 1 2))").unwrap(), "((1) (2))");
+    }
+
+    #[test]
+    fn test_varargs_error_paths() {
+        let mut lisp = new_bare();
+        lisp.eval("(def h (fn [a b & r] r))").unwrap();
+        let err = lisp.eval("(h 1)").unwrap_err().to_string();
+        assert!(err.contains("at least 2"), "got: {err}");
+        assert_eq!(lisp.eval("(h 1 2 3)").unwrap(), "(3)", "session survives the arity error");
+        // Malformed rest markers are reader-level errors.
+        assert!(new_bare().eval("(fn [x & y & z] 1)").unwrap_err()
+            .to_string().contains("exactly once"));
+        assert!(new_bare().eval("(fn [& ] 1)").is_err());
+    }
+
+    #[test]
+    fn test_varargs_in_the_evaluator_via_macro_expansion() {
+        // Macro bodies evaluate through the INTERPRETER even in JIT mode —
+        // the evaluator's lambda arm needs the same & support (backend
+        // parity where it actually bites).
+        let mut lisp = new_bare();
+        lisp.eval("(defmacro m [] (cons 'list ((fn [x & xs] (cons x xs)) 1 2 3)))").unwrap();
+        assert_eq!(lisp.eval("(m)").unwrap(), "(1 2 3)");
+    }
+
     // --- SP1 c5: the headline tests --------------------------------------
 
     #[test]

@@ -105,6 +105,7 @@ mod constraint_solver_tests {
             entry_block: BlockId(0),
             entry_point: false,
             lowered_ir: None,
+            variadic: false,
         }
     }
 
