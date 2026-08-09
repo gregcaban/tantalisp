@@ -2563,13 +2563,16 @@ mod codegen_test {
         let mut lisp = new_bare();
         assert_eq!(lisp.eval("(first (VecSeq [7 8 9] 0))").unwrap(), "7");
         assert_eq!(lisp.eval("(first (rest (VecSeq [7 8 9] 0)))").unwrap(), "8");
-        // Per-impl return type: rest keeps its NOMINAL identity (a VecSeq
-        // record, not a materialized list) — that's what makes it O(1) and
-        // what specialized callers step statically.
-        assert!(lisp.eval("(rest (VecSeq [1 2] 0))").unwrap().starts_with("#VecSeq"));
-        // Exhaustion: first is nil, rest of exhausted is exhausted, count 0.
+        // Per-impl return type: rest keeps its NOMINAL identity while
+        // elements remain (a VecSeq record — .idx proves it — displayed
+        // through its Show impl as the remaining elements)…
+        assert_eq!(lisp.eval("(rest (VecSeq [1 2] 0))").unwrap(), "(2)");
+        assert_eq!(lisp.eval("(.idx (rest (VecSeq [1 2] 0)))").unwrap(), "1");
+        // …and NIL-PUNS on exhaustion (the SP2 flip: same de-facto law as a
+        // list's tail and Range3 — what terminates (if s …) walks).
+        assert_eq!(lisp.eval("(rest (VecSeq [1] 0))").unwrap(), "nil");
+        // Exhaustion: first is nil, count 0.
         assert_eq!(lisp.eval("(first (VecSeq [1] 1))").unwrap(), "nil");
-        assert_eq!(lisp.eval("(first (rest (VecSeq [1] 1)))").unwrap(), "nil");
         assert_eq!(lisp.eval("(count (VecSeq [1] 5))").unwrap(), "0");
     }
 
@@ -2806,10 +2809,56 @@ mod codegen_test {
     }
 
     #[test]
-    fn test_seq_on_vector_still_materializes_a_list() {
-        // Deliberate (c3 option b): routing (seq v) through VecSeq waits for
-        // the Show/printing protocol — a seq must not print as a record.
-        assert_result("(seq [1 2 3])", "(1 2 3)");
+    fn test_seq_on_vector_is_a_vecseq_that_prints_as_a_list() {
+        // THE SP2-opener flip (un-defers c3 option b, unblocked by Show):
+        // (seq v) is an O(1) VecSeq, not an O(n) materialized list — and its
+        // Show impl keeps the seq printing as its elements, not as a record.
+        let mut lisp = new_bare();
+        assert_eq!(lisp.eval("(seq [1 2 3])").unwrap(), "(1 2 3)");
+        assert_eq!(lisp.eval("(.idx (seq [1 2 3]))").unwrap(), "0", "a VecSeq record, not a list");
+        assert_eq!(lisp.eval("(seq [])").unwrap(), "nil");
+        // Stepping: rest through the seq nil-puns at the end.
+        assert_eq!(lisp.eval("(rest (seq [7]))").unwrap(), "nil");
+        assert_eq!(lisp.eval("(first (rest (seq [7 8])))").unwrap(), "8");
+        // Display forms inside a shown seq match list display.
+        assert_eq!(lisp.eval(r#"(seq [[1] "a" :k])"#).unwrap(), "([1] a :k)");
+        // str goes through the same show impl.
+        assert_eq!(lisp.eval("(str (seq [1 2]))").unwrap(), "(1 2)");
+    }
+
+    #[test]
+    fn test_prelude_helpers_walk_vectors_through_vecseq() {
+        // The flip's payoff gate: every prelude stepper still works on
+        // vectors, now stepping a VecSeq instead of a materialized list.
+        let mut lisp = new_lisp();
+        assert_eq!(lisp.eval("(map (fn [x] (* x 2)) [1 2 3])").unwrap(), "(2 4 6)");
+        assert_eq!(lisp.eval("(filter (fn [x] (> x 1)) [1 2 3])").unwrap(), "(2 3)");
+        assert_eq!(lisp.eval("(reduce + 0 [1 2 3])").unwrap(), "6");
+        assert_eq!(lisp.eval("(sum [1 2 3 4])").unwrap(), "10");
+        assert_eq!(lisp.eval("(take 2 [5 6 7])").unwrap(), "(5 6)");
+        assert_eq!(lisp.eval("(reverse [1 2 3])").unwrap(), "(3 2 1)");
+        assert_eq!(lisp.eval("(count (seq [1 2 3]))").unwrap(), "3");
+    }
+
+    #[test]
+    fn test_self_recursive_call_with_widened_arg_stays_dynamic() {
+        // Regression (found by the flip, pre-existing): a record-monomorphized
+        // clone's SELF-recursive call whose arg widened to `(? Record)` was
+        // unconditionally rewritten DirectCall-to-self; normalize_call_args
+        // then turned the Union→Record mismatch into a checked assert that
+        // died on the nil arm ("type assertion failed — tag 4, expected 15").
+        // rewrite_calls now gates the self arm on args-fit-params, so the
+        // call stays dynamic and runtime tag dispatch takes the nil to its
+        // own specialization.
+        let mut lisp = new_bare();
+        lisp.eval("(deftype R [n@Int limit@Int])").unwrap();
+        lisp.eval("(extend-type R (Seq Int) (first [r] (if (< (.n r) (.limit r)) (.n r) nil)) (rest [r] (if (< (+ (.n r) 1) (.limit r)) (R (+ (.n r) 1) (.limit r)) nil)))").unwrap();
+        lisp.eval("(def rsum (fn [s] (if (first s) (+ (first s) (rsum (rest s))) 0)))").unwrap();
+        assert_eq!(lisp.eval("(rsum (R 0 4))").unwrap(), "6"); // 0+1+2+3
+        // The fitting shape keeps its DirectCall: plain Int self-recursion
+        // still specializes (smoke — fib-shaped).
+        lisp.eval("(def fact (fn [n] (if (<= n 1) 1 (* n (fact (- n 1))))))").unwrap();
+        assert_eq!(lisp.eval("(fact 10)").unwrap(), "3628800");
     }
 
     #[test]
