@@ -147,6 +147,13 @@ pub struct CodeGen<'ctx> {
 
     //Record type (deftype instances) — {type_id, field_count, fields[]}
     record_val_type: StructType<'ctx>,
+    array_val_type: StructType<'ctx>,
+    runtime_array_new_fn: FunctionValue<'ctx>,
+    runtime_array_from_values_fn: FunctionValue<'ctx>,
+    runtime_array_get_fn: FunctionValue<'ctx>,
+    runtime_array_set_fn: FunctionValue<'ctx>,
+    runtime_array_len_fn: FunctionValue<'ctx>,
+    array_bounds_error_handler_fn: FunctionValue<'ctx>,
     runtime_record_new_fn: FunctionValue<'ctx>,
     runtime_record_get_dyn_fn: FunctionValue<'ctx>,
     record_type_error_handler_fn: FunctionValue<'ctx>,
@@ -438,7 +445,23 @@ impl<'ctx> CodeGen<'ctx> {
             // function-dispatch cache; the method-dispatch cache (Phase P)
             // uses a two-level (tag, type_id) key instead.
             TAG_RECORD => Ok(Type::Any),
+            // Arrays DON'T settle for Any: the composite dispatch byte
+            // (200 + elem_tag) carries the element, which is the whole point.
+            t if t >= runtime::TAG_ARRAY_DISPATCH_BASE => {
+                Self::array_elem_tag_to_type(t - runtime::TAG_ARRAY_DISPATCH_BASE)
+                    .map(|e| Type::Array(Box::new(e)))
+            }
             _ => Ok(Type::Any),
+        }
+    }
+
+    fn array_elem_tag_to_type(elem_tag: u8) -> Result<Type> {
+        match elem_tag {
+            TAG_INT => Ok(Type::Int),
+            TAG_FLOAT => Ok(Type::Float),
+            TAG_CHAR => Ok(Type::Char),
+            TAG_BOOL => Ok(Type::Bool),
+            other => bail!("invalid array element tag {other}"),
         }
     }
 
@@ -547,6 +570,9 @@ impl<'ctx> CodeGen<'ctx> {
             let tag = (key & 0xff) as u8;
             if tag == TAG_RECORD {
                 Ok(nss.record_type(IrTypeId((key >> 8) as u32)))
+            } else if tag == runtime::TAG_ARRAY {
+                CodeGen::array_elem_tag_to_type((key >> 8) as u8)
+                    .map(|e| Type::Array(Box::new(e)))
             } else {
                 CodeGen::lisp_val_tag_to_type(tag)
             }
@@ -709,6 +735,32 @@ impl<'ctx> CodeGen<'ctx> {
             ctx.i32_type().into(), // field_count
             ptr_type.array_type(0).into() // fields — flat array of boxed *LispVals
         ], false);
+
+        // ArrayLayout { elem_tag: u8, _pad: [u8;7], len: u64, data: *mut u8 }
+        // — offsets 0 / 8 / 16, matching the repr(C) struct in runtime.rs.
+        let array_val_type = ctx.opaque_struct_type("ArrayLayout");
+        array_val_type.set_body(&[
+            ctx.i8_type().into(),                    // elem_tag
+            ctx.i8_type().array_type(7).into(),      // padding
+            ctx.i64_type().into(),                   // len
+            ptr_type.into(),                         // data
+        ], false);
+        // runtime_array_new(elem_tag: i8, len: i64) -> ptr
+        let runtime_array_new_fn = module.add_function("runtime_array_new",
+            ptr_type.fn_type(&[ctx.i8_type().into(), ctx.i64_type().into()], false), None);
+        // runtime_array_from_values(elem_tag: i8, args: ptr, count: i64) -> ptr
+        let runtime_array_from_values_fn = module.add_function("runtime_array_from_values",
+            ptr_type.fn_type(&[ctx.i8_type().into(), ptr_type.into(), ctx.i64_type().into()], false), None);
+        // Generic (boxed) escape paths for aget/aset!/alength on unknown receivers.
+        let runtime_array_get_fn = module.add_function("runtime_array_get",
+            ptr_type.fn_type(&[ptr_type.into(), ptr_type.into()], false), None);
+        let runtime_array_set_fn = module.add_function("runtime_array_set",
+            ptr_type.fn_type(&[ptr_type.into(), ptr_type.into(), ptr_type.into()], false), None);
+        let runtime_array_len_fn = module.add_function("runtime_array_len",
+            ctx.i64_type().fn_type(&[ptr_type.into()], false), None);
+        // array_bounds_error_handler(idx: i64, len: i64) -> void
+        let array_bounds_error_handler_fn = module.add_function("array_bounds_error_handler",
+            ctx.void_type().fn_type(&[ctx.i64_type().into(), ctx.i64_type().into()], false), None);
 
         // runtime_record_new(type_id: i32, field_count: i32, fields: ptr) -> ptr
         let runtime_record_new_fn = module.add_function("runtime_record_new",
@@ -910,6 +962,13 @@ impl<'ctx> CodeGen<'ctx> {
             cons_cell_type,
             closure_val_type,
             record_val_type,
+            array_val_type,
+            runtime_array_new_fn,
+            runtime_array_from_values_fn,
+            runtime_array_get_fn,
+            runtime_array_set_fn,
+            runtime_array_len_fn,
+            array_bounds_error_handler_fn,
             runtime_record_new_fn,
             runtime_record_get_dyn_fn,
             record_type_error_handler_fn,
@@ -1055,6 +1114,12 @@ impl<'ctx> CodeGen<'ctx> {
         engine.add_global_mapping(&self.runtime_record_new_fn, runtime::runtime_record_new as *const () as usize);
         engine.add_global_mapping(&self.runtime_record_get_dyn_fn, runtime::runtime_record_get_dyn as *const () as usize);
         engine.add_global_mapping(&self.record_type_error_handler_fn, runtime::record_type_error_handler as *const () as usize);
+        engine.add_global_mapping(&self.runtime_array_new_fn, runtime::runtime_array_new as *const () as usize);
+        engine.add_global_mapping(&self.runtime_array_from_values_fn, runtime::runtime_array_from_values as *const () as usize);
+        engine.add_global_mapping(&self.runtime_array_get_fn, runtime::runtime_array_get as *const () as usize);
+        engine.add_global_mapping(&self.runtime_array_set_fn, runtime::runtime_array_set as *const () as usize);
+        engine.add_global_mapping(&self.runtime_array_len_fn, runtime::runtime_array_len as *const () as usize);
+        engine.add_global_mapping(&self.array_bounds_error_handler_fn, runtime::array_bounds_error_handler as *const () as usize);
         engine.add_global_mapping(&self.runtime_method_dispatch_fn, runtime::runtime_method_dispatch as *const () as usize);
 
         // I/O FFI
@@ -1327,6 +1392,24 @@ the function batch was discarded and the session continues", f.name);
             self.emit_instruction(bb, i, ns)?;
         }
 
+        // A trapping instruction (checked tag/type_id/bounds: RecordGet,
+        // ArrayGet/Set/Len) splits the block — the terminator below is then
+        // emitted in the LAST split (e.g. bounds_ok), not the block
+        // registered at pre-pass. Re-register so the deferred phi resolution
+        // (complete_pending_phis, which runs after ALL blocks) cites the
+        // ACTUAL predecessor of the merge block; the stale mapping made LLVM
+        // reject any trapping instruction inside an if branch ("PHINode
+        // entry != predecessor" — latent since Phase R for records, loud the
+        // moment array loops existed). Safe for BRANCH targets (which need
+        // the ENTRY block) because this IR has no back-edges: blocks emit in
+        // RPO and every branch targets a later block, so targets are always
+        // resolved before their block is re-registered here.
+        if let Some(cur) = self.builder.get_insert_block() {
+            if *self.lookup_block_id(&bb.id)? != cur {
+                self.basic_blocks.insert(bb.id, cur);
+            }
+        }
+
         self.emit_terminator(bb, f.is_entry_point())?;
         Ok(())
     }
@@ -1537,7 +1620,235 @@ the function batch was discarded and the session continues", f.name);
             },
             Instruction::RecordGet { dest, value, type_id, field_index } =>
                 self.emit_record_get(dest, value, *type_id, *field_index),
+            Instruction::MakeArray { dest, elem_ty, len } =>
+                self.emit_make_array(dest, elem_ty, len),
+            Instruction::MakeArrayFrom { dest, elem_ty, args } =>
+                self.emit_make_array_from(dest, elem_ty, args),
+            Instruction::ArrayGet { dest, arr, idx } =>
+                self.emit_array_get(dest, arr, idx),
+            Instruction::ArraySet { arr, idx, value } =>
+                self.emit_array_set(arr, idx, value),
+            Instruction::ArrayLen { dest, arr } =>
+                self.emit_array_len(dest, arr),
         }
+    }
+
+    fn scalar_elem_tag(elem_ty: &Type) -> Result<u8> {
+        Ok(match elem_ty {
+            Type::Int => TAG_INT,
+            Type::Float => TAG_FLOAT,
+            Type::Char => TAG_CHAR,
+            Type::Bool => TAG_BOOL,
+            other => bail!("array element type must be an unboxed scalar, found {other}"),
+        })
+    }
+
+    fn emit_make_array(&mut self, dest: &TypedValue, elem_ty: &Type, len: &SsaId) -> Result<()> {
+        let tag = Self::scalar_elem_tag(elem_ty)?;
+        let tag_val = self.ctx.i8_type().const_int(tag as u64, false);
+        let len_val = self.get_int_operand(*len)?;
+        let arr = self.builder.build_call(self.runtime_array_new_fn,
+            &[tag_val.into(), len_val.into()], "make_array")?
+            .try_as_basic_value().left().ok_or(anyhow!("runtime_array_new returned void"))?;
+        self.bind_ssa(dest, arr);
+        Ok(())
+    }
+
+    fn emit_make_array_from(&mut self, dest: &TypedValue, elem_ty: &Type, args: &[SsaId]) -> Result<()> {
+        let tag = Self::scalar_elem_tag(elem_ty)?;
+        let tag_val = self.ctx.i8_type().const_int(tag as u64, false);
+        // Boxed arg array on the stack, the runtime_str/VectorNew recipe —
+        // boxed BY REPRESENTATION (a native Float must not mint an Int box).
+        let count = args.len();
+        let arr_type = self.ptr_type.array_type(count.max(1) as u32);
+        let arr_alloca = self.builder.build_alloca(arr_type, "array_from_args")?;
+        for (i, arg_ssa) in args.iter().enumerate() {
+            let boxed = self.ensure_boxed(arg_ssa)?;
+            let gep = unsafe {
+                self.builder.build_gep(arr_type, arr_alloca, &[
+                    self.ctx.i64_type().const_zero(),
+                    self.ctx.i64_type().const_int(i as u64, false),
+                ], &format!("array_from_elem_{i}"))?
+            };
+            self.builder.build_store(gep, boxed)?;
+        }
+        let count_val = self.ctx.i64_type().const_int(count as u64, false);
+        let arr = self.builder.build_call(self.runtime_array_from_values_fn,
+            &[tag_val.into(), arr_alloca.into(), count_val.into()], "array_from")?
+            .try_as_basic_value().left().ok_or(anyhow!("runtime_array_from_values returned void"))?;
+        self.bind_ssa(dest, arr);
+        Ok(())
+    }
+
+    /// (payload ptr, len) of a statically-array receiver, tag-checked.
+    fn array_payload_and_len(&mut self, arr_ptr: PointerValue<'ctx>) -> Result<(PointerValue<'ctx>, IntValue<'ctx>)> {
+        self.lisp_val_check_tag(arr_ptr, runtime::TAG_ARRAY)?;
+        let payload = self.lisp_val_data_as_ptr(arr_ptr)?;
+        let len_ptr = self.builder.build_struct_gep(self.array_val_type, payload, 2, "array_len_ptr")?;
+        let len = self.builder.build_load(self.ctx.i64_type(), len_ptr, "array_len")?.into_int_value();
+        Ok((payload, len))
+    }
+
+    /// Split-block bounds check: idx in [0, len) or trap (record error, bail
+    /// out of the current function) — the check_record_type_id contract.
+    fn check_array_bounds(&mut self, idx: IntValue<'ctx>, len: IntValue<'ctx>) -> Result<()> {
+        let zero = self.ctx.i64_type().const_zero();
+        let ge0 = self.builder.build_int_compare(IntPredicate::SGE, idx, zero, "idx_ge_0")?;
+        let lt_len = self.builder.build_int_compare(IntPredicate::SLT, idx, len, "idx_lt_len")?;
+        let in_bounds = self.builder.build_and(ge0, lt_len, "idx_in_bounds")?;
+        let current_fn = self.current_function
+            .ok_or(anyhow!("check_array_bounds without current_function"))?;
+        let ok_bb = self.ctx.append_basic_block(current_fn, "bounds_ok");
+        let trap_bb = self.ctx.append_basic_block(current_fn, "bounds_trap");
+        self.builder.build_conditional_branch(in_bounds, ok_bb, trap_bb)?;
+
+        self.builder.position_at_end(trap_bb);
+        self.builder.build_call(self.array_bounds_error_handler_fn,
+            &[idx.into(), len.into()], "bounds_fail")?;
+        match current_fn.get_type().get_return_type() {
+            Some(t) if t.is_pointer_type() => {
+                let nil = self.box_nil()?;
+                self.builder.build_return(Some(&nil))?;
+            }
+            Some(t) if t.is_int_type() => {
+                self.builder.build_return(Some(&self.ctx.i64_type().const_zero()))?;
+            }
+            Some(t) if t.is_float_type() => {
+                self.builder.build_return(Some(&self.ctx.f64_type().const_zero()))?;
+            }
+            _ => { self.builder.build_return(None)?; }
+        }
+        self.builder.position_at_end(ok_bb);
+        Ok(())
+    }
+
+    /// Address of element `idx` in the buffer, as an i64/f64 slot pointer.
+    fn array_elem_slot(&mut self, payload: PointerValue<'ctx>, idx: IntValue<'ctx>) -> Result<PointerValue<'ctx>> {
+        let data_ptr_ptr = self.builder.build_struct_gep(self.array_val_type, payload, 3, "array_data_ptr")?;
+        let data = self.builder.build_load(self.ptr_type, data_ptr_ptr, "array_data")?.into_pointer_value();
+        Ok(unsafe {
+            self.builder.build_gep(self.ctx.i64_type(), data, &[idx], "array_elem_slot")?
+        })
+    }
+
+    fn emit_array_get(&mut self, dest: &TypedValue, arr: &SsaId, idx: &SsaId) -> Result<()> {
+        let arr_ty = self.lookup_ssa_id_with_type(arr).ok().map(|(tr, _)| tr.ty.clone());
+        if let Some(Type::Array(elem)) = arr_ty {
+            // THE fast path: tag check, bounds check, GEP + native load. No
+            // allocation, no boxing — dest is elem^Native.
+            let arr_ptr = self.lookup_ssa_id(arr)?.into_pointer_value();
+            let idx_val = self.get_int_operand(*idx)?;
+            let (payload, len) = self.array_payload_and_len(arr_ptr)?;
+            self.check_array_bounds(idx_val, len)?;
+            let slot = self.array_elem_slot(payload, idx_val)?;
+            let loaded: BasicValueEnum = match elem.as_ref() {
+                Type::Float => self.builder.build_load(self.ctx.f64_type(), slot, "aget_f64")?,
+                Type::Bool => {
+                    let raw = self.builder.build_load(self.ctx.i64_type(), slot, "aget_raw")?.into_int_value();
+                    self.builder.build_int_compare(
+                        IntPredicate::NE, raw, self.ctx.i64_type().const_zero(), "aget_bool")?.into()
+                }
+                _ => self.builder.build_load(self.ctx.i64_type(), slot, "aget_i64")?,
+            };
+            self.bind_ssa(dest, loaded);
+        } else {
+            // Generic escape: boxed runtime call (correct, slow).
+            let a = self.ensure_boxed(arr)?;
+            let i = self.ensure_boxed(idx)?;
+            let out = self.builder.build_call(self.runtime_array_get_fn,
+                &[a.into(), i.into()], "aget_generic")?
+                .try_as_basic_value().left().ok_or(anyhow!("runtime_array_get returned void"))?;
+            self.bind_ssa(dest, out);
+        }
+        Ok(())
+    }
+
+    fn emit_array_set(&mut self, arr: &SsaId, idx: &SsaId, value: &SsaId) -> Result<()> {
+        let arr_ty = self.lookup_ssa_id_with_type(arr).ok().map(|(tr, _)| tr.ty.clone());
+        let val_ty = self.lookup_ssa_id_with_type(value).ok().map(|(tr, _)| tr.ty.clone()).unwrap_or(Type::Any);
+        if let Some(Type::Array(elem)) = arr_ty {
+            // Static store only when the value's type is statically storable
+            // (elem, or the Int→Float widening); an Any-typed value falls to
+            // the generic call, whose runtime tag check enforces the rule.
+            let storable = val_ty == *elem
+                || matches!((&val_ty, elem.as_ref()), (Type::Int, Type::Float));
+            if storable {
+                let arr_ptr = self.lookup_ssa_id(arr)?.into_pointer_value();
+                let idx_val = self.get_int_operand(*idx)?;
+                let (payload, len) = self.array_payload_and_len(arr_ptr)?;
+                self.check_array_bounds(idx_val, len)?;
+                let slot = self.array_elem_slot(payload, idx_val)?;
+                match elem.as_ref() {
+                    Type::Float => {
+                        let (tr, v) = self.lookup_ssa_id_with_type(value)?;
+                        let (tr, v) = (tr.clone(), *v);
+                        let f = if tr.rep == Rep::Native && tr.ty == Type::Int {
+                            // The Int→Float widening the numeric tower allows.
+                            self.builder.build_signed_int_to_float(
+                                v.into_int_value(), self.ctx.f64_type(), "aset_widen")?
+                        } else {
+                            self.get_float_operand(*value)?
+                        };
+                        self.builder.build_store(slot, f)?;
+                    }
+                    Type::Bool => {
+                        let (tr, v) = self.lookup_ssa_id_with_type(value)?;
+                        let raw = if tr.rep == Rep::Native {
+                            let b = v.into_int_value();
+                            self.builder.build_int_z_extend(b, self.ctx.i64_type(), "aset_bool_zext")?
+                        } else {
+                            self.lisp_val_data(v.into_pointer_value())?
+                        };
+                        self.builder.build_store(slot, raw)?;
+                    }
+                    _ => {
+                        let i = self.get_int_or_char_operand(*value)?;
+                        self.builder.build_store(slot, i)?;
+                    }
+                }
+                return Ok(());
+            }
+        }
+        // Generic escape path — also the not-statically-array case.
+        let a = self.ensure_boxed(arr)?;
+        let i = self.ensure_boxed(idx)?;
+        let v = self.ensure_boxed(value)?;
+        let out = self.builder.build_call(self.runtime_array_set_fn,
+            &[a.into(), i.into(), v.into()], "aset_generic")?
+            .try_as_basic_value().left().ok_or(anyhow!("runtime_array_set returned void"))?;
+        // The runtime returns the stored value +1; nothing binds it — release.
+        self.builder.build_call(self.release_fn, &[out.into()], "")?;
+        Ok(())
+    }
+
+    /// get_int_operand, widened to accept Char (same i64 payload) — array
+    /// stores of Char elements land here.
+    fn get_int_or_char_operand(&mut self, op_id: SsaId) -> Result<IntValue<'ctx>> {
+        let (TypeRep { ty, rep }, op_val) = self.lookup_ssa_id_with_type(&op_id)?;
+        match (rep, ty) {
+            (Rep::Native, Type::Int | Type::Char) => Ok(op_val.into_int_value()),
+            (Rep::Boxed, _) => {
+                let v = *op_val;
+                self.lisp_val_data(v.into_pointer_value())
+            }
+            _ => bail!("cannot produce an i64 payload from {ty}{rep}"),
+        }
+    }
+
+    fn emit_array_len(&mut self, dest: &TypedValue, arr: &SsaId) -> Result<()> {
+        let arr_ty = self.lookup_ssa_id_with_type(arr).ok().map(|(tr, _)| tr.ty.clone());
+        if let Some(Type::Array(_)) = arr_ty {
+            let arr_ptr = self.lookup_ssa_id(arr)?.into_pointer_value();
+            let (_, len) = self.array_payload_and_len(arr_ptr)?;
+            self.bind_ssa(dest, len);
+        } else {
+            let a = self.ensure_boxed(arr)?;
+            let len = self.builder.build_call(self.runtime_array_len_fn,
+                &[a.into()], "alength_generic")?
+                .try_as_basic_value().left().ok_or(anyhow!("runtime_array_len returned void"))?;
+            self.bind_ssa(dest, len);
+        }
+        Ok(())
     }
 
     /// Typed field access: tag check (graceful trap), nominal type_id check
@@ -3191,7 +3502,7 @@ the function batch was discarded and the session continues", f.name);
             // Statically truthy types — regardless of rep (a boxed Int is
             // still an Int, still truthy; a record is never nil/false).
             Type::Int | Type::Float | Type::Char | Type::String | Type::Function { .. }
-            | Type::Record { .. } =>
+            | Type::Record { .. } | Type::Array(_) =>
                 Ok(self.ctx.bool_type().const_int(1, false)),
             Type::Bool if rep == Rep::Native => Ok(pred_val.into_int_value()),
             // Statically falsy: nil is the one always-false value.
@@ -3603,6 +3914,7 @@ fn lisp_val_to_string(lisp_val_ptr: *mut LispValLayout) -> Result<String> {
         // when the def table is reachable (the REPL always runs inside an
         // execution window), positional otherwise.
         TAG_RECORD => Ok(runtime::lisp_val_to_display_string(lisp_val_ptr)),
+        runtime::TAG_ARRAY => Ok(runtime::lisp_val_to_display_string(lisp_val_ptr)),
         _ => bail!(
             "Returning other LispVal types not implemented yet, found: {}",
             lisp_val.tag
@@ -3670,6 +3982,7 @@ pub fn lisp_val_to_sexpr(lisp_val_ptr: *mut LispValLayout) -> Result<SExpr> {
         // macros silently when Float landed (fixed 2026-07-29).
         TAG_RECORD => Ok(SExpr::symbol(&format!(
             "#<record:{}>", runtime::runtime_record_type_id(lisp_val_ptr)))),
+        runtime::TAG_ARRAY => Ok(SExpr::symbol("#<array>")),
         TAG_VECTOR => {
             let tl_vec = unsafe { &*(lisp_val.data as *const runtime::TlVector) };
             let mut items = vec![];

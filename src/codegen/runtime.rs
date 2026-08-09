@@ -15,7 +15,18 @@ pub const TAG_SET: u8 = 8;
 pub const TAG_SYMBOL: u8 =  9;
 pub const TAG_KEYWORD: u8 =  10;
 pub const TAG_FLOAT: u8 = 11;
-// 12–14 reserved for FFI (Ptr/CStruct/CArray, ffi.md — not landed).
+// 12–13 reserved for FFI (Ptr/CStruct, ffi.md — not landed).
+/// Native array (native-arrays.md): fixed-length contiguous MUTABLE buffer
+/// of unboxed scalars — claims the slot ffi.md reserved for TAG_CARRAY
+/// because they are the same object. Payload is `*mut ArrayLayout`.
+pub const TAG_ARRAY: u8 = 14;
+/// Two-level dispatch key for arrays, squeezed into the u8 tag byte the
+/// function-spec cache keys on: `200 + elem_tag`. The element type is the
+/// whole point — an `Array(Any)`-typed param defeats monomorphization for
+/// exactly the code that asked for speed — and unlike a record's unbounded
+/// `type_id`, the elem_tag has four values, so the composite fits a byte.
+pub const TAG_ARRAY_DISPATCH_BASE: u8 = 200;
+pub fn array_dispatch_tag(elem_tag: u8) -> u8 { TAG_ARRAY_DISPATCH_BASE + elem_tag }
 /// ONE tag for all user record types (`deftype`); the per-type identity is
 /// `RecordLayout.type_id`, the same way TAG_LAMBDA's payload carries
 /// `function_id`. See user-defined-types §6.1.
@@ -524,6 +535,11 @@ fn method_type_key(arg: *mut LispValLayout) -> u64 {
         if tag == TAG_RECORD {
             let layout = (*arg).data as *const RecordLayout;
             (tag as u64) | (((*layout).type_id as u64) << 8)
+        } else if tag == TAG_ARRAY {
+            // Same two-level shape as records: the payload half is the
+            // element tag (bounded — four values).
+            let layout = (*arg).data as *const ArrayLayout;
+            (tag as u64) | (((*layout).elem_tag as u64) << 8)
         } else {
             tag as u64
         }
@@ -667,11 +683,18 @@ pub extern "C" fn runtime_specialize_and_call(
             };
         let args = argv;
 
-        // Read type tags from boxed args
+        // Read type tags from boxed args. Arrays key on the two-level
+        // composite (TAG_ARRAY, elem_tag) so a `(sum-arr a)` over an
+        // Array<Float> specializes element-typed through the HOF path.
         let mut arg_tags = Vec::with_capacity(count);
         for i in 0..count {
             let arg = *args.add(i);
-            arg_tags.push((*arg).tag);
+            let tag = (*arg).tag;
+            arg_tags.push(if tag == TAG_ARRAY {
+                array_dispatch_tag((*((*arg).data as *const ArrayLayout)).elem_tag)
+            } else {
+                tag
+            });
         }
 
         // Check dispatch cache
@@ -969,6 +992,27 @@ unsafe fn record_field_index_by_key(rec: *mut LispValLayout, key: *mut LispValLa
 #[unsafe(no_mangle)]
 pub extern "C" fn runtime_vector_new(elements: *const *mut LispValLayout, count: u64) -> *mut LispValLayout {
     let mut vec = imbl::Vector::new();
+    // Clojure-parity special case: (vec arr) on a single native-array
+    // argument CONVERTS — boxes and copies every element into a persistent
+    // vector (the explicit Array → collection escape). (vec x y z) with
+    // anything else stays the element constructor it always was.
+    if count == 1 {
+        let only = unsafe { *elements };
+        if !only.is_null() && unsafe { (*only).tag } == TAG_ARRAY {
+            let layout = unsafe { (*only).data as *const ArrayLayout };
+            for i in 0..unsafe { (*layout).len } as usize {
+                vec.push_back(RcLispVal::adopt(unsafe { array_elem_boxed(layout, i) }));
+            }
+            lisp_val_decref(only); // the adopted ref we didn't take
+            let tl_vec = Box::new(TlVector(vec));
+            let lisp_val = alloc_lisp_val();
+            unsafe {
+                (*lisp_val).tag = TAG_VECTOR;
+                (*lisp_val).data = Box::into_raw(tl_vec) as i64;
+            }
+            return lisp_val;
+        }
+    }
     for i in 0..count as usize {
         let elem = unsafe { *elements.add(i) };
         // adopt the caller's ref (the optimizer Retained rc elements; scalars
@@ -1440,6 +1484,10 @@ fn lisp_val_equal(a: *mut LispValLayout, b: *mut LispValLayout) -> bool {
             // NaN != NaN and 0.0 == -0.0, which bit equality would invert.
             (TAG_FLOAT, TAG_FLOAT) => f64::from_bits((*a).data as u64) == f64::from_bits((*b).data as u64),
             (TAG_CHAR, TAG_CHAR) => (*a).data == (*b).data,
+            // IDENTITY, not structural: structural equality on a mutable
+            // value breaks on the next write (Clojure's arrays agree).
+            // Elementwise compare explicitly via (= (vec a) (vec b)).
+            (TAG_ARRAY, TAG_ARRAY) => (*a).data == (*b).data,
             (TAG_SYMBOL, TAG_SYMBOL) =>  lisp_val_data_as_string(a) == lisp_val_data_as_string(b),
             (TAG_KEYWORD, TAG_KEYWORD) =>  lisp_val_data_as_string(a) == lisp_val_data_as_string(b),
             (TAG_STRING, TAG_STRING) =>  lisp_val_data_as_string(a) == lisp_val_data_as_string(b),
@@ -1529,6 +1577,7 @@ pub extern "C" fn runtime_poly_count(coll: *mut LispValLayout) -> *mut LispValLa
                     std::ffi::CStr::from_ptr(cstr).to_string_lossy().chars().count() as i64
                 }
             }
+            TAG_ARRAY => (*((*coll).data as *const ArrayLayout)).len as i64,
             TAG_RECORD => (*((*coll).data as *const RecordLayout)).field_count as i64,
             _ => 0,
         }
@@ -2216,6 +2265,222 @@ pub extern "C" fn runtime_char_int(c: *mut LispValLayout) -> i64 {
     }
 }
 
+// ===== Native arrays (native-arrays.md Phase A) =============================
+// Fixed-length contiguous mutable buffers of unboxed scalars. Phase A stores
+// every element as 8 bytes (i64 for Int/Char/Bool, f64 bits for Float);
+// narrower widths arrive in Phase B. The HANDLE is a normal refcounted
+// LispVal; the buffer is owned by the handle and elements own nothing —
+// free is buffer + layout, never per-element decrefs.
+
+#[repr(C)]
+pub struct ArrayLayout {
+    pub elem_tag: u8, // TAG_INT | TAG_FLOAT | TAG_CHAR | TAG_BOOL
+    _padding: [u8; 7],
+    pub len: u64,
+    pub data: *mut u8, // one flat allocation, len * 8 bytes
+}
+
+fn array_buffer_layout(len: usize) -> Layout {
+    Layout::from_size_align(len.max(1) * 8, 8)
+        .expect("runtime::array_buffer_layout: invalid layout")
+}
+
+/// Allocate a zero-filled array value. `len < 0` is a runtime error (nil).
+#[unsafe(no_mangle)]
+pub extern "C" fn runtime_array_new(elem_tag: u8, len: i64) -> *mut LispValLayout {
+    if len < 0 {
+        set_runtime_error_if_unset(format!("make-array: negative length {len}"));
+        return alloc_lisp_val();
+    }
+    let n = len as usize;
+    let buf = unsafe { alloc(array_buffer_layout(n)) };
+    unsafe { std::ptr::write_bytes(buf, 0, n.max(1) * 8); }
+    let layout = Box::into_raw(Box::new(ArrayLayout {
+        elem_tag,
+        _padding: [0; 7],
+        len: len as u64,
+        data: buf,
+    }));
+    let val = alloc_lisp_val();
+    unsafe {
+        (*val).tag = TAG_ARRAY;
+        (*val).data = layout as i64;
+    }
+    val
+}
+
+/// Bounds-check trap for aget/aset! — same graceful contract as
+/// `record_type_error_handler`: record the error; the emitted code returns
+/// a dummy value and the REPL surfaces the error after the call.
+#[unsafe(no_mangle)]
+pub extern "C" fn array_bounds_error_handler(idx: i64, len: i64) {
+    set_runtime_error_if_unset(format!(
+        "array index out of bounds: index {idx}, length {len}"));
+}
+
+/// Box one element read from an array buffer (the generic/boxed access path
+/// and display both use this).
+unsafe fn array_elem_boxed(layout: *const ArrayLayout, i: usize) -> *mut LispValLayout {
+    let raw = unsafe { *((*layout).data as *const i64).add(i) };
+    let v = alloc_lisp_val();
+    unsafe {
+        (*v).tag = (*layout).elem_tag;
+        (*v).data = raw;
+    }
+    v
+}
+
+/// Generic-path element read: `(aget arr i)` where the array's static type
+/// was not known. Boxes the element — correct, slow, exactly the escape
+/// hatch the design promises. Errors (nil) on non-array/oob.
+#[unsafe(no_mangle)]
+pub extern "C" fn runtime_array_get(arr: *mut LispValLayout, idx: *mut LispValLayout) -> *mut LispValLayout {
+    unsafe {
+        if arr.is_null() || (*arr).tag != TAG_ARRAY {
+            set_runtime_error_if_unset("aget: not an array".to_string());
+            return alloc_lisp_val();
+        }
+        let layout = (*arr).data as *const ArrayLayout;
+        let i = (*idx).data;
+        if i < 0 || i as u64 >= (*layout).len {
+            array_bounds_error_handler(i, (*layout).len as i64);
+            return alloc_lisp_val();
+        }
+        array_elem_boxed(layout, i as usize)
+    }
+}
+
+/// Widen-only coercion of a boxed value into an array's element slot.
+/// Int→Float widens (numeric-tower rule); Float→Int and every other
+/// mismatch is an error (None).
+unsafe fn array_store_value(layout: *mut ArrayLayout, i: usize, val: *mut LispValLayout) -> Option<()> {
+    unsafe {
+        let slot = ((*layout).data as *mut i64).add(i);
+        match ((*val).tag, (*layout).elem_tag) {
+            (t, e) if t == e => { *slot = (*val).data; Some(()) }
+            (TAG_INT, TAG_FLOAT) => {
+                *slot = ((*val).data as f64).to_bits() as i64;
+                Some(())
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Generic-path element write. Returns the stored value (Clojure's aset).
+#[unsafe(no_mangle)]
+pub extern "C" fn runtime_array_set(arr: *mut LispValLayout, idx: *mut LispValLayout, val: *mut LispValLayout) -> *mut LispValLayout {
+    unsafe {
+        if arr.is_null() || (*arr).tag != TAG_ARRAY {
+            set_runtime_error_if_unset("aset!: not an array".to_string());
+            return alloc_lisp_val();
+        }
+        let layout = (*arr).data as *mut ArrayLayout;
+        let i = (*idx).data;
+        if i < 0 || i as u64 >= (*layout).len {
+            array_bounds_error_handler(i, (*layout).len as i64);
+            return alloc_lisp_val();
+        }
+        if array_store_value(layout, i as usize, val).is_none() {
+            set_runtime_error_if_unset(format!(
+                "aset!: cannot store {} into an array of {}",
+                tag_name((*val).tag), tag_name((*layout).elem_tag)));
+            return alloc_lisp_val();
+        }
+        lisp_val_incref(val);
+        val
+    }
+}
+
+/// Generic-path length. -1 signals not-an-array (with the error slot set).
+#[unsafe(no_mangle)]
+pub extern "C" fn runtime_array_len(arr: *mut LispValLayout) -> i64 {
+    unsafe {
+        if arr.is_null() || (*arr).tag != TAG_ARRAY {
+            set_runtime_error_if_unset("alength: not an array".to_string());
+            return 0;
+        }
+        (*((*arr).data as *const ArrayLayout)).len as i64
+    }
+}
+
+fn tag_name(tag: u8) -> &'static str {
+    match tag {
+        TAG_INT => "Int",
+        TAG_FLOAT => "Float",
+        TAG_CHAR => "Char",
+        TAG_BOOL => "Bool",
+        TAG_STRING => "String",
+        TAG_LIST => "List",
+        TAG_VECTOR => "Vector",
+        TAG_MAP => "Map",
+        TAG_SET => "Set",
+        TAG_NIL => "Nil",
+        TAG_ARRAY => "Array",
+        TAG_RECORD => "Record",
+        _ => "?",
+    }
+}
+
+/// `(array T v1 v2 …)` / `(array T coll)` — build from values, or copy from
+/// a single list/vector argument. Elements coerce widen-only.
+#[unsafe(no_mangle)]
+pub extern "C" fn runtime_array_from_values(elem_tag: u8, args: *const *mut LispValLayout, count: u64) -> *mut LispValLayout {
+    unsafe {
+        // Single collection argument ⇒ copy-convert (Clojure's into-array).
+        if count == 1 {
+            let only = *args;
+            if !only.is_null() && matches!((*only).tag, TAG_LIST | TAG_VECTOR | TAG_NIL) {
+                let mut elems: Vec<*mut LispValLayout> = Vec::new();
+                match (*only).tag {
+                    TAG_VECTOR => {
+                        let tl_vec = &*((*only).data as *const TlVector);
+                        elems.extend(tl_vec.0.iter().map(|rc| rc.ptr()));
+                    }
+                    TAG_LIST => {
+                        let mut cur = only;
+                        while !cur.is_null() && (*cur).tag == TAG_LIST {
+                            let cell = (*cur).data as *mut ConsCellLayout;
+                            if cell.is_null() { break; }
+                            elems.push((*cell).head);
+                            cur = (*cell).tail;
+                        }
+                    }
+                    _ => {} // nil ⇒ empty array
+                }
+                let arr = runtime_array_new(elem_tag, elems.len() as i64);
+                if (*arr).tag != TAG_ARRAY { return arr; }
+                let layout = (*arr).data as *mut ArrayLayout;
+                for (i, e) in elems.iter().enumerate() {
+                    if array_store_value(layout, i, *e).is_none() {
+                        set_runtime_error_if_unset(format!(
+                            "array: element {i} is {}, expected {}",
+                            tag_name((**e).tag), tag_name(elem_tag)));
+                        lisp_val_decref(arr);
+                        return alloc_lisp_val();
+                    }
+                }
+                return arr;
+            }
+        }
+        // Literal values.
+        let arr = runtime_array_new(elem_tag, count as i64);
+        if (*arr).tag != TAG_ARRAY { return arr; }
+        let layout = (*arr).data as *mut ArrayLayout;
+        for i in 0..count as usize {
+            let v = *args.add(i);
+            if array_store_value(layout, i, v).is_none() {
+                set_runtime_error_if_unset(format!(
+                    "array: element {i} is {}, expected {}",
+                    tag_name((*v).tag), tag_name(elem_tag)));
+                lisp_val_decref(arr);
+                return alloc_lisp_val();
+            }
+        }
+        arr
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn runtime_println(val: *mut LispValLayout) -> *mut LispValLayout {
     let s = lisp_val_to_display_string(val);
@@ -2325,6 +2590,23 @@ pub fn lisp_val_to_display_string(val: *mut LispValLayout) -> String {
                     }
                 }).collect();
                 format!("#{{{}}}", contents.join(" "))
+            }
+            TAG_ARRAY => {
+                // Element type, a bounded prefix, and the length — never
+                // dump a million elements to the REPL.
+                let layout = (*val).data as *const ArrayLayout;
+                if layout.is_null() { return "#array".to_string(); }
+                let len = (*layout).len as usize;
+                let shown = len.min(8);
+                let elems: Vec<String> = (0..shown).map(|i| {
+                    let e = array_elem_boxed(layout, i);
+                    let s = lisp_val_to_display_string(e);
+                    lisp_val_decref(e);
+                    s
+                }).collect();
+                let ellipsis = if len > shown { " …" } else { "" };
+                format!("#array<{}>[{}{} : {}]",
+                    tag_name((*layout).elem_tag), elems.join(" "), ellipsis, len)
             }
             TAG_RECORD => {
                 // A user Show impl wins over the default form (Show c2) —
@@ -2441,6 +2723,17 @@ fn free_lisp_val(val: *mut LispValLayout) {
                     lisp_val_decref(*(*record).fields.as_ptr().add(i));
                 }
                 dealloc(record as *mut u8, record_layout(count));
+            }
+        }
+        TAG_ARRAY => {
+            // Buffer then layout — NEVER per-element decrefs (scalar
+            // elements own nothing; that's the whole refcount contract).
+            unsafe {
+                let layout = (*val).data as *mut ArrayLayout;
+                if !(*layout).data.is_null() {
+                    dealloc((*layout).data, array_buffer_layout((*layout).len as usize));
+                }
+                drop(Box::from_raw(layout));
             }
         }
         TAG_INT | TAG_FLOAT | TAG_CHAR | TAG_BOOL | TAG_NIL => {

@@ -155,6 +155,15 @@ pub enum Type {
     /// keys a clone, sanitized to `Any` at every dynamic-dispatch boundary.
     /// Name-scoped to its declaring protocol.
     Var(String),
+    /// Native array (`(Array Float)`, proposals/native-arrays.md): a
+    /// fixed-length contiguous MUTABLE buffer of unboxed scalars — the
+    /// Java-arrays-in-Clojure role. Element restricted to scalar types
+    /// (Int/Float/Char/Bool, enforced by the reader and constructors).
+    /// INVARIANT in its element (mutable containers cannot be covariant):
+    /// `is_subtype_of` is equality-only, and joining two different array
+    /// types goes straight to Any. Concrete when the element is — that's
+    /// what lets a loop over `(Array Float)` monomorphize to f64 loads.
+    Array(Box<Type>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -197,7 +206,10 @@ impl Rep {
             | Type::Record { .. }
             // Protocol/Var are sanitized to Any before rep assignment; Boxed
             // is the harmless answer if one is ever asked about early.
-            | Type::Protocol(..) | Type::Var(_) => Rep::Boxed,
+            | Type::Protocol(..) | Type::Var(_)
+            // The array HANDLE is a heap LispVal like any collection —
+            // only its elements are unboxed, and they turn Native on load.
+            | Type::Array(_) => Rep::Boxed,
         }
     }
 }
@@ -524,7 +536,8 @@ impl Type {
                     | Type::Int | Type::Float | Type::Char | Type::Bool // boxed scalars are heap values
                     | Type::Any
                     | Type::Nil // nil boxes are alloc_lisp_val'd like any other
-                    | Type::Record { .. } => true,
+                    | Type::Record { .. }
+                    | Type::Array(_) => true, // the handle is RC'd; elements never are
                 Type::Map(..) | Type::Set(..) | Type::Bottom | Type::Numeric
                 | Type::Protocol(..) | Type::Var(_) => false,
             }
@@ -858,6 +871,7 @@ impl fmt::Display for Type {
             Type::Vector(ty) => write!(f, "Vector<{ty}>"),
             Type::Map(k_ty, v_ty) => write!(f, "Map<{k_ty},{v_ty}>"),
             Type::Set(ty) => write!(f, "Set<{ty}>"),
+            Type::Array(ty) => write!(f, "Array<{ty}>"),
             Type::Function { params, return_type } => {
                 write!(f, "(")?;
                 for (i, param) in params.iter().enumerate() {
@@ -911,7 +925,8 @@ impl Ord for Type {
             (Bool, Bool) => Ordering::Equal,
             (String, String) => Ordering::Equal,
             (Nil, Nil) => Ordering::Equal,
-            (List(a), List(b)) | (Vector(a), Vector(b)) | (Set(a), Set(b)) => a.cmp(b),
+            (List(a), List(b)) | (Vector(a), Vector(b)) | (Set(a), Set(b))
+            | (Array(a), Array(b)) => a.cmp(b),
             (Map(k1, v1), Map(k2, v2)) => k1.cmp(k2).then_with(|| v1.cmp(v2)),
             (Any, Any) => Ordering::Equal,
             (Bottom, Bottom) => Ordering::Equal,
@@ -962,6 +977,9 @@ impl Ord for Type {
 
             (Set(..), _) => Ordering::Less,
             (_, Set(..)) => Ordering::Greater,
+
+            (Array(..), _) => Ordering::Less,
+            (_, Array(..)) => Ordering::Greater,
 
             (Record { .. }, _) => Ordering::Less,
             (_, Record { .. }) => Ordering::Greater,
