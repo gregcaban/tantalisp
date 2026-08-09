@@ -585,8 +585,21 @@ impl<'n> AbstractInterpreter<'n> {
                     .collect();
                 self.analyze_function(*func, &arg_types, &arg_fn_ids, SpecAbi::Canonical)
             },
-            Instruction::Call { func, args, .. } => {
+            Instruction::Call { func, args, packed, .. } => {
                 if let Some(SsaInfo { function_id: Some(f_id), .. }) = self.cs.lookup_ssa_info(func).cloned() {
+                    // A RAW-shape call to a variadic callee (e.g. a HOF body
+                    // calling a threaded variadic lambda) must NOT be
+                    // monomorphized: the runtime indirect path packs the rest
+                    // args. Packed-shape calls (emit_call packed them, and
+                    // stamped the flag) specialize normally — arity guessing
+                    // is ambiguous for rest-only fns.
+                    let original = self.cs.original_of(f_id);
+                    let raw_variadic_call = self.cs.functions.get(&original)
+                        .map(|f| f.variadic && !*packed)
+                        .unwrap_or(false);
+                    if raw_variadic_call {
+                        return Ok(Type::Any);
+                    }
                     // Monomorphize only when EVERY arg type is concrete;
                     // abstract-arg sites stay indirect and get tag-typed at
                     // runtime. The gate lives in `for_concrete_call` so it

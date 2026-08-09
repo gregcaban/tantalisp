@@ -1109,6 +1109,21 @@ impl<'ctx> CodeGen<'ctx> {
                 new_functions.len(), ns.functions.len());
         }
 
+        // Register variadic ORIGINALS in the runtime vararg table so
+        // runtime_specialize_and_call packs rest args for indirect calls
+        // (the fid a closure carries is always the original's). Idempotent —
+        // originals stay un-emitted, so they reappear in new_functions on
+        // every line.
+        for fid in &new_functions {
+            let f = &ns.functions[fid];
+            if f.variadic && !ns.clone_origins.contains_key(fid) {
+                unsafe {
+                    (*self.dispatch_cache).register_vararg(
+                        fid.0, f.params.len().saturating_sub(1) as u32);
+                }
+            }
+        }
+
         // Declare-then-emit through the guarded batch emitter (originals are
         // skipped — they're IR templates only).
         let batch: Vec<FunctionId> = new_functions.iter()
@@ -1317,7 +1332,7 @@ the function batch was discarded and the session continues", f.name);
             Instruction::StoreGlobal { dest, sym_id, val_id, expected_type } => self.emit_store_global(dest, sym_id, val_id, expected_type),
     
             Instruction::DirectCall { dest, func, args } => self.emit_direct_call(ns, dest, *func, args),
-            Instruction::Call { dest, func, args } => self.emit_call(bb.id, ns, dest, func, args),
+            Instruction::Call { dest, func, args, .. } => self.emit_call(bb.id, ns, dest, func, args),
             Instruction::MakeClosure { dest, func, captures } => self.emit_lambda(ns, dest, *func, captures),
             Instruction::MakeVector { dest, elements } => {
                 // Allocate a stack array of element pointers, call runtime_vector_new
