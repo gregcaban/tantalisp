@@ -451,53 +451,78 @@ impl TypeApplicator {
         }
     }
 
-    /// Insert Box instructions for phi incoming values that need boxing.
+    /// Reconcile every phi incoming with the phi's own `(Type, Rep)`.
+    ///
+    /// REP-driven, not type-driven — that distinction is the whole pass. An
+    /// incoming's representation is a property of the instruction that
+    /// produced it, not of its type: `(first xs)` yields honest `Int^boxed`
+    /// while a literal `0` is native `Int`, so `(if xs (first xs) 0)` merges
+    /// two different machine forms of the SAME type. Keying on types alone
+    /// missed that (the phi type is plain `Int`, whose canonical rep is
+    /// Native, so the old pass skipped the phi entirely) and LLVM rejected
+    /// the result: "PHI node operands are not the same type".
+    ///
+    /// The target is the phi dest's own `(Type, Rep)`; `coerce` decides what
+    /// each incoming needs to reach it, and the instruction goes in the
+    /// PREDECESSOR block, where that edge's value is live. A coercion the
+    /// resolver rejects (no widening rule) is left alone — inference is the
+    /// place to fix that, and silently reinterpreting bits here would be
+    /// exactly what `coerce` refuses to do.
     pub fn normalize_phi_inputs(ns: &mut CompilationState, f: &mut Function) {
-        let mut fixups: Vec<(BlockId, usize, usize, SsaId, BlockId)> = Vec::new();
+        let mut fixups: Vec<(BlockId, usize, usize, SsaId, BlockId, TypeRep, CoerceAction)> = Vec::new();
 
         for bb in &f.blocks {
             for (instr_idx, instr) in bb.instructions.iter().enumerate() {
                 if let Instruction::Phi { dest, incoming } = instr {
-                    let phi_type = ns.lookup_ssa_type(&dest.id)
-                        .cloned()
-                        .unwrap_or(dest.ty.ty.clone());
-
-                    // A native-rep phi means all incoming values share that
-                    // native form — nothing to normalize.
-                    if Rep::canonical(&phi_type) == Rep::Native {
-                        continue;
-                    }
+                    let target = ns.lookup_ssa_info(&dest.id)
+                        .map(|i| TypeRep { ty: i.ty.clone(), rep: i.rep })
+                        .unwrap_or_else(|| dest.ty.clone());
 
                     for (inc_idx, (val_id, src_block_id)) in incoming.iter().enumerate() {
-                        if let Some(ty) = ns.lookup_ssa_type(val_id) {
-                            if let Ok(CoerceAction::Box) = coerce(
-                                &TypeRep::of(ty.clone()), &TypeRep::boxed(phi_type.clone()))
-                            {
-                                fixups.push((bb.id, instr_idx, inc_idx, *val_id, *src_block_id));
-                            }
+                        let Some(source) = ns.lookup_ssa_info(val_id)
+                            .map(|i| TypeRep { ty: i.ty.clone(), rep: i.rep })
+                        else { continue };
+                        match coerce(&source, &target) {
+                            Ok(CoerceAction::Elide) | Err(_) => {}
+                            Ok(action) => fixups.push(
+                                (bb.id, instr_idx, inc_idx, *val_id, *src_block_id, target.clone(), action)),
                         }
                     }
                 }
             }
         }
 
-        for (phi_block_id, phi_instr_idx, inc_idx, old_val_id, src_block_id) in fixups {
-            let boxed_id = SsaId(ns.next_ssa_id);
+        for (phi_block_id, phi_instr_idx, inc_idx, old_val_id, src_block_id, target, action) in fixups {
+            let new_id = SsaId(ns.next_ssa_id);
             ns.next_ssa_id += 1;
-            let boxed_dest = TypedValue::new(boxed_id, Type::Any);
-
-            ns.set_ssa_type(boxed_id, Type::Any);
+            let (instr, new_tr) = match action {
+                CoerceAction::Box => (
+                    Instruction::Box { dest: TypedValue::new(new_id, Type::Any), value: old_val_id },
+                    TypeRep::boxed(Type::Any)),
+                CoerceAction::UnboxChecked => (
+                    Instruction::Unbox {
+                        dest: TypedValue { id: new_id, ty: target.clone() },
+                        value: old_val_id,
+                        expected_type: target.ty.clone(),
+                    },
+                    target.clone()),
+                CoerceAction::Coerce { from, to } => (
+                    Instruction::Coerce {
+                        dest: TypedValue { id: new_id, ty: target.clone() },
+                        value: old_val_id, from, to,
+                    },
+                    target.clone()),
+                CoerceAction::Elide => continue,
+            };
+            ns.set_ssa_type_and_rep(new_id, new_tr);
 
             if let Some(src_block) = f.blocks.iter_mut().find(|b| b.id == src_block_id) {
-                src_block.instructions.push(Instruction::Box {
-                    dest: boxed_dest,
-                    value: old_val_id,
-                });
+                src_block.instructions.push(instr);
             }
 
             if let Some(phi_block) = f.blocks.iter_mut().find(|b| b.id == phi_block_id) {
                 if let Instruction::Phi { incoming, .. } = &mut phi_block.instructions[phi_instr_idx] {
-                    incoming[inc_idx].0 = boxed_id;
+                    incoming[inc_idx].0 = new_id;
                 }
             }
         }
