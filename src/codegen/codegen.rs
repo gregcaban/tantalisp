@@ -1698,6 +1698,14 @@ the function batch was discarded and the session continues", f.name);
         Ok(fn_table_ptr)
     }
 
+    /// Raw dispatch-machinery pointers for runtime helpers reached without
+    /// handle parameters (record display through a Show impl). Valid for this
+    /// CodeGen's lifetime, but only useful inside an execution window — the
+    /// handle's resolve_method_fn is installed by CompilerHandleScope.
+    pub(crate) fn method_dispatch_raw_parts(&self) -> (*mut runtime::MethodDispatchCache, *mut JitCompilerHandle) {
+        (self.method_dispatch_cache, self.compiler_handle)
+    }
+
     fn method_dispatch_cache_as_ptr(&mut self) -> Result<PointerValue<'ctx>> {
         let addr = self.method_dispatch_cache as u64;
         Ok(self.builder.build_int_to_ptr(

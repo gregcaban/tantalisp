@@ -51,6 +51,17 @@
 (defprotocol (Conjable T)
   (conj [c x] (Conjable T)))
 
+;; ---- Display ----
+
+;; Non-parametric (nothing to bind — show never mentions an element type).
+;; A record type with a show impl is displayed through it EVERYWHERE the
+;; display form is built: REPL results, println, str, and nested inside
+;; collections. Types without an impl keep the Rust default (#Name{…}) —
+;; deliberately no catch-all row. Law: (show x) is pure and returns the
+;; display form; build it with (str …).
+(defprotocol Show
+  (show [x] String))
+
 ;; ---- VecSeq: index-stepping seq over a vector (SP1 c3) ----
 ;;
 ;; A USERLAND record implementing the core protocols — the deftype+protocols
