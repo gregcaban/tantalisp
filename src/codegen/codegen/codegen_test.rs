@@ -2656,6 +2656,85 @@ mod codegen_test {
         assert_eq!(lisp.eval(r#"(describe "s")"#).unwrap(), "some s");
     }
 
+    // --- Phase B: protocol bounds (§9.4) -----------------------------------
+    // One relation underlies the phase: implements(T, protocol). `satisfies?`
+    // is its user-facing reading — "does this value's type have a SPECIFIC
+    // impl", which is deliberately NOT "would a call work" (a Top-type
+    // fallback answers calls without making anything satisfy the protocol).
+
+    #[test]
+    fn test_satisfies_reads_the_implements_registry() {
+        let mut lisp = new_bare();
+        // Builtin seeds: the rows a protocol adopts ARE its membership facts.
+        assert_eq!(lisp.eval("(satisfies? Seq (list 1 2))").unwrap(), "true");
+        assert_eq!(lisp.eval("(satisfies? Seq [1 2])").unwrap(), "true");
+        assert_eq!(lisp.eval(r#"(satisfies? Seq "ab")"#).unwrap(), "true");
+        assert_eq!(lisp.eval("(satisfies? Seq 42)").unwrap(), "false");
+        assert_eq!(lisp.eval("(satisfies? Seq (fn [x] x))").unwrap(), "false");
+        // Nil-punning gives nil real dispatch rows, so the probe agrees with
+        // what (first nil) actually does.
+        assert_eq!(lisp.eval("(satisfies? Seq nil)").unwrap(), "true");
+        // Explicit type arguments are accepted; membership is per protocol.
+        assert_eq!(lisp.eval("(satisfies? (Seq Int) (list 1))").unwrap(), "true");
+    }
+
+    #[test]
+    fn test_satisfies_counts_specific_impls_not_the_top_type_fallback() {
+        let mut lisp = new_lisp();
+        // Vector/String/Array have Reducible rows; a list reduces through the
+        // (extend-type Any …) fallback — it works, but it does NOT satisfy.
+        assert_eq!(lisp.eval("(reduce + 0 (list 1 2 3))").unwrap(), "6");
+        assert_eq!(lisp.eval("(satisfies? Reducible (list 1 2 3))").unwrap(), "false");
+        assert_eq!(lisp.eval("(satisfies? Reducible [1 2 3])").unwrap(), "true");
+        assert_eq!(lisp.eval("(satisfies? Reducible (array Int 1 2))").unwrap(), "true");
+        // …and the invariance of arrays is visible here too: only the four
+        // registered element types are rows, each matched exactly.
+        assert_eq!(lisp.eval("(satisfies? Reducible (array Float 1.5))").unwrap(), "true");
+    }
+
+    #[test]
+    fn test_satisfies_sees_extend_type_registered_later() {
+        // The probe must be a live registry read, not a constant folded from
+        // the static type — an extend-type on a LATER line changes the answer
+        // for a value the same session already probed.
+        let mut lisp = new_bare();
+        lisp.eval("(defprotocol Drawable (draw [x] String))").unwrap();
+        lisp.eval("(deftype Sq [side@Int])").unwrap();
+        assert_eq!(lisp.eval("(satisfies? Drawable (Sq. 2))").unwrap(), "false");
+        lisp.eval(r#"(extend-type Sq Drawable (draw [s] (str "sq" (.side s))))"#).unwrap();
+        assert_eq!(lisp.eval("(satisfies? Drawable (Sq. 2))").unwrap(), "true");
+        assert_eq!(lisp.eval("(satisfies? Drawable 7)").unwrap(), "false");
+        // Every record is Counted (deftype's auto-row) — a seeded fact, not
+        // an extend-type one.
+        assert_eq!(lisp.eval("(satisfies? Counted (Sq. 2))").unwrap(), "true");
+        assert_eq!(lisp.eval("(satisfies? Show (Sq. 2))").unwrap(), "false");
+    }
+
+    #[test]
+    fn test_satisfies_is_usable_as_a_condition() {
+        let mut lisp = new_bare();
+        assert_eq!(
+            lisp.eval(r#"(if (satisfies? Seq [1]) "yes" "no")"#).unwrap(), "yes");
+        assert_eq!(
+            lisp.eval(r#"(def f (fn [x] (if (satisfies? Seq x) (first x) x)))"#).is_ok(), true);
+        assert_eq!(lisp.eval("(f (list 5 6))").unwrap(), "5");
+        assert_eq!(lisp.eval("(f 9)").unwrap(), "9");
+    }
+
+    #[test]
+    fn test_satisfies_rejects_non_protocols_and_bad_arity() {
+        let mut lisp = new_bare();
+        lisp.eval("(deftype Pt [x@Int])").unwrap();
+        let e = lisp.eval("(satisfies? Pt (Pt. 1))").unwrap_err().to_string();
+        assert!(e.contains("not a protocol"), "got: {e}");
+        let e = lisp.eval("(satisfies? Nope 1)").unwrap_err().to_string();
+        assert!(e.contains("unknown protocol"), "got: {e}");
+        let e = lisp.eval("(satisfies? Seq)").unwrap_err().to_string();
+        assert!(e.contains("satisfies?"), "got: {e}");
+        // The session survives all three (the compile-error hygiene rule).
+        assert_eq!(lisp.eval("(satisfies? Seq (list 1))").unwrap(), "true");
+    }
+
     // --- Native arrays (native-arrays.md Phase A) --------------------------
     // Fixed-length contiguous MUTABLE buffers of unboxed scalars — the
     // Java-arrays-in-Clojure role. Not a collection: identity equality, no

@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use anyhow::{anyhow, bail, Result};
 use crate::ir::compilation_state::CompilationState;
-use crate::ir::special_forms::{is_aget, is_alength, is_array, is_aset, is_at_op, is_def, is_defmacro, is_defprotocol, is_deftype, is_do, is_extend_type, is_fn, is_if, is_in_ns, is_let, is_make_array, is_new, is_nil, is_prim_op, is_quote, is_special_form};
+use crate::ir::special_forms::{is_aget, is_alength, is_array, is_aset, is_at_op, is_def, is_defmacro, is_defprotocol, is_deftype, is_do, is_extend_type, is_fn, is_if, is_in_ns, is_let, is_make_array, is_new, is_nil, is_prim_op, is_quote, is_satisfies, is_special_form};
 use crate::ir::type_applicator::{coerce, CoerceAction};
 use crate::ir::type_reader::read_type_in_scope;
 use crate::ir::ir_types::{Rep, TypeId, TypeRep};
@@ -313,6 +313,11 @@ impl<'n> IrLoweringContext<'n> {
             }
             [e, ..] if is_new(e) =>
                 bail!("new: expected (new TypeName args…), found {}", SExpr::List(items.to_vec())),
+            // (satisfies? Proto x) — §9.4 consumer 1.
+            [e, proto_form, val_e] if is_satisfies(e) =>
+                self.lower_satisfies(proto_form, val_e),
+            [e, ..] if is_satisfies(e) =>
+                bail!("satisfies?: expected (satisfies? Protocol value), found {}", SExpr::List(items.to_vec())),
             // ---- Native arrays (native-arrays.md Phase A) ----
             [e, ty_form, len_e] if is_make_array(e) => {
                 let elem = self.extract_array_elem_type(ty_form)?;
@@ -909,7 +914,7 @@ impl<'n> IrLoweringContext<'n> {
                 .map(|f| self.extract_type(f))
                 .collect::<Result<_>>()?;
             let bindings: HashMap<String, Type> =
-                proto_params.iter().cloned().zip(type_args).collect();
+                proto_params.iter().cloned().zip(type_args.clone()).collect();
             i += 1;
 
             let mut any_impl = false;
@@ -984,12 +989,41 @@ impl<'n> IrLoweringContext<'n> {
             if !any_impl {
                 bail!("extend-type {ty_name}: protocol {proto_name} listed with no method impls");
             }
+            // The membership fact (§9.4), recorded once per (type, protocol)
+            // group rather than per method — a partial impl still counts as
+            // implementing, exactly as in Clojure. The Top-type registration
+            // is excluded on purpose: it is the fallback slot, and
+            // `satisfies?` answers "has a SPECIFIC impl".
+            if !is_universal {
+                self.namespaces.register_implements(ptid, impl_ty.clone(), type_args);
+            }
         }
         // The registrations above can change what an existing specialization's
         // MethodCall resolves to — evict those from the compile-time cache
         // (the static sibling of the per-line MethodDispatchCache clear).
         self.compilation_state.purge_method_call_specializations();
         self.emit_nil()
+    }
+
+    /// `(satisfies? Seq x)` / `(satisfies? (Seq Int) x)` — does `x`'s runtime
+    /// type have a SPECIFIC impl of the protocol (§9.4 consumer 1)? The
+    /// protocol name resolves at build time, like `extend-type`'s group heads;
+    /// explicit type arguments are accepted and ignored — membership is per
+    /// protocol, and the bound arguments a registration carries are inference
+    /// information, not part of the runtime question.
+    fn lower_satisfies(&mut self, proto_form: &SExpr, val_e: &SExpr) -> Result<SsaId> {
+        let proto_ty = self.extract_type(proto_form)
+            .map_err(|e| anyhow!("satisfies?: unknown protocol '{proto_form}' ({e})"))?;
+        let Type::Protocol(ptid, _) = proto_ty else {
+            bail!("satisfies?: '{proto_form}' is not a protocol");
+        };
+        let value = self.lower_expr(val_e)?;
+        let dest = self.builder.fresh_ssa_with_rep(
+            &mut self.compilation_state.next_ssa_id, TypeRep::boxed(Type::Bool));
+        let dest_id = dest.id;
+        let bb = self.current_block()?;
+        bb.emit(Instruction::Satisfies { dest, protocol: ptid, value });
+        Ok(dest_id)
     }
 
     /// `(deftype Point [x@Int y@Int])` — register the nominal type and
@@ -1030,7 +1064,7 @@ impl<'n> IrLoweringContext<'n> {
             let count_hit = self.namespaces
                 .resolve_method(CORE_NAMESPACE_NAME, "count")
                 .map(|(id, me)| (id, me.kind));
-            if let Some((count_id, MethodKind::Protocol(_))) = count_hit {
+            if let Some((count_id, MethodKind::Protocol(ptid))) = count_hit {
                 let dispatch = vec![record_ty.clone()];
                 let return_type = Operator::Count.result_type_rep(&dispatch);
                 if let Some(entry) = self.namespaces.method_entry_mut(count_id) {
@@ -1040,6 +1074,9 @@ impl<'n> IrLoweringContext<'n> {
                         body: MethodBody::Intrinsic(Operator::Count),
                     });
                 }
+                // …and the row's membership fact (§9.4): every record is
+                // Counted, so `(satisfies? Counted p)` must say so.
+                self.namespaces.register_implements_unbound(ptid, record_ty.clone());
             }
         }
 

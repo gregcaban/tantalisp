@@ -318,6 +318,30 @@ fn record_show_string(val: *mut LispValLayout) -> Option<String> {
     shown
 }
 
+/// `(satisfies? P x)` — §9.4's open-world membership probe. Answers from the
+/// `implements` registry, which records SPECIFIC impls only: a Top-type
+/// `(extend-type Any …)` fallback does not make every value satisfy the
+/// protocol (Clojure's extend-Object wart, deliberately not reproduced).
+/// Nil DOES satisfy the collection protocols — nil-punning gives it real
+/// dispatch rows, so the probe agrees with what a call would do.
+///
+/// Reached through `ACTIVE_TANTALISP` like the record-display hook: no handle
+/// parameter, and outside an execution window it degrades to `:false`.
+#[unsafe(no_mangle)]
+pub extern "C" fn runtime_satisfies(protocol_id: u32, value: *mut LispValLayout) -> *mut LispValLayout {
+    let ptr = ACTIVE_TANTALISP.with(|slot| slot.get());
+    if ptr.is_null() || value.is_null() {
+        return alloc_bool_lisp_val(false);
+    }
+    let tantalisp = unsafe { &*(ptr as *const Tantalisp<'_>) };
+    let nss = &tantalisp.namespaces;
+    let answer = match crate::codegen::CodeGen::type_from_method_key(nss, method_type_key(value)) {
+        Ok(ty) => nss.implements(&ty, crate::ir::ir_types::TypeId(protocol_id)).is_some(),
+        Err(_) => false,
+    };
+    alloc_bool_lisp_val(answer)
+}
+
 pub(crate) fn set_runtime_error(msg: String) {
     RUNTIME_ERROR.with(|slot| *slot.borrow_mut() = Some(msg));
 }

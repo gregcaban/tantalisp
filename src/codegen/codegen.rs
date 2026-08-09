@@ -220,6 +220,7 @@ pub struct CodeGen<'ctx> {
     runtime_poly_nth_fn: FunctionValue<'ctx>,
     runtime_char_at_fn: FunctionValue<'ctx>,
     runtime_char_int_fn: FunctionValue<'ctx>,
+    runtime_satisfies_fn: FunctionValue<'ctx>,
     runtime_poly_conj_fn: FunctionValue<'ctx>,
     runtime_poly_assoc_fn: FunctionValue<'ctx>,
     runtime_poly_contains_fn: FunctionValue<'ctx>,
@@ -561,22 +562,30 @@ impl<'ctx> CodeGen<'ctx> {
     /// resolve the method entry, and compile the chosen impl with the
     /// AllBoxed ABI the dispatch call site uses. Null (cached as a negative
     /// entry by the caller) on any miss, with the specific error recorded.
+    /// A runtime dispatch key (`method_type_key`) back to the `Type` it
+    /// stands for — records by nominal id (`record_type` keeps the sum
+    /// invariant), arrays by element tag, everything else by tag. Shared with
+    /// `runtime_satisfies`, which asks the same question of one value.
+    pub(crate) fn type_from_method_key(nss: &Namespaces, key: u64) -> Result<Type> {
+        let tag = (key & 0xff) as u8;
+        if tag == TAG_RECORD {
+            Ok(nss.record_type(IrTypeId((key >> 8) as u32)))
+        } else if tag == runtime::TAG_ARRAY {
+            CodeGen::array_elem_tag_to_type((key >> 8) as u8)
+                .map(|e| Type::Array(Box::new(e)))
+        } else {
+            CodeGen::lisp_val_tag_to_type(tag)
+        }
+    }
+
     fn runtime_resolve_method(&mut self, cs: &mut CompilationState, nss: &Namespaces, method_id: u32, type_keys: &[u64]) -> *const u8 {
         use crate::ir::method_table::{MethodBody, Resolution};
         let mid = SymbolId(method_id);
         let method_name = nss.symbol_name(mid).unwrap_or("?").to_string();
 
-        let arg_types: Result<Vec<Type>> = type_keys.iter().map(|&key| {
-            let tag = (key & 0xff) as u8;
-            if tag == TAG_RECORD {
-                Ok(nss.record_type(IrTypeId((key >> 8) as u32)))
-            } else if tag == runtime::TAG_ARRAY {
-                CodeGen::array_elem_tag_to_type((key >> 8) as u8)
-                    .map(|e| Type::Array(Box::new(e)))
-            } else {
-                CodeGen::lisp_val_tag_to_type(tag)
-            }
-        }).collect();
+        let arg_types: Result<Vec<Type>> = type_keys.iter()
+            .map(|&key| CodeGen::type_from_method_key(nss, key))
+            .collect();
         let arg_types = match arg_types {
             Ok(t) => t,
             Err(e) => {
@@ -956,6 +965,9 @@ impl<'ctx> CodeGen<'ctx> {
         let runtime_char_at_fn = module.add_function("runtime_char_at", poly_2_fn_type, None);
         let runtime_char_int_fn = module.add_function("runtime_char_int",
             ctx.i64_type().fn_type(&[ptr_type.into()], false), None);
+        // (satisfies? P x) -> boxed Bool; P is a protocol TypeId, not a value
+        let runtime_satisfies_fn = module.add_function("runtime_satisfies",
+            ptr_type.fn_type(&[ctx.i32_type().into(), ptr_type.into()], false), None);
         let runtime_poly_conj_fn = module.add_function("runtime_poly_conj", poly_2_fn_type, None);
         let runtime_poly_assoc_fn = module.add_function("runtime_poly_assoc", poly_3_fn_type, None);
         let runtime_poly_contains_fn = module.add_function("runtime_poly_contains", poly_2_fn_type, None);
@@ -1032,6 +1044,7 @@ impl<'ctx> CodeGen<'ctx> {
             runtime_poly_nth_fn,
             runtime_char_at_fn,
             runtime_char_int_fn,
+            runtime_satisfies_fn,
             runtime_poly_conj_fn,
             runtime_poly_assoc_fn,
             runtime_poly_contains_fn,
@@ -1172,6 +1185,7 @@ impl<'ctx> CodeGen<'ctx> {
         engine.add_global_mapping(&self.runtime_poly_nth_fn, runtime_poly_nth as *const () as usize);
         engine.add_global_mapping(&self.runtime_char_at_fn, runtime::runtime_char_at as *const () as usize);
         engine.add_global_mapping(&self.runtime_char_int_fn, runtime::runtime_char_int as *const () as usize);
+        engine.add_global_mapping(&self.runtime_satisfies_fn, runtime::runtime_satisfies as *const () as usize);
         engine.add_global_mapping(&self.runtime_poly_conj_fn, runtime_poly_conj as *const () as usize);
         engine.add_global_mapping(&self.runtime_poly_assoc_fn, runtime_poly_assoc as *const () as usize);
         engine.add_global_mapping(&self.runtime_poly_contains_fn, runtime_poly_contains as *const () as usize);
@@ -1638,6 +1652,8 @@ the function batch was discarded and the session continues", f.name);
                 self.emit_array_set(arr, idx, value),
             Instruction::ArrayLen { dest, arr } =>
                 self.emit_array_len(dest, arr),
+            Instruction::Satisfies { dest, protocol, value } =>
+                self.emit_satisfies(dest, *protocol, value),
         }
     }
 
@@ -1685,6 +1701,19 @@ the function batch was discarded and the session continues", f.name);
             &[tag_val.into(), arr_alloca.into(), count_val.into()], "array_from")?
             .try_as_basic_value().left().ok_or(anyhow!("runtime_array_from_values returned void"))?;
         self.bind_ssa(dest, arr);
+        Ok(())
+    }
+
+    /// `(satisfies? P x)` — hand the protocol's id and the boxed receiver to
+    /// the runtime, which consults the `implements` registry (§9.4). Always a
+    /// call, never a folded constant: see the instruction's comment.
+    fn emit_satisfies(&mut self, dest: &TypedValue, protocol: IrTypeId, value: &SsaId) -> Result<()> {
+        let pid = self.ctx.i32_type().const_int(protocol.0 as u64, false);
+        let val = self.ensure_boxed(value)?;
+        let result = self.builder.build_call(self.runtime_satisfies_fn,
+            &[pid.into(), val.into()], "satisfies")?
+            .try_as_basic_value().left().ok_or(anyhow!("runtime_satisfies returned void"))?;
+        self.bind_ssa(dest, result);
         Ok(())
     }
 
