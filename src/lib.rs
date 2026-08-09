@@ -74,6 +74,8 @@ impl<'l> Tantalisp<'l> {
         if interpreted_mode {
             let mut namespaces = Namespaces::new(DEFAULT_NAMESPACE_NAME);
             let interpreter = Interpreter::new(&mut namespaces);
+            // NOTE: core.tlsp is NOT loaded in interpreted mode — the
+            // evaluator lacks in-ns/defprotocol (bug #12's backend drift).
             Self {
                 debug_mode,
                 print_ir,
@@ -85,16 +87,33 @@ impl<'l> Tantalisp<'l> {
             // allocate Ctx and don't store it, it will outlive codegen
             // TODO - find a more correct solution, but it's late
             let ctx = Box::leak(Box::new(Context::create()));
-            Self {
+            let mut lisp = Self {
                 debug_mode,
                 print_ir,
                 macro_expander: MacroExpander::new(),
                 namespaces: Namespaces::new(DEFAULT_NAMESPACE_NAME),
-                backend: Backend::Jit { 
-                    codegen: CodeGen::new(ctx, debug_mode), 
+                backend: Backend::Jit {
+                    codegen: CodeGen::new(ctx, debug_mode),
                     cs: CompilationState::new() }
-            }
+            };
+            lisp.load_core();
+            lisp
         }
+    }
+
+    /// Load the embedded core protocol declarations (core.tlsp) — in EVERY
+    /// JIT-mode construction, prelude or not: the six protocols are language
+    /// surface, not stdlib, and bare-mode tests must resolve `first` exactly
+    /// like prelude mode does. Embedded via include_str! so no working-
+    /// directory layout can make the two modes diverge. core.tlsp enters the
+    /// core namespace to adopt the builtin entries; the caller's current
+    /// namespace is restored so bare mode still starts in `user`.
+    fn load_core(&mut self) {
+        const CORE_SOURCE: &str = include_str!("../core.tlsp");
+        let saved = self.namespaces.current_name.clone();
+        let result = self.eval_source(CORE_SOURCE);
+        self.namespaces.set_current(&saved);
+        result.expect("core.tlsp failed to load — a build-level bug, not a user error");
     }
 
    pub fn repl(&mut self) -> Result<()> {

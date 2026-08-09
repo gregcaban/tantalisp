@@ -206,6 +206,35 @@ pub enum MethodBody {
     Function(FunctionId),
 }
 
+/// The dispatch rows an ADOPTED polymorphic collection operator serves
+/// (SP1 c2): one row per builtin type the `runtime_poly_*` helper handles,
+/// receiver-first, padded to `arity` with `Any`. These REPLACE the seeded
+/// all-`Any` catch-all when a protocol adopts the entry, because a catch-all
+/// makes every call resolve `One(Intrinsic)` statically — starving the
+/// dynamic tier that user seq types (tag-erased records through HOFs) need.
+/// With per-type rows: concrete builtin args resolve to the intrinsic (the
+/// PrimOp, today's code), concrete record args hit user impls or NoMethod,
+/// abstract args stay Unresolved → runtime dispatch by (tag, type_id).
+pub fn builtin_dispatch_rows(op: &Operator, arity: usize) -> Vec<MethodImpl> {
+    debug_assert!(arity >= 1, "a protocol method dispatches on a receiver");
+    let receivers = [
+        Type::list_of_any(),
+        Type::vector_of_any(),
+        Type::map_of_any(),
+        Type::set_of_any(),
+        Type::String,
+        // Nil-punning's other half: (count nil) ⇒ 0, (conj nil x) ⇒ (x).
+        // Nil <: List(T), so most-specific-wins picks this row for nil args.
+        Type::Nil,
+    ];
+    receivers.into_iter().map(|recv| {
+        let mut dispatch = vec![recv];
+        dispatch.extend(std::iter::repeat(Type::Any).take(arity - 1));
+        let return_type = op.result_type_rep(&dispatch);
+        MethodImpl { dispatch, return_type, body: MethodBody::Intrinsic(*op) }
+    }).collect()
+}
+
 impl From<&Operator> for MethodEntry {
     fn from(op: &Operator) -> Self {
         let params = op.required_arg_types();

@@ -2502,6 +2502,68 @@ mod codegen_test {
         assert_eq!(lisp.eval("(count (Point 1 2))").unwrap(), "2", "session survives");
     }
 
+    // --- SP1 c2: the core protocols (core.tlsp bootstrap) --------------------
+    // first/rest/seq/count/nth/conj are protocol methods now (adopted from
+    // the operator entries by core.tlsp, loaded in EVERY mode incl. bare).
+    // The rest of the suite is the behavior-preservation oracle; these pin
+    // what is genuinely NEW.
+
+    #[test]
+    fn test_core_method_as_a_value_through_hof() {
+        // The defprotocol stub is the method's callable value form —
+        // `(map first …)` did NOT work before c2 (no global for `first`).
+        let mut lisp = new_lisp();
+        assert_eq!(lisp.eval("(map first (list (list 1 2) (list 3)))").unwrap(), "(1 3)");
+        assert_eq!(lisp.eval("(map count (list [1 2] \"abc\" nil))").unwrap(), "(2 3 0)");
+    }
+
+    #[test]
+    fn test_core_method_on_unsupported_type_is_a_graceful_no_method() {
+        // Concrete non-collection receiver → NoMethod → runtime error, not a
+        // crash and not a poisoned session.
+        let mut lisp = new_bare();
+        let err = lisp.eval("(first 42)").unwrap_err().to_string();
+        assert!(err.contains("no method"), "got: {err}");
+        assert!(err.contains("first"), "got: {err}");
+        assert_eq!(lisp.eval("(first (list 7))").unwrap(), "7", "session survives");
+    }
+
+    #[test]
+    fn test_user_seq_impl_dispatches_beside_builtin_rows() {
+        // THE point of adoption: a user record implements the SAME `first`
+        // the builtins use — statically, chained, and dynamically through a
+        // HOF (dispatch on the record's type_id, the P4 cache).
+        let mut lisp = new_lisp();
+        lisp.eval("(deftype Cnt [n@Int])").unwrap();
+        lisp.eval("(extend-type Cnt (Seq Int) (first [c] (.n c)) (rest [c] (Cnt (- (.n c) 1))))").unwrap();
+        assert_eq!(lisp.eval("(first (Cnt 5))").unwrap(), "5");
+        assert_eq!(lisp.eval("(first (rest (Cnt 5)))").unwrap(), "4");
+        assert_eq!(lisp.eval("(first (list 9))").unwrap(), "9", "builtin rows intact beside the user row");
+        assert_eq!(lisp.eval("(map first (list (Cnt 3) (Cnt 7)))").unwrap(), "(3 7)");
+        assert_eq!(lisp.eval("(map first (list (list 1 2) (list 3)))").unwrap(), "(1 3)");
+    }
+
+    #[test]
+    fn test_dynamic_intrinsic_dispatch_via_wrapper() {
+        // An Any-typed receiver keeps the MethodCall through codegen; the
+        // dynamic tier compiles the arity-N primop wrapper for the builtin
+        // row (found as a segfault: the wrapper clone must carry the
+        // env-first dispatch ABI). The depth-cap chain is the natural repro.
+        assert_result("(first (first (first [[[7]]])))", "7");
+        // Same shape, nil-punning flavor through the dynamic tier.
+        let mut lisp = new_bare();
+        lisp.eval("(def anyfy (fn [x] (first (list x))))").unwrap();
+        assert_eq!(lisp.eval("(conj (anyfy nil) 7)").unwrap(), "(7)");
+    }
+
+    #[test]
+    fn test_line_comments_lex() {
+        // core.tlsp forced the long-standing TODO: `;` comments.
+        assert_result("(+ 1 ; inline comment\n 2) ; trailing", "3");
+        assert_result("; leading comment\n42", "42");
+        assert_result("(count \"a;b\")", "3"); // ; inside a string is content
+    }
+
     // --- protocols: static dispatch (Phase P commit 3) -----------------------
 
     const PROTO_SETUP: [&str; 5] = [
@@ -2619,9 +2681,17 @@ mod codegen_test {
             let Tantalisp { namespaces, backend, .. } = &mut lisp;
             let Backend::Jit { codegen, cs } = backend else { panic!("JIT expected") };
             // The lambda ORIGINAL (what runtime_specialize is called with):
-            // not an entry point, and not itself a clone.
+            // not an entry point, not itself a clone — and specifically brk's
+            // body (the one with a ListCons): since core.tlsp, cs also holds
+            // the protocol method stubs, which the old shape-only predicate
+            // could pick out of HashMap order.
             let fid = *cs.functions.iter()
-                .find(|(id, f)| !f.is_entry_point() && !cs.clone_origins.contains_key(id))
+                .find(|(id, f)| !f.is_entry_point()
+                    && !cs.clone_origins.contains_key(id)
+                    && f.blocks.iter().flat_map(|bb| bb.instructions.iter())
+                        .any(|i| matches!(i,
+                            crate::ir::instructions::Instruction::PrimOp {
+                                op: crate::ir::ir_types::Operator::ListCons, .. })))
                 .map(|(id, _)| id)
                 .expect("brk's function must exist");
             // Int is not a valid cons tail (unlike Nil) — inference tolerates

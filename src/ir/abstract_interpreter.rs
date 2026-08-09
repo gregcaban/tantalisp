@@ -474,7 +474,29 @@ impl<'n> AbstractInterpreter<'n> {
 
     fn infer_instruction(&mut self, i: &Instruction, _bb: &BasicBlock) -> Result<TypeRep> {
         let ty = self.infer_instruction_type(i, _bb)?;
-        let rep = i.dest_rep(&ty);
+        let rep = match i {
+            // A MethodCall resolving to an Intrinsic row IS that operator —
+            // the applicator rewrites it to the PrimOp — so the dest rep must
+            // be the OPERATOR's contract, not MethodCall's canonical default
+            // (the poly collection ops return boxed ptrs; canonical Int^Native
+            // for a `count` dest would misread the pointer as an integer).
+            Instruction::MethodCall { method, args, .. } => {
+                let arg_types: Vec<Type> = args.iter()
+                    .map(|a| self.cs.lookup_ssa_type(a).cloned().unwrap_or(Type::Any))
+                    .collect();
+                match self.nss.method_entry(*method).map(|e| e.resolve(&arg_types)) {
+                    Some(Resolution::One(mi)) => {
+                        if let crate::ir::method_table::MethodBody::Intrinsic(op) = &mi.body {
+                            op.dest_rep(&ty)
+                        } else {
+                            i.dest_rep(&ty)
+                        }
+                    }
+                    _ => i.dest_rep(&ty),
+                }
+            }
+            _ => i.dest_rep(&ty),
+        };
         Ok(TypeRep {ty, rep})
     }
 

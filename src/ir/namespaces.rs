@@ -236,6 +236,50 @@ impl Namespaces {
         Ok(())
     }
 
+    /// `define_method` with the ADOPTION rule (SP1 c2, the core.tlsp
+    /// bootstrap): a protocol declaring a method whose name already has a
+    /// builtin OPERATOR entry adopts that entry — the kind becomes
+    /// `Protocol(tid)` (which is what reroutes call sites from PrimOp to
+    /// MethodCall), the declared sig replaces the operator sig, and the
+    /// seeded rows are kept — except an all-`Any` catch-all shape, which is
+    /// replaced by per-builtin-type rows (`builtin_dispatch_rows`) so the
+    /// dynamic tier stays reachable. The fallback slot (a lazily-built eta
+    /// wrapper) survives. Protocol-over-protocol stays a hard error (§14.3).
+    pub fn define_or_adopt_method(&mut self, id: MethodId, entry: MethodEntry) -> Result<(), String> {
+        use crate::ir::method_table::{MethodKind, builtin_dispatch_rows};
+        let Some(existing) = self.methods.get(&id) else {
+            self.methods.insert(id, entry);
+            return Ok(());
+        };
+        let MethodKind::Operator(op) = existing.kind else {
+            return Err(format!(
+                "method '{}' is already declared in this namespace by another protocol",
+                self.symbol_name(id).unwrap_or("?")));
+        };
+        if existing.sig.params.len() != entry.sig.params.len() {
+            return Err(format!(
+                "method '{}' cannot adopt builtin operator {:?}: arity {} vs declared {}",
+                self.symbol_name(id).unwrap_or("?"), op,
+                existing.sig.params.len(), entry.sig.params.len()));
+        }
+        let arity = entry.sig.params.len();
+        let is_catch_all = existing.impls.iter()
+            .all(|mi| mi.dispatch.iter().all(|t| *t == crate::ir::ir_types::Type::Any));
+        let impls = if is_catch_all {
+            builtin_dispatch_rows(&op, arity)
+        } else {
+            existing.impls.clone()
+        };
+        let adopted = MethodEntry {
+            kind: entry.kind,
+            sig: entry.sig,
+            impls,
+            fallback: existing.fallback,
+        };
+        self.methods.insert(id, adopted);
+        Ok(())
+    }
+
     /// By name — 3-tier namespace resolution, then the id lookup. The id is
     /// returned alongside the entry so callers can come back for a `&mut`
     /// (e.g. to cache the fallback wrapper) without re-resolving.

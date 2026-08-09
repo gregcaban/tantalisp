@@ -22,6 +22,13 @@ pub struct CompilationState {
     /// Type specialization cache: SpecKey → clone_id
     pub specialization_cache: HashMap<SpecKey, FunctionId>,
 
+    /// Arity-keyed primop wrapper functions (`fn (Any…) -> Any { PrimOp }`),
+    /// the compilable form of a `MethodBody::Intrinsic` row for the dynamic-
+    /// dispatch tier (SP1 c2). Distinct from a protocol method's fallback
+    /// STUB, whose body is a MethodCall — dispatching to the stub would
+    /// recurse into dispatch forever.
+    pub intrinsic_wrappers: HashMap<(crate::ir::ir_types::Operator, u8), FunctionId>,
+
     pub next_function_id: u32,
     pub next_ssa_id: u32,  // Global SSA ID counter (unique across all functions)
 
@@ -40,6 +47,7 @@ impl CompilationState {
             closure_targets: HashSet::new(),
             clone_origins: HashMap::new(),
             specialization_cache: HashMap::new(),
+            intrinsic_wrappers: HashMap::new(),
             next_function_id: 0,
             next_ssa_id: 0,
             entry_fn_id: None,
