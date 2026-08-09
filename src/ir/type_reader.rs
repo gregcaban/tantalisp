@@ -54,6 +54,18 @@ pub(crate) fn read_type_in_scope(nss: &Namespaces, type_vars: &[String], e: &SEx
                     Ok(Type::Nil.join(&inner_ty))
                 }
             },
+            // (Array Float) — native contiguous mutable buffer
+            // (native-arrays.md). Elements restricted to unboxed scalars —
+            // boxed elements would reintroduce everything the structure
+            // exists to escape.
+            [SExpr::Symbol(_, s), elem] if s == "Array" => {
+                let elem_ty = read_type(elem)?;
+                match elem_ty {
+                    Type::Int | Type::Float | Type::Char | Type::Bool =>
+                        Ok(Type::Array(Box::new(elem_ty))),
+                    other => bail!("(Array T): element must be an unboxed scalar (Int/Float/Char/Bool), found {other}"),
+                }
+            },
             // (Seq Int) — a parametric protocol applied to type arguments.
             // Arity is checked against the protocol's declared parameters.
             [SExpr::Symbol(_, head), args @ ..]

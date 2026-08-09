@@ -680,6 +680,33 @@ impl<'n> AbstractInterpreter<'n> {
                 }
                 Ok(current.meet(expected_type))
             },
+            // ---- Native arrays (Phase A) ----
+            Instruction::MakeArray { elem_ty, .. }
+            | Instruction::MakeArrayFrom { elem_ty, .. } =>
+                Ok(Type::Array(Box::new(elem_ty.clone()))),
+            // Element type when the receiver is statically an array — this
+            // is what makes the loop unboxed. Unknown receiver ⇒ Any (the
+            // boxed generic escape path).
+            Instruction::ArrayGet { arr, .. } => {
+                match self.cs.lookup_ssa_type(arr) {
+                    Some(Type::Array(elem)) => Ok((**elem).clone()),
+                    _ => Ok(Type::Any),
+                }
+            }
+            Instruction::ArrayLen { .. } => Ok(Type::Int),
+            // No dest; check the write is storable. Only a PROVEN
+            // contradiction bails (meet = Bottom and not the Int→Float
+            // widening) — abstract values mid-fixpoint must pass through.
+            Instruction::ArraySet { arr, value, .. } => {
+                if let Some(Type::Array(elem)) = self.cs.lookup_ssa_type(arr).cloned() {
+                    let val_ty = self.cs.lookup_ssa_type(value).cloned().unwrap_or(Type::Any);
+                    let widens = matches!((&val_ty, elem.as_ref()), (Type::Int, Type::Float));
+                    if !widens && val_ty.meet(&elem) == Type::Bottom {
+                        bail!("aset!: cannot store {val_ty} into an Array<{elem}> (widening only)");
+                    }
+                }
+                Ok(Type::Any)
+            }
         }
     }
 

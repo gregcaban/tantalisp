@@ -217,7 +217,7 @@ pub enum MethodBody {
 /// abstract args stay Unresolved → runtime dispatch by (tag, type_id).
 pub fn builtin_dispatch_rows(op: &Operator, arity: usize) -> Vec<MethodImpl> {
     debug_assert!(arity >= 1, "a protocol method dispatches on a receiver");
-    let receivers = [
+    let mut receivers = vec![
         Type::list_of_any(),
         Type::vector_of_any(),
         Type::map_of_any(),
@@ -227,6 +227,16 @@ pub fn builtin_dispatch_rows(op: &Operator, arity: usize) -> Vec<MethodImpl> {
         // Nil <: List(T), so most-specific-wins picks this row for nil args.
         Type::Nil,
     ];
+    // Native arrays get COUNT only (O(1) alength; runtime_poly_count has the
+    // arm). first/rest/seq deliberately get NO rows — arrays are not
+    // seqable, and the NoMethod error is the designed answer. Four explicit
+    // per-scalar rows because Array is INVARIANT: an Array(Any) row would
+    // never match an Array(Int) dispatch key.
+    if matches!(op, Operator::Count) {
+        for elem in [Type::Int, Type::Float, Type::Char, Type::Bool] {
+            receivers.push(Type::Array(Box::new(elem)));
+        }
+    }
     receivers.into_iter().map(|recv| {
         let mut dispatch = vec![recv];
         dispatch.extend(std::iter::repeat(Type::Any).take(arity - 1));

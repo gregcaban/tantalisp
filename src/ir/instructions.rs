@@ -153,6 +153,44 @@ pub enum Instruction {
         dest: TypedValue,
         method: SymbolId,
         args: Vec<SsaId>
+    },
+    // ---- Native arrays (native-arrays.md Phase A) ----
+    // (make-array T n): zero-filled contiguous buffer. dest: Array(elem)^boxed.
+    MakeArray {
+        dest: TypedValue,
+        elem_ty: Type,
+        len: SsaId
+    },
+    // (array T v1 v2 …) / (array T coll): build from values or copy-convert
+    // one collection (decided at runtime by the single arg's tag). Args
+    // BORROWED (the runtime reads them; scalar payloads are copied out).
+    MakeArrayFrom {
+        dest: TypedValue,
+        elem_ty: Type,
+        args: Vec<SsaId>
+    },
+    // (aget a i). When `arr` is statically Array(T) the dest is T^NATIVE —
+    // a raw GEP+load, the mechanism the whole structure exists for. On an
+    // unknown receiver the dest is Any^boxed and codegen calls the generic
+    // runtime helper (the escape hatch: correct, slow).
+    ArrayGet {
+        dest: TypedValue,
+        arr: SsaId,
+        idx: SsaId
+    },
+    // (aset! a i v) — element WRITE, the language's first mutation. No dest:
+    // the builder yields the value SSA itself as the expression result.
+    // Widening (Int into Array(Float)) coerces at the store; narrowing is a
+    // type error (inference) or runtime error (generic path).
+    ArraySet {
+        arr: SsaId,
+        idx: SsaId,
+        value: SsaId
+    },
+    // (alength a). dest: Int^native on a static receiver.
+    ArrayLen {
+        dest: TypedValue,
+        arr: SsaId
     }
 }
 
@@ -179,8 +217,13 @@ impl Instruction {
                     | Instruction::MakeRecord { dest, .. }
                     | Instruction::RecordGet { dest, .. }
                     | Instruction::MethodCall { dest, .. }
+                    | Instruction::MakeArray { dest, .. }
+                    | Instruction::MakeArrayFrom { dest, .. }
+                    | Instruction::ArrayGet { dest, .. }
+                    | Instruction::ArrayLen { dest, .. }
                     | Instruction::Coerce { dest, ..  } => Some(dest),
-            Instruction::Retain { .. } | Instruction::Release { .. }  => None
+            Instruction::Retain { .. } | Instruction::Release { .. }
+                    | Instruction::ArraySet { .. } => None
         }
     }
 
@@ -206,8 +249,13 @@ impl Instruction {
             | Instruction::MakeRecord { dest, .. }
             | Instruction::RecordGet { dest, .. }
             | Instruction::MethodCall { dest, .. }
+            | Instruction::MakeArray { dest, .. }
+            | Instruction::MakeArrayFrom { dest, .. }
+            | Instruction::ArrayGet { dest, .. }
+            | Instruction::ArrayLen { dest, .. }
             | Instruction::Coerce { dest, ..  } => Some(dest),
-            Instruction::Retain { .. } | Instruction::Release { .. } => None,
+            Instruction::Retain { .. } | Instruction::Release { .. }
+            | Instruction::ArraySet { .. } => None,
         }
     }
 
@@ -460,6 +508,36 @@ impl Instruction {
                     method: *method,
                     args: args.iter().map(&remap_ssa).collect(),
                 },
+
+            Instruction::MakeArray { dest, elem_ty, len } =>
+                Instruction::MakeArray {
+                    dest: remap_tv(dest),
+                    elem_ty: elem_ty.clone(),
+                    len: remap_ssa(len),
+                },
+            Instruction::MakeArrayFrom { dest, elem_ty, args } =>
+                Instruction::MakeArrayFrom {
+                    dest: remap_tv(dest),
+                    elem_ty: elem_ty.clone(),
+                    args: args.iter().map(&remap_ssa).collect(),
+                },
+            Instruction::ArrayGet { dest, arr, idx } =>
+                Instruction::ArrayGet {
+                    dest: remap_tv(dest),
+                    arr: remap_ssa(arr),
+                    idx: remap_ssa(idx),
+                },
+            Instruction::ArraySet { arr, idx, value } =>
+                Instruction::ArraySet {
+                    arr: remap_ssa(arr),
+                    idx: remap_ssa(idx),
+                    value: remap_ssa(value),
+                },
+            Instruction::ArrayLen { dest, arr } =>
+                Instruction::ArrayLen {
+                    dest: remap_tv(dest),
+                    arr: remap_ssa(arr),
+                },
         }
     }
 
@@ -497,6 +575,11 @@ impl Instruction {
             Instruction::MakeRecord { args, .. } => args.clone(),
             Instruction::RecordGet { value, .. } => vec![*value],
             Instruction::MethodCall { args, .. } => args.clone(),
+            Instruction::MakeArray { len, .. } => vec![*len],
+            Instruction::MakeArrayFrom { args, .. } => args.clone(),
+            Instruction::ArrayGet { arr, idx, .. } => vec![*arr, *idx],
+            Instruction::ArraySet { arr, idx, value } => vec![*arr, *idx, *value],
+            Instruction::ArrayLen { arr, .. } => vec![*arr],
         }
     }
 }
@@ -852,6 +935,22 @@ impl fmt::Display for Instruction {
             }
             Instruction::RecordGet { dest, value, type_id, field_index } =>
                 write!(f, "  {} = recordget {}.#{}[{}]", dest, value, type_id.0, field_index),
+            Instruction::MakeArray { dest, elem_ty, len } =>
+                write!(f, "  {} = makearray<{}>(len={})", dest, elem_ty, len),
+            Instruction::MakeArrayFrom { dest, elem_ty, args } => {
+                write!(f, "  {} = makearrayfrom<{}>(", dest, elem_ty)?;
+                for (i, arg) in args.iter().enumerate() {
+                    if i > 0 { write!(f, ", ")?; }
+                    write!(f, "{}", arg)?;
+                }
+                write!(f, ")")
+            }
+            Instruction::ArrayGet { dest, arr, idx } =>
+                write!(f, "  {} = arrayget {}[{}]", dest, arr, idx),
+            Instruction::ArraySet { arr, idx, value } =>
+                write!(f, "  arrayset {}[{}] = {}", arr, idx, value),
+            Instruction::ArrayLen { dest, arr } =>
+                write!(f, "  {} = arraylen {}", dest, arr),
             Instruction::MethodCall { dest, method, args } => {
                 write!(f, "  {} = methodcall {}(", dest, method)?;
                 for (i, arg) in args.iter().enumerate() {

@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use anyhow::{anyhow, bail, Result};
 use crate::ir::compilation_state::CompilationState;
-use crate::ir::special_forms::{is_at_op, is_def, is_defmacro, is_defprotocol, is_deftype, is_do, is_extend_type, is_fn, is_if, is_in_ns, is_let, is_new, is_nil, is_prim_op, is_quote, is_special_form};
+use crate::ir::special_forms::{is_aget, is_alength, is_array, is_aset, is_at_op, is_def, is_defmacro, is_defprotocol, is_deftype, is_do, is_extend_type, is_fn, is_if, is_in_ns, is_let, is_make_array, is_new, is_nil, is_prim_op, is_quote, is_special_form};
 use crate::ir::type_applicator::{coerce, CoerceAction};
 use crate::ir::type_reader::read_type_in_scope;
 use crate::ir::ir_types::{Rep, TypeId, TypeRep};
@@ -311,11 +311,84 @@ impl<'n> IrLoweringContext<'n> {
             }
             [e, ..] if is_new(e) =>
                 bail!("new: expected (new TypeName args…), found {}", SExpr::List(items.to_vec())),
+            // ---- Native arrays (native-arrays.md Phase A) ----
+            [e, ty_form, len_e] if is_make_array(e) => {
+                let elem = self.extract_array_elem_type(ty_form)?;
+                let len = self.lower_expr(len_e)?;
+                let dest = self.builder.fresh_ssa(
+                    &mut self.compilation_state.next_ssa_id,
+                    Type::Array(Box::new(elem.clone())));
+                let dest_id = dest.id;
+                let bb = self.current_block()?;
+                bb.emit(Instruction::MakeArray { dest, elem_ty: elem, len });
+                Ok(dest_id)
+            }
+            [e, ..] if is_make_array(e) =>
+                bail!("make-array: expected (make-array ElemType length)"),
+            [e, ty_form, vals @ ..] if is_array(e) => {
+                let elem = self.extract_array_elem_type(ty_form)?;
+                let args = vals.iter().map(|v| self.lower_expr(v)).collect::<Result<Vec<_>>>()?;
+                let dest = self.builder.fresh_ssa(
+                    &mut self.compilation_state.next_ssa_id,
+                    Type::Array(Box::new(elem.clone())));
+                let dest_id = dest.id;
+                let bb = self.current_block()?;
+                bb.emit(Instruction::MakeArrayFrom { dest, elem_ty: elem, args });
+                Ok(dest_id)
+            }
+            [e, ..] if is_array(e) =>
+                bail!("array: expected (array ElemType v1 v2 …) or (array ElemType coll)"),
+            [e, arr_e, idx_e] if is_aget(e) => {
+                let arr = self.lower_expr(arr_e)?;
+                let idx = self.lower_expr(idx_e)?;
+                // Dest type refined by inference (elem when arr is static);
+                // the builder seeds the honest unknown.
+                let seed = match self.get_ssa_type(arr)?.ty {
+                    Type::Array(elem) => *elem,
+                    _ => Type::Any,
+                };
+                let dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, seed);
+                let dest_id = dest.id;
+                let bb = self.current_block()?;
+                bb.emit(Instruction::ArrayGet { dest, arr, idx });
+                Ok(dest_id)
+            }
+            [e, ..] if is_aget(e) => bail!("aget: expected (aget array index)"),
+            [e, arr_e, idx_e, val_e] if is_aset(e) => {
+                let arr = self.lower_expr(arr_e)?;
+                let idx = self.lower_expr(idx_e)?;
+                let value = self.lower_expr(val_e)?;
+                let bb = self.current_block()?;
+                bb.emit(Instruction::ArraySet { arr, idx, value });
+                // aset! yields the stored value (Clojure's aset) — the value
+                // SSA itself, no extra instruction.
+                Ok(value)
+            }
+            [e, ..] if is_aset(e) => bail!("aset!: expected (aset! array index value)"),
+            [e, arr_e] if is_alength(e) => {
+                let arr = self.lower_expr(arr_e)?;
+                let dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, Type::Int);
+                let dest_id = dest.id;
+                let bb = self.current_block()?;
+                bb.emit(Instruction::ArrayLen { dest, arr });
+                Ok(dest_id)
+            }
+            [e, ..] if is_alength(e) => bail!("alength: expected (alength array)"),
             [e, SExpr::Vector(bindings), body@..]
                 if is_let(e) => self.emit_let(bindings, body),
             [e, exprs @ ..] if is_do(e) => self.lower_block(exprs),
             _ => self.emit_call(items)
          }
+    }
+
+    /// The element type of an `(Array T)`/`make-array`/`array` form —
+    /// scalars only, same restriction the type reader enforces.
+    fn extract_array_elem_type(&mut self, ty_form: &SExpr) -> Result<Type> {
+        let ty = self.extract_type(ty_form)?;
+        match ty {
+            Type::Int | Type::Float | Type::Char | Type::Bool => Ok(ty),
+            other => bail!("array element type must be an unboxed scalar (Int/Float/Char/Bool), found {other}"),
+        }
     }
 
     /// Shared lowering of the two constructor surfaces, `(Point. …)` and

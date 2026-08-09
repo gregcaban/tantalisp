@@ -2597,6 +2597,125 @@ mod codegen_test {
         assert_eq!(lisp.eval("(map first (list (VecSeq [7 8] 0) (list 9)))").unwrap(), "(7 9)");
     }
 
+    // --- Native arrays (native-arrays.md Phase A) --------------------------
+    // Fixed-length contiguous MUTABLE buffers of unboxed scalars — the
+    // Java-arrays-in-Clojure role. Not a collection: identity equality, no
+    // seq (NoMethod is the designed error), count only. The payoff gate is
+    // the unboxed-loop oracle below.
+
+    #[test]
+    fn test_array_construction_and_access() {
+        let mut lisp = new_bare();
+        assert_eq!(lisp.eval("(make-array Int 3)").unwrap(), "#array<Int>[0 0 0 : 3]");
+        assert_eq!(lisp.eval("(array Int 1 2 3)").unwrap(), "#array<Int>[1 2 3 : 3]");
+        // From a collection, widening Int→Float on the way in.
+        assert_eq!(lisp.eval("(array Float [1 2 3])").unwrap(), "#array<Float>[1.0 2.0 3.0 : 3]");
+        assert_eq!(lisp.eval("(aget (array Int 4 5 6) 1)").unwrap(), "5");
+        assert_eq!(lisp.eval("(alength (make-array Float 100))").unwrap(), "100");
+        // Mutation — the language's first mutable value; aset! returns the value.
+        assert_eq!(lisp.eval("(let [a (make-array Int 3)] (do (aset! a 0 42) (aget a 0)))").unwrap(), "42");
+        // Widening store into a Float array.
+        assert_eq!(lisp.eval("(let [a (make-array Float 1)] (do (aset! a 0 7) (aget a 0)))").unwrap(), "7.0");
+        // Array → vector escape (boxes, copies).
+        assert_eq!(lisp.eval("(vec (array Int 7 8))").unwrap(), "[7 8]");
+        // Display truncates long arrays.
+        assert_eq!(lisp.eval("(make-array Int 20)").unwrap(),
+            "#array<Int>[0 0 0 0 0 0 0 0 … : 20]");
+    }
+
+    #[test]
+    fn test_array_errors_and_non_collection_stance() {
+        let mut lisp = new_bare();
+        let e = lisp.eval("(aget (array Int 1) 5)").unwrap_err().to_string();
+        assert!(e.contains("out of bounds"), "got: {e}");
+        let e = lisp.eval("(aset! (array Int 1) 0 1.5)").unwrap_err().to_string();
+        assert!(e.contains("widening only") || e.contains("cannot store"), "got: {e}");
+        let e = lisp.eval("(array String 1)").unwrap_err().to_string();
+        assert!(e.contains("unboxed scalar"), "got: {e}");
+        let e = lisp.eval("(make-array Int -1)").unwrap_err().to_string();
+        assert!(e.contains("negative length"), "got: {e}");
+        // NOT seqable — the two-level key names the type in the error.
+        let e = lisp.eval("(first (make-array Int 2))").unwrap_err().to_string();
+        assert!(e.contains("Array<Int>"), "got: {e}");
+        // Identity equality, not structural (mutable value).
+        assert_eq!(lisp.eval("(= (array Int 1) (array Int 1))").unwrap(), "false");
+        assert_eq!(lisp.eval("(let [a (array Int 1)] (= a a))").unwrap(), "true");
+        // count works (O(1) arm).
+        assert_eq!(lisp.eval("(count (make-array Int 9))").unwrap(), "9");
+        // Session alive after all of the above.
+        assert_eq!(lisp.eval("(+ 1 2)").unwrap(), "3");
+    }
+
+    #[test]
+    fn test_array_loop_specializes_unboxed() {
+        // THE honest benchmark shape from the proposal: fill + sum over
+        // (Array Float), recursion in tail position, annotated params.
+        let mut lisp = new_bare();
+        lisp.eval("(def fill! (fn [a@(Array Float) i@Int] (if (< i (alength a)) (do (aset! a i (* 1.5 i)) (fill! a (+ i 1))) a)))").unwrap();
+        lisp.eval("(def sum-arr (fn [a@(Array Float) i@Int acc@Float] (if (< i (alength a)) (sum-arr a (+ i 1) (+ acc (aget a i))) acc)))").unwrap();
+        lisp.eval("(def v (make-array Float 1000))").unwrap();
+        lisp.eval("(fill! v 0)").unwrap();
+        assert_eq!(lisp.eval("(sum-arr v 0 0.0)").unwrap(), "749250.0");
+
+        // Zero-alloc gate, structurally: the Array(Float) sum clone has NO
+        // Box instructions (boxing is what allocates) and its ArrayGet dest
+        // is Float — a native f64 load in a register.
+        let Backend::Jit { cs, .. } = &lisp.backend else { panic!("JIT expected") };
+        // The CANONICAL clone (native Float return) — an AllBoxed-ABI sibling
+        // may exist for indirect paths and legitimately boxes its return;
+        // cs.functions is a HashMap, so pin the ABI instead of taking the
+        // first match.
+        let clone = cs.functions.values()
+            .find(|f| f.params.len() == 3
+                && *f.params[0].ty() == Type::Array(Box::new(Type::Float))
+                && f.return_type == Type::Float
+                && f.blocks.iter().flat_map(|bb| bb.instructions.iter())
+                    .any(|i| matches!(i, crate::ir::instructions::Instruction::ArrayGet { .. })))
+            .expect("a canonical Array<Float> sum clone must exist");
+        let has_box = clone.blocks.iter()
+            .flat_map(|bb| bb.instructions.iter())
+            .any(|i| matches!(i, crate::ir::instructions::Instruction::Box { .. }));
+        assert!(!has_box, "the unboxed loop must not box:\n{clone}");
+        let aget_dest_is_native_float = clone.blocks.iter()
+            .flat_map(|bb| bb.instructions.iter())
+            .filter_map(|i| match i {
+                crate::ir::instructions::Instruction::ArrayGet { dest, .. } => Some(dest),
+                _ => None,
+            })
+            .all(|d| d.ty.ty == Type::Float && d.ty.rep == crate::ir::ir_types::Rep::Native);
+        assert!(aget_dest_is_native_float, "aget must load a native f64:\n{clone}");
+        assert_eq!(clone.return_type, Type::Float, "the loop returns native Float");
+    }
+
+    #[test]
+    fn test_array_through_hof_specializes_element_typed() {
+        // The two-level (TAG_ARRAY, elem_tag) dispatch key: an unannotated
+        // fn reached indirectly specializes PER ELEMENT TYPE, not to a
+        // useless Array(Any).
+        let mut lisp = new_lisp();
+        lisp.eval("(def alen2 (fn [a] (alength a)))").unwrap();
+        assert_eq!(lisp.eval("(map alen2 (list (make-array Int 4) (make-array Float 7)))").unwrap(), "(4 7)");
+        let Backend::Jit { cs, .. } = &lisp.backend else { panic!("JIT expected") };
+        let elem_typed_clones = cs.functions.values()
+            .filter(|f| f.params.len() == 1
+                && matches!(f.params[0].ty(), Type::Array(e)
+                    if matches!(e.as_ref(), Type::Int | Type::Float)))
+            .count();
+        assert!(elem_typed_clones >= 2,
+            "expected Array<Int> and Array<Float> clones, found {elem_typed_clones}");
+    }
+
+    #[test]
+    fn test_trapping_instruction_inside_if_branch() {
+        // Regression for the phi-predecessor bug the array loop exposed
+        // (latent since Phase R): a trapping instruction (checked bounds /
+        // tag) splits its LLVM block, and the phi cited the pre-split block.
+        let mut lisp = new_bare();
+        lisp.eval("(def g (fn [a@(Array Float) i@Int] (if (< i 2) (aget a i) 7.5)))").unwrap();
+        assert_eq!(lisp.eval("(g (array Float 1.5 2.5) 0)").unwrap(), "1.5");
+        assert_eq!(lisp.eval("(g (array Float 1.5 2.5) 5)").unwrap(), "7.5");
+    }
+
     // --- SP2: strings are seqs (StrSeq), maps/sets seq as entries ---------
     // A string is its OWN seq ((seq s) = s, like a list); stepping hands off
     // to StrSeq, a byte-offset cursor over char-at/char-width. Chars are the
