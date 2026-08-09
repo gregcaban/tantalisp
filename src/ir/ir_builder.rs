@@ -7,7 +7,7 @@ use crate::ir::type_applicator::{coerce, CoerceAction};
 use crate::ir::type_reader::read_type_in_scope;
 use crate::ir::ir_types::{Rep, TypeId, TypeRep};
 use crate::{ir::{instructions::Terminator, ir_types::{Constant, SsaId, SymbolId}}, parser::SExpr};
-use crate::ir::namespaces::{Namespaces, TypeDef};
+use crate::ir::namespaces::{CORE_NAMESPACE_NAME, Namespaces, TypeDef};
 use crate::ir::method_table::{MethodEntry, MethodKind, MethodSignature};
 use super::{
     instructions::{BasicBlock, Function, Instruction},
@@ -488,7 +488,7 @@ impl<'n> IrLoweringContext<'n> {
                 return self.emit_primop_wrapper_closure(&fn_id);
             }
             Some((id, None, Some(op))) if is_binary_primop(op) => {
-                let fn_id = create_primop_wrapper(&mut self.compilation_state, &op);
+                let fn_id = intrinsic_wrapper(&mut self.compilation_state, &op, 2);
                 if let Some(entry) = self.namespaces.method_entry_mut(id) {
                     entry.fallback = Some(fn_id);
                 }
@@ -620,7 +620,10 @@ impl<'n> IrLoweringContext<'n> {
 
                     let mid = self.namespaces.resolve_or_intern("", mname)
                         .ok_or_else(|| anyhow!("defprotocol: current namespace missing for '{mname}'"))?;
-                    self.namespaces.define_method(mid, MethodEntry {
+                    // define-or-ADOPT: declaring over a builtin operator name
+                    // (core.tlsp's whole point) converts that entry in place —
+                    // which is what reroutes its call sites to MethodCall.
+                    self.namespaces.define_or_adopt_method(mid, MethodEntry {
                         kind: MethodKind::Protocol(tid),
                         sig: MethodSignature { params: param_types.clone(), return_type: return_type.clone() },
                         impls: vec![],
@@ -872,6 +875,29 @@ impl<'n> IrLoweringContext<'n> {
         match self.namespaces.type_def_mut(tid) {
             Some(TypeDef::Record { fields, .. }) => *fields = field_defs.clone(),
             _ => bail!("deftype {name}: type def vanished during registration"),
+        }
+
+        // Every record is Counted with its field count — R2's closed-map view,
+        // expressed as a dispatch row now that `count` is a protocol method
+        // (`runtime_poly_count` has carried the TAG_RECORD arm since R2).
+        // Registered per-record because dispatch rows are types and the
+        // lattice deliberately has no "any record" supertype.
+        {
+            use crate::ir::method_table::{MethodBody, MethodImpl, MethodKind};
+            let count_hit = self.namespaces
+                .resolve_method(CORE_NAMESPACE_NAME, "count")
+                .map(|(id, me)| (id, me.kind));
+            if let Some((count_id, MethodKind::Protocol(_))) = count_hit {
+                let dispatch = vec![record_ty.clone()];
+                let return_type = Operator::Count.result_type_rep(&dispatch);
+                if let Some(entry) = self.namespaces.method_entry_mut(count_id) {
+                    entry.impls.push(MethodImpl {
+                        dispatch,
+                        return_type,
+                        body: MethodBody::Intrinsic(Operator::Count),
+                    });
+                }
+            }
         }
 
         // Synthesize the constructor: a real IR function with the DECLARED
@@ -1368,16 +1394,29 @@ impl<'n> IrLoweringContext<'n> {
                         let ret = op.result_type_rep(&arg_types);
                         return self.lower_primop(op, arg_vals, &ret);
                     }
-                    // A protocol method call: emit MethodCall with the
-                    // DECLARED return type; resolution happens in inference
-                    // where argument types are known (§8.4's lesson, again).
+                    // A protocol method call: emit MethodCall. The dest SEED
+                    // uses build-time resolution when it lands on a single
+                    // impl — an Intrinsic row seeds the operator's own result
+                    // on the build-time arg types, exactly what the PrimOp
+                    // lowering used to seed (a def'd `(first (list "s"))`
+                    // must register String, not the declared `(? T)`).
+                    // Real resolution still happens in inference (§8.4).
                     Some(None) => {
-                        let (mid, declared_ret) = self.namespaces.resolve_method(ns, sym)
-                            .map(|(mid, me)| (mid, me.sig.return_type.sanitize_abstract()))
+                        let (mid, seed) = self.namespaces.resolve_method(ns, sym)
+                            .map(|(mid, me)| {
+                                let seed = match me.resolve(&arg_types) {
+                                    crate::ir::method_table::Resolution::One(mi) => {
+                                        let tr = mi.result_type_rep(&arg_types);
+                                        TypeRep { ty: tr.ty.sanitize_abstract(), rep: tr.rep }
+                                    }
+                                    _ => TypeRep::of(me.sig.return_type.sanitize_abstract()),
+                                };
+                                (mid, seed)
+                            })
                             .expect("entry existed a moment ago");
                         let dest = self.builder.fresh_ssa_with_rep(
                             &mut self.compilation_state.next_ssa_id,
-                            TypeRep::of(declared_ret));
+                            seed);
                         let dest_id = dest.id;
                         let bb = self.current_block()?;
                         bb.emit(Instruction::MethodCall { dest, method: mid, args: arg_vals });
@@ -1488,22 +1527,43 @@ fn is_binary_primop(op: Operator) -> bool {
 /// Stays as an ORIGINAL (generic). When a monomorphizing caller resolves
 /// `param_fn_ids` to this wrapper, the specialization machinery clones it
 /// with concrete param types, and the PrimOp lowers to an inlinable instruction.
-fn create_primop_wrapper(namespace: &mut CompilationState, op: &Operator) -> FunctionId {
+/// Get-or-create the arity-`n` all-Any wrapper for `op`, cached on the
+/// compilation state. Used by BOTH callable-value eta-expansion (binary
+/// primops referenced as values) and the dynamic-dispatch tier's
+/// `MethodBody::Intrinsic` rows (SP1 c2), so the two paths can't drift.
+pub(crate) fn intrinsic_wrapper(cs: &mut CompilationState, op: &Operator, arity: usize) -> FunctionId {
+    if let Some(fid) = cs.intrinsic_wrappers.get(&(*op, arity as u8)) {
+        return *fid;
+    }
+    let fid = create_primop_wrapper(cs, op, arity);
+    // Callers reach the wrapper indirectly — as a closure value (the eta
+    // path MakeClosures it) or through runtime_method_dispatch, whose call
+    // ABI is (env, args…). Marking it a closure target here makes BOTH
+    // paths' clones get the env-first LLVM signature; without it a dispatch
+    // clone is declared env-less and the null env lands as its first real
+    // argument (found as a segfault on the first true dynamic intrinsic).
+    cs.closure_targets.insert(fid);
+    cs.intrinsic_wrappers.insert((*op, arity as u8), fid);
+    fid
+}
+
+fn create_primop_wrapper(namespace: &mut CompilationState, op: &Operator, arity: usize) -> FunctionId {
     let fn_id = FunctionId(namespace.next_function_id);
     namespace.next_function_id += 1;
 
-    let p0_id = SsaId(namespace.next_ssa_id); namespace.next_ssa_id += 1;
-    let p1_id = SsaId(namespace.next_ssa_id); namespace.next_ssa_id += 1;
-    let p0 = TypedValue::new(p0_id, Type::Any);
-    let p1 = TypedValue::new(p1_id, Type::Any);
+    let params: Vec<TypedValue> = (0..arity).map(|_| {
+        let id = SsaId(namespace.next_ssa_id); namespace.next_ssa_id += 1;
+        TypedValue::new(id, Type::Any)
+    }).collect();
+    let param_ids: Vec<SsaId> = params.iter().map(|p| p.id).collect();
 
-    let primop_result_ty = op.result_type_rep(&[Type::Any, Type::Any]);
+    let primop_result_ty = op.result_type_rep(&vec![Type::Any; arity]);
     let primop_dest_id = SsaId(namespace.next_ssa_id); namespace.next_ssa_id += 1;
     let primop_dest = TypedValue::with_rep(primop_dest_id, primop_result_ty.clone());
 
     let op = op.clone();
     let mut instructions = vec![
-        Instruction::PrimOp { dest: primop_dest, op, args: vec![p0_id, p1_id] },
+        Instruction::PrimOp { dest: primop_dest, op, args: param_ids },
     ];
 
     // Originals return BoxedLispVal (uniform ptr ABI) — box scalar results before return.
@@ -1525,8 +1585,8 @@ fn create_primop_wrapper(namespace: &mut CompilationState, op: &Operator) -> Fun
 
     let func = Function {
         id: fn_id,
-        name: format!("primop_{:?}", op).to_lowercase(),
-        params: vec![p0, p1],
+        name: format!("primop_{:?}_{}", op, arity).to_lowercase(),
+        params,
         return_type: Type::Any,
         blocks: vec![bb],
         entry_block: BlockId(0),

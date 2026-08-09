@@ -1,0 +1,52 @@
+;; core.tlsp — the core protocol set (proposals/seq-protocol.md, SP1 c2).
+;;
+;; Loaded in EVERY mode (before the prelude, and in bare/no-prelude mode too)
+;; with the loader restoring the caller's current namespace afterwards.
+;; Declaring a method here whose name is a builtin operator ADOPTS the
+;; operator's method-table entry: the entry becomes protocol-kind (which is
+;; what reroutes its call sites from PrimOp to MethodCall), the builtin
+;; behavior survives as per-type Intrinsic dispatch rows, and extend-type can
+;; register user impls beside them.
+;;
+;; Declaration order matters only for type references: (Seq T) is referenced
+;; by Seqable's return type, so Seq is declared first.
+
+(in-ns core)
+
+;; ---- The core two ----
+
+;; Law: on a seq s obtained from (seq x): first is its head element; rest is
+;; the seq of remaining elements — NEVER nil; empty on exhaustion, and
+;; (seq (rest s)) tests continuation.
+;; Law: (cons (first s) (rest s)) ≡ s  (element-wise)
+(defprotocol (Seq T)
+  (first [s] (? T))          ;; (? T) only because elements may BE nil
+  (rest  [s] (Seq T)))
+
+;; Entry point + nil-punning site: nil ⇔ empty, else a non-empty (Seq T).
+;; Law: (seq x) is nil iff x has no elements.
+(defprotocol (Seqable T)
+  (seq [coll] (? (Seq T))))
+
+;; ---- Capabilities (opt-in fast paths) ----
+
+;; Law: O(1). A type that can only count by walking must NOT implement this —
+;; the derived (count …) falls back to a seq walk.
+(defprotocol (Counted T)
+  (count [c] Int))
+
+;; Law: effectively O(1)/O(log n); (nth c i) ≡ element i of (seq c).
+(defprotocol (Indexed T)
+  (nth [c i] T))
+
+;; Internal iteration: the collection drives the loop. THE perf backbone —
+;; derived reduce/transduce prefer this over first/rest stepping.
+;; Law: (reduce-internal c f init) ≡ (reduce f init (seq c)).
+;; Impls land in SP3.
+(defprotocol (Reducible T)
+  (reduce-internal [c f init] Any))
+
+;; Build side. Law: (seq (conj c x)) contains x; position is the type's
+;; natural insertion point (front for lists, back for vectors).
+(defprotocol (Conjable T)
+  (conj [c x] (Conjable T)))

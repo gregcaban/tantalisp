@@ -563,10 +563,13 @@ impl<'ctx> CodeGen<'ctx> {
         let impl_fid = match entry.resolve(&arg_types) {
             Resolution::One(mi) => match &mi.body {
                 MethodBody::Function(fid) => *fid,
-                MethodBody::Intrinsic(_) => {
-                    runtime::set_runtime_error(format!(
-                        "method dispatch: intrinsic impls are not dynamically dispatchable yet ('{method_name}')"));
-                    return std::ptr::null();
+                // An Intrinsic row's compilable form is the cached arity-N
+                // primop wrapper (SP1 c2) — specializing it for the concrete
+                // arg types collapses the wrapper to the operator's own
+                // codegen. NOT the method's fallback stub: that body is a
+                // MethodCall, and dispatching to it would recurse forever.
+                MethodBody::Intrinsic(op) => {
+                    crate::ir::ir_builder::intrinsic_wrapper(cs, op, arg_types.len())
                 }
             },
             _ => {

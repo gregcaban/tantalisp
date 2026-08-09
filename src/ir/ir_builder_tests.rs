@@ -1757,3 +1757,68 @@ mod occurrence_narrowing_tests {
             "falsy branch: the scrutinee IS nil");
     }
 }
+
+/// SP1 c2: defprotocol ADOPTION of builtin operator entries (the core.tlsp
+/// bootstrap). Declaring a method over an operator name converts the entry
+/// in place — protocol-kind (which reroutes call sites to MethodCall),
+/// declared sig, per-builtin-type Intrinsic rows instead of the seeded
+/// all-Any catch-all (so the dynamic tier stays reachable).
+#[cfg(test)]
+mod protocol_adoption_tests {
+    use super::*;
+    use crate::ir::method_table::{MethodBody, MethodKind};
+
+    fn lower_source(src: &str) -> Result<(CompilationState, Namespaces)> {
+        let tokens = crate::lexer::tokenize(src)?;
+        let mut cs = CompilationState::new();
+        let mut nss = Namespaces::new_default();
+        let ast = crate::parser::parse(&tokens[..], &nss)?;
+        IrLoweringContext::new(&mut cs, &mut nss).lower_program(&ast)?;
+        Ok((cs, nss))
+    }
+
+    #[test]
+    fn adoption_converts_the_operator_entry_in_place() {
+        let (_, nss) = lower_source(
+            "(in-ns core) (defprotocol (Counted T) (count [c] Int))").unwrap();
+        let (_, entry) = nss.resolve_method("core", "count").unwrap();
+        assert!(matches!(entry.kind, MethodKind::Protocol(_)),
+            "adoption must convert the kind — that's what reroutes call sites");
+        assert_eq!(entry.sig.return_type, Type::Int, "declared sig replaces the operator sig");
+        // Seeded [Any] catch-all replaced by per-builtin rows.
+        assert!(entry.impls.len() >= 6, "per-builtin-type rows expected, got {}", entry.impls.len());
+        assert!(entry.impls.iter().all(|mi|
+                !mi.dispatch.iter().all(|t| *t == Type::Any)),
+            "no all-Any catch-all may survive adoption — it starves dynamic dispatch");
+        assert!(entry.impls.iter().all(|mi| matches!(mi.body, MethodBody::Intrinsic(Operator::Count))),
+            "builtin behavior survives as Intrinsic rows");
+        // Concrete builtin receivers resolve; abstract stays Unresolved.
+        assert!(entry.find_impl(&[Type::list_of_any()]).is_some());
+        assert!(entry.find_impl(&[Type::Nil]).is_some(), "nil-punning row");
+        assert!(entry.find_impl(&[Type::Any]).is_none(), "abstract args must reach the dynamic tier");
+    }
+
+    #[test]
+    fn adoption_leaves_operator_aliases_alone() {
+        // `car`/`first` are separate entries for the same operator — adopting
+        // `first` must not touch `car`, which keeps its direct PrimOp path.
+        let (_, nss) = lower_source(
+            "(in-ns core) (defprotocol (Seq T) (first [s] (? T)) (rest [s] (Seq T)))").unwrap();
+        let (_, first_e) = nss.resolve_method("core", "first").unwrap();
+        assert!(matches!(first_e.kind, MethodKind::Protocol(_)));
+        let (_, car_e) = nss.resolve_method("core", "car").unwrap();
+        assert!(matches!(car_e.kind, MethodKind::Operator(Operator::First)));
+    }
+
+    #[test]
+    fn adoption_arity_mismatch_and_double_declaration_error() {
+        let e = lower_source("(in-ns core) (defprotocol (P T) (count [c x] Int))")
+            .err().expect("arity mismatch must fail").to_string();
+        assert!(e.contains("arity"), "got: {e}");
+
+        let e = lower_source(
+            "(in-ns core) (defprotocol (A T) (count [c] Int)) (defprotocol (B T) (count [c] Int))")
+            .err().expect("protocol-over-protocol must still fail").to_string();
+        assert!(e.contains("another protocol"), "got: {e}");
+    }
+}

@@ -233,9 +233,18 @@ impl<'a> Iterator for Tokenizer<'a> {
     type Item = Result<Token>;
     
     fn next(&mut self) -> Option<Self::Item> {
-        // consume all whitespace
-        while matches!(self.peek(), Some(' ') | Some('\t') | Some('\n')) {
-            self.consume();
+        // consume whitespace and line comments (; to end of line — safe here:
+        // a ; inside a string is consumed by consume_string, never seen here)
+        loop {
+            match self.peek() {
+                Some(' ') | Some('\t') | Some('\n') | Some('\r') => { self.consume(); }
+                Some(';') => {
+                    while !matches!(self.peek(), None | Some('\n')) {
+                        self.consume();
+                    }
+                }
+                _ => break,
+            }
         }
 
         Some(
