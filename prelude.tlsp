@@ -49,13 +49,16 @@
 (defn reverse [coll]
   (reverse-helper (seq coll) '()))
 
-(defn append-helper [s ys]
+;; append-helper conses s onto TAIL, which must be a LIST (cons requires a
+;; list tail). append therefore materializes ys through the same helper —
+;; since the (seq vector) flip a seq is not necessarily a list.
+(defn append-helper [s tail]
   (if s
-    (cons (first s) (append-helper (rest s) ys))
-    ys))
+    (cons (first s) (append-helper (rest s) tail))
+    tail))
 
 (defn append [xs ys]
-  (append-helper (seq xs) (seq ys)))
+  (append-helper (seq xs) (append-helper (seq ys) '())))
 
 (defn take-helper [n s]
   (if (= n 0)

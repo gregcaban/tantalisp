@@ -86,9 +86,33 @@ impl TypeApplicator {
                             let raw_variadic_call = ns.functions.get(&original)
                                 .map(|of| of.variadic && !*packed)
                                 .unwrap_or(false);
+                            // DirectCall-to-self only when every arg FITS the
+                            // CURRENT function's param type. A widened
+                            // recursive arg with a PRECISE type — `(? VecSeq)`
+                            // into a VecSeq-specialized clone — must NOT be
+                            // forced into the clone: normalize_call_args would
+                            // turn the mismatch into a checked assert that
+                            // fails at runtime on the nil arm (the union says
+                            // nil genuinely flows). Those calls fall through to
+                            // the general arm: concrete args find their own
+                            // clone in the spec cache, abstract args stay an
+                            // indirect Call for runtime tag dispatch.
+                            // A bare `Any` arg is different: it means the AI
+                            // DECLINED to type it (recursion fixpoint — tak's
+                            // outer call takes inner recursive results), not
+                            // that a foreign type flows. Keep the DirectCall +
+                            // checked coercion there — the pre-gate behavior;
+                            // sending it dynamic cost tak 2× in the A/B.
+                            let self_call_fits = is_self_recursive
+                                && args.len() == f.params.len()
+                                && args.iter().zip(f.params.iter()).all(|(a, p)| {
+                                    let t = ns.lookup_ssa_type(a).cloned()
+                                        .unwrap_or(Type::Any);
+                                    t == Type::Any || t.is_subtype_of(p.ty())
+                                });
                             if raw_variadic_call {
                                 // keep as-is
-                            } else if is_self_recursive {
+                            } else if self_call_fits {
                                 let dead_ssa = *func;
                                 *i = Instruction::DirectCall {
                                     dest: dest.clone(),

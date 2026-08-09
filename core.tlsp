@@ -16,12 +16,15 @@
 ;; ---- The core two ----
 
 ;; Law: on a seq s obtained from (seq x): first is its head element; rest is
-;; the seq of remaining elements — NEVER nil; empty on exhaustion, and
-;; (seq (rest s)) tests continuation.
-;; Law: (cons (first s) (rest s)) ≡ s  (element-wise)
+;; the seq of remaining elements, NIL on exhaustion (nil-punning — the
+;; de-facto law every impl follows: a list's rest is its tail which is nil
+;; at the end, Range3 and VecSeq return nil explicitly). The prelude's
+;; steppers lean on it: (if s … (rest s)). A future rest/next split may
+;; restore a never-nil rest; until then nil-punning IS the contract.
+;; Law: (cons (first s) (rest s)) ≡ s  (element-wise, when rest is not nil)
 (defprotocol (Seq T)
   (first [s] (? T))          ;; (? T) only because elements may BE nil
-  (rest  [s] (Seq T)))
+  (rest  [s] (? (Seq T))))
 
 ;; Entry point + nil-punning site: nil ⇔ empty, else a non-empty (Seq T).
 ;; Law: (seq x) is nil iff x has no elements.
@@ -62,27 +65,49 @@
 (defprotocol Show
   (show [x] String))
 
-;; ---- VecSeq: index-stepping seq over a vector (SP1 c3) ----
+;; ---- VecSeq: index-stepping seq over a vector (SP1 c3, flipped in SP2) ----
 ;;
 ;; A USERLAND record implementing the core protocols — the deftype+protocols
-;; dogfood. O(1) rest: stepping allocates one small record, never copies the
-;; vector. `rest` keeps its nominal identity (the per-impl return type is
-;; VecSeq, not the protocol join), so specialized callers step it statically.
-;; `rest` of an exhausted seq is an exhausted seq (the Seq law: rest is NEVER
-;; nil; (first s) is nil on exhaustion).
-;;
-;; NOTE (deliberate, SP1 c3 option b): (seq vector) still materializes a
-;; list — routing it through VecSeq changes how seqs print and compare, and
-;; that flip waits for the Show/printing protocol (roadmap Phase O).
+;; dogfood, and since the SP2 flip THE seq of a vector. O(1) rest: stepping
+;; allocates one small record, never copies the vector. `rest` keeps nominal
+;; identity while elements remain (the per-impl return is `(? VecSeq)`, not
+;; the protocol join), so specialized callers step it statically after
+;; occurrence narrowing discharges the Nil — and nil-puns on exhaustion,
+;; which is what terminates the prelude's (if s … (rest s)) walks.
 (deftype VecSeq [v@[Any] idx@Int])
 
 (extend-type VecSeq (Seq Any)
   (first [s] (if (< (.idx s) (count (.v s)))
                (nth (.v s) (.idx s))
                nil))
-  (rest  [s] (VecSeq (.v s) (+ (.idx s) 1))))
+  (rest  [s] (if (< (+ (.idx s) 1) (count (.v s)))
+               (VecSeq (.v s) (+ (.idx s) 1))
+               nil)))
+
+;; seq of a seq is the seq itself (or nil once exhausted) — what lets the
+;; prelude's (seq coll) entry points accept an already-obtained seq.
+(extend-type VecSeq (Seqable Any)
+  (seq [s] (if (< (.idx s) (count (.v s))) s nil)))
 
 (extend-type VecSeq (Counted Any)
   (count [s] (if (< (.idx s) (count (.v s)))
                (- (count (.v s)) (.idx s))
                0)))
+
+;; A seq PRINTS as the sequence of its remaining elements, not as a record —
+;; the Show impl that unblocked the (seq vector) flip.
+(def vecseq-elems-str (fn [s]
+  (if (< (+ (.idx s) 1) (count (.v s)))
+    (str (nth (.v s) (.idx s)) " " (vecseq-elems-str (VecSeq (.v s) (+ (.idx s) 1))))
+    (str (nth (.v s) (.idx s))))))
+
+(extend-type VecSeq Show
+  (show [s] (if (< (.idx s) (count (.v s)))
+              (str "(" (vecseq-elems-str s) ")")
+              "()")))
+
+;; ---- The flip: (seq vector) is a VecSeq, not a materialized list ----
+;; Replaces the builtin Intrinsic Vector row on `seq` (silent upgrade —
+;; same-dispatch Function row wins). O(1) instead of an O(n) list copy.
+(extend-type Vector (Seqable Any)
+  (seq [v] (if (< 0 (count v)) (VecSeq v 0) nil)))
