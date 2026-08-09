@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use anyhow::{anyhow, bail, Result};
 use crate::ir::compilation_state::CompilationState;
-use crate::ir::special_forms::{is_at_op, is_def, is_defmacro, is_defprotocol, is_deftype, is_do, is_extend_type, is_fn, is_if, is_in_ns, is_let, is_nil, is_prim_op, is_quote, is_special_form};
+use crate::ir::special_forms::{is_at_op, is_def, is_defmacro, is_defprotocol, is_deftype, is_do, is_extend_type, is_fn, is_if, is_in_ns, is_let, is_new, is_nil, is_prim_op, is_quote, is_special_form};
 use crate::ir::type_applicator::{coerce, CoerceAction};
 use crate::ir::type_reader::read_type_in_scope;
 use crate::ir::ir_types::{Rep, TypeId, TypeRep};
@@ -295,11 +295,52 @@ impl<'n> IrLoweringContext<'n> {
             [SExpr::Symbol(_, dot), receiver]
                 if dot.len() > 1 && dot.starts_with('.') && !dot.starts_with("..") =>
                 self.lower_field_access(&dot[1..], receiver),
+            // (Point. 1 2) — the Clojure constructor-call surface; (new Point
+            // 1 2) below is the explicit form. Both validate the name as a
+            // record type, then lower as a call to the constructor global the
+            // type name binds (the bare (Point 1 2) call remains the
+            // value-position factory fn, Clojure's ->Point role).
+            [SExpr::Symbol(ns, head), args @ ..]
+                if head.len() > 1 && head.ends_with('.') && !head.starts_with('.') => {
+                let (ns, ty_name) = (ns.clone(), head[..head.len() - 1].to_string());
+                self.lower_constructor_call(&ns, &ty_name, args, &format!("({ty_name}. …)"))
+            }
+            [e, SExpr::Symbol(tns, ty_name), args @ ..] if is_new(e) => {
+                let (tns, ty_name) = (tns.clone(), ty_name.clone());
+                self.lower_constructor_call(&tns, &ty_name, args, "new")
+            }
+            [e, ..] if is_new(e) =>
+                bail!("new: expected (new TypeName args…), found {}", SExpr::List(items.to_vec())),
             [e, SExpr::Vector(bindings), body@..]
                 if is_let(e) => self.emit_let(bindings, body),
             [e, exprs @ ..] if is_do(e) => self.lower_block(exprs),
             _ => self.emit_call(items)
          }
+    }
+
+    /// Shared lowering of the two constructor surfaces, `(Point. …)` and
+    /// `(new Point …)`: validate the name as a record type, then emit the
+    /// ordinary call to the constructor global the type name binds.
+    fn lower_constructor_call(&mut self, ns: &str, ty_name: &str, args: &[SExpr], form: &str) -> Result<SsaId> {
+        let ty = if ns.is_empty() {
+            self.namespaces.resolve_type(ty_name)
+        } else {
+            self.namespaces.resolve_type_fqn(ns, ty_name)
+        };
+        match ty {
+            Some(Type::Record { .. }) => {
+                let mut items = Vec::with_capacity(args.len() + 1);
+                items.push(if ns.is_empty() {
+                    SExpr::symbol(ty_name)
+                } else {
+                    SExpr::qualified_symbol(ns, ty_name)
+                });
+                items.extend(args.iter().cloned());
+                self.emit_call(&items)
+            }
+            Some(_) => bail!("{form}: '{ty_name}' is not a record type"),
+            None => bail!("{form}: unknown type '{ty_name}'"),
+        }
     }
 
     fn emit_in_ns(&mut self, name: &str) -> Result<SsaId> {
