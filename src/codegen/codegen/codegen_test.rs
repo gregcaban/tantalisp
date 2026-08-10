@@ -2338,6 +2338,34 @@ mod codegen_test {
         assert_eq!(lisp.eval("(mk Circle)").unwrap(), "#Circle{:r 7}");
     }
 
+    #[test]
+    fn test_nary_arithmetic() {
+        // Valid Clojure, previously died in emit_prim_op ("Add required
+        // exactly 2 arguments") — n-ary arithmetic now folds left at
+        // lowering, one table consult per pair.
+        let mut lisp = new_bare();
+        assert_eq!(lisp.eval("(+ 1 2 3)").unwrap(), "6");
+        assert_eq!(lisp.eval("(+ 1 2 3 4 5)").unwrap(), "15");
+        assert_eq!(lisp.eval("(- 10 1 2)").unwrap(), "7", "subtraction folds LEFT");
+        assert_eq!(lisp.eval("(* 2 3 4)").unwrap(), "24");
+        assert_eq!(lisp.eval("(/ 100 5 2)").unwrap(), "10", "division folds LEFT");
+        assert_eq!(lisp.eval("(+ 1 2.5 0.5)").unwrap(), "4.0",
+            "per-pair typing: Int+Float promotes at each step");
+        // Inside a function body and through specialization.
+        lisp.eval("(def f (fn [a b c] (+ a b c)))").unwrap();
+        assert_eq!(lisp.eval("(f 1 2 3)").unwrap(), "6");
+    }
+
+    #[test]
+    fn test_nary_arithmetic_dispatches_per_pair_on_records() {
+        // The fold happens BEFORE each table consult, so a record type with
+        // a binary Arith impl chains n-ary like Ints do.
+        let mut lisp = new_bare();
+        lisp.eval("(deftype C [v@Int])").unwrap();
+        lisp.eval("(extend-type C Arith (+ [a b] (C (+ (.v a) (.v b)))))").unwrap();
+        assert_eq!(lisp.eval("(+ (C 1) (C 2) (C 3))").unwrap(), "#C{:v 6}");
+    }
+
     // ============================================================================
     // match — Phase S
     // ============================================================================
