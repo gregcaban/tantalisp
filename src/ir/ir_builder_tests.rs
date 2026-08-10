@@ -1398,6 +1398,97 @@ mod record_lowering_tests {
     }
 }
 
+/// Phase S commit 2: defsum registration.
+#[cfg(test)]
+mod defsum_tests {
+    use super::*;
+    use crate::ir::namespaces::TypeDef;
+
+    fn lower_source(src: &str) -> (CompilationState, crate::ir::namespaces::Namespaces) {
+        let tokens = crate::lexer::tokenize(src).expect("tokenize");
+        let mut cs = CompilationState::new();
+        let mut nss = crate::ir::namespaces::Namespaces::new_default();
+        let ast = crate::parser::parse(&tokens[..], &nss).expect("parse");
+        crate::ir::ir_builder::IrLoweringContext::new(&mut cs, &mut nss)
+            .lower_program(&ast).expect("lowering failed");
+        (cs, nss)
+    }
+
+    fn lower_err(src: &str) -> String {
+        let tokens = crate::lexer::tokenize(src).expect("tokenize");
+        let mut cs = CompilationState::new();
+        let mut nss = crate::ir::namespaces::Namespaces::new_default();
+        let ast = crate::parser::parse(&tokens[..], &nss).expect("parse");
+        crate::ir::ir_builder::IrLoweringContext::new(&mut cs, &mut nss)
+            .lower_program(&ast).expect_err("expected a lowering error").to_string()
+    }
+
+    const SHAPE: &str = "(defsum Shape (Circle [r@Int]) (Rect [w@Int h@Int]))";
+
+    #[test]
+    fn defsum_registers_the_sum_and_its_variants() {
+        let (_, nss) = lower_source(SHAPE);
+        // The sum name is SumT in type position…
+        let Some(Type::SumT(sum_tid)) = nss.resolve_type("Shape") else {
+            panic!("Shape must resolve to SumT");
+        };
+        // …its def lists both variants, in declaration order…
+        let Some(TypeDef::Sum { variants, .. }) = nss.type_def(sum_tid) else {
+            panic!("sum def missing");
+        };
+        assert_eq!(variants.len(), 2);
+        assert_eq!(nss.type_def(variants[0]).unwrap().name(), "Circle");
+        assert_eq!(nss.type_def(variants[1]).unwrap().name(), "Rect");
+        // …and each variant is a Record born with sum membership.
+        let circle = nss.resolve_type("Circle").expect("Circle resolves");
+        assert_eq!(circle, Type::Record { tid: variants[0], sum: Some(sum_tid) });
+        assert!(circle.is_subtype_of(&Type::SumT(sum_tid)));
+        assert_eq!(nss.display_type(&Type::SumT(sum_tid)), "Shape");
+    }
+
+    #[test]
+    fn each_variant_gets_a_constructor_function() {
+        let (cs, _) = lower_source(SHAPE);
+        let circle = cs.functions.values().find(|f| f.name == "Circle")
+            .expect("Circle constructor");
+        assert_eq!(circle.params.len(), 1);
+        let rect = cs.functions.values().find(|f| f.name == "Rect")
+            .expect("Rect constructor");
+        assert_eq!(rect.params.len(), 2);
+        // The constructor returns the VARIANT type (sum membership included),
+        // not the sum — construction is always concrete.
+        assert!(matches!(&circle.return_type, Type::Record { sum: Some(_), .. }));
+        // There is no constructor for the sum itself.
+        assert!(cs.functions.values().all(|f| f.name != "Shape"));
+    }
+
+    #[test]
+    fn recursive_sum_variant_fields_can_name_the_sum() {
+        let (_, nss) = lower_source(
+            "(defsum Tree (Leaf [v@Int]) (Node [l@Tree r@Tree]))");
+        let Some(Type::SumT(sum_tid)) = nss.resolve_type("Tree") else {
+            panic!("Tree must resolve to SumT");
+        };
+        let Some(TypeDef::Sum { variants, .. }) = nss.type_def(sum_tid) else {
+            panic!("sum def missing");
+        };
+        let Some(TypeDef::Record { fields, .. }) = nss.type_def(variants[1]) else {
+            panic!("Node def missing");
+        };
+        assert_eq!(fields[0].1, Type::SumT(sum_tid), "a Node's child is a Tree");
+    }
+
+    #[test]
+    fn defsum_error_paths() {
+        assert!(lower_err("(defsum Shape)").contains("at least one variant"));
+        assert!(lower_err("(defsum Shape (Circle [r]) (Circle [x]))")
+            .contains("duplicate variant"));
+        assert!(lower_err("(defsum Shape [r@Int])").contains("malformed variant"));
+        assert!(lower_err("(defsum Shape (Circle [r@Int] extra))")
+            .contains("malformed variant"));
+    }
+}
+
 /// Phase P commit 1: defprotocol registration.
 #[cfg(test)]
 mod defprotocol_tests {
