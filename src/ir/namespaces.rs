@@ -730,6 +730,29 @@ mod type_def_tests {
     }
 
     #[test]
+    fn implements_orders_record_below_sumt_below_any() {
+        // §11.3: the most-specific registration answers, and with the
+        // Record <: SumT arm that ordering is Record(v) < SumT(s) < Any.
+        let mut nss = Namespaces::new_default();
+        let ptid = nss.add_type_def(TypeDef::Protocol {
+            name: "Describe".to_string(), params: vec![], methods: vec![] });
+        let sum_tid = nss.add_type_def(TypeDef::Sum { name: "Shape".to_string(), variants: vec![] });
+        let circle = nss.add_type_def(TypeDef::Record {
+            name: "Circle".to_string(), fields: vec![], sum: Some(sum_tid) });
+
+        nss.register_implements(ptid, Type::Any, vec![Type::Bool]);
+        assert_eq!(nss.implements(&nss.record_type(circle), ptid), Some(&[Type::Bool][..]));
+        nss.register_implements(ptid, nss.sum_type(sum_tid), vec![Type::Int]);
+        assert_eq!(nss.implements(&nss.record_type(circle), ptid), Some(&[Type::Int][..]),
+            "SumT registration beats Any for a member variant");
+        nss.register_implements(ptid, nss.record_type(circle), vec![Type::Float]);
+        assert_eq!(nss.implements(&nss.record_type(circle), ptid), Some(&[Type::Float][..]),
+            "the variant's own registration is most specific");
+        assert_eq!(nss.implements(&Type::SumT(sum_tid), ptid), Some(&[Type::Int][..]),
+            "the sum itself answers through its own row, not the variant's");
+    }
+
+    #[test]
     fn record_type_derives_sum_membership_from_the_def() {
         // The "same tid ⇒ same sum" invariant is structural: `sum` lives on
         // the TypeDef and `record_type` reads it — callers cannot disagree.

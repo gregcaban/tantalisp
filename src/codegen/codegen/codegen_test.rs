@@ -2432,6 +2432,58 @@ mod codegen_test {
     }
 
     #[test]
+    fn test_sum_dispatch_ordering_record_sumt_any() {
+        // §11.3/§8.2: most-specific-wins orders Record(v) < SumT(s) < Any —
+        // an extend-type on the SUM covers every variant, a variant-specific
+        // impl beats it, and the sum-wide impl beats extend-type Any. All of
+        // it falls out of Record{sum: Some(s)} <: SumT(s); the method table
+        // needed no changes.
+        let mut lisp = new_bare();
+        lisp.eval("(defprotocol Describe (describe [x]))").unwrap();
+        lisp.eval("(defsum Shape (Circle [r@Int]) (Rect [w@Int h@Int]))").unwrap();
+        lisp.eval("(extend-type Shape Describe (describe [s] \"a shape\"))").unwrap();
+        assert_eq!(lisp.eval("(describe (Circle 1))").unwrap(), "a shape");
+        assert_eq!(lisp.eval("(describe (Rect 1 2))").unwrap(), "a shape");
+
+        lisp.eval("(extend-type Circle Describe (describe [c] \"a circle\"))").unwrap();
+        assert_eq!(lisp.eval("(describe (Circle 1))").unwrap(), "a circle",
+            "variant-specific impl must beat the sum-wide one");
+        assert_eq!(lisp.eval("(describe (Rect 1 2))").unwrap(), "a shape",
+            "the sibling still resolves to the sum-wide impl");
+
+        lisp.eval("(extend-type Any Describe (describe [x] \"something\"))").unwrap();
+        assert_eq!(lisp.eval("(describe (Rect 1 2))").unwrap(), "a shape",
+            "SumT beats Any");
+        assert_eq!(lisp.eval("(describe 5)").unwrap(), "something");
+    }
+
+    #[test]
+    fn test_sum_dispatch_through_dynamic_receiver() {
+        // The runtime-dispatch half: an Any receiver resolves through the
+        // runtime key, which since c1 derives sum membership from the def
+        // table — so a SumT row matches a variant value at RUNTIME too.
+        let mut lisp = new_bare();
+        lisp.eval("(defprotocol Describe (describe [x]))").unwrap();
+        lisp.eval("(defsum Shape (Circle [r@Int]) (Rect [w@Int h@Int]))").unwrap();
+        lisp.eval("(extend-type Shape Describe (describe [s] \"a shape\"))").unwrap();
+        lisp.eval("(def poke (fn [x] (describe x)))").unwrap();
+        assert_eq!(lisp.eval("(poke (Circle 1))").unwrap(), "a shape");
+        assert_eq!(lisp.eval("(poke (Rect 1 2))").unwrap(), "a shape");
+    }
+
+    #[test]
+    fn test_satisfies_sees_sum_wide_registrations() {
+        let mut lisp = new_bare();
+        lisp.eval("(defprotocol Describe (describe [x]))").unwrap();
+        lisp.eval("(defsum Shape (Circle [r@Int]) (Rect [w@Int h@Int]))").unwrap();
+        lisp.eval("(deftype Point [x@Int y@Int])").unwrap();
+        lisp.eval("(extend-type Shape Describe (describe [s] \"a shape\"))").unwrap();
+        assert_eq!(lisp.eval("(satisfies? Describe (Circle 1))").unwrap(), "true",
+            "a variant satisfies through its sum's registration (subtyping)");
+        assert_eq!(lisp.eval("(satisfies? Describe (Point 1 2))").unwrap(), "false");
+    }
+
+    #[test]
     fn test_match_arms_can_return_variants() {
         // Arms returning sibling variants phi to the sum, and the result
         // matches again downstream — SumT round-trips through match.
