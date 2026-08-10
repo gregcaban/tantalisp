@@ -1218,19 +1218,6 @@ pub(crate) const PRIMOP_NAMES: &[(&str, Operator)] = &[
 ];
 
 impl Operator {
-    /// The operator cores users can EXTEND through a protocol (`Arith`/`Ord`
-    /// per Phase O) — the ones where a PrimOp baked into a function's
-    /// original on abstract argument types goes stale the moment someone
-    /// registers an impl. `Eq`/`Ne` are deliberately absent: equality is
-    /// total (`default_intrinsic`), its builtin already handles records
-    /// structurally, and boyer/browse-class workloads lean on unrefined `=`
-    /// hard enough that rerouting it through dispatch is a measured cost
-    /// with no crash to prevent.
-    pub(crate) fn is_extensible_core(&self) -> bool {
-        use Operator::*;
-        matches!(self, Add | Sub | Mul | Div | Lt | Gt | Le | Ge)
-    }
-
     /// Returns the types required for each argument by this operator.
     /// Used by backward type inference to refine parameters from Any
     /// when their usage context reveals the required type.
