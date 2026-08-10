@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use crate::ir::special_forms::{ DEF, DEFMACRO, FN, IF, is_quote};
+use crate::ir::special_forms::{ DEF, DEFMACRO, DO, FN, IF, IN_NS, LET, NIL, is_quote};
 use crate::ir::namespaces::{CORE_NAMESPACE_NAME, Namespaces};
 use crate::{MacroEvaluator, ir::{ir_types::SymbolId}, parser::SExpr};
 use anyhow::{anyhow, bail, Result};
@@ -77,6 +77,36 @@ fn builtin_div(args: &[SExpr]) -> Result<SExpr> {
 
 fn builtin_list(args: &[SExpr]) -> Result<SExpr> {
     Ok(SExpr::List(args.to_vec()))
+}
+
+/// Variadic list concatenation — the quasiquote desugar target (`(concat
+/// (list 'def) (list name) …)`), so every macro body needs it at expansion
+/// time. Before this existed, `concat` resolved through the NAMESPACES-side
+/// symbol id (interned by operator seeding) and indexed the interpreter's
+/// own globals vec — a different id space — silently landing on `cons`.
+fn builtin_concat(args: &[SExpr]) -> Result<SExpr> {
+    let mut out = Vec::new();
+    for a in args {
+        match a {
+            SExpr::List(xs) | SExpr::Vector(xs) => out.extend(xs.iter().cloned()),
+            other => bail!("concat requires list arguments, found {}", other),
+        }
+    }
+    Ok(SExpr::List(out))
+}
+
+/// The seq entry point, statically: lists are their own seq (empty = nil),
+/// vectors and strings materialize. Enough for the prelude's map/filter/
+/// take/drop/reverse/append family; the PROTOCOL seq (core.tlsp's VecSeq/
+/// StrSeq/Range3 world) stays JIT-only — core.tlsp doesn't load here.
+fn builtin_seq(args: &[SExpr]) -> Result<SExpr> {
+    let [coll] = args else { bail!("seq requires exactly 1 argument") };
+    match coll {
+        SExpr::List(_) => Ok(coll.clone()),
+        SExpr::Vector(xs) => Ok(SExpr::List(xs.clone())),
+        SExpr::String(s) => Ok(SExpr::List(s.chars().map(SExpr::Char).collect())),
+        other => bail!("seq: cannot seq {}", other),
+    }
 }
 
 fn builtin_cons(args: &[SExpr]) -> Result<SExpr> {
@@ -286,17 +316,19 @@ pub type Locals = HashMap<String, SExpr>;
 /// Tree-walking interpreter. Mirrors codegen's split:
 ///   * `globals` — flat `Vec<Option<SExpr>>` indexed by `SymbolId`,
 ///     analog of `runtime_env` in codegen.
-///   * `symbol_names` / `next_symbol_id` — interner that hands out
-///     stable per-(ns,name) `SymbolId`s, analog of `Namespaces::resolve_or_intern`
-///     (still separate; folding it into the shared interner is proposal step 5).
+///   * SymbolIds come from the SHARED `Namespaces` interner (proposal step 5,
+///     done). The interpreter used to run its own parallel interner, and the
+///     two id spaces silently ALIASED: a name interned only Namespaces-side
+///     (`concat` by operator seeding, `seq` by core adoption) resolved to an
+///     id that indexed the interpreter's globals into some unrelated
+///     builtin's slot — `(seq coll)` invoked `str` and handed `first` a
+///     String. One interner makes a foreign name an honest "no value" error.
 /// Locals (let / fn params) live in a separate `Locals` HashMap that's
 /// snapshotted per scope and threaded through the eval methods as a
 /// parameter (so we don't need a parent-pointer chain).
 pub struct Interpreter {
-    /// `"ns/name"` → `SymbolId`, qualified key.
-    symbol_names: HashMap<String, SymbolId>,
-    next_symbol_id: u32,
-    /// Flat slot array indexed by `SymbolId`. `None` = interned but unbound.
+    /// Flat slot array indexed by the SHARED interner's `SymbolId`.
+    /// `None` = interned but unbound (or bound only JIT-side).
     globals: Vec<Option<SExpr>>,
 }
 
@@ -307,8 +339,6 @@ impl Interpreter {
     /// stay resolvable.
     pub fn new(ns: &mut Namespaces) -> Self {
         let mut interp = Self {
-            symbol_names: HashMap::new(),
-            next_symbol_id: 0,
             globals: Vec::new(),
         };
         // Built-ins go in `core` so the auto-refer of core into every other
@@ -317,18 +347,11 @@ impl Interpreter {
         interp
     }
 
-    /// Intern a `(ns, name)` pair into a `SymbolId`. Empty `ns` is normalized
-    /// to `current_name` (matching `Namespaces::resolve_or_intern`).
+    /// Intern a `(ns, name)` pair through the SHARED `Namespaces` interner —
+    /// the same ids `resolve`/`resolve_fqs` answer at lookup time.
     fn intern_symbol(&mut self, ns: &mut Namespaces, sym_ns: &str, name: &str) -> SymbolId {
-        let resolved_ns: &str = if sym_ns.is_empty() { &ns.current_name } else { sym_ns };
-        let fqs = format!("{}/{}", resolved_ns, name);
-        if let Some(&id) = self.symbol_names.get(&fqs) {
-            return id;
-        }
-        let id = SymbolId(self.next_symbol_id);
-        self.next_symbol_id += 1;
-        self.symbol_names.insert(fqs, id);
-        id
+        ns.resolve_or_intern(sym_ns, name)
+            .expect("intern_symbol: target namespace missing")
     }
 
     /// Look up a global by SymbolId. Returns `None` if interned but unbound,
@@ -371,6 +394,8 @@ impl Interpreter {
             ("list", builtin_list),
             ("vec", builtin_vec),
             ("cons", builtin_cons),
+            ("concat", builtin_concat),
+            ("seq", builtin_seq),
             ("first", builtin_first),
             ("rest", builtin_rest),
             ("car", builtin_first),
@@ -450,6 +475,12 @@ impl Interpreter {
     /// refs to other namespaces never shadow locally), then via Namespaces →
     /// SymbolId → globals slot.
     fn lookup_symbol(&mut self, ns: &mut Namespaces, locals: &Locals, sym_ns: &str, name: &str) -> Result<SExpr> {
+        // Bare `nil` is the empty-list value, exactly as the JIT's `is_nil`
+        // special case — nothing ever defs a global `nil`, and `when`/
+        // `unless` expansions evaluate it as a real branch value.
+        if name == NIL && (sym_ns.is_empty() || ns.is_current(sym_ns)) {
+            return Ok(SExpr::List(vec![]));
+        }
         if ns.is_current(sym_ns) {
             if let Some(v) = locals.get(name) {
                 return Ok(v.clone());
@@ -472,7 +503,11 @@ impl Interpreter {
         })?;
         self.lookup_global(sym_id)
             .cloned()
-            .ok_or_else(|| anyhow!("Symbol {}/{} resolves but has no value", sym_ns, name))
+            .ok_or_else(|| if sym_ns.is_empty() {
+                anyhow!("Symbol {} resolves but has no value (JIT-only? core.tlsp does not load in interpreter mode)", name)
+            } else {
+                anyhow!("Symbol {}/{} resolves but has no value (JIT-only? core.tlsp does not load in interpreter mode)", sym_ns, name)
+            })
     }
 
     fn eval_list(&mut self, ns: &mut Namespaces, locals: &mut Locals, items: Vec<SExpr>) -> Result<SExpr> {
@@ -497,6 +532,43 @@ impl Interpreter {
             }
             [SExpr::Symbol(_, def_sym), SExpr::Symbol(_, var_sym), val] if def_sym == DEF => {
                 self.eval_def(ns, locals, var_sym, val.clone())
+            }
+            // (in-ns name) — bug #12's missing arm, mirroring `emit_in_ns`:
+            // create-if-absent (which refers core), switch current, yield nil.
+            [SExpr::Symbol(_, s), SExpr::Symbol(_, ns_name)] if s == IN_NS => {
+                ns.create_namespace(ns_name);
+                ns.set_current(ns_name);
+                Ok(SExpr::List(vec![]))
+            }
+            // (let [a 1 b (+ a 1)] body…) — sequential binds in a child scope;
+            // multi-expression body returns the last value, like the JIT's
+            // lower_block. Annotations aren't meaningful here (untyped
+            // walker), so only bare symbols bind.
+            [SExpr::Symbol(_, s), SExpr::Vector(bindings), body @ ..] if s == LET => {
+                if bindings.len() % 2 != 0 {
+                    bail!("let: bindings must be [name value] pairs, got {} forms", bindings.len());
+                }
+                let mut scope = locals.clone();
+                for pair in bindings.chunks(2) {
+                    let [SExpr::Symbol(_, name), val] = pair else {
+                        bail!("let: binding name must be a bare symbol, found {}", pair[0]);
+                    };
+                    let v = self.eval_expr(ns, &mut scope, val.clone())?;
+                    scope.insert(name.clone(), v);
+                }
+                let mut result = SExpr::List(vec![]);
+                for e in body {
+                    result = self.eval_expr(ns, &mut scope, e.clone())?;
+                }
+                Ok(result)
+            }
+            // (do e1 e2 …) — evaluate in order, return the last (nil when empty).
+            [SExpr::Symbol(_, s), rest @ ..] if s == DO => {
+                let mut result = SExpr::List(vec![]);
+                for e in rest {
+                    result = self.eval_expr(ns, locals, e.clone())?;
+                }
+                Ok(result)
             }
             _ => self.eval_apply(ns, locals, items),
         }
@@ -631,6 +703,68 @@ mod evaluator_tests {
     #[test]
     fn eval_quoted_exprs() {
         assert_eq!(eval_display("'(+ 1 2 3)"), "(+ 1 2 3)");
+    }
+
+    // ===== Interpreter-parity arms (bug #12 batch: in-ns / let / do / nil) =====
+
+    #[test]
+    fn eval_let_binds_sequentially_in_a_child_scope() {
+        assert_eq!(eval_display("(let [a 1 b (+ a 1)] (+ a b))"), "3");
+        // Multi-expression body returns the last value.
+        assert_eq!(eval_display("(let [x 5] (+ x 1) (+ x 2))"), "7");
+        // Inner shadow does not leak out.
+        assert_eq!(eval_display("(let [x 1] (let [x 2] x))"), "2");
+        assert!(eval_str("(let [x] x)").is_err(), "odd binding forms error");
+    }
+
+    #[test]
+    fn eval_do_returns_last_and_nil_when_empty() {
+        assert_eq!(eval_display("(do 1 2 3)"), "3");
+        assert_eq!(eval_str("(do)").unwrap(), SExpr::List(vec![]));
+    }
+
+    #[test]
+    fn eval_bare_nil_is_the_empty_list() {
+        assert_eq!(eval_str("nil").unwrap(), SExpr::List(vec![]));
+        // ...and behaves as the falsy branch value `when`-style expansions
+        // produce: (if false 1 nil).
+        assert_eq!(eval_str("(if false 1 nil)").unwrap(), SExpr::List(vec![]));
+    }
+
+    #[test]
+    fn eval_in_ns_switches_and_creates() {
+        let tokens = tokenize("(in-ns scratch) (def x 42) x").unwrap();
+        let mut ns = Namespaces::new_default();
+        let ast = parse(&tokens, &ns).unwrap();
+        let mut i = Interpreter::new(&mut ns);
+        assert_eq!(i.eval(&mut ns, ast).unwrap(), SExpr::Int(42));
+        assert!(ns.is_current("scratch"), "in-ns must switch the current namespace");
+    }
+
+    #[test]
+    fn interpreter_mode_loads_the_prelude_and_runs_macros() {
+        // Bug #12 end-to-end: constructing an interpreted-mode Tantalisp
+        // loads prelude.tlsp (whose first form is `(in-ns core)`), and the
+        // defn/when/unless macros both EXPAND and their expansions RUN
+        // (let/do/nil arms all exercised).
+        let mut lisp = crate::Tantalisp::new(false, true, false)
+            .expect("interpreted-mode construction must survive prelude loading");
+        lisp.eval("(defn double [x] (* x 2))").unwrap();
+        assert_eq!(lisp.eval("(double 21)").unwrap(), "42");
+        assert_eq!(lisp.eval("(when true 7)").unwrap(), "7");
+        assert_eq!(lisp.eval("(unless false 9)").unwrap(), "9");
+        assert_eq!(lisp.eval("(let [a 2 b 3] (do (* a b)))").unwrap(), "6");
+        // Prelude HOFs work through the builtin `seq` (lists/vectors/strings
+        // statically — the protocol seq stays JIT-only with core.tlsp).
+        assert_eq!(lisp.eval("(map (fn [x] (* x 2)) (list 1 2 3))").unwrap(), "(2 4 6)");
+        assert_eq!(lisp.eval("(filter (fn [x] (> x 1)) (list 1 2 3))").unwrap(), "(2 3)");
+        assert_eq!(lisp.eval("(reverse (list 1 2 3))").unwrap(), "(3 2 1)");
+        assert_eq!(lisp.eval("(take 2 (range 9))").unwrap(), "(0 1)");
+        // A JIT-only name fails HONESTLY — the old parallel interner aliased
+        // foreign ids into unrelated builtin slots (seq silently called str).
+        let e = lisp.eval("(reduce-internal (list 1) 0 0)").unwrap_err().to_string();
+        assert!(e.contains("no value") || e.contains("Undefined variable"),
+            "foreign names must error honestly, not alias into builtin slots: {e}");
     }
 
     // ===== Arithmetic Tests =====
