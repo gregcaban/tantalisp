@@ -1,0 +1,382 @@
+{
+  "schema": 1,
+  "timestamp_utc": "2026-08-10T06:09:20Z",
+  "commit": "87ae46f9951c994967ccd574617cadbdae00b588",
+  "dirty": true,
+  "label": "post-phase-O-clean-cpu",
+  "machine": {
+    "host": "GMCMac.local",
+    "os": "macos",
+    "arch": "x86_64",
+    "cpu": "Intel(R) Core(TM) i9-9980HK CPU @ 2.40GHz",
+    "cores": 16
+  },
+  "defaults": {
+    "warmup": 3,
+    "iters": 10
+  },
+  "benchmarks": [
+    {
+      "name": "boyer",
+      "impl": "tantalisp",
+      "params": {
+        "warmup": 3,
+        "iters": 10
+      },
+      "warmup_ns": [
+        7667917667,
+        3879022,
+        4730731
+      ],
+      "iters_ns": [
+        4418405,
+        4989004,
+        4584800,
+        4114440,
+        4502178,
+        4289711,
+        3888107,
+        3938152,
+        3718154,
+        3851561
+      ],
+      "result": "3",
+      "expected": "3",
+      "ok": true,
+      "process_wall_ms": 13594.810657,
+      "timeout": false
+    },
+    {
+      "name": "browse",
+      "impl": "tantalisp",
+      "params": {
+        "warmup": 3,
+        "iters": 10
+      },
+      "warmup_ns": [
+        292408822,
+        6511925,
+        6980073
+      ],
+      "iters_ns": [
+        8346241,
+        7837529,
+        7688905,
+        8839780,
+        9262695,
+        7521129,
+        7463364,
+        8405097,
+        8729416,
+        8873701
+      ],
+      "result": "100",
+      "expected": "100",
+      "ok": true,
+      "process_wall_ms": 3010.460901,
+      "timeout": false
+    },
+    {
+      "name": "deriv",
+      "impl": "tantalisp",
+      "params": {
+        "warmup": 3,
+        "iters": 10
+      },
+      "warmup_ns": [
+        1088990595,
+        4609860,
+        4375843
+      ],
+      "iters_ns": [
+        4027326,
+        3811528,
+        3827273,
+        3804748,
+        4028297,
+        3755037,
+        3716905,
+        3717558,
+        3783528,
+        3777545
+      ],
+      "result": "2300",
+      "expected": "2300",
+      "ok": true,
+      "process_wall_ms": 3732.879945,
+      "timeout": false
+    },
+    {
+      "name": "div2",
+      "impl": "tantalisp",
+      "params": {
+        "warmup": 3,
+        "iters": 10
+      },
+      "warmup_ns": [
+        135720,
+        170415,
+        232919
+      ],
+      "iters_ns": [
+        139438,
+        139294,
+        139303,
+        139273,
+        139300,
+        139287,
+        139275,
+        139304,
+        139282,
+        139293
+      ],
+      "result": "500000",
+      "expected": "500000",
+      "ok": true,
+      "process_wall_ms": 1699.3723200000002,
+      "timeout": false
+    },
+    {
+      "name": "fib",
+      "impl": "tantalisp",
+      "params": {
+        "warmup": 3,
+        "iters": 10
+      },
+      "warmup_ns": [
+        2797151,
+        2772046,
+        2933271
+      ],
+      "iters_ns": [
+        2928849,
+        2927302,
+        2781421,
+        2763001,
+        2775218,
+        2776184,
+        2817017,
+        2782243,
+        2806029,
+        2762258
+      ],
+      "result": "1346269",
+      "expected": "1346269",
+      "ok": true,
+      "process_wall_ms": 1805.268578,
+      "timeout": false
+    },
+    {
+      "name": "mapfilter",
+      "impl": "tantalisp",
+      "params": {
+        "warmup": 3,
+        "iters": 10
+      },
+      "warmup_ns": [
+        2050831,
+        2398159,
+        2144104
+      ],
+      "iters_ns": [
+        2067481,
+        2117248,
+        1904064,
+        1859305,
+        2476118,
+        2163308,
+        2025071,
+        2164649,
+        2897962,
+        2015069
+      ],
+      "result": "11719374",
+      "expected": "11719374",
+      "ok": true,
+      "process_wall_ms": 1862.348827,
+      "timeout": false
+    },
+    {
+      "name": "respec",
+      "impl": "tantalisp",
+      "params": {
+        "warmup": 5,
+        "iters": 10
+      },
+      "warmup_ns": [
+        10852,
+        7551,
+        7365,
+        7283,
+        7734
+      ],
+      "iters_ns": [
+        8812,
+        7155,
+        7214,
+        7141,
+        7119,
+        7103,
+        7200,
+        7556,
+        7252,
+        7307
+      ],
+      "result": "(2000 2000.0)",
+      "expected": "(2000 2000.0)",
+      "ok": true,
+      "process_wall_ms": 1724.999599,
+      "timeout": false
+    },
+    {
+      "name": "sum",
+      "impl": "tantalisp",
+      "params": {
+        "warmup": 3,
+        "iters": 10
+      },
+      "warmup_ns": [
+        143426,
+        143287,
+        143267
+      ],
+      "iters_ns": [
+        161908,
+        161768,
+        161763,
+        163208,
+        177225,
+        164763,
+        162540,
+        162626,
+        162165,
+        161914
+      ],
+      "result": "125000250000",
+      "expected": "125000250000",
+      "ok": true,
+      "process_wall_ms": 1692.28289,
+      "timeout": false
+    },
+    {
+      "name": "sumf",
+      "impl": "tantalisp",
+      "params": {
+        "warmup": 3,
+        "iters": 10
+      },
+      "warmup_ns": [
+        1710563,
+        1616519,
+        1617559
+      ],
+      "iters_ns": [
+        1518289,
+        2050230,
+        1388766,
+        1521525,
+        1629837,
+        1502734,
+        1353178,
+        1412454,
+        1422642,
+        1376030
+      ],
+      "result": "31996000.0",
+      "expected": "31996000.0",
+      "ok": true,
+      "process_wall_ms": 1765.7637889999999,
+      "timeout": false
+    },
+    {
+      "name": "tak",
+      "impl": "tantalisp",
+      "params": {
+        "warmup": 3,
+        "iters": 10
+      },
+      "warmup_ns": [
+        4002204,
+        3886894,
+        3532374
+      ],
+      "iters_ns": [
+        3258981,
+        3326815,
+        3283995,
+        3354188,
+        3831552,
+        3271770,
+        3462775,
+        3260064,
+        3250612,
+        3756582
+      ],
+      "result": "7",
+      "expected": "7",
+      "ok": true,
+      "process_wall_ms": 1811.958529,
+      "timeout": false
+    },
+    {
+      "name": "takl",
+      "impl": "tantalisp",
+      "params": {
+        "warmup": 3,
+        "iters": 10
+      },
+      "warmup_ns": [
+        43861170,
+        7635901,
+        7401303
+      ],
+      "iters_ns": [
+        7362181,
+        7384411,
+        7245261,
+        7331964,
+        7640312,
+        7539180,
+        7241182,
+        7297926,
+        7261474,
+        7061540
+      ],
+      "result": "(7 6 5 4 3 2 1)",
+      "expected": "(7 6 5 4 3 2 1)",
+      "ok": true,
+      "process_wall_ms": 1967.639459,
+      "timeout": false
+    },
+    {
+      "name": "triang",
+      "impl": "tantalisp",
+      "params": {
+        "warmup": 3,
+        "iters": 10
+      },
+      "warmup_ns": [
+        230,
+        87,
+        82
+      ],
+      "iters_ns": [
+        279,
+        114,
+        118,
+        111,
+        112,
+        99,
+        100,
+        98,
+        101,
+        98
+      ],
+      "result": "5050",
+      "expected": "5050",
+      "ok": true,
+      "process_wall_ms": 1673.322291,
+      "timeout": false
+    }
+  ]
+}
