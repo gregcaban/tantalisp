@@ -1,105 +1,277 @@
-# Tantalisp Standard Library (Prelude)
+# The Tantalisp Standard Library
 
-The prelude is automatically loaded when starting the REPL. It provides common functional programming utilities.
+`core.tlsp` (protocols and their built-in implementations) and `prelude.tlsp`
+(this library) are loaded automatically at startup into the `core` namespace,
+which every namespace refers — so all of these names resolve bare, everywhere.
 
-## List Processing Functions
+Everything here is written **in Tantalisp**, driven by the core protocols
+(`Seqable`, `Seq`, `Reducible`, `Counted`, `Conjable`, `Ord`, …). That is why
+a single `map` works over lists, vectors, strings, maps, sets and any user
+type with a `Seqable` impl — and why adding an impl to your own `deftype`
+brings the whole library with it.
 
-### `map`
-Apply a function to each element of a list.
+The design rationale, the full clojure.core cross-check, and the list of what
+is deliberately out of scope live in `proposals/core-stdlib.md`.
 
-**Usage**: `(map (fn [x] (+ x 1)) (list 1 2 3))` → `(2 3 4)`
+---
 
-### `filter`
-Keep only elements that satisfy a predicate.
+## Differences from Clojure worth knowing up front
 
-**Usage**: `(filter (fn [x] (> x 2)) (list 1 2 3 4))` → `(3 4)`
+| | |
+| --- | --- |
+| `'()` **is** `nil` | The empty list is falsey and identical to nil. `(if '() :y :n)` → `:n`. Nil-punning is the `Seq` protocol's law here. |
+| `rest` ≡ `next` | Both nil-pun at the end of a sequence. |
+| No laziness | `repeat`, `repeatedly`, `iterate` and `cycle` all take a **count** first: `(repeat 3 :x)`, `(iterate 4 inc 0)`. Infinite sequences are not expressible. |
+| `(= 2 2.0)` is `false` | `=` is type-strict. Use `==` for numeric comparison across Int/Float. |
+| `vec` is Clojure's `vector` | `(vec 1 2 3)` → `[1 2 3]`. To convert a collection, use `(into [] coll)`. `vector` is also defined as the same constructor. |
+| `case` is O(n) | It expands to a `cond` of `=` tests, not a jump table. Semantics are Clojure's. |
+| Keywords are not callable | Use `(get m :k)`, not `(:k m)`. |
+| No `apply` | Use `reduce`: `(reduce + 0 xs)` rather than `(apply + xs)`. |
+| No destructuring | `fn` and `let` bind bare symbols (optionally annotated, `x@Int`). |
+| Builtins are not first-class | Only binary arithmetic and comparison operators can be passed as values. Write `(remove (fn [x] (nil? x)) xs)`, not `(remove nil? xs)`. |
+| `partial` beyond one arg | Safe on your own functions; **not** on builtins — `((partial + 10 20) 5)` silently returns 30. |
 
-### `reduce`
-Fold a list from the left with an accumulator.
+Tantalisp keeps five older spellings alongside the Clojure names:
+`length` (= `count`), `any` (≈ `some`, but returns a Bool), `all` (= `every?`),
+`append` (= two-argument `concat`), and `sum` (= `(reduce + 0 …)`).
 
-**Usage**: `(reduce + 0 (list 1 2 3 4))` → `10`
+---
 
-### `append`
-Concatenate two lists.
+## Control flow
 
-**Usage**: `(append (list 1 2) (list 3 4))` → `(1 2 3 4)`
+```clojure
+(and 1 2 3)          ; => 3      — yields the last truthy form
+(or nil 2)           ; => 2      — yields the first truthy form
+(not nil)            ; => true
 
-### `reverse`
-Reverse a list.
+(cond (> x 10) :big
+      (> x 5)  :medium
+      :else    :small)
 
-**Usage**: `(reverse (list 1 2 3))` → `(3 2 1)`
+(case x 1 :one 2 :two :other)
+(condp = x 1 :one 2 :two :other)
 
-## List Query Functions
+(when-not done? (println "still going"))
+(if-not done? :working :finished)
 
-### `length`
-Count the number of elements in a list.
-
-**Usage**: `(length (list 1 2 3))` → `3`
-
-### `sum`
-Add all numbers in a list.
-
-**Usage**: `(sum (list 1 2 3 4))` → `10`
-
-### `any`
-Check if any element satisfies a predicate.
-
-**Usage**: `(any (fn [x] (> x 3)) (list 1 2 3 4))` → `:true`
-
-### `all`
-Check if all elements satisfy a predicate.
-
-**Usage**: `(all (fn [x] (> x 0)) (list 1 2 3))` → `:true`
-
-## List Slicing Functions
-
-### `take`
-Take the first n elements from a list.
-
-**Usage**: `(take 2 (list 1 2 3 4))` → `(1 2)`
-
-### `drop`
-Drop the first n elements from a list.
-
-**Usage**: `(drop 2 (list 1 2 3 4))` → `(3 4)`
-
-## List Generation Functions
-
-### `range`
-Generate a list of numbers from 0 to n (exclusive).
-
-**Usage**: `(range 5)` → `(0 1 2 3 4)`
-
-**Usage**: `(range 10)` → `(0 1 2 3 4 5 6 7 8 9)`
-
-## Examples
-
-```lisp
-# Generate a range of numbers
-(range 0 10)
-# → (0 1 2 3 4 5 6 7 8 9)
-
-# Double all numbers
-(map (fn [x] (* x 2)) (list 1 2 3 4 5))
-# → (2 4 6 8 10)
-
-# Double numbers in a range
-(map (fn [x] (* x 2)) (range 5))
-# → (0 2 4 6 8)
-
-# Get only positive numbers
-(filter (fn [x] (> x 0)) (list -2 -1 0 1 2))
-# → (1 2)
-
-# Calculate factorial using reduce
-(reduce * 1 (list 1 2 3 4 5))
-# → 120
-
-# Check if all numbers are even
-(all (fn [x] (= 0 (- x (* 2 (/ x 2))))) (list 2 4 6))
-# → :true
-
-# Complex example: sum of squares of even numbers
-(sum (map (fn [x] (* x x)) (filter (fn [x] (= 0 (- x (* 2 (/ x 2))))) (list 1 2 3 4 5))))
-# → 20  (2² + 4² = 4 + 16 = 20)
+(if-let   [v (get m :k)] (* v 2) :missing)
+(when-let [v (get m :k)] (* v 2))
+(if-some  [v (get m :k)] :present :absent)   ; tests nil, so `false` passes
+(when-first [x coll] (println x))
 ```
+
+`comment` discards its body. `declare` forward-declares names as nil.
+`defn-` is an alias for `defn` (there is no privacy system). `assert` reports
+a failure but cannot abort — there is no `throw`. `time` prints elapsed
+nanoseconds and returns the value.
+
+### Threading
+
+```clojure
+(-> 5 (* 2) (+ 1))              ; => 11   thread FIRST
+(->> 5 (- 20))                  ; => 15   thread LAST
+(some-> nil (+ 1))              ; => nil  stops at the first nil
+(as-> 5 v (* v 2) (+ v 1))      ; => 11   bind explicitly
+(cond-> 5 true (+ 1) false (* 100))   ; => 6
+(doto coll (println))           ; thread first, return the original
+```
+
+---
+
+## Numbers
+
+```clojure
+(inc 1) (dec 5)                 ; => 2, 4
+(abs -3)                        ; => 3
+(max 1 5 3) (min 4 2 9)         ; => 5, 2      variadic
+(quot 7 2) (rem 7 2)            ; => 3, 1      rem takes the dividend's sign
+(compare 1 2)                   ; => -1        works on anything with an Ord impl
+(min-key abs -3 2) (max-key abs -3 2)
+(== 2 2.0)                      ; => true      numeric equality across the tower
+(not= 1 2)                      ; => true
+```
+
+Predicates: `zero?` `pos?` `neg?` `even?` `odd?` `number?` `int?` `float?`
+`integer?` `double?` `pos-int?` `neg-int?` `nat-int?`.
+
+---
+
+## Predicates
+
+`nil?` `some?` `true?` `false?` `boolean` `boolean?` `bool?` `string?`
+`symbol?` `keyword?` `char?` `fn?` `ifn?` `map?` `vector?` `set?` `list?`
+`coll?` `seq?` `sequential?` `associative?` `any?`
+
+`seqable?` `counted?` `indexed?` `reducible?` are written with `satisfies?`,
+so they answer honestly for user types as impls are registered.
+
+---
+
+## Functions
+
+```clojure
+(identity 7)                    ; => 7
+((constantly 3) 99)             ; => 3
+((comp inc inc) 1)              ; => 3
+((complement zero?) 1)          ; => true
+((partial + 10) 5)              ; => 15    one pre-bound arg is always safe
+((fnil inc 0) nil)              ; => 1
+((juxt inc dec) 5)              ; => [6 4]
+((every-pred pos? even?) 4)     ; => true
+((some-fn neg? even?) 4)        ; => true
+```
+
+All returned functions take one argument.
+
+---
+
+## Sequences
+
+Every function below accepts anything `Seqable` — list, vector, string, map,
+set, or your own type.
+
+### Access
+
+```clojure
+(first coll) (rest coll) (next coll) (second coll) (last coll) (butlast coll)
+(ffirst coll) (fnext coll) (nfirst coll) (nnext coll)
+(nth coll 2) (count coll) (empty? coll)
+(empty coll)        ; an empty collection of the SAME kind
+(not-empty coll)    ; the collection, or nil if it is empty
+```
+
+### Transform
+
+```clojure
+(map inc [1 2 3])                       ; => (2 3 4)
+(mapv inc [1 2])                        ; => [2 3]
+(map-indexed (fn [i x] [i x]) [:a :b])  ; => ([0 :a] [1 :b])
+(mapcat (fn [x] (list x x)) [1 2])      ; => (1 1 2 2)
+(filter even? [1 2 3 4])                ; => (2 4)
+(filterv even? [1 2 3 4])               ; => [2 4]
+(remove even? [1 2 3 4])                ; => (1 3)
+(keep (fn [x] (if (even? x) x nil)) [1 2 3 4])   ; => (2 4)
+(keep-indexed f coll)
+(replace {1 :one} [1 2])                ; => (:one 2)
+(reverse [1 2 3])                       ; => (3 2 1)
+```
+
+### Slice and partition
+
+```clojure
+(take 2 coll) (drop 2 coll)
+(take-while pred coll) (drop-while pred coll)
+(take-last 2 coll) (drop-last 1 coll) (take-nth 2 coll)
+(nthrest coll 2) (nthnext coll 2)
+(split-at 2 [1 2 3])                    ; => [(1 2) (3)]
+(split-with even? [2 4 5])              ; => [(2 4) (5)]
+(subvec [1 2 3 4] 1 3)                  ; => [2 3]
+
+(partition 2 [1 2 3 4 5])               ; => ((1 2) (3 4))
+(partition 2 1 [1 2 3])                 ; => ((1 2) (2 3))     n, step, coll
+(partition-all 2 [1 2 3])               ; => ((1 2) (3))
+(partition-by even? [1 3 2 4 5])        ; => ((1 3) (2 4) (5))
+(interpose 0 [1 2 3])                   ; => (1 0 2 0 3)
+(interleave [1 2] [:a :b])              ; => (1 :a 2 :b)
+```
+
+### Reduce and build
+
+```clojure
+(reduce + 0 [1 2 3])                    ; => 6
+(reductions + 0 [1 2 3])                ; => (0 1 3 6)
+(reduce-kv (fn [acc k v] (+ acc v)) 0 {:a 1 :b 2})   ; => 3
+(into [] '(1 2))                        ; => [1 2]     builds into ANY collection
+(into #{} [1 1 2])                      ; => #{1 2}
+(set coll) (vector 1 2 3)
+(list* 1 [2 3])                         ; => (1 2 3)
+(zipmap [:a :b] [1 2])                  ; => {:a 1 :b 2}
+(run! println coll)                     ; side effects, returns nil
+(doseq [x coll] (println x))
+(dotimes [i 3] (println i))
+```
+
+`doall` and `dorun` exist and are no-ops — evaluation is eager.
+
+### Search and test
+
+```clojure
+(some even? [1 3 4])                    ; => true   the first truthy (pred x)
+(every? even? [2 4])                    ; => true
+(not-any? even? [1 3]) (not-every? even? [2 3])
+(distinct [1 2 1 3])                    ; => (1 2 3)
+(distinct? coll) (dedupe [1 1 2])
+(flatten [1 [2 [3]]])                   ; => (1 2 3)
+(frequencies [:a :b :a])                ; => {:a 2 :b 1}
+(group-by even? [1 2 3 4])              ; => {false (1 3) true (2 4)}
+```
+
+### Order
+
+```clojure
+(sort [3 1 2])                          ; => (1 2 3)
+(sort-by (fn [x] (- 0 x)) [1 3 2])      ; => (3 2 1)
+(sort-with > [1 3 2])                   ; => (3 2 1)   explicit comparator
+```
+
+Merge sort, driven by `Ord`'s `<` — so it sorts anything with an `Ord` impl.
+
+### Generate (count first — no laziness)
+
+```clojure
+(range 5)                               ; => (0 1 2 3 4)
+(range-from 2 5)                        ; => (2 3 4)
+(range-step 0 10 3)                     ; => (0 3 6 9)
+(repeat 3 :x)                           ; => (:x :x :x)
+(repeatedly 3 f) (iterate 4 inc 0) (cycle 5 [1 2])
+(tree-seq branch? children node)
+```
+
+---
+
+## Maps and sets
+
+```clojure
+(get m :k) (assoc m :k 1) (dissoc m :k) (contains? m :k)
+(keys m) (vals m) (merge a b)
+
+(get-in {:a {:b 1}} [:a :b])            ; => 1
+(assoc-in {} [:a :b] 1)                 ; => {:a {:b 1}}
+(update {:a 1} :a inc)                  ; => {:a 2}
+(update-in {:a {:b 1}} [:a :b] inc)     ; => {:a {:b 2}}
+(update-keys m f) (update-vals m f)
+(select-keys {:a 1 :b 2} [:a])          ; => {:a 1}
+(merge-with + {:a 1} {:a 10})           ; => {:a 11}
+```
+
+A map entry is a two-element vector, so:
+
+```clojure
+(key [:a 1]) (val [:a 1]) (map-entry? e)
+(find {:a 1} :a)                        ; => [:a 1], or nil
+```
+
+Sets: `hash-set` `disj` `union` `intersection` `difference` `subset?`
+`superset?`.
+
+---
+
+## Strings
+
+Strings are `Seqable Char`, so the whole sequence library already works on
+them:
+
+```clojure
+(count "hello")                         ; => 5      characters, not bytes
+(first "hi")                            ; => \h
+(take 2 "hello")                        ; => (\h \e)
+(reverse "abc")                         ; => (\c \b \a)
+(every? (fn [c] (char? c)) "abc")       ; => true
+(str "a" 1 2.5 \x)                      ; => "a12.5x"
+```
+
+A dedicated string library (`subs`, `split`, `join`, `trim`, `index-of`,
+`upper-case`, …) is specified in `proposals/core-stdlib.md` §5.6 and is
+**not yet implemented** — it is blocked on a substring primitive; see §4.2
+there. There is no string escape syntax: use the `\newline`, `\tab`,
+`\return` and `\space` character literals with `str`.

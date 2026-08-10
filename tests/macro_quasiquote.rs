@@ -102,9 +102,24 @@ fn macroexpand_prelude_macros() {
 
 #[test]
 fn macroexpand_shows_gensym() {
+    // The CONTRACT is that `t#` becomes one fresh symbol used consistently
+    // throughout the expansion — not that the counter reads any particular
+    // number. Asserting the literal `t__1` made this test a hostage to how
+    // many gensyms the prelude happens to burn before user code runs (it
+    // reads t__19 now that the prelude carries the L1 macros).
     let mut t = fresh();
     t.eval(OR).unwrap();
-    assert_eq!(t.eval("(macroexpand '(or 3 4))").unwrap(), "(let [t__1 3] (if t__1 t__1 4))");
+    let expanded = t.eval("(macroexpand '(or 3 4))").unwrap();
+
+    let sym = expanded
+        .strip_prefix("(let [")
+        .and_then(|s| s.split_once(' '))
+        .map(|(sym, _)| sym.to_string())
+        .unwrap_or_else(|| panic!("unexpected expansion shape: {expanded}"));
+
+    assert!(sym.starts_with("t__"), "gensym must derive from `t#`, got `{sym}` in {expanded}");
+    assert_eq!(expanded, format!("(let [{sym} 3] (if {sym} {sym} 4))"),
+        "the same gensym must appear at every occurrence");
 }
 
 #[test]

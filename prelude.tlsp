@@ -1,3 +1,27 @@
+;; prelude.tlsp — the Tantalisp standard library.
+;;
+;; Loaded after core.tlsp (which owns the protocol declarations and the
+;; builtin impls) in every mode. Design and the full clojure.core cross-check
+;; live in proposals/core-stdlib.md; the user-facing reference is
+;; docs/PRELUDE.md.
+;;
+;; ORDER MATTERS. A `defn` body is compiled when the form is read, so every
+;; global it references must already be defined. Macro-expansion-time helpers
+;; (thread-first-step, case-clauses, …) are ordinary functions and follow the
+;; same rule. The file is therefore laid out bottom-up:
+;;
+;;   S0  base seq walk       map/filter/reduce/append/take/drop/…
+;;   L1  logic + control     not/and/or/cond/threading/case/…
+;;   L2  numerics + preds    inc/max/compare/zero?/…
+;;   L3  combinators         identity/comp/partial/juxt/…
+;;   L4  seq library         the bulk — everything Seqable-driven
+;;   L5  map library         get-in/update/select-keys/…
+;;   NS  the `ns` macro
+;;
+;; Naming: where Tantalisp already had a non-Clojure spelling (length, any,
+;; all, append, sum) it is KEPT — the benchmark suite and codegen_test.rs
+;; depend on those names — and the clojure.core name is defined beside it.
+
 (in-ns core)
 
 (defmacro defn [name params & body]
@@ -8,6 +32,13 @@
 
 (defmacro unless [test & body]
   `(if ~test nil (do ~@body)))
+
+;; ===========================================================================
+;; S0 — the base sequence walk
+;; ===========================================================================
+;;
+;; Every one of these is driven by (seq coll) + first/rest, so they work on
+;; lists, vectors, strings, maps, sets and any user type with a Seqable impl.
 
 (defn map-helper [f s]
   (if s
@@ -64,24 +95,27 @@
 (defn append [xs ys]
   (append-helper (seq xs) (append-helper (seq ys) '())))
 
+;; `<= 0` rather than `= 0`: a NEGATIVE count must stop immediately, not walk
+;; the whole sequence. take-last/drop-last below compute (count - n), which
+;; goes negative whenever n exceeds the length.
 (defn take-helper [n s]
-  (if (= n 0)
+  (if (<= n 0)
     '()
     (if s
       (cons (first s) (take-helper (- n 1) (rest s)))
       '())))
 
-(defn take [n coll]
+(defn take [n@Int coll]
   (take-helper n (seq coll)))
 
 (defn drop-helper [n s]
-  (if (= n 0)
+  (if (<= n 0)
     s
     (if s
       (drop-helper (- n 1) (rest s))
       '())))
 
-(defn drop [n coll]
+(defn drop [n@Int coll]
   (drop-helper n (seq coll)))
 
 (defn any-helper [pred s]
@@ -109,8 +143,788 @@
     '()
     (cons current (range-helper (+ current 1) end))))
 
-(defn range [n]
+(defn range [n@Int]
   (range-helper 0 n))
+
+;; ===========================================================================
+;; L1 — logic and control flow  (proposals/core-stdlib.md §5.1)
+;; ===========================================================================
+
+;; `not` is a FUNCTION, not a macro: it gets passed as a value to complement,
+;; remove and friends. Operator::Not exists in the enum but has no
+;; parse_primop row — deliberately left dead, since this inlines to the same
+;; `if`.
+(defn not [x] (if x false true))
+
+;; Short-circuiting, with Clojure's VALUE semantics: `and` yields the last
+;; truthy form (or the first falsey one), `or` the first truthy one. Each form
+;; binds to a gensym so it is evaluated exactly once.
+(defmacro and [& forms]
+  (if forms
+    (if (rest forms)
+      `(let [v# ~(first forms)] (if v# (and ~@(rest forms)) v#))
+      (first forms))
+    true))
+
+(defmacro or [& forms]
+  (if forms
+    (if (rest forms)
+      `(let [v# ~(first forms)] (if v# v# (or ~@(rest forms))))
+      (first forms))
+    nil))
+
+;; `:else` is not special — it is simply a truthy keyword, exactly as in
+;; Clojure. A clause list that runs out yields nil.
+(defmacro cond [& clauses]
+  (if clauses
+    `(if ~(first clauses)
+       ~(first (rest clauses))
+       (cond ~@(rest (rest clauses))))
+    nil))
+
+(defmacro if-not [test then else]
+  `(if ~test ~else ~then))
+
+(defmacro when-not [test & body]
+  `(if ~test nil (do ~@body)))
+
+;; Single binding pair only — there is no destructuring (core-stdlib.md §2.1).
+(defmacro if-let [bindings then else]
+  `(let [~(first bindings) ~(first (rest bindings))]
+     (if ~(first bindings) ~then ~else)))
+
+(defmacro when-let [bindings & body]
+  `(let [~(first bindings) ~(first (rest bindings))]
+     (if ~(first bindings) (do ~@body) nil)))
+
+;; if-some / when-some test nil-ness rather than truthiness, so `false` passes.
+(defmacro if-some [bindings then else]
+  `(let [~(first bindings) ~(first (rest bindings))]
+     (if (nil? ~(first bindings)) ~else ~then)))
+
+(defmacro when-some [bindings & body]
+  `(let [~(first bindings) ~(first (rest bindings))]
+     (if (nil? ~(first bindings)) nil (do ~@body))))
+
+(defmacro when-first [bindings & body]
+  `(let [s# (seq ~(first (rest bindings)))]
+     (if s# (let [~(first bindings) (first s#)] (do ~@body)) nil)))
+
+;; ---- Threading macros ----
+;;
+;; The two step helpers run at MACRO-EXPANSION time; the `ns` macro's
+;; ns-expand-clauses helpers at the bottom of this file are the existing
+;; precedent for that.
+
+(defn thread-first-step [x form]
+  (if (list? form)
+    (cons (first form) (cons x (rest form)))
+    (list form x)))
+
+(defn thread-last-step [x form]
+  (if (list? form)
+    (cons (first form) (append (rest form) (list x)))
+    (list form x)))
+
+(defmacro -> [x & forms]
+  (if forms
+    `(-> ~(thread-first-step x (first forms)) ~@(rest forms))
+    x))
+
+(defmacro ->> [x & forms]
+  (if forms
+    `(->> ~(thread-last-step x (first forms)) ~@(rest forms))
+    x))
+
+(defmacro some-> [x & forms]
+  (if forms
+    `(let [v# ~x]
+       (if (nil? v#)
+         nil
+         (some-> ~(thread-first-step 'v# (first forms)) ~@(rest forms))))
+    x))
+
+(defmacro some->> [x & forms]
+  (if forms
+    `(let [v# ~x]
+       (if (nil? v#)
+         nil
+         (some->> ~(thread-last-step 'v# (first forms)) ~@(rest forms))))
+    x))
+
+(defmacro as-> [expr name & forms]
+  (if forms
+    `(let [~name ~expr] (as-> ~(first forms) ~name ~@(rest forms)))
+    expr))
+
+(defmacro cond-> [x & clauses]
+  (if clauses
+    `(let [v# ~x]
+       (cond-> (if ~(first clauses)
+                 ~(thread-first-step 'v# (first (rest clauses)))
+                 v#)
+               ~@(rest (rest clauses))))
+    x))
+
+(defmacro cond->> [x & clauses]
+  (if clauses
+    `(let [v# ~x]
+       (cond->> (if ~(first clauses)
+                  ~(thread-last-step 'v# (first (rest clauses)))
+                  v#)
+                ~@(rest (rest clauses))))
+    x))
+
+;; Thread-first and discard — portable despite its interop reputation.
+(defn doto-forms [sym forms]
+  (if forms
+    (cons (thread-first-step sym (first forms)) (doto-forms sym (rest forms)))
+    '()))
+
+(defmacro doto [x & forms]
+  `(let [v# ~x] (do ~@(doto-forms 'v# forms) v#)))
+
+;; ---- case / condp ----
+;;
+;; `case` expands to a `cond` of `=` tests: Clojure's semantics with O(n)
+;; dispatch rather than a constant-time jump table (core-stdlib.md §7). Test
+;; constants are NOT evaluated, matching Clojure.
+
+(defn case-clauses [sym clauses]
+  (if clauses
+    (if (rest clauses)
+      (cons (list '= sym (list 'quote (first clauses)))
+            (cons (first (rest clauses))
+                  (case-clauses sym (rest (rest clauses)))))
+      ;; an odd form at the tail is the default expression
+      (list :else (first clauses)))
+    '()))
+
+(defmacro case [e & clauses]
+  `(let [v# ~e] (cond ~@(case-clauses 'v# clauses))))
+
+(defn condp-clauses [pred sym clauses]
+  (if clauses
+    (if (rest clauses)
+      (cons (list pred (first clauses) sym)
+            (cons (first (rest clauses))
+                  (condp-clauses pred sym (rest (rest clauses)))))
+      (list :else (first clauses)))
+    '()))
+
+;; No :>> result-binding form (core-stdlib.md §5.1).
+(defmacro condp [pred expr & clauses]
+  `(let [v# ~expr] (cond ~@(condp-clauses pred 'v# clauses))))
+
+;; ---- Definition and diagnostic macros ----
+
+(defmacro comment [& body] nil)
+
+(defn declare-forms [names]
+  (if names
+    (cons (list 'def (first names) nil) (declare-forms (rest names)))
+    '()))
+
+(defmacro declare [& names]
+  (cons 'do (declare-forms names)))
+
+;; No privacy system — an alias, so ported code compiles (core-stdlib.md §7).
+(defmacro defn- [name params & body]
+  `(def ~name (fn ~params ~@body)))
+
+;; Degraded: reports, cannot abort — there is no `throw` (core-stdlib.md §3.12).
+(defmacro assert [test]
+  `(if ~test nil (println (str "Assertion failed: " '~test))))
+
+(defmacro time [expr]
+  `(let [start#  (nano-time)
+         result# ~expr
+         end#    (nano-time)]
+     (do (println (str "Elapsed: " (- end# start#) " ns")) result#)))
+
+;; ===========================================================================
+;; L2 — numerics and predicates  (proposals/core-stdlib.md §5.3, §5.7)
+;; ===========================================================================
+;;
+;; Numeric params are left UNANNOTATED on purpose: `+`/`<` already constrain
+;; them to Numeric through backward inference against Arith/Ord's declared
+;; signatures, and an explicit `@Int` would lock out the Float specialization.
+;; Count and index params ARE annotated `@Int` — nothing else pins them to a
+;; concrete type.
+
+(defn inc [n] (+ n 1))
+(defn dec [n] (- n 1))
+
+(defn zero? [n] (= n 0))
+(defn pos?  [n] (> n 0))
+(defn neg?  [n] (< n 0))
+
+(defn even? [n] (= (mod n 2) 0))
+(defn odd?  [n] (not (even? n)))
+
+(defn abs [n] (if (< n 0) (- 0 n) n))
+
+(defn max2 [a b] (if (> a b) a b))
+(defn min2 [a b] (if (< a b) a b))
+(defn max  [a b & more] (reduce max2 (max2 a b) more))
+(defn min  [a b & more] (reduce min2 (min2 a b) more))
+
+;; Int division already truncates, so quot is `/` on Ints.
+(defn quot [a b] (/ a b))
+(defn rem  [a b] (- a (* b (quot a b))))
+
+;; `=` is deliberately type-strict — (= 2 2.0) is false (numeric-tower.md).
+;; `==` is the coercing numeric comparison, expressed through Ord.
+(defn == [a b] (and (<= a b) (>= a b)))
+(defn not= [a b] (!= a b))
+
+;; -1 / 0 / 1, built on Ord's `<` — so it works for every type with an Ord
+;; impl, not just numbers.
+(defn compare [a b] (cond (< a b) -1 (< b a) 1 :else 0))
+
+(defn min-key [f a b] (if (< (f a) (f b)) a b))
+(defn max-key [f a b] (if (> (f a) (f b)) a b))
+
+(defn boolean [x] (if x true false))
+(defn some?   [x] (not (nil? x)))
+(defn true?   [x] (= x true))
+(defn false?  [x] (= x false))
+
+(defn boolean? [x] (bool? x))
+(defn integer? [x] (int? x))
+(defn double?  [x] (float? x))
+(defn pos-int? [x] (and (int? x) (> x 0)))
+(defn neg-int? [x] (and (int? x) (< x 0)))
+(defn nat-int? [x] (and (int? x) (>= x 0)))
+(defn ifn?     [x] (fn? x))
+(defn any?     [x] true)
+
+;; These are written with `satisfies?` rather than a hardcoded tag list, so
+;; they stay honest as user types register impls — a small but real payoff of
+;; having a protocol registry. (satisfies? means "has a SPECIFIC impl", so a
+;; type reaching a protocol only through extend-type Any answers false — see
+;; the CLAUDE.md note on `satisfies? Eq 5`.)
+(defn seqable?   [x] (satisfies? Seqable x))
+(defn counted?   [x] (satisfies? Counted x))
+(defn indexed?   [x] (satisfies? Indexed x))
+(defn reducible? [x] (satisfies? Reducible x))
+
+(defn coll?       [x] (or (list? x) (vector? x) (map? x) (set? x)))
+(defn sequential? [x] (or (list? x) (vector? x)))
+(defn seq?        [x] (list? x))
+(defn associative? [x] (or (map? x) (vector? x)))
+
+;; ===========================================================================
+;; L3 — function combinators  (proposals/core-stdlib.md §5.2)
+;; ===========================================================================
+;;
+;; Every returned function is 1-arity: composing over arbitrary arities needs
+;; `apply`, which needs compiler work (core-stdlib.md §4.1).
+
+(defn identity   [x] x)
+(defn constantly [x] (fn [_] x))
+(defn complement [f] (fn [x] (not (f x))))
+
+(defn comp2 [f g] (fn [x] (f (g x))))
+(defn comp  [& fs] (reduce comp2 identity fs))
+
+(defn partial1 [f a]     (fn [x] (f a x)))
+(defn partial2 [f a b]   (fn [x] (f a b x)))
+(defn partial3 [f a b c] (fn [x] (f a b c x)))
+
+;; Up to three pre-bound args; the fully general form needs `apply`.
+(defn partial [f a & more]
+  (cond (nil? more)        (partial1 f a)
+        (nil? (rest more))  (partial2 f a (first more))
+        :else               (partial3 f a (first more) (first (rest more)))))
+
+(defn fnil [f default] (fn [x] (if (nil? x) (f default) (f x))))
+
+(defn every-pred [& ps] (fn [x] (all (fn [p] (p x)) ps)))
+(defn some-fn    [& ps] (fn [x] (any (fn [p] (p x)) ps)))
+
+
+;; ===========================================================================
+;; L4 — the sequence library  (proposals/core-stdlib.md §5.4)
+;; ===========================================================================
+
+;; ---- Accessors ----
+;;
+;; Under nil-punning `rest` and `next` coincide (core-stdlib.md §7); `next` is
+;; defined anyway so ported code reads naturally.
+(defn next   [coll] (seq (rest coll)))
+(defn second [coll] (first (rest coll)))
+(defn ffirst [coll] (first (first coll)))
+(defn fnext  [coll] (first (rest coll)))
+(defn nfirst [coll] (rest (first coll)))
+(defn nnext  [coll] (rest (rest coll)))
+
+(defn last-helper [s]
+  (if (rest s) (last-helper (rest s)) (first s)))
+
+(defn last [coll]
+  (let [s (seq coll)] (if s (last-helper s) nil)))
+
+(defn butlast-helper [s]
+  (if (rest s) (cons (first s) (butlast-helper (rest s))) '()))
+
+(defn butlast [coll]
+  (let [s (seq coll)] (if s (butlast-helper s) '())))
+
+;; ---- Building an empty collection of the same kind ----
+;;
+;; `empty` + `conj` is a complete builder interface: enough to rebuild any
+;; collection from any seq while preserving its type. That is what into/mapv/
+;; filterv/group-by/frequencies all lean on. This predicate version works
+;; today; core-stdlib.md §6.2 makes the case for promoting it to a Conjable
+;; method so USER types get it too.
+(defn empty [coll]
+  (cond (vector? coll) []
+        (map? coll)    {}
+        (set? coll)    #{}
+        (string? coll) ""
+        :else          '()))
+
+(defn not-empty [coll] (if (seq coll) coll nil))
+
+;; A direct recursive walk rather than `(reduce conj to from)`, for two
+;; independent reasons: only BINARY ARITHMETIC primops are eta-expanded when
+;; referenced as a value (is_binary_primop in ir_builder), so a bare `conj`
+;; in function position is an undefined variable; and a persistent-collection
+;; accumulator handed across an INDIRECT (closure) call boundary is
+;; over-released — see the accumulator-through-a-reducing-fn bug in CLAUDE.md.
+(defn into-helper [to s]
+  (if s (into-helper (conj to (first s)) (rest s)) to))
+
+(defn into [to from] (into-helper to (seq from)))
+
+(defn vector [& xs] (into [] xs))
+(defn set    [coll] (into #{} coll))
+
+;; NOTE: the builtin `vec` is a variadic vector CONSTRUCTOR — `(vec 1 2 3)`
+;; is [1 2 3], i.e. it is Clojure's `vector`, not Clojure's `vec`. Use
+;; `(into [] coll)` for the conversion. Documented in core-stdlib.md §7.
+
+;; ---- map / filter variants ----
+
+(defn remove [pred coll] (filter (fn [x] (not (pred x))) coll))
+
+(defn mapv    [f coll]    (into [] (map f coll)))
+(defn filterv [pred coll] (into [] (filter pred coll)))
+
+(defn map-indexed-helper [f i s]
+  (if s
+    (cons (f i (first s)) (map-indexed-helper f (+ i 1) (rest s)))
+    '()))
+
+(defn map-indexed [f coll] (map-indexed-helper f 0 (seq coll)))
+
+(defn keep [f coll] (remove (fn [x] (nil? x)) (map f coll)))
+
+(defn keep-indexed [f coll] (remove (fn [x] (nil? x)) (map-indexed f coll)))
+
+(defn mapcat-helper [f s]
+  (if s (append (f (first s)) (mapcat-helper f (rest s))) '()))
+
+(defn mapcat [f coll] (mapcat-helper f (seq coll)))
+
+;; ---- Slicing ----
+
+(defn take-while-helper [pred s]
+  (if s
+    (if (pred (first s))
+      (cons (first s) (take-while-helper pred (rest s)))
+      '())
+    '()))
+
+(defn take-while [pred coll] (take-while-helper pred (seq coll)))
+
+(defn drop-while-helper [pred s]
+  (if s
+    (if (pred (first s)) (drop-while-helper pred (rest s)) s)
+    '()))
+
+(defn drop-while [pred coll] (drop-while-helper pred (seq coll)))
+
+(defn take-last [n@Int coll] (drop (- (count coll) n) coll))
+(defn drop-last [n@Int coll] (take (- (count coll) n) coll))
+
+(defn take-nth-helper [n@Int i@Int s]
+  (if s
+    (if (= (mod i n) 0)
+      (cons (first s) (take-nth-helper n (+ i 1) (rest s)))
+      (take-nth-helper n (+ i 1) (rest s)))
+    '()))
+
+(defn take-nth [n@Int coll] (take-nth-helper n 0 (seq coll)))
+
+(defn nthrest [coll n@Int] (drop n coll))
+(defn nthnext [coll n@Int] (seq (drop n coll)))
+
+(defn split-at   [n@Int coll] [(take n coll) (drop n coll)])
+(defn split-with [pred coll]  [(take-while pred coll) (drop-while pred coll)])
+
+;; ---- Partitioning ----
+
+(defn partition-step [n@Int step@Int s]
+  (if s
+    (let [chunk (take n s)]
+      (if (= (count chunk) n)
+        (cons chunk (partition-step n step (drop step s)))
+        '()))
+    '()))
+
+(defn partition-all-step [n@Int step@Int s]
+  (if s
+    (cons (take n s) (partition-all-step n step (drop step s)))
+    '()))
+
+;; Clojure's two arities: (partition n coll) and (partition n step coll).
+(defn partition [n@Int & more]
+  (if (rest more)
+    (partition-step n (first more) (seq (first (rest more))))
+    (partition-step n n (seq (first more)))))
+
+(defn partition-all [n@Int & more]
+  (if (rest more)
+    (partition-all-step n (first more) (seq (first (rest more))))
+    (partition-all-step n n (seq (first more)))))
+
+(defn partition-by-helper [f s]
+  (if s
+    (let [k     (f (first s))
+          run   (take-while (fn [x] (= (f x) k)) s)
+          left  (drop (count run) s)]
+      (cons run (partition-by-helper f left)))
+    '()))
+
+(defn partition-by [f coll] (partition-by-helper f (seq coll)))
+
+;; ---- Interleaving ----
+
+(defn interpose-helper [sep s]
+  (if (rest s)
+    (cons (first s) (cons sep (interpose-helper sep (rest s))))
+    (list (first s))))
+
+(defn interpose [sep coll]
+  (let [s (seq coll)] (if s (interpose-helper sep s) '())))
+
+(defn interleave-helper [a b]
+  (if a
+    (if b
+      (cons (first a) (cons (first b) (interleave-helper (rest a) (rest b))))
+      '())
+    '()))
+
+(defn interleave [xs ys] (interleave-helper (seq xs) (seq ys)))
+
+;; ---- Distinctness ----
+;;
+;; O(n²): membership is a linear `=` scan over what we have already seen. A
+;; set would be O(1) but silently wrong for non-hashable elements (the
+;; collections-as-keys bug), and a mutable accumulator needs `atom`
+;; (core-stdlib.md §3.2). Correct-and-slow beats fast-and-sometimes-wrong.
+
+;; Expressed through `any` rather than as its own `(if s (if … true (recur)) false)`
+;; walk: that shape hits a runtime-specialization failure ("PHI node operands
+;; are not the same type", i1 vs the recursive call's boxed dest) when it is
+;; reached through the dynamic path. See the bug row in CLAUDE.md.
+(defn member? [x s] (any (fn [y] (= y x)) s))
+
+(defn distinct-helper [s seen]
+  (if s
+    (if (member? (first s) seen)
+      (distinct-helper (rest s) seen)
+      (cons (first s) (distinct-helper (rest s) (cons (first s) seen))))
+    '()))
+
+(defn distinct [coll] (distinct-helper (seq coll) '()))
+
+(defn distinct? [coll] (= (count (distinct coll)) (count coll)))
+
+(defn dedupe-helper [s prev]
+  (if s
+    (if (= (first s) prev)
+      (dedupe-helper (rest s) prev)
+      (cons (first s) (dedupe-helper (rest s) (first s))))
+    '()))
+
+(defn dedupe [coll]
+  (let [s (seq coll)]
+    (if s (cons (first s) (dedupe-helper (rest s) (first s))) '())))
+
+;; ---- Flattening ----
+
+(defn flatten-helper [s]
+  (if s
+    (if (coll? (first s))
+      (append (flatten-helper (seq (first s))) (flatten-helper (rest s)))
+      (cons (first s) (flatten-helper (rest s))))
+    '()))
+
+(defn flatten [coll] (flatten-helper (seq coll)))
+
+;; ---- Grouping ----
+
+(defn frequencies-helper [s acc]
+  (if s
+    (let [k (first s)
+          n (get acc k)]
+      (frequencies-helper (rest s) (assoc acc k (if n (+ n 1) 1))))
+    acc))
+
+(defn frequencies [coll] (frequencies-helper (seq coll) {}))
+
+(defn group-by-helper [f s acc]
+  (if s
+    (let [k    (f (first s))
+          cur  (get acc k)]
+      (group-by-helper f (rest s)
+                       (assoc acc k (append (if cur cur '()) (list (first s))))))
+    acc))
+
+(defn group-by [f coll] (group-by-helper f (seq coll) {}))
+
+;; ---- Sorting ----
+;;
+;; Bottom-up merge sort, driven by a two-argument "strictly before" predicate.
+;; `sort` passes `<`, which is Ord's — so the day (extend-type String Ord …)
+;; lands, sorting strings comes along for free with no change here.
+
+(defn merge-sorted [lt? a b]
+  (if a
+    (if b
+      (if (lt? (first b) (first a))
+        (cons (first b) (merge-sorted lt? a (rest b)))
+        (cons (first a) (merge-sorted lt? (rest a) b)))
+      a)
+    b))
+
+;; msort works on LISTS ONLY and is handed its length, so the recursion is
+;; type-stable and never re-counts. Sorting the seq directly (Vector →
+;; VecSeq → List as take/drop hand back different container types at each
+;; level) hangs the specializer — see the bug row in CLAUDE.md.
+(defn msort [lt? s n@Int]
+  (if (< n 2)
+    s
+    (let [half (quot n 2)]
+      (merge-sorted lt?
+                    (msort lt? (take half s) half)
+                    (msort lt? (drop half s) (- n half))))))
+
+(defn sort-with [lt? coll]
+  (let [s (append coll '())]
+    (msort lt? s (count s))))
+
+(defn sort [coll] (sort-with < coll))
+
+(defn sort-by [f coll] (sort-with (fn [a b] (< (f a) (f b))) coll))
+
+;; ---- Search / quantifiers ----
+;;
+;; `some` returns the first truthy (pred x) RESULT, not the element — Clojure
+;; semantics. `any` (Tantalisp's older spelling) returns a Bool.
+
+(defn some-helper [pred s]
+  (if s
+    (let [r (pred (first s))]
+      (if r r (some-helper pred (rest s))))
+    nil))
+
+(defn some [pred coll] (some-helper pred (seq coll)))
+
+(defn every?     [pred coll] (all pred coll))
+(defn not-any?   [pred coll] (not (any pred coll)))
+(defn not-every? [pred coll] (not (all pred coll)))
+
+;; ---- Generators (bounded — no laziness, core-stdlib.md §3.4) ----
+
+(defn repeat-helper [n@Int x]
+  (if (> n 0) (cons x (repeat-helper (- n 1) x)) '()))
+
+(defn repeat [n@Int x] (repeat-helper n x))
+
+(defn repeatedly-helper [n@Int f]
+  (if (> n 0) (cons (f) (repeatedly-helper (- n 1) f)) '()))
+
+(defn repeatedly [n@Int f] (repeatedly-helper n f))
+
+(defn iterate-helper [n@Int f x]
+  (if (> n 0) (cons x (iterate-helper (- n 1) f (f x))) '()))
+
+(defn iterate [n@Int f x] (iterate-helper n f x))
+
+(defn cycle-helper [n@Int s orig]
+  (if (> n 0)
+    (if s
+      (cons (first s) (cycle-helper (- n 1) (rest s) orig))
+      (cons (first orig) (cycle-helper (- n 1) (rest orig) orig)))
+    '()))
+
+;; `append` materializes to a LIST first. Handing one let-bound VecSeq to two
+;; parameters of a recursive function double-frees it ("Attempted to free
+;; LispVal with unknown tag N") — see the aliased-argument bug row in
+;; CLAUDE.md; a list is immune because cons cells are not records.
+(defn cycle [n@Int coll]
+  (let [s (append coll '())] (if s (cycle-helper n s s) '())))
+
+;; range with Clojure's 2- and 3-arity forms. The 1-arity `range` above is
+;; left non-variadic on purpose — it is on the benchmark hot path.
+(defn range-step-helper [current@Int end@Int step@Int]
+  (if (> step 0)
+    (if (>= current end)
+      '()
+      (cons current (range-step-helper (+ current step) end step)))
+    (if (<= current end)
+      '()
+      (cons current (range-step-helper (+ current step) end step)))))
+
+(defn range-from [start@Int end@Int] (range-step-helper start end 1))
+(defn range-step [start@Int end@Int step@Int] (range-step-helper start end step))
+
+;; ---- Folds and traversal ----
+
+(defn reductions-helper [f acc s]
+  (if s
+    (let [nxt (f acc (first s))]
+      (cons nxt (reductions-helper f nxt (rest s))))
+    '()))
+
+(defn reductions [f init coll] (cons init (reductions-helper f init (seq coll))))
+
+(defn run! [f coll] (reduce (fn [_ x] (do (f x) nil)) nil coll))
+
+;; Eager evaluation makes these no-ops; kept so ported code runs unchanged.
+(defn doall [coll] coll)
+(defn dorun [coll] nil)
+
+(defmacro doseq [bindings & body]
+  `(run! (fn [~(first bindings)] (do ~@body)) ~(first (rest bindings))))
+
+(defmacro dotimes [bindings & body]
+  `(run! (fn [~(first bindings)] (do ~@body)) (range ~(first (rest bindings)))))
+
+;; ---- Miscellaneous ----
+
+(defn replace [smap coll]
+  (map (fn [x] (let [r (get smap x)] (if (nil? r) x r))) coll))
+
+(defn subvec [v start@Int end@Int] (into [] (take (- end start) (drop start v))))
+
+;; `append` rather than a hand-rolled cons walk: the trailing collection may
+;; be a vector (so its seq is a VecSeq, which is not a valid cons tail).
+(defn list* [& args]
+  (let [s (seq args)]
+    (if s (append (butlast s) (last s)) '())))
+
+(defn zipmap-helper [ks vs acc]
+  (if ks
+    (if vs
+      (zipmap-helper (rest ks) (rest vs) (assoc acc (first ks) (first vs)))
+      acc)
+    acc))
+
+(defn zipmap [ks vs] (zipmap-helper (seq ks) (seq vs) {}))
+
+(defn tree-seq [branch? children node]
+  (cons node
+        (if (branch? node)
+          (mapcat (fn [c] (tree-seq branch? children c)) (children node))
+          '())))
+
+(defn juxt [& fs] (fn [x] (into [] (map (fn [f] (f x)) fs))))
+
+;; ===========================================================================
+;; L5 — maps and associative access  (proposals/core-stdlib.md §5.5)
+;; ===========================================================================
+
+;; get-in wants to be `(reduce get m ks)` and cannot be: `get` is not
+;; eta-expandable as a value, and a reduce whose accumulator goes from a heap
+;; collection to nil (exactly what a missing key does) corrupts the heap.
+;; The nil short-circuit is load-bearing, not just an optimization: passing a
+;; heap collection's REPLACEMENT-BY-NIL into the next recursive step
+;; over-releases it (same bug family as above). Semantics are unchanged —
+;; Clojure's get-in also yields nil once the path leaves the structure.
+(defn get-in-helper [m s]
+  (if s
+    (let [v (get m (first s))]
+      (if (nil? v) nil (get-in-helper v (rest s))))
+    m))
+
+(defn get-in [m ks] (get-in-helper m (seq ks)))
+
+(defn assoc-in [m ks v]
+  (if (rest ks)
+    (assoc m (first ks) (assoc-in (get m (first ks)) (rest ks) v))
+    (assoc m (first ks) v)))
+
+(defn update [m k f] (assoc m k (f (get m k))))
+
+(defn update-in [m ks f]
+  (if (rest ks)
+    (assoc m (first ks) (update-in (get m (first ks)) (rest ks) f))
+    (update m (first ks) f)))
+
+;; These four want to be `reduce`s over a map accumulator and cannot be: a
+;; Map handed across an INDIRECT call boundary and then `assoc`ed double-frees
+;; ("Attempted to free LispVal with unknown tag N") — see the assoc-through-a-
+;; reducing-fn bug row in CLAUDE.md. `assoc` called DIRECTLY in a recursive
+;; helper is fine, which is what these do (and what frequencies/group-by
+;; above already did).
+
+(defn update-keys-helper [m f ks acc]
+  (if ks
+    (update-keys-helper m f (rest ks) (assoc acc (f (first ks)) (get m (first ks))))
+    acc))
+
+(defn update-keys [m f] (update-keys-helper m f (seq (keys m)) {}))
+
+(defn update-vals-helper [m f ks acc]
+  (if ks
+    (update-vals-helper m f (rest ks) (assoc acc (first ks) (f (get m (first ks)))))
+    acc))
+
+(defn update-vals [m f] (update-vals-helper m f (seq (keys m)) {}))
+
+(defn select-keys-helper [m ks acc]
+  (if ks
+    (select-keys-helper m (rest ks)
+                        (if (contains? m (first ks))
+                          (assoc acc (first ks) (get m (first ks)))
+                          acc))
+    acc))
+
+(defn select-keys [m ks] (select-keys-helper m (seq ks) {}))
+
+(defn merge-with-helper [f b ks acc]
+  (if ks
+    (merge-with-helper f b (rest ks)
+                       (assoc acc (first ks)
+                              (if (contains? acc (first ks))
+                                (f (get acc (first ks)) (get b (first ks)))
+                                (get b (first ks)))))
+    acc))
+
+(defn merge-with [f a b] (merge-with-helper f b (seq (keys b)) a))
+
+;; A map entry is already a 2-vector — (first {:a 1}) is [:a 1] — so these are
+;; thin wrappers rather than a MapEntry type.
+(defn key [e] (nth e 0))
+(defn val [e] (nth e 1))
+(defn map-entry? [e] (and (vector? e) (= (count e) 2)))
+(defn find [m k] (if (contains? m k) [k (get m k)] nil))
+
+(defn reduce-kv [f init m]
+  (reduce (fn [acc e] (f acc (key e) (val e))) init (seq m)))
+
+;; clojure.set completions (union/intersection/difference are builtins).
+(defn subset?   [a b] (all (fn [x] (contains? b x)) a))
+(defn superset? [a b] (subset? b a))
+
+;; ===========================================================================
+;; NS — the `ns` macro
+;; ===========================================================================
 
 (defn ns-require-forms [specs]
   (if specs
