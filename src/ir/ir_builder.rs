@@ -2093,7 +2093,7 @@ impl<'n> IrLoweringContext<'n> {
     fn lower_via_method_table(&mut self, ns: &str, sym: &str, arg_vals: Vec<SsaId>, arg_types: &[Type])
         -> Result<Option<SsaId>> {
         let method_op = self.namespaces.resolve_method(ns, sym)
-            .map(|(_, me)| me.operator().or_else(|| me.shortcut_for(arg_types)));
+            .map(|(_, me)| me.operator().or_else(|| me.bake_for(arg_types)));
         match method_op {
             Some(Some(op)) => {
                 let ret = op.result_type_rep(arg_types);

@@ -62,6 +62,22 @@ impl ConstraintSolver {
                             }
                         }
                     },
+                    // Originals carry MethodCall for the extensible operator
+                    // cores now (`bake_for`) — the declared sig constrains
+                    // params exactly as the PrimOp's entry sig did: `+`'s
+                    // summary sig says Numeric until an extend-type widens it,
+                    // so `(fn [x] (+ x 1))` still solves x to the same answer.
+                    Instruction::MethodCall { method, args, .. } => {
+                        if let Some(entry) = nss.method_entry(*method) {
+                            for (i, arg) in args.iter().enumerate() {
+                                if let Some(&pidx) = param_ids.get(arg) {
+                                    if let Some(req) = entry.sig.params.get(i) {
+                                        narrow(pidx, req, &mut param_types, &mut changed);
+                                    }
+                                }
+                            }
+                        }
+                    }
                     Instruction::TypeAssert { value, expected_type, .. } => {
                         if let Some(&pidx) = param_ids.get(value) {
                             narrow(pidx, expected_type, &mut param_types, &mut changed);

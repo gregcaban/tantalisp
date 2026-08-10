@@ -4082,35 +4082,41 @@ mod codegen_test {
     }
 
     #[test]
-    fn test_arithmetic_baked_in_before_the_impl_stays_baked_in() {
-        // The phase's known gap, pinned rather than left to be rediscovered.
+    fn test_arithmetic_defined_before_the_impl_reaches_it() {
+        // Phase O's known gap, CLOSED: a function compiled BEFORE the
+        // registration used to keep `Add` baked into the IR every later
+        // specialization cloned from, and died on record operands.
         //
-        // Originals keep their PrimOps on purpose: backward inference reads
-        // them to constrain uncalled params (site 2), so `+` cannot simply
-        // lower to a MethodCall everywhere. The cost is that a function
-        // compiled BEFORE the registration has `Add` baked into the IR every
-        // later specialization is cloned from, and passing it records runs the
-        // integer op on two pointers.
-        //
-        // Rewriting the PrimOp back to a MethodCall in the applicator is not
-        // enough — that pass runs after inference, so the dest type and the
-        // param coercions have already been decided for an Int op, and the
-        // call dies on a tag assertion instead. The real fix is for originals
-        // to carry the MethodCall and the constraint solver to read declared
-        // method sigs; until then the natural authoring order (define the type
-        // and its impls, then the code that uses them) avoids it entirely.
+        // The fix is `bake_for`: at lowering, the extensible operator cores
+        // (arith + ord) bake a PrimOp only on PROOF (a concrete Intrinsic
+        // row, or mixed numerics the coercion pass widens); abstract args
+        // lower as MethodCall, which each clone resolves with real types —
+        // Intrinsic rows rewrite back to the PrimOp, a record impl becomes a
+        // DirectCall. The constraint solver reads MethodCall sites against
+        // the declared sig, so backward inference is unchanged. Authoring
+        // order no longer matters.
         let mut lisp = new_lisp();
         lisp.eval("(def add2 (fn [a b] (+ a b)))").unwrap();
         assert_eq!(lisp.eval("(add2 1 2)").unwrap(), "3");
 
         for form in COMPLEX_SETUP { lisp.eval(form).unwrap(); }
-        // Freshly-lowered code DOES see the new impl...
+        // Freshly-lowered code sees the new impl...
         assert_eq!(lisp.eval("(+ (Complex. 1.0 2.0) (Complex. 3.0 4.0))").unwrap(), "(4.0+6.0i)");
-        // ...the function that predates it does not, and says so rather than
-        // returning a wrong answer.
-        let e = lisp.eval("(add2 (Complex. 1.0 2.0) (Complex. 3.0 4.0))").unwrap_err().to_string();
-        assert!(e.contains("get_int_operand") || e.contains("no method"),
-            "expected a hard failure from the baked-in PrimOp, got: {e}");
+        // ...and so does the function that PREDATES it.
+        assert_eq!(lisp.eval("(add2 (Complex. 1.0 2.0) (Complex. 3.0 4.0))").unwrap(),
+            "(4.0+6.0i)");
+        // The Int path through the same predating function still works (a
+        // fresh [Int,Int] clone resolves back to the PrimOp).
+        assert_eq!(lisp.eval("(add2 10 20)").unwrap(), "30");
+        // Ord is the same machinery: a predating comparator reaches a
+        // later-registered `<`.
+        let mut lisp2 = new_lisp();
+        lisp2.eval("(def lt2 (fn [a b] (< a b)))").unwrap();
+        assert_eq!(lisp2.eval("(lt2 1 2)").unwrap(), "true");
+        for form in COMPLEX_SETUP { lisp2.eval(form).unwrap(); }
+        lisp2.eval("(extend-type Complex Ord (< [a b] (< (.re a) (.re b))))").unwrap();
+        assert_eq!(lisp2.eval("(lt2 (Complex. 1.0 0.0) (Complex. 2.0 0.0))").unwrap(), "true");
+        assert_eq!(lisp2.eval("(lt2 (Complex. 3.0 0.0) (Complex. 2.0 0.0))").unwrap(), "false");
     }
 
     #[test]
