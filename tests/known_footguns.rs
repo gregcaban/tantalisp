@@ -126,3 +126,52 @@ fn a_boolean_search_walk_specializes() {
          \"PHI node operands are not the same type\", i1 vs the recursive dest",
     );
 }
+
+/// **Not from the core-library work — found 2026-08-10 while checking whether
+/// `assoc`/`dissoc` reach records, and the worst thing in this file.**
+///
+/// The map-only and set-only runtime helpers reinterpret their receiver's
+/// `data` field as a `TlMap`/`TlSet` with **no tag check** — see
+/// `runtime_map_dissoc`, which does `&*((*map_ptr).data as *const TlMap)`
+/// unconditionally. Hand one a record (whose `data` is a `RecordLayout`) or a
+/// vector (a `TlVector`) and it reads one type as another: immediate SIGSEGV,
+/// no error, no message.
+///
+/// `required_arg_types` declares `[Map, Any]` for these, so the type system is
+/// *supposed* to prevent it, and does not. Both layers are missing a guard.
+///
+/// This is reachable from an ordinary typo — `(keys [1 2])` — which makes it
+/// the most loaded footgun currently in the language. It also strengthens the
+/// case for the `Lookup`/`Associative` protocols in `core-stdlib.md` §6: a
+/// dispatch miss is a clean "no method for (Vector, Int)" error, where a raw
+/// primop is a crash.
+#[test]
+#[ignore = "known bug: map/set-only primops segfault on a wrong receiver"]
+fn map_only_operators_reject_a_wrong_receiver() {
+    for src in [
+        "(deftype P [x@Int y@Int]) (println (dissoc (P. 1 2) :x))",
+        "(deftype P [x@Int y@Int]) (println (keys (P. 1 2)))",
+        "(deftype P [x@Int y@Int]) (println (merge (P. 1 2) {:z 3}))",
+        "(println (keys [1 2]))",
+        "(println (dissoc [1 2] 0))",
+        "(println (union [1] #{2}))",
+    ] {
+        let (ok, out) = run(src);
+        assert!(ok, "SEGFAULT (no tag check on the receiver): {src}\n{out}");
+    }
+}
+
+/// Sibling of the above: `assoc` on a record silently violates the record's
+/// own declared field type. `(deftype P [x@Int])` then `(assoc (P. 1) :x "s")`
+/// yields `#P{:x s}` — a `P` whose `x` is a String.
+///
+/// `core-stdlib.md` §6.3 originally asserted that a type-changing `assoc` was
+/// a runtime error. It is not; it is silently accepted. Corrected there.
+#[test]
+#[ignore = "known bug: assoc on a record ignores the declared field type"]
+fn assoc_on_a_record_respects_the_field_type() {
+    let (ok, out) = run("(deftype P [x@Int]) (println (assoc (P. 1) :x \"str\"))");
+    assert!(ok, "crashed: {out}");
+    assert!(!out.contains("#P{:x str}"),
+        "a type-changing assoc must not silently produce an ill-typed record: {out}");
+}
