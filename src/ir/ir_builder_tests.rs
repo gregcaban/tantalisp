@@ -1183,13 +1183,14 @@ mod method_table_funnel_tests {
     }
 
     #[test]
-    fn nary_arithmetic_still_lowers_to_a_primop() {
-        // (+ 1 2 3) — three Int args, but the Int impl is binary.
+    fn nary_arithmetic_folds_left_into_binary_primops() {
+        // (+ 1 2 3) ≡ (+ (+ 1 2) 3) — everything downstream (emit_prim_op,
+        // the coercion pass, backward inference) speaks binary.
         let expr = SExpr::list_of(&[SExpr::symbol("+"), SExpr::Int(1), SExpr::Int(2), SExpr::Int(3)]);
         let cs = lower_expr_to_namespace(&expr).expect("failed to lower");
         let top = get_toplevel_function(&cs).expect("no toplevel");
 
-        assert_eq!(primops(top), vec![Operator::Add]);
+        assert_eq!(primops(top), vec![Operator::Add, Operator::Add]);
         assert!(!has_indirect_call(top));
     }
 

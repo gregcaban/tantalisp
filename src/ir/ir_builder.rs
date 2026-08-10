@@ -1953,42 +1953,31 @@ impl<'n> IrLoweringContext<'n> {
         // walks PrimOps. A `MethodCall` here would strand both.
         if let SExpr::Symbol(ns, sym) = fun {
             if !self.env.contains_key(sym) {
-                let method_op = self.namespaces.resolve_method(ns, sym)
-                    .map(|(_, me)| me.operator().or_else(|| me.shortcut_for(&arg_types)));
-                match method_op {
-                    Some(Some(op)) => {
-                        let ret = op.result_type_rep(&arg_types);
-                        return self.lower_primop(op, arg_vals, &ret);
-                    }
-                    // A protocol method call: emit MethodCall. The dest SEED
-                    // uses build-time resolution when it lands on a single
-                    // impl — an Intrinsic row seeds the operator's own result
-                    // on the build-time arg types, exactly what the PrimOp
-                    // lowering used to seed (a def'd `(first (list "s"))`
-                    // must register String, not the declared `(? T)`).
-                    // Real resolution still happens in inference (§8.4).
-                    Some(None) => {
-                        let (mid, seed) = self.namespaces.resolve_method(ns, sym)
-                            .map(|(mid, me)| {
-                                let seed = match me.resolve(&arg_types) {
-                                    crate::ir::method_table::Resolution::One(mi) => {
-                                        let tr = mi.result_type_rep(&arg_types);
-                                        TypeRep { ty: tr.ty.sanitize_abstract(), rep: tr.rep }
-                                    }
-                                    _ => TypeRep::of(me.sig.return_type.sanitize_abstract()),
-                                };
-                                (mid, seed)
-                            })
+                // Clojure's n-ary arithmetic folds LEFT into the binary form
+                // the whole pipeline speaks: (+ a b c) ≡ (+ (+ a b) c).
+                // Folded here, BEFORE each table consult, so every binary
+                // step dispatches on its own pair — records with a binary
+                // Arith impl chain exactly like Ints do. Keyed on
+                // intrinsic_core (the operator identity survives extension).
+                let nary_arith = arg_vals.len() > 2 && self.namespaces
+                    .resolve_method(ns, sym)
+                    .and_then(|(_, me)| me.intrinsic_core)
+                    .is_some_and(|op| matches!(op,
+                        Operator::Add | Operator::Sub | Operator::Mul | Operator::Div));
+                if nary_arith {
+                    let mut acc = arg_vals[0];
+                    for next in &arg_vals[1..] {
+                        let pair_types = vec![
+                            self.get_ssa_type(acc)?.ty,
+                            self.get_ssa_type(*next)?.ty,
+                        ];
+                        acc = self.lower_via_method_table(ns, sym, vec![acc, *next], &pair_types)?
                             .expect("entry existed a moment ago");
-                        let dest = self.builder.fresh_ssa_with_rep(
-                            &mut self.compilation_state.next_ssa_id,
-                            seed);
-                        let dest_id = dest.id;
-                        let bb = self.current_block()?;
-                        bb.emit(Instruction::MethodCall { dest, method: mid, args: arg_vals });
-                        return Ok(dest_id);
                     }
-                    None => {}
+                    return Ok(acc);
+                }
+                if let Some(id) = self.lower_via_method_table(ns, sym, arg_vals.clone(), &arg_types)? {
+                    return Ok(id);
                 }
             }
         }
@@ -2058,6 +2047,52 @@ impl<'n> IrLoweringContext<'n> {
         Ok(dest_id)
     }
     
+    /// One call through the method-table funnel: PrimOp when the entry (or
+    /// the shortcut for these arg types) is still the operator, MethodCall
+    /// otherwise, `None` when the name has no entry at all. This is the body
+    /// the `emit_call` funnel and the n-ary arithmetic fold both use — the
+    /// long comment above `emit_call`'s consult explains the PrimOp bias.
+    fn lower_via_method_table(&mut self, ns: &str, sym: &str, arg_vals: Vec<SsaId>, arg_types: &[Type])
+        -> Result<Option<SsaId>> {
+        let method_op = self.namespaces.resolve_method(ns, sym)
+            .map(|(_, me)| me.operator().or_else(|| me.shortcut_for(arg_types)));
+        match method_op {
+            Some(Some(op)) => {
+                let ret = op.result_type_rep(arg_types);
+                self.lower_primop(op, arg_vals, &ret).map(Some)
+            }
+            // A protocol method call: emit MethodCall. The dest SEED uses
+            // build-time resolution when it lands on a single impl — an
+            // Intrinsic row seeds the operator's own result on the
+            // build-time arg types, exactly what the PrimOp lowering used
+            // to seed (a def'd `(first (list "s"))` must register String,
+            // not the declared `(? T)`). Real resolution still happens in
+            // inference (§8.4).
+            Some(None) => {
+                let (mid, seed) = self.namespaces.resolve_method(ns, sym)
+                    .map(|(mid, me)| {
+                        let seed = match me.resolve(arg_types) {
+                            crate::ir::method_table::Resolution::One(mi) => {
+                                let tr = mi.result_type_rep(arg_types);
+                                TypeRep { ty: tr.ty.sanitize_abstract(), rep: tr.rep }
+                            }
+                            _ => TypeRep::of(me.sig.return_type.sanitize_abstract()),
+                        };
+                        (mid, seed)
+                    })
+                    .expect("entry existed a moment ago");
+                let dest = self.builder.fresh_ssa_with_rep(
+                    &mut self.compilation_state.next_ssa_id,
+                    seed);
+                let dest_id = dest.id;
+                let bb = self.current_block()?;
+                bb.emit(Instruction::MethodCall { dest, method: mid, args: arg_vals });
+                Ok(Some(dest_id))
+            }
+            None => Ok(None),
+        }
+    }
+
     fn lower_primop(&mut self, prim_op: Operator, arg_vals: Vec<SsaId>, result_type: &TypeRep) -> Result<SsaId> {
 
         let dest = self.builder.fresh_ssa_with_rep(&mut self.compilation_state.next_ssa_id, result_type.clone());
