@@ -23,3 +23,35 @@ baseline: the machine had recovered.
 Root cause was sustained background load, including an orphaned
 `chrome_crashpad_handler` spinning at ~270% for two days. Killing it moved
 `CPU_Speed_Limit` from 38 to 62 immediately.
+
+---
+
+## Second batch (2026-08-10): turbo-bin theft with `CPU_Speed_Limit = 100`
+
+| file | label | what's wrong |
+|---|---|---|
+| `2026-08-09_575a8e0_dirty.json` | post-phase-O | sum 167µs vs 114µs true (~1.4x); benchmarks inflated unevenly 1.0–1.5x |
+| `2026-08-10_87ae46f_dirty.json` | post-phase-O-clean-cpu | same machine state recurring: sum 161.8µs; passed the throttle pre-flight because the flag never tripped |
+
+These two produced the apparent "Phase O costs ~21%" regression. It was not
+code: an interleaved, rotation-ordered, cooldown-gated A/B across all four
+Phase O boundary commits (worktree builds, `--warmup 10 --iters 100`, 4
+rounds) measured post-phase-B and all three Phase O commits **statistically
+identical** — sum ~114µs, respec ~4.9µs, boyer ~2.55ms, browse ~5.0ms
+everywhere.
+
+The failure mode is new and defeats the existing defenses: **background load
+lowers the achievable single-core turbo without tripping `CPU_Speed_Limit`**
+(that day: a Photos library migration + StorageManagementService at ~45% CPU
+combined, loadavg 2.4–3.1, flag at 100 throughout). Observed as a quantized
+ladder on a bit-identical binary: 114µs → 136µs → 162µs, each step ≈×1.19
+(turbo bins), wandering minute-to-minute. Because the load is intermittent
+*within* a suite run, each benchmark catches a different turbo state and the
+per-benchmark ratios look **selective** — sum read 1.42× "regressed" while
+div2 read 1.03× "untouched", despite being nearly identical tail-recursive
+Int loops — so the uniformity test passes falsely. Two sessions agreeing
+(167 vs 162) was the same load recurring, not reproducibility.
+
+Lesson: gate on `vm.loadavg` (1-min < ~1.5) and a clean `ps` top-consumers
+check **in addition to** `CPU_Speed_Limit = 100`; the only trustworthy
+comparison remains interleaved same-session A/B. See `docs/benchmarking.md`.

@@ -119,6 +119,41 @@ over a build, and prefer mains power. Benchmarks run sequentially by design —
 the harness never parallelizes — so background load lands directly in your
 numbers.
 
+## Gotcha 4: `CPU_Speed_Limit = 100` is NOT sufficient — turbo-bin theft
+
+Found 2026-08-10, and it defeated every defense above: **background load
+lowers the achievable single-core turbo without ever tripping the throttle
+flag.** A Photos library migration (`photolibraryd` + `Photos.Migration` +
+`StorageManagementService`, ~45% CPU combined, loadavg 2.4–3.1) produced a
+quantized slowdown ladder on a bit-identical binary — `sum` at 114µs → 136µs
+→ 162µs, each step ≈×1.19 (turbo bins), wandering minute-to-minute — with
+`CPU_Speed_Limit = 100` the whole time.
+
+Three ways it evades the earlier tests:
+
+1. **It beats the uniformity test.** The load is intermittent *within* a
+   suite run, so each benchmark catches a different turbo state and the
+   ratios look selective. The fake "Phase O regression" read sum 1.42× /
+   div2 1.03× — two nearly identical tail-recursive Int loops.
+2. **It beats cross-session reproducibility.** Two runs a day apart agreed
+   (167µs, 162µs) because the same background load recurred.
+3. **It beats the pre-flight gate.** The flag genuinely read 100 before and
+   after.
+
+**Before any run that matters, in addition to `pmset -g therm`:**
+
+```bash
+sysctl -n vm.loadavg                       # want 1-min < ~1.5
+ps -Ao pid,pcpu,comm | sort -k2 -rn | head # no consumer above ~10%
+```
+
+The harness records `load_avg_1m` in each run's `env` block but does not yet
+gate on it — worth adding to the `--save` pre-flight. Until then the only
+trustworthy comparison is the interleaved same-session A/B (worktree builds
+of both commits, alternating rounds, cooldown-gated), which is how the fake
+regression was disproven: all four Phase O boundary commits measured
+identical once actually compared side by side.
+
 ---
 
 ## Saving a run
