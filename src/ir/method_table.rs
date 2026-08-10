@@ -236,34 +236,6 @@ impl MethodEntry {
         }
     }
 
-    /// `shortcut_for` at the ONE consumer where a stale answer outlives its
-    /// premises: IR LOWERING. A PrimOp lowered into a function's original
-    /// survives every later `extend-type` (originals are never re-lowered;
-    /// clones inherit their instructions), which is exactly the
-    /// baked-in-PrimOp bug: `(def add2 (fn [a b] (+ a b)))` before the
-    /// registration kept `Add` and died on record operands.
-    ///
-    /// So for the EXTENSIBLE cores (arith + ord), `Unresolved` may NOT
-    /// shortcut here. Proof bakes a PrimOp — a concrete Intrinsic row, or
-    /// mixed numerics the coercion pass will widen — and everything else
-    /// lowers as `MethodCall`, which each clone resolves with real types:
-    /// Intrinsic rows rewrite back to the PrimOp, a user's record impl
-    /// becomes a DirectCall, abstract args stay dynamic. A stale bake is
-    /// structurally impossible. Non-extensible entries keep `shortcut_for`'s
-    /// answers unchanged.
-    pub fn bake_for(&self, arg_types: &[Type]) -> Option<Operator> {
-        let op = self.intrinsic_only()?;
-        if !op.is_extensible_core() {
-            return self.shortcut_for(arg_types);
-        }
-        match self.resolve(arg_types) {
-            Resolution::One(mi) =>
-                matches!(mi.body, MethodBody::Intrinsic(_)).then_some(op),
-            Resolution::NoMethod => self.intrinsic_fallback(arg_types),
-            _ => None,
-        }
-    }
-
     /// The intrinsic to fall back on when dispatch found no row: the widened
     /// reading first (mixed numerics reach the PrimOp through coercion), then
     /// a total operator's standing default. What every consumer wants on a
