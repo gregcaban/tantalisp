@@ -60,9 +60,14 @@ fn calling_a_scalar_does_not_segfault() {
 
 #[test]
 fn calling_an_undefined_higher_order_arg_does_not_segfault() {
-    // `inc` is not defined, passed into a HOF — the indirect call inside `map`
+    // An undefined name passed into a HOF — the indirect call inside `map`
     // hits the nil callee. Must surface a clean error, not crash.
-    let (signal, code, stderr) = run("(map inc (range 5))\n");
+    //
+    // The name must be one the prelude does NOT define: this test used `inc`
+    // until the core library grew one, at which point it silently stopped
+    // testing anything (the call succeeded, so "expected a clean error exit"
+    // failed). Pick something no library will plausibly claim.
+    let (signal, code, stderr) = run("(map no-such-fn-anywhere (range 5))\n");
     assert_eq!(signal, None, "process was killed by a signal (segfault?) — stderr:\n{stderr}");
     assert_eq!(code, Some(1), "expected a clean error exit");
 }
