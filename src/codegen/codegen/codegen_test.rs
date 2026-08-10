@@ -2338,6 +2338,111 @@ mod codegen_test {
         assert_eq!(lisp.eval("(mk Circle)").unwrap(), "#Circle{:r 7}");
     }
 
+    // ============================================================================
+    // match — Phase S
+    // ============================================================================
+
+    #[test]
+    fn test_match_exhaustive_over_sum_typed_param() {
+        // The headline: a SumT-annotated param, all variants covered, no _,
+        // field binds fully typed — and the result feeds arithmetic.
+        let mut lisp = new_bare();
+        lisp.eval("(defsum Shape (Circle [r@Int]) (Rect [w@Int h@Int]))").unwrap();
+        lisp.eval("(def area (fn [s@Shape] (match s (Circle [r] (* r r)) (Rect [w h] (* w h)))))").unwrap();
+        assert_eq!(lisp.eval("(area (Circle 5))").unwrap(), "25");
+        assert_eq!(lisp.eval("(area (Rect 3 4))").unwrap(), "12");
+        assert_eq!(lisp.eval("(+ 1 (area (Circle 2)))").unwrap(), "5",
+            "the match's value participates in arithmetic");
+    }
+
+    #[test]
+    fn test_match_exhaustiveness_is_enforced_on_sum_scrutinees() {
+        let mut lisp = new_bare();
+        lisp.eval("(defsum Shape (Circle [r@Int]) (Rect [w@Int h@Int]))").unwrap();
+        let err = lisp.eval("(def f (fn [s@Shape] (match s (Circle [r] r))))")
+            .unwrap_err().to_string();
+        assert!(err.contains("not exhaustive") && err.contains("Rect"),
+            "must list the missing variant, got: {err}");
+        // A catch-all discharges the obligation.
+        lisp.eval("(def g (fn [s@Shape] (match s (Circle [r] r) (_ 0))))").unwrap();
+        assert_eq!(lisp.eval("(g (Rect 3 4))").unwrap(), "0");
+        assert_eq!(lisp.eval("(g (Circle 9))").unwrap(), "9");
+    }
+
+    #[test]
+    fn test_match_on_untyped_scrutinee_falls_back_at_runtime() {
+        // An Any scrutinee compiles without exhaustiveness; a runtime value
+        // matching no arm reaches the graceful no-match error.
+        let mut lisp = new_bare();
+        lisp.eval("(defsum Shape (Circle [r@Int]) (Rect [w@Int h@Int]))").unwrap();
+        lisp.eval("(deftype Point [x@Int y@Int])").unwrap();
+        lisp.eval("(def f (fn [s] (match s (Circle [r] r))))").unwrap();
+        assert_eq!(lisp.eval("(f (Circle 6))").unwrap(), "6");
+        let err = lisp.eval("(f (Point 1 2))").unwrap_err().to_string();
+        assert!(err.contains("no matching variant") && err.contains("Point"),
+            "the miss must name what arrived, got: {err}");
+        let err = lisp.eval("(f 42)").unwrap_err().to_string();
+        assert!(err.contains("no matching variant"), "non-records miss too: {err}");
+    }
+
+    #[test]
+    fn test_match_static_mistakes_are_compile_errors() {
+        let mut lisp = new_bare();
+        lisp.eval("(defsum Shape (Circle [r@Int]) (Rect [w@Int h@Int]))").unwrap();
+        lisp.eval("(defsum Color (Red) (Green))").unwrap();
+        // A variant of a DIFFERENT sum can never match.
+        let err = lisp.eval("(def f (fn [s@Shape] (match s (Circle [r] r) (Red [] 0))))")
+            .unwrap_err().to_string();
+        assert!(err.contains("not a member of sum"), "got: {err}");
+        // A statically non-record scrutinee with variant arms is a mistake.
+        let err = lisp.eval("(def g (fn [x@Int] (match x (Circle [r] r))))")
+            .unwrap_err().to_string();
+        assert!(err.contains("no variant pattern can match"), "got: {err}");
+        // Bind arity must match the variant's field count.
+        let err = lisp.eval("(def h (fn [s@Shape] (match s (Circle [a b] a) (Rect [w h] w))))")
+            .unwrap_err().to_string();
+        assert!(err.contains("1 field(s), pattern binds 2"), "got: {err}");
+    }
+
+    #[test]
+    fn test_match_through_hofs_and_lambda_captures() {
+        // Both-compile-paths gate for the new instructions, plus the capture
+        // analysis: a lambda in an arm body closes over the arm's field bind.
+        let mut lisp = new_bare();
+        lisp.eval("(defsum Shape (Circle [r@Int]) (Rect [w@Int h@Int]))").unwrap();
+        lisp.eval("(def area (fn [s] (match s (Circle [r] (* r r)) (Rect [w h] (* w h)))))").unwrap();
+        assert_eq!(lisp.eval("(area (Circle 3))").unwrap(), "9");
+        lisp.eval("(def scaled (fn [s k] (match s (Circle [r] ((fn [] (* r k)))) (_ 0))))").unwrap();
+        assert_eq!(lisp.eval("(scaled (Circle 4) 10)").unwrap(), "40",
+            "arm binds and outer params must both be capturable");
+    }
+
+    #[test]
+    fn test_immediately_invoked_lambda_in_branch_phis_correctly() {
+        // Pre-existing bug found by match's test shapes (repros with plain
+        // `if` at 575a8e0): an IIFE result in one branch phi'd against a
+        // native int produced invalid IR — apply_types' Call special-case
+        // re-diverged ssa_info's rep from the instruction dest AFTER
+        // normalize_phi_inputs had already run, eliding the needed unbox.
+        // Fixed by syncing type+rep and normalizing after all dest fixups.
+        let mut lisp = new_bare();
+        lisp.eval("(def g (fn [s k] (if s ((fn [] (* 2 k))) 0)))").unwrap();
+        assert_eq!(lisp.eval("(g true 10)").unwrap(), "20");
+        assert_eq!(lisp.eval("(g false 10)").unwrap(), "0");
+    }
+
+    #[test]
+    fn test_match_arms_can_return_variants() {
+        // Arms returning sibling variants phi to the sum, and the result
+        // matches again downstream — SumT round-trips through match.
+        let mut lisp = new_bare();
+        lisp.eval("(defsum Shape (Circle [r@Int]) (Rect [w@Int h@Int]))").unwrap();
+        lisp.eval("(def flip (fn [s@Shape] (match s (Circle [r] (Rect r r)) (Rect [w h] (Circle w)))))").unwrap();
+        assert_eq!(lisp.eval("(flip (Circle 5))").unwrap(), "#Rect{:w 5 :h 5}");
+        lisp.eval("(def twice (fn [s@Shape] (flip (flip s))))").unwrap();
+        assert_eq!(lisp.eval("(twice (Circle 5))").unwrap(), "#Circle{:r 5}");
+    }
+
     #[test]
     fn test_deftype_redefinition_mints_a_new_identity() {
         // Redefinition allocates a fresh TypeId; old instances keep the old id

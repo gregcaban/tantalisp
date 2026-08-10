@@ -157,6 +157,8 @@ pub struct CodeGen<'ctx> {
     runtime_record_new_fn: FunctionValue<'ctx>,
     runtime_record_get_dyn_fn: FunctionValue<'ctx>,
     record_type_error_handler_fn: FunctionValue<'ctx>,
+    runtime_record_type_id_fn: FunctionValue<'ctx>,
+    match_no_variant_error_handler_fn: FunctionValue<'ctx>,
 
     //handle to ptr_type, because it's used all over the place
     ptr_type: PointerType<'ctx>,
@@ -800,6 +802,14 @@ impl<'ctx> CodeGen<'ctx> {
         // the nominal analogue of the tag trap
         let record_type_error_handler_fn = module.add_function("record_type_error_handler",
             ctx.void_type().fn_type(&[ctx.i32_type().into(), ctx.i32_type().into()], false), None);
+        // runtime_record_type_id(rec: ptr) -> i32 — match's test key; u32::MAX
+        // for a non-record, so it never equals a real variant id
+        let runtime_record_type_id_fn = module.add_function("runtime_record_type_id",
+            ctx.i32_type().fn_type(&[ptr_type.into()], false), None);
+        // match_no_variant_error_handler(val: ptr) -> ptr — match's fallthrough:
+        // set the runtime error (naming what arrived) and yield a nil box
+        let match_no_variant_error_handler_fn = module.add_function("match_no_variant_error_handler",
+            ptr_type.fn_type(&[ptr_type.into()], false), None);
 
         // runtime_method_dispatch(cache, handle, method_id, args, argc) -> ptr
         let runtime_method_dispatch_fn = module.add_function("runtime_method_dispatch",
@@ -1003,6 +1013,8 @@ impl<'ctx> CodeGen<'ctx> {
             runtime_record_new_fn,
             runtime_record_get_dyn_fn,
             record_type_error_handler_fn,
+            runtime_record_type_id_fn,
+            match_no_variant_error_handler_fn,
             runtime_method_dispatch_fn,
             alloc_lisp_val_fn,
             alloc_cons_cell_fn,
@@ -1146,6 +1158,8 @@ impl<'ctx> CodeGen<'ctx> {
         engine.add_global_mapping(&self.runtime_record_new_fn, runtime::runtime_record_new as *const () as usize);
         engine.add_global_mapping(&self.runtime_record_get_dyn_fn, runtime::runtime_record_get_dyn as *const () as usize);
         engine.add_global_mapping(&self.record_type_error_handler_fn, runtime::record_type_error_handler as *const () as usize);
+        engine.add_global_mapping(&self.runtime_record_type_id_fn, runtime::runtime_record_type_id as *const () as usize);
+        engine.add_global_mapping(&self.match_no_variant_error_handler_fn, runtime::match_no_variant_error_handler as *const () as usize);
         engine.add_global_mapping(&self.runtime_array_new_fn, runtime::runtime_array_new as *const () as usize);
         engine.add_global_mapping(&self.runtime_array_from_values_fn, runtime::runtime_array_from_values as *const () as usize);
         engine.add_global_mapping(&self.runtime_array_get_fn, runtime::runtime_array_get as *const () as usize);
@@ -1665,7 +1679,53 @@ the function batch was discarded and the session continues", f.name);
                 self.emit_array_len(dest, arr),
             Instruction::Satisfies { dest, protocol, value } =>
                 self.emit_satisfies(dest, *protocol, value),
+            Instruction::RecordTypeId { dest, value } =>
+                self.emit_record_type_id(dest, value),
+            Instruction::MatchFail { dest, value } =>
+                self.emit_match_fail(dest, value),
         }
+    }
+
+    /// The scrutinee's nominal id as an i64 — `match`'s test key. The runtime
+    /// helper answers u32::MAX for a non-record, which equals no variant id,
+    /// so every test in the chain fails and control reaches the fallthrough.
+    fn emit_record_type_id(&mut self, dest: &TypedValue, value: &SsaId) -> Result<()> {
+        let val = self.lookup_ssa_id(value)?;
+        if !val.is_pointer_value() {
+            // A statically-native scrutinee (the builder normally shortcuts
+            // this case): no record can live in a native scalar register.
+            let sentinel = self.ctx.i64_type().const_int(u32::MAX as u64, false);
+            self.bind_ssa(dest, sentinel.as_basic_value_enum());
+            return Ok(());
+        }
+        let id32 = self.builder.build_call(self.runtime_record_type_id_fn,
+            &[val.into_pointer_value().into()], "record_type_id")?
+            .try_as_basic_value().left()
+            .ok_or(anyhow!("runtime_record_type_id returned void"))?
+            .into_int_value();
+        let id64 = self.builder.build_int_z_extend(id32, self.ctx.i64_type(), "record_type_id_i64")?;
+        self.bind_ssa(dest, id64.as_basic_value_enum());
+        Ok(())
+    }
+
+    /// `match`'s no-matching-variant fallthrough: the handler records the
+    /// runtime error (naming the value that arrived) and returns a nil box,
+    /// which becomes the arm's value — the standard graceful-error channel.
+    fn emit_match_fail(&mut self, dest: &TypedValue, value: &SsaId) -> Result<()> {
+        let val = self.lookup_ssa_id(value)?;
+        let arg = if val.is_pointer_value() {
+            val.into_pointer_value()
+        } else {
+            // Native scrutinee: no value worth describing; hand the handler
+            // a null so it reports the generic message.
+            self.ptr_type.const_null()
+        };
+        let nil = self.builder.build_call(self.match_no_variant_error_handler_fn,
+            &[arg.into()], "match_fail")?
+            .try_as_basic_value().left()
+            .ok_or(anyhow!("match_no_variant_error_handler returned void"))?;
+        self.bind_ssa(dest, nil);
+        Ok(())
     }
 
     fn scalar_elem_tag(elem_ty: &Type) -> Result<u8> {
@@ -1902,7 +1962,17 @@ the function batch was discarded and the session continues", f.name);
     /// Typed field access: tag check (graceful trap), nominal type_id check
     /// (its analogue), then a raw GEP + load + incref — no dynamic lookup.
     fn emit_record_get(&mut self, dest: &TypedValue, value: &SsaId, type_id: IrTypeId, field_index: u32) -> Result<()> {
-        let rec_ptr = self.lookup_ssa_id(value)?.into_pointer_value();
+        let rec_val = self.lookup_ssa_id(value)?;
+        if !rec_val.is_pointer_value() {
+            // Statically dead path: a match arm inside a specialization whose
+            // scrutinee monomorphized to a native scalar. The arm is only
+            // reachable through a nominal-id test that cannot pass (a native
+            // value reads the never-matching sentinel), but its block still
+            // gets emitted — bind a null so the function verifies.
+            self.bind_ssa(dest, self.ptr_type.const_null().as_basic_value_enum());
+            return Ok(());
+        }
+        let rec_ptr = rec_val.into_pointer_value();
         self.lisp_val_check_tag(rec_ptr, TAG_RECORD)?;
         let payload = self.lisp_val_data_as_ptr(rec_ptr)?;
         self.check_record_type_id(payload, type_id)?;
@@ -2249,7 +2319,25 @@ the function batch was discarded and the session continues", f.name);
                 self.builder.position_at_end(merge_bb);
                 let phi = self.builder.build_phi(self.ptr_type, "call_result")?;
                 phi.add_incoming(&[(&call_result, call_bb_end), (&err_val, not_fn_bb_end)]);
-                self.bind_ssa(dest, phi.as_basic_value());
+                // The trampoline ABI returns a boxed ptr, but when the callee's
+                // function type is statically known, `apply_types` records this
+                // dest at the return type's CANONICAL rep — honor it, same
+                // boundary contract as MethodCall's dynamic path. (Found via a
+                // `match` arm calling an immediately-invoked lambda: the raw
+                // ptr flowed into a native-int phi and failed verification.)
+                let bound: BasicValueEnum = if dest.rep() == Rep::Native {
+                    let ptr = phi.as_basic_value().into_pointer_value();
+                    match &dest.ty.ty {
+                        Type::Int => self.unbox_int(ptr)?.into(),
+                        Type::Float => self.unbox_float(ptr)?.into(),
+                        Type::Char => self.unbox_char(ptr)?.into(),
+                        Type::Bool => self.unbox_bool(ptr)?.into(),
+                        other => bail!("indirect-call dest {other} has no native form"),
+                    }
+                } else {
+                    phi.as_basic_value()
+                };
+                self.bind_ssa(dest, bound);
 
                 // This IR block split into multiple LLVM blocks; `merge_bb` is now
                 // its exit. Re-point the block map so the IR-block terminator emits

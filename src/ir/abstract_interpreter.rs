@@ -797,6 +797,12 @@ impl<'n> AbstractInterpreter<'n> {
             // be — no transfer work, and deliberately no constant folding
             // (see the instruction's comment).
             Instruction::Satisfies { .. } => Ok(Type::Bool),
+            // The nominal id is a native Int whatever the scrutinee is —
+            // non-records read as the never-matching sentinel at runtime.
+            Instruction::RecordTypeId { .. } => Ok(Type::Int),
+            // The no-match arm reports through the runtime-error channel and
+            // yields nil.
+            Instruction::MatchFail { .. } => Ok(Type::Nil),
             // No dest; check the write is storable. Only a PROVEN
             // contradiction bails (meet = Bottom and not the Int→Float
             // widening) — abstract values mid-fixpoint must pass through.
