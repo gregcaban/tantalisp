@@ -55,3 +55,22 @@ Int loops — so the uniformity test passes falsely. Two sessions agreeing
 Lesson: gate on `vm.loadavg` (1-min < ~1.5) and a clean `ps` top-consumers
 check **in addition to** `CPU_Speed_Limit = 100`; the only trustworthy
 comparison remains interleaved same-session A/B. See `docs/benchmarking.md`.
+
+---
+
+## Third entry (2026-08-10): a truthful record of a regressed commit
+
+| file | label | what's wrong |
+|---|---|---|
+| `2026-08-10_0c8cc18.json` | post-phase-S | machine state was FINE (probe-verified); the CODE was not — fib 386ms (160×) from the baked-in-PrimOp fix attempt (`120d8ed`), reverted same day (`e0f194d`) |
+
+Different failure mode from the batches above: the measurement is honest,
+but the commit it measured was broken and never survived. Kept here rather
+than in the trend so the chain-linked history tracks the branch's real
+lineage. Two lessons it taught: (1) the benchmark suite's correctness+perf
+gate catches what a 900-test unit suite cannot — this run is HOW the fib
+regression was found; (2) the A/B that had cleared the commit was trusting
+a stale worktree binary — **fingerprint A/B binaries behaviorally** (run a
+probe program whose result distinguishes the commits) before believing a
+verdict. The fast-state calibration probe (`sum` ≤ 120µs on this machine)
+is now the gate for recording runs.
