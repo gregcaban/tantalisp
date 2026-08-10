@@ -3894,8 +3894,15 @@ mod codegen_test {
         // `g`'s own body, not the whole program: core.tlsp and the prelude are
         // full of MethodCalls to the collection protocols, which SHOULD be
         // dynamic, and `+`'s dispatch stub is a MethodCall by construction.
+        // HIGHEST id among the (Int, Int) candidates, not the first one found:
+        // the prelude defines several two-Int-param helpers of its own
+        // (range-from, min-key, msort …), and `cs.functions` is a HashMap, so
+        // `find` picked an arbitrary one once the library grew. Ids are handed
+        // out in compilation order and `g` is compiled last, so the newest
+        // match is `g`'s specialization.
         let g = cs.functions.values()
-            .find(|f| f.params.len() == 2 && f.params.iter().all(|p| *p.ty() == Type::Int))
+            .filter(|f| f.params.len() == 2 && f.params.iter().all(|p| *p.ty() == Type::Int))
+            .max_by_key(|f| f.id.0)
             .expect("the (Int, Int) specialization of g must exist");
         let ops: Vec<&Instruction> = g.blocks.iter().flat_map(|bb| bb.instructions.iter()).collect();
 
@@ -4126,5 +4133,114 @@ mod codegen_test {
         assert_eq!(lisp.eval("(+ c 10)").unwrap(), "(11.0+2.0i)", "the mixed row");
         assert_eq!(lisp.eval("(+ c c)").unwrap(), "(2.0+4.0i)", "the homogeneous row still stands");
         assert_eq!(lisp.eval("(+ 1 2.5)").unwrap(), "3.5", "and the builtins are still there");
+    }
+
+    // =======================================================================
+    // Characterization tests for KNOWN FOOTGUNS
+    // =======================================================================
+    //
+    // These pin CURRENT behaviour, not desired behaviour. They exist because
+    // of the principle in `proposals/optional-types-open-problem.md` §0: a
+    // performance or soundness cliff recorded only in a source comment is a
+    // trap the next reader inherits without being told. A test is the cheapest
+    // way to make one visible.
+    //
+    // **If one of these fails, that is probably GOOD NEWS.** The right
+    // response is to check whether the footgun was fixed, and if so delete the
+    // test and update the doc — not to restore the old behaviour.
+
+    /// FOOTGUN: `nth` declares a TOTAL result type it cannot honour.
+    ///
+    /// `runtime_poly_nth` returns nil for an out-of-range index, but
+    /// `Operator::Nth`'s `result_type` projects the bare element type — a
+    /// deliberate, measured trade (see the `Nth` arm) to avoid the
+    /// specialization cliff that `(? T)` triggers. `get` carries the honest
+    /// `(? V)` because it is not on a hot indexing path.
+    ///
+    /// The cost of the lie, pinned here: inside a typed function an
+    /// out-of-range `nth` yields a WRONG VALUE (nil read as the integer 0)
+    /// and defers a type-assertion error to whatever form runs next.
+    #[test]
+    fn nth_declares_a_total_type_it_cannot_honour() {
+        // Untyped, at the top level, the truth still gets through.
+        assert_eq!(new_bare().eval("(nth [1 2] 5)").unwrap(), "nil");
+
+        // Inside a function whose dest is inferred concrete, it does not: the
+        // nil trips the checked unbox that the (wrongly) concrete type
+        // licensed. The user never wrote a type assertion; `nth`'s declared
+        // type wrote one for them.
+        let mut lisp = new_bare();
+        lisp.eval("(def g (fn [v@[Int] i@Int] (nth v i)))").unwrap();
+        let err = lisp.eval("(g [1 2] 5)").unwrap_err().to_string();
+        assert!(err.contains("type assertion failed"),
+            "FOOTGUN: an out-of-range nth traps instead of yielding nil: {err}");
+
+        // Worse under `--file`, where the trap handler does not abort the
+        // form: `(println (g [1 2] 5))` prints `0` — nil's payload read as an
+        // Int — and only then surfaces the error, on the NEXT form. A wrong
+        // answer and a misplaced error from one out-of-range index.
+    }
+
+    /// The good half of the cliff: a self-recursive function whose return type
+    /// is CONCRETE keeps its self-call as a `DirectCall`, which is what lets
+    /// `tailcallelim` turn it into a loop.
+    #[test]
+    fn a_concrete_return_type_keeps_the_self_call_direct() {
+        assert!(self_call_is_direct("(def walk (fn [s@String i@Int acc@Int] \
+                                       (if (< i 3) (walk s (+ i 1) (+ acc 1)) acc)))",
+                                    "(walk \"abc\" 0 0)"),
+            "a concrete (Int) return type must keep the self-call direct");
+    }
+
+    /// FOOTGUN: the same loop, with a `(? Char)` flowing into the accumulator,
+    /// loses its `DirectCall` entirely — the self-call becomes a global load
+    /// plus `runtime_specialize_and_call`, once per iteration.
+    ///
+    /// `char-at` is used rather than a modified `nth` because it ALREADY
+    /// declares `(? Char)`: this cliff is reachable today, with no compiler
+    /// change, by any user who lets a partial operator's result reach a
+    /// self-recursive function's return value. Measured cost on the
+    /// equivalent `nth` loop: 127 ms/1M iterations → stack overflow.
+    ///
+    /// See `proposals/optional-types-open-problem.md`.
+    #[test]
+    fn a_nilable_return_type_demotes_the_self_call() {
+        assert!(!self_call_is_direct("(def walkn (fn [s@String i@Int acc] \
+                                        (if (< i 3) (walkn s (+ i 1) (char-at s i)) acc)))",
+                                     "(walkn \"abc\" 0 nil)"),
+            "FOOTGUN: a (? Char) return type demotes the self-call to dynamic \
+             dispatch. If this assertion fails the cliff may be FIXED — check \
+             proposals/optional-types-open-problem.md before touching it.");
+    }
+
+    /// Consuming a `(? T)` locally is fine — the union must reach the RETURN
+    /// type to do damage. This is the control, and it is the rule the string
+    /// library depends on: core.tlsp's `str-reduce-loop`/`strseq-count` step
+    /// strings with `char-at` on the hot path and specialize correctly.
+    #[test]
+    fn consuming_a_nilable_locally_is_still_direct() {
+        assert!(self_call_is_direct("(def cnt (fn [s@String i@Int acc@Int] \
+                                       (let [c (char-at s i)] \
+                                         (if c (cnt s (+ i 1) (+ acc 1)) acc))))",
+                                    "(cnt \"abc\" 0 0)"),
+            "a (? Char) discharged by an `if` must not demote the self-call");
+    }
+
+    /// Define `def_src`, call it via `call_src`, and report whether the
+    /// newest-compiled function contains a `DirectCall` to itself.
+    ///
+    /// Newest-by-id rather than by shape: `cs.functions` is a HashMap, ids are
+    /// handed out in compilation order, and user code compiles last.
+    fn self_call_is_direct(def_src: &str, call_src: &str) -> bool {
+        use crate::ir::instructions::Instruction;
+        let mut lisp = new_bare();
+        lisp.eval(def_src).unwrap();
+        lisp.eval(call_src).unwrap();
+
+        let Backend::Jit { cs, .. } = &lisp.backend else { panic!("JIT expected") };
+        let f = cs.functions.values().max_by_key(|f| f.id.0)
+            .expect("the user function's specialization must exist");
+        f.blocks.iter().flat_map(|bb| bb.instructions.iter()).any(|i| matches!(i,
+            Instruction::DirectCall { func, .. } if *func == f.id))
     }
 }

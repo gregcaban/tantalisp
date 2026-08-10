@@ -4082,19 +4082,26 @@ pub fn lisp_val_to_sexpr(lisp_val_ptr: *mut LispValLayout) -> Result<SExpr> {
         TAG_SYMBOL => {
             let str_val = list_val_data_to_str(lisp_val.data)
                 .ok_or(anyhow!("Failed to read String out of lisp_val"))?;
-            if let Some((ns, sym)) = str_val.split_once('/') {
-                Ok(SExpr::qualified_symbol(ns, sym))
-            } else {
-                Ok(SExpr::symbol(str_val))
+            // Same guard as Parser::consume_symbol: `/` is a namespace
+            // separator only when both sides are non-empty. Without it the
+            // bare division operator — which every macro that expands to
+            // arithmetic hands back through here — split into ("", "") and
+            // interned as the empty-named symbol `core/`, so `(defn q [a b]
+            // (/ a b))` compiled to a call on an undefined variable while
+            // the unexpanded `(def q (fn [a b] (/ a b)))` worked.
+            match str_val.split_once('/') {
+                Some((ns, sym)) if !ns.is_empty() && !sym.is_empty() =>
+                    Ok(SExpr::qualified_symbol(ns, sym)),
+                _ => Ok(SExpr::symbol(str_val)),
             }
         }
         TAG_KEYWORD => {
             let str_val = list_val_data_to_str(lisp_val.data)
                 .ok_or(anyhow!("Failed to read String out of lisp_val"))?;
-            if let Some((ns, sym)) = str_val.split_once('/') {
-                Ok(SExpr::qualified_keyword(ns, sym))
-            } else {
-                Ok(SExpr::keyword(str_val))
+            match str_val.split_once('/') {
+                Some((ns, sym)) if !ns.is_empty() && !sym.is_empty() =>
+                    Ok(SExpr::qualified_keyword(ns, sym)),
+                _ => Ok(SExpr::keyword(str_val)),
             }
         }
         TAG_LIST => {
