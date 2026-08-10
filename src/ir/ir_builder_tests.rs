@@ -1489,6 +1489,73 @@ mod defsum_tests {
     }
 }
 
+/// Phase S commit 3: match lowering shape.
+#[cfg(test)]
+mod match_lowering_tests {
+    use super::*;
+    use crate::ir::instructions::Function;
+
+    const SHAPE: &str = "(defsum Shape (Circle [r@Int]) (Rect [w@Int h@Int]))";
+
+    fn lower_source(src: &str) -> (CompilationState, crate::ir::namespaces::Namespaces) {
+        let tokens = crate::lexer::tokenize(src).expect("tokenize");
+        let mut cs = CompilationState::new();
+        let mut nss = crate::ir::namespaces::Namespaces::new_default();
+        let ast = crate::parser::parse(&tokens[..], &nss).expect("parse");
+        crate::ir::ir_builder::IrLoweringContext::new(&mut cs, &mut nss)
+            .lower_program(&ast).expect("lowering failed");
+        (cs, nss)
+    }
+
+    fn instrs_of<'a>(f: &'a Function) -> impl Iterator<Item = &'a Instruction> {
+        f.blocks.iter().flat_map(|bb| bb.instructions.iter())
+    }
+
+    fn count_in_fns(cs: &CompilationState, pred: impl Fn(&Instruction) -> bool) -> usize {
+        cs.functions.values().flat_map(instrs_of).filter(|i| pred(i)).count()
+    }
+
+    #[test]
+    fn match_lowers_to_a_type_id_test_chain_with_typed_binds() {
+        let (cs, _) = lower_source(&format!("{SHAPE}\n\
+            (def area (fn [s@Shape] (match s (Circle [r] r) (Rect [w h] w))))"));
+        assert_eq!(count_in_fns(&cs, |i| matches!(i, Instruction::RecordTypeId { .. })), 1,
+            "one nominal-id read per match");
+        // Binds are TYPED RecordGets, not the dynamic accessor.
+        assert!(count_in_fns(&cs, |i| matches!(i, Instruction::RecordGet { .. })) >= 2);
+        assert_eq!(count_in_fns(&cs, |i| matches!(i,
+            Instruction::PrimOp { op: Operator::RecordGetDyn, .. })), 0);
+        // N-ary phi at the merge (both arms).
+        assert!(cs.functions.values().flat_map(instrs_of).any(|i| matches!(i,
+            Instruction::Phi { incoming, .. } if incoming.len() == 2)));
+    }
+
+    #[test]
+    fn statically_exhaustive_match_emits_no_matchfail() {
+        let (cs, _) = lower_source(&format!("{SHAPE}\n\
+            (def area (fn [s@Shape] (match s (Circle [r] r) (Rect [w h] w))))"));
+        assert_eq!(count_in_fns(&cs, |i| matches!(i, Instruction::MatchFail { .. })), 0,
+            "coverage was proven at compile time — no runtime fallthrough");
+        // And only ONE Eq test: the last arm is unconditional.
+        assert_eq!(count_in_fns(&cs, |i| matches!(i,
+            Instruction::PrimOp { op: Operator::Eq, .. })), 1);
+    }
+
+    #[test]
+    fn untyped_scrutinee_match_emits_the_runtime_fallthrough() {
+        let (cs, _) = lower_source(&format!("{SHAPE}\n\
+            (def f (fn [s] (match s (Circle [r] r))))"));
+        assert_eq!(count_in_fns(&cs, |i| matches!(i, Instruction::MatchFail { .. })), 1);
+    }
+
+    #[test]
+    fn catch_all_suppresses_the_fallthrough_error() {
+        let (cs, _) = lower_source(&format!("{SHAPE}\n\
+            (def f (fn [s] (match s (Circle [r] r) (_ 0))))"));
+        assert_eq!(count_in_fns(&cs, |i| matches!(i, Instruction::MatchFail { .. })), 0);
+    }
+}
+
 /// Phase P commit 1: defprotocol registration.
 #[cfg(test)]
 mod defprotocol_tests {

@@ -384,6 +384,31 @@ pub extern "C" fn record_type_error_handler(actual_id: u32, expected_id: u32) {
         name(expected_id), name(actual_id)));
 }
 
+/// `match`'s fallthrough when no variant arm (and no `_`) matched the
+/// scrutinee at runtime. Same graceful contract as the other handlers:
+/// record the error — naming what actually arrived when we can — and return
+/// a nil box for the match's value slot.
+#[unsafe(no_mangle)]
+pub extern "C" fn match_no_variant_error_handler(val: *mut LispValLayout) -> *mut LispValLayout {
+    let what = if val.is_null() {
+        "a non-record value".to_string()
+    } else {
+        let tag = unsafe { (*val).tag };
+        if tag == TAG_RECORD {
+            let id = runtime_record_type_id(val);
+            record_def_info(id)
+                .map(|(n, _)| format!("a {n}"))
+                .unwrap_or_else(|| format!("#<record:{id}>"))
+        } else {
+            format!("a non-record value (tag {tag})")
+        }
+    };
+    set_runtime_error_if_unset(format!("match: no matching variant for {what}"));
+    let nil = alloc_lisp_val();
+    unsafe { (*nil).tag = TAG_NIL; }
+    nil
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn type_assert_error_handler(actual_tag: u8, expected_tag: u8) {
     set_runtime_error_if_unset(format!("Error: type assertion failed — value has tag {actual_tag}, expected tag {expected_tag}"));

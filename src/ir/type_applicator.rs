@@ -541,15 +541,19 @@ impl TypeApplicator {
     /// Apply inferred types to IR: update dest types, remove redundant boxes,
     /// compute return types, fix up self-recursive call return types.
     pub fn apply_types(ns: &mut CompilationState, f: &mut Function, abi: SpecAbi) {
-        // First: normalize phi inputs (insert Box for unboxed incoming values)
-        Self::normalize_phi_inputs(ns, f);
-
         for bb in &mut f.blocks {
             for i in &mut bb.instructions {
                 if let Instruction::Call { dest, func, .. } = i {
                     if let Some(Type::Function { return_type, .. }) = ns.lookup_ssa_type(func) {
                         dest.ty = TypeRep::of((**return_type).clone());
-                        ns.set_ssa_type(dest.id, dest.ty.ty.clone());
+                        // Type AND rep — an optimistic ssa_info (e.g. Int^Native
+                        // propagated from a specialized callee) must not survive
+                        // on a dest the indirect ABI delivers as a boxed ptr, or
+                        // normalize_phi_inputs below compares against the wrong
+                        // rep and elides a needed unbox. (Found via a match/if
+                        // arm calling an immediately-invoked lambda: the raw ptr
+                        // flowed into a native-int phi — invalid IR.)
+                        ns.set_ssa_type_and_rep(dest.id, dest.ty.clone());
                     }
                 } else if let Some(dest) = i.dest_mut() {
                     if let Some(info) = ns.lookup_ssa_info(&dest.id) {
@@ -581,6 +585,13 @@ impl TypeApplicator {
                 }
             }
         }
+
+        // AFTER the dest fixups and the §5e Numeric sweep, so each incoming's
+        // recorded (Type, Rep) is what emission will actually honor — and no
+        // inserted Unbox can carry a Numeric target. Running this first (as
+        // it used to) let the Call special-case above re-diverge ssa_info
+        // from the instruction dest, eliding a needed unbox.
+        Self::normalize_phi_inputs(ns, f);
 
         let has_any_params = f.params.iter().any(|p| p.ty.ty == Type::Any);
         if !f.is_entry_point() && !has_any_params && abi == SpecAbi::Canonical {

@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use anyhow::{anyhow, bail, Result};
 use crate::ir::compilation_state::CompilationState;
-use crate::ir::special_forms::{is_aget, is_alength, is_array, is_aset, is_at_op, is_def, is_defmacro, is_defprotocol, is_defsum, is_deftype, is_do, is_extend_type, is_fn, is_if, is_in_ns, is_let, is_make_array, is_new, is_nil, is_prim_op, is_quote, is_satisfies, is_special_form};
+use crate::ir::special_forms::{is_aget, is_alength, is_array, is_aset, is_at_op, is_def, is_defmacro, is_defprotocol, is_defsum, is_deftype, is_do, is_extend_type, is_fn, is_if, is_in_ns, is_let, is_make_array, is_match, is_new, is_nil, is_prim_op, is_quote, is_satisfies, is_special_form};
 use crate::ir::type_applicator::{coerce, CoerceAction};
 use crate::ir::type_reader::read_type_in_scope;
 use crate::ir::ir_types::{Rep, TypeId, TypeRep};
@@ -271,6 +271,12 @@ impl<'n> IrLoweringContext<'n> {
             }
             [e, ..] if is_defsum(e) =>
                 bail!("defsum: expected (defsum Name (Variant [field@Type …]) …), found {}",
+                    SExpr::List(items.to_vec())),
+            // (match s (Circle [r] e1) (Rect [w h] e2) (_ e3)) — §11.2.
+            [e, scrutinee, arm_forms @ ..] if is_match(e) =>
+                self.lower_match(scrutinee, arm_forms),
+            [e, ..] if is_match(e) =>
+                bail!("match: expected (match scrutinee (Variant [binds…] body) … (_ body)), found {}",
                     SExpr::List(items.to_vec())),
             [e, SExpr::Symbol(_, proto_name), method_decls @ ..] if is_defprotocol(e) =>
                 self.lower_defprotocol(proto_name, &[], method_decls),
@@ -1243,6 +1249,226 @@ impl<'n> IrLoweringContext<'n> {
         Ok(last_store.expect("at least one variant lowered"))
     }
 
+    /// `(match s (Circle [r] e1) (Rect [w h] e2) (_ e3))` — §11.2.
+    /// Deliberately minimal: variant patterns with positional field binds,
+    /// plus an optional trailing `_`. Lowered as a chain of nominal-id tests
+    /// (`RecordTypeId` + Eq + Branch), `RecordGet` binds per arm, and one
+    /// N-ary Phi at the merge. Exhaustiveness is compile-time when the
+    /// scrutinee is statically `SumT`; otherwise a runtime miss reaches
+    /// `MatchFail` (the standard graceful-error channel).
+    fn lower_match(&mut self, scrutinee_e: &SExpr, arm_forms: &[SExpr]) -> Result<SsaId> {
+        struct VariantArm<'a> {
+            name: String,
+            tid: TypeId,
+            sum: Option<TypeId>,
+            fields: Vec<(String, Type)>,
+            binds: Vec<String>,
+            body: &'a SExpr,
+        }
+        if arm_forms.is_empty() {
+            bail!("match: at least one arm required");
+        }
+
+        // Scrutinee first — evaluation order, and its static type drives the
+        // exhaustiveness analysis below.
+        let scrut_id = self.lower_expr(scrutinee_e)?;
+        let scrut_ty = self.get_ssa_type(scrut_id)?.ty;
+
+        // ---- parse arms -------------------------------------------------
+        let mut variant_arms: Vec<VariantArm> = Vec::new();
+        let mut catch_all: Option<&SExpr> = None;
+        for (i, form) in arm_forms.iter().enumerate() {
+            let SExpr::List(items) = form else {
+                bail!("match: malformed arm '{form}' — expected (Variant [binds…] body) or (_ body)");
+            };
+            match items.as_slice() {
+                [SExpr::Symbol(_, u), body] if u == "_" => {
+                    if i != arm_forms.len() - 1 {
+                        bail!("match: the catch-all _ must be the last arm");
+                    }
+                    catch_all = Some(body);
+                }
+                [vsym @ SExpr::Symbol(_, vname), SExpr::Vector(bind_forms), body] => {
+                    let vty = self.extract_type(vsym)
+                        .map_err(|e| anyhow!("match: unknown variant '{vname}' ({e})"))?;
+                    let Type::Record { tid, sum } = vty else {
+                        bail!("match: '{vname}' is not a record/variant type (found {vty})");
+                    };
+                    let fields = match self.namespaces.type_def(tid) {
+                        Some(TypeDef::Record { fields, .. }) => fields.clone(),
+                        _ => bail!("match: unregistered record type '{vname}'"),
+                    };
+                    if bind_forms.len() != fields.len() {
+                        bail!("match: variant {vname} has {} field(s), pattern binds {}",
+                            fields.len(), bind_forms.len());
+                    }
+                    let binds: Vec<String> = bind_forms.iter().map(|b| match b {
+                        SExpr::Symbol(_, n) => Ok(n.clone()),
+                        other => bail!("match: field bind must be a bare symbol, found {other}"),
+                    }).collect::<Result<_>>()?;
+                    if variant_arms.iter().any(|a| a.tid == tid) {
+                        bail!("match: duplicate arm for variant {vname}");
+                    }
+                    variant_arms.push(VariantArm {
+                        name: vname.clone(), tid, sum, fields, binds, body });
+                }
+                _ => bail!("match: malformed arm '{form}' — expected (Variant [binds…] body) or (_ body)"),
+            }
+        }
+
+        // ---- static analysis --------------------------------------------
+        if let Type::SumT(stid) = &scrut_ty {
+            for arm in &variant_arms {
+                if arm.sum != Some(*stid) {
+                    bail!("match: variant {} is not a member of sum {}",
+                        arm.name, self.namespaces.display_type(&scrut_ty));
+                }
+            }
+            if catch_all.is_none() {
+                let all = match self.namespaces.type_def(*stid) {
+                    Some(TypeDef::Sum { variants, .. }) => variants.clone(),
+                    _ => bail!("match: unregistered sum type"),
+                };
+                let missing: Vec<String> = all.iter()
+                    .filter(|v| !variant_arms.iter().any(|a| a.tid == **v))
+                    .map(|v| self.namespaces.type_def(*v)
+                        .map(|d| d.name().to_string())
+                        .unwrap_or_else(|| format!("#<record:{}>", v.0)))
+                    .collect();
+                if !missing.is_empty() {
+                    bail!("match on {} is not exhaustive: missing {}",
+                        self.namespaces.display_type(&scrut_ty), missing.join(", "));
+                }
+            }
+        } else if scrut_ty.is_concrete()
+            && !matches!(scrut_ty, Type::Record { .. } | Type::Union(_)) {
+            // A scrutinee statically known to be a non-record (Int, String,
+            // a list…) can match no variant pattern — the same
+            // no-runtime-trap-for-a-static-mistake stance as field access.
+            if !variant_arms.is_empty() {
+                bail!("match: scrutinee has type {} — no variant pattern can match it",
+                    self.namespaces.display_type(&scrut_ty));
+            }
+            let body = catch_all.expect("arms nonempty, all non-variant → catch-all present");
+            return self.lower_expr(body);
+        }
+        if variant_arms.is_empty() {
+            // Just a catch-all: no tests to emit.
+            let body = catch_all.expect("arms nonempty and no variants → catch-all");
+            return self.lower_expr(body);
+        }
+
+        // ---- the test chain ---------------------------------------------
+        let tid_dest = self.builder.fresh_ssa(
+            &mut self.compilation_state.next_ssa_id, Type::Int);
+        let tid_val = tid_dest.id;
+        let bb = self.current_block()?;
+        bb.emit(Instruction::RecordTypeId { dest: tid_dest, value: scrut_id });
+
+        let merge_bb = self.builder.fresh_bloc();
+        let mut incoming: Vec<(SsaId, BlockId)> = Vec::new();
+
+        // Statically exhaustive (SumT scrutinee, every variant covered, no
+        // `_` — the bail above proved coverage): the last arm needs no test,
+        // and skipping it keeps the phi type the join of the ARMS — no
+        // phantom Nil from an unreachable MatchFail. The arm's own RecordGet
+        // nominal check remains as the corrupted-value backstop.
+        let statically_exhaustive =
+            matches!(scrut_ty, Type::SumT(_)) && catch_all.is_none();
+
+        for (idx, arm) in variant_arms.iter().enumerate() {
+            let unconditional =
+                statically_exhaustive && idx == variant_arms.len() - 1;
+            if !unconditional {
+                let const_id = self.emit_constant(
+                    Type::Int, Constant::Int(arm.tid.0 as i64))?;
+                let ret = Operator::Eq.result_type_rep(&[Type::Int, Type::Int]);
+                let cond = self.lower_primop(Operator::Eq, vec![tid_val, const_id], &ret)?;
+
+                let arm_bb = self.builder.fresh_bloc();
+                let next_bb = self.builder.fresh_bloc();
+                let bb = self.current_block()?;
+                bb.terminate(Terminator::Branch {
+                    condition: cond, truthy_block: arm_bb, falsy_block: next_bb });
+
+                self.builder.switch_block(arm_bb);
+                let saved_env = self.env.clone();
+                for (i, bind) in arm.binds.iter().enumerate() {
+                    if bind == "_" { continue; }
+                    // Field binds are typed by the matched variant — the meet
+                    // SumT ∧ variant = variant, realized as a typed RecordGet.
+                    let dest = self.builder.fresh_ssa_with_rep(
+                        &mut self.compilation_state.next_ssa_id,
+                        TypeRep { ty: arm.fields[i].1.clone(), rep: Rep::Boxed });
+                    let dest_id = dest.id;
+                    let bb = self.current_block()?;
+                    bb.emit(Instruction::RecordGet {
+                        dest, value: scrut_id, type_id: arm.tid, field_index: i as u32 });
+                    self.env.insert(bind.clone(), dest_id);
+                }
+                let val = self.lower_expr(arm.body)?;
+                self.env = saved_env;
+                let bb = self.current_block()?;
+                bb.terminate(Terminator::Jump { target: merge_bb });
+                incoming.push((val, self.builder.current_block));
+
+                self.builder.switch_block(next_bb);
+                continue;
+            }
+            // Unconditional last arm: stay in the current (fallthrough) block.
+            let saved_env = self.env.clone();
+            for (i, bind) in arm.binds.iter().enumerate() {
+                if bind == "_" { continue; }
+                let dest = self.builder.fresh_ssa_with_rep(
+                    &mut self.compilation_state.next_ssa_id,
+                    TypeRep { ty: arm.fields[i].1.clone(), rep: Rep::Boxed });
+                let dest_id = dest.id;
+                let bb = self.current_block()?;
+                bb.emit(Instruction::RecordGet {
+                    dest, value: scrut_id, type_id: arm.tid, field_index: i as u32 });
+                self.env.insert(bind.clone(), dest_id);
+            }
+            let val = self.lower_expr(arm.body)?;
+            self.env = saved_env;
+            let bb = self.current_block()?;
+            bb.terminate(Terminator::Jump { target: merge_bb });
+            incoming.push((val, self.builder.current_block));
+        }
+
+        // ---- fallthrough: catch-all or the runtime no-match error --------
+        // (Skipped entirely when the last arm was made unconditional above.)
+        if !statically_exhaustive {
+            let fall_val = match catch_all {
+                Some(body) => self.lower_expr(body)?,
+                None => {
+                    let dest = self.builder.fresh_ssa_with_rep(
+                        &mut self.compilation_state.next_ssa_id,
+                        TypeRep { ty: Type::Nil, rep: Rep::Boxed });
+                    let dest_id = dest.id;
+                    let bb = self.current_block()?;
+                    bb.emit(Instruction::MatchFail { dest, value: scrut_id });
+                    dest_id
+                }
+            };
+            let bb = self.current_block()?;
+            bb.terminate(Terminator::Jump { target: merge_bb });
+            incoming.push((fall_val, self.builder.current_block));
+        }
+
+        // ---- merge -------------------------------------------------------
+        self.builder.switch_block(merge_bb);
+        let mut phi_ty = Type::Bottom;
+        for (val, _) in &incoming {
+            phi_ty = phi_ty.join(&self.get_ssa_type(*val)?.ty);
+        }
+        let result = self.builder.fresh_ssa(
+            &mut self.compilation_state.next_ssa_id, phi_ty);
+        let result_id = result.id;
+        let bb = self.current_block()?;
+        bb.emit(Instruction::Phi { dest: result, incoming });
+        Ok(result_id)
+    }
+
     /// `(.field receiver)` — user-defined-types §7.3. A receiver statically
     /// known to be a record gets the typed `RecordGet` (index + declared type
     /// straight from the def table); an unknown receiver (`Any`/union/not yet
@@ -1506,6 +1732,34 @@ impl<'n> IrLoweringContext<'n> {
 
                     [head, exprs @ ..] if is_do(head) => {
                         for e in exprs { self.free_var_collector(e, bound, free); }
+                    }
+                    // match introduces per-arm bindings: each variant arm's
+                    // field binds are bound within THAT arm's body only. The
+                    // pattern head (a type name) is not an expression.
+                    [head, scrut, arm_forms @ ..] if is_match(head) => {
+                        self.free_var_collector(scrut, bound, free);
+                        for arm in arm_forms {
+                            if let SExpr::List(items) = arm {
+                                match items.as_slice() {
+                                    [SExpr::Symbol(_, u), body] if u == "_" =>
+                                        self.free_var_collector(body, bound, free),
+                                    [SExpr::Symbol(_, _), SExpr::Vector(binds), body] => {
+                                        let mut new_bound = bound.clone();
+                                        for b in binds {
+                                            if let SExpr::Symbol(_, n) = b {
+                                                new_bound.insert(n.clone());
+                                            }
+                                        }
+                                        self.free_var_collector(body, &new_bound, free);
+                                    }
+                                    _ => {
+                                        for e in items {
+                                            self.free_var_collector(e, bound, free);
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                     _ => {
                         for e in exprs {
