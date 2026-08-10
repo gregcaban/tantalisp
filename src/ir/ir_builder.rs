@@ -273,9 +273,13 @@ impl<'n> IrLoweringContext<'n> {
                 bail!("defsum: expected (defsum Name (Variant [field@Type …]) …), found {}",
                     SExpr::List(items.to_vec())),
             // (match s (Circle [r] e1) (Rect [w h] e2) (_ e3)) — §11.2.
-            [e, scrutinee, arm_forms @ ..] if is_match(e) =>
+            // Guarded: unlike the other special forms, `match` collides with
+            // a classic Lisp identifier (Gabriel's browse defines its own
+            // matcher), so a local binding or a `(def match …)` shadows the
+            // form — the same rule Phase M gave `(def + …)`.
+            [e, scrutinee, arm_forms @ ..] if is_match(e) && !self.match_is_shadowed(e) =>
                 self.lower_match(scrutinee, arm_forms),
-            [e, ..] if is_match(e) =>
+            [e, ..] if is_match(e) && !self.match_is_shadowed(e) =>
                 bail!("match: expected (match scrutinee (Variant [binds…] body) … (_ body)), found {}",
                     SExpr::List(items.to_vec())),
             [e, SExpr::Symbol(_, proto_name), method_decls @ ..] if is_defprotocol(e) =>
@@ -671,7 +675,12 @@ impl<'n> IrLoweringContext<'n> {
     }
 
     fn resolve_symbol(&mut self, ns: &str, sym: &str) -> Result<SymbolId> {
-        if is_special_form(sym){
+        // `match` alone among the special forms is shadowable (see
+        // `match_is_shadowed`): once user code claims the name, it resolves
+        // like any symbol — browse's `(match p d b)` matcher, held as a
+        // value or called, must keep working.
+        if is_special_form(sym)
+            && !(sym == crate::ir::special_forms::MATCH && self.match_name_claimed()) {
             bail!("Special form: '{}' cannot be used as value",  sym);
         }
         let resolved_ns = self.namespaces.resolve_alias(ns).map(|s|s.to_string());
@@ -1249,6 +1258,29 @@ impl<'n> IrLoweringContext<'n> {
         Ok(last_store.expect("at least one variant lowered"))
     }
 
+    /// Is the `match` NAME claimed by user code at this point? True when a
+    /// local binds it, when the current namespace has a `(def match …)`, when
+    /// it's referred in from elsewhere, or when the head symbol is qualified
+    /// to some other namespace — in every one of those cases `(match …)` is
+    /// an ordinary call, not the special form.
+    fn match_is_shadowed(&self, head: &SExpr) -> bool {
+        if let SExpr::Symbol(ns, _) = head {
+            if !ns.is_empty() && !self.namespaces.is_current(ns) {
+                return true;
+            }
+        }
+        self.match_name_claimed()
+    }
+
+    /// The scope half of `match_is_shadowed`: a local binding, a
+    /// `(def match …)` in the current namespace, or a referred `match`.
+    fn match_name_claimed(&self) -> bool {
+        self.env.contains_key(crate::ir::special_forms::MATCH)
+            || self.namespaces.current().is_some_and(|n|
+                n.defs.contains_key(crate::ir::special_forms::MATCH)
+                || n.referred_syms.contains_key(crate::ir::special_forms::MATCH))
+    }
+
     /// `(match s (Circle [r] e1) (Rect [w h] e2) (_ e3))` — §11.2.
     /// Deliberately minimal: variant patterns with positional field binds,
     /// plus an optional trailing `_`. Lowered as a chain of nominal-id tests
@@ -1736,7 +1768,13 @@ impl<'n> IrLoweringContext<'n> {
                     // match introduces per-arm bindings: each variant arm's
                     // field binds are bound within THAT arm's body only. The
                     // pattern head (a type name) is not an expression.
-                    [head, scrut, arm_forms @ ..] if is_match(head) => {
+                    // Same shadow rule as lowering: a claimed `match` name
+                    // means this is an ordinary call (default walk below).
+                    [head, scrut, arm_forms @ ..] if is_match(head)
+                        && !bound.contains(crate::ir::special_forms::MATCH)
+                        && !self.namespaces.current().is_some_and(|n|
+                            n.defs.contains_key(crate::ir::special_forms::MATCH)
+                            || n.referred_syms.contains_key(crate::ir::special_forms::MATCH)) => {
                         self.free_var_collector(scrut, bound, free);
                         for arm in arm_forms {
                             if let SExpr::List(items) = arm {
