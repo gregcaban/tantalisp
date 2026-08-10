@@ -2512,6 +2512,25 @@ mod codegen_test {
     }
 
     #[test]
+    fn test_def_match_shadows_the_special_form() {
+        // `match` collides with a classic Lisp identifier — Gabriel's browse
+        // defines its own unification matcher named `match` (this broke the
+        // browse benchmark the day the special form landed). The (def + …)
+        // rule applies: a user definition claims the name, for calls AND
+        // value position, including self-recursion inside the defining fn.
+        let mut lisp = new_bare();
+        lisp.eval("(def match (fn [p d] (if p (match false (+ d 1)) d)))").unwrap();
+        assert_eq!(lisp.eval("(match true 5)").unwrap(), "6");
+        lisp.eval("(def apply-it (fn [f a b] (f a b)))").unwrap();
+        assert_eq!(lisp.eval("(apply-it match true 5)").unwrap(), "6",
+            "a shadowed match works as a VALUE too");
+        // And in a session that never defines it, the special form is live.
+        let mut lisp2 = new_bare();
+        lisp2.eval("(defsum Shape (Circle [r@Int]) (Rect [w@Int h@Int]))").unwrap();
+        assert_eq!(lisp2.eval("(match (Circle 3) (Circle [r] r) (_ 0))").unwrap(), "3");
+    }
+
+    #[test]
     fn test_match_arms_can_return_variants() {
         // Arms returning sibling variants phi to the sum, and the result
         // matches again downstream — SumT round-trips through match.
