@@ -1,5 +1,12 @@
 # Gabriel Benchmark Results
 
+> **STALE (noted 2026-08-09).** This page documents the deprecated
+> `run_gabriel.sh` flow, whose process-level wall-clock timing measured mostly
+> startup rather than the benchmarks. Use `tbench` instead:
+> `benchmarks/README.md` for the reference, `docs/benchmarking.md` for the
+> operational runbook. Kept for the workload descriptions and the rival-install
+> notes only — **the numbers below are not comparable to anything current.**
+
 ## Quick Summary
 
 ✅ **Successfully implemented** 5 Gabriel benchmarks:

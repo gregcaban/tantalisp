@@ -48,6 +48,14 @@ cargo run -p tbench --release -- report --html         # benchmarks/results/repo
 Benchmarks run sequentially (never in parallel) for timing accuracy; avoid
 heavy background work on the machine while measuring.
 
+> **Operational workflow — `docs/benchmarking.md`.** This README is the
+> reference (layout, `bench.toml`, the driver protocol, adding a benchmark);
+> the runbook covers saving runs, regenerating the report, and diagnosing a
+> regression. Two traps it documents and this page doesn't: `report` **drops
+> dirty runs by default** (most of the saved history is dirty, so
+> `--include-dirty` is nearly always wanted), and a throttled CPU
+> (`pmset -g therm` → `CPU_Speed_Limit`) silently doubles every number.
+
 ## Layout
 
 ```
