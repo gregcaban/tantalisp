@@ -3550,7 +3550,9 @@ the function batch was discarded and the session continues", f.name);
             // Statically truthy types — regardless of rep (a boxed Int is
             // still an Int, still truthy; a record is never nil/false).
             Type::Int | Type::Float | Type::Char | Type::String | Type::Function { .. }
-            | Type::Record { .. } | Type::Array(_) =>
+            // A SumT value is some record variant — records are never
+            // nil/false, so a sum-typed value is statically truthy too.
+            | Type::Record { .. } | Type::SumT(_) | Type::Array(_) =>
                 Ok(self.ctx.bool_type().const_int(1, false)),
             Type::Bool if rep == Rep::Native => Ok(pred_val.into_int_value()),
             // Statically falsy: nil is the one always-false value.

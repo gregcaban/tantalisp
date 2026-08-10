@@ -211,7 +211,7 @@ fn record_def_info(type_id: u32) -> Option<(String, Vec<String>)> {
     }
     let tantalisp = unsafe { &*(ptr as *const Tantalisp<'_>) };
     match tantalisp.namespaces.type_def(crate::ir::ir_types::TypeId(type_id))? {
-        crate::ir::namespaces::TypeDef::Record { name, fields } => Some((
+        crate::ir::namespaces::TypeDef::Record { name, fields, .. } => Some((
             name.clone(),
             fields.iter().map(|(n, _)| n.clone()).collect(),
         )),
