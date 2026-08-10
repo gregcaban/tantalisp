@@ -288,6 +288,7 @@ mod tests {
             commit: "abc123".to_string(),
             dirty: false,
             label: None,
+            env: None,
             machine: results::Machine {
                 host: "h".into(),
                 os: "macos".into(),

@@ -29,9 +29,20 @@ pub fn load_all(repo_root: &Path) -> Result<Vec<Run>> {
 }
 
 /// Filters to the current machine (unless `machine_any`), excludes dirty
-/// runs from trends (unless `include_dirty`), sorts chronologically, then
+/// runs from trends (unless `include_dirty`) and runs measured under bad
+/// machine conditions (unless `include_suspect`), sorts chronologically, then
 /// applies `--last N`.
-pub fn filter(mut runs: Vec<Run>, machine_any: bool, include_dirty: bool, last: Option<u32>) -> Vec<Run> {
+///
+/// Note the difference between the two exclusions: `dirty` is *provenance* —
+/// the numbers are real, you just can't reproduce the source. `suspect` means
+/// the numbers themselves are wrong.
+pub fn filter(
+    mut runs: Vec<Run>,
+    machine_any: bool,
+    include_dirty: bool,
+    include_suspect: bool,
+    last: Option<u32>,
+) -> Vec<Run> {
     runs.sort_by(|a, b| a.file.timestamp_utc.cmp(&b.file.timestamp_utc));
 
     if !machine_any {
@@ -40,6 +51,9 @@ pub fn filter(mut runs: Vec<Run>, machine_any: bool, include_dirty: bool, last: 
     }
     if !include_dirty {
         runs.retain(|r| !r.file.dirty);
+    }
+    if !include_suspect {
+        runs.retain(|r| !r.file.is_suspect());
     }
     if let Some(n) = last {
         let n = n as usize;
@@ -163,6 +177,13 @@ pub fn print_terminal(runs: &[Run]) {
     for (r, g) in runs.iter().zip(&geo) {
         let date = r.file.timestamp_utc.get(0..10).unwrap_or("?");
         let label = r.file.label.as_deref().unwrap_or("-");
+        // A visible `!` on any run that only appears because --include-suspect
+        // was passed, so a bad measurement can't be read as a normal one.
+        let label = if r.file.is_suspect() {
+            format!("{label} !")
+        } else {
+            label.to_string()
+        };
         print!("{date:<11} {:<9} {:<16}", commit_label(r), label);
 
         for n in &names {
@@ -184,6 +205,19 @@ pub fn print_terminal(runs: &[Run]) {
          that link was computed from.\ncumulative = those links multiplied \
          (chain-linked), so adding a benchmark doesn't erase its own results."
     );
+
+    let suspect: Vec<&Run> = runs.iter().filter(|r| r.file.is_suspect()).collect();
+    if !suspect.is_empty() {
+        println!("\n! = measured under bad machine conditions; timings can be ~2x out:");
+        for r in suspect {
+            println!(
+                "    {} {}: {}",
+                r.file.timestamp_utc.get(0..10).unwrap_or("?"),
+                commit_label(r),
+                r.file.suspect_reason().unwrap_or("unknown")
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -206,6 +240,46 @@ mod tests {
         }
     }
 
+    /// A run with the given machine conditions attached.
+    fn run_with_env(day: &str, benchmarks: Vec<BenchmarkResult>, suspect: Option<&str>) -> Run {
+        let mut r = run(day, benchmarks);
+        r.file.env = Some(results::RunEnv {
+            cpu_speed_limit_start: Some(if suspect.is_some() { 40 } else { 100 }),
+            cpu_speed_limit_end: Some(100),
+            load_avg_1m: Some(1.0),
+            suspect: suspect.map(|s| s.to_string()),
+        });
+        r
+    }
+
+    #[test]
+    fn suspect_runs_are_excluded_from_trends_by_default() {
+        let runs = vec![
+            run_with_env("01", vec![], None),
+            run_with_env("02", vec![], Some("cpu_speed_limit=40 at start")),
+        ];
+        let kept = filter(runs, true, true, false, None);
+        assert_eq!(1, kept.len(), "the throttled run must not sit in the trend");
+        assert!(kept[0].file.timestamp_utc.contains("01"));
+    }
+
+    #[test]
+    fn include_suspect_brings_them_back() {
+        let runs = vec![
+            run_with_env("01", vec![], None),
+            run_with_env("02", vec![], Some("cpu_speed_limit=40 at start")),
+        ];
+        assert_eq!(2, filter(runs, true, true, true, None).len());
+    }
+
+    #[test]
+    fn runs_with_no_env_block_survive_the_suspect_filter() {
+        // The whole pre-2026-08-10 history has no env block; excluding it
+        // would silently empty the trend.
+        let runs = vec![run("01", vec![]), run("02", vec![])];
+        assert_eq!(2, filter(runs, true, true, false, None).len());
+    }
+
     fn run(day: &str, benchmarks: Vec<BenchmarkResult>) -> Run {
         Run {
             path: PathBuf::from(format!("{day}.json")),
@@ -215,6 +289,7 @@ mod tests {
                 commit: "abc1234".to_string(),
                 dirty: false,
                 label: None,
+                env: None,
                 machine: results::Machine {
                     host: "h".into(),
                     os: "macos".into(),

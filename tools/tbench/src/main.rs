@@ -41,6 +41,11 @@ enum Commands {
         save: bool,
         #[arg(long)]
         label: Option<String>,
+        /// Save even when the machine looks throttled. The run is still
+        /// stamped `suspect` in its JSON — this skips the refusal, it does
+        /// not make the numbers trustworthy.
+        #[arg(long, default_value_t = false)]
+        force: bool,
     },
     /// List discovered benchmarks.
     List,
@@ -62,6 +67,10 @@ enum Commands {
         /// by default).
         #[arg(long, default_value_t = false)]
         include_dirty: bool,
+        /// Include runs recorded under bad machine conditions (a throttled
+        /// CPU), excluded by default — their timings can be ~2x out.
+        #[arg(long, default_value_t = false)]
+        include_suspect: bool,
         /// Include runs from machines other than the current one (filtered
         /// to the current machine by default — results aren't comparable
         /// across hardware).
@@ -81,15 +90,17 @@ fn main() -> Result<()> {
             iters,
             save,
             label,
-        } => cmd_run(bench, suite, r#impl, warmup, iters, save, label),
+            force,
+        } => cmd_run(bench, suite, r#impl, warmup, iters, save, label, force),
         Commands::List => cmd_list(),
         Commands::Compare { run_a, run_b } => cmd_compare(run_a, run_b),
         Commands::Report {
             last,
             html,
             include_dirty,
+            include_suspect,
             machine_any,
-        } => cmd_report(last, html, include_dirty, machine_any),
+        } => cmd_report(last, html, include_dirty, include_suspect, machine_any),
     }
 }
 
@@ -111,11 +122,17 @@ fn cmd_compare(run_a: String, run_b: String) -> Result<()> {
     Ok(())
 }
 
-fn cmd_report(last: Option<u32>, want_html: bool, include_dirty: bool, machine_any: bool) -> Result<()> {
+fn cmd_report(
+    last: Option<u32>,
+    want_html: bool,
+    include_dirty: bool,
+    include_suspect: bool,
+    machine_any: bool,
+) -> Result<()> {
     let repo_root = discover::find_repo_root()?;
 
     let all = report::load_all(&repo_root)?;
-    let runs = report::filter(all, machine_any, include_dirty, last);
+    let runs = report::filter(all, machine_any, include_dirty, include_suspect, last);
 
     report::print_terminal(&runs);
 
@@ -167,9 +184,27 @@ fn cmd_run(
     iters_override: Option<u32>,
     save: bool,
     label: Option<String>,
+    force: bool,
 ) -> Result<()> {
     let repo_root = discover::find_repo_root()?;
     let impl_specs = impls::parse_impl_list(&impl_names)?;
+
+    // Pre-flight the machine BEFORE measuring anything. A CPU capped below
+    // full speed inflates every timing by up to 2x, and a run saved in that
+    // state is indistinguishable from a real regression once it's in the
+    // history — which is exactly what happened on 2026-08-07..09.
+    let speed_start = results::cpu_speed_limit();
+    if save {
+        if let Some(limit) = speed_start.filter(|l| *l < 100) {
+            if !force {
+                bail!(
+                    "CPU is throttled (CPU_Speed_Limit = {limit}, want 100) — refusing to save.\n                     Timings would be up to {:.1}x too slow and would look like a code regression.\n                     Quiesce the machine (close browsers, let builds finish, check for runaway\n                     helpers with `ps -Ao pcpu,comm | sort -rn | head`), then re-check:\n                       pmset -g therm | grep CPU_Speed_Limit\n                     Pass --force to save anyway; the run will be stamped `suspect`.",
+                    100.0 / limit as f64
+                );
+            }
+            println!("WARNING: CPU_Speed_Limit = {limit} — saving anyway (--force); run is marked suspect");
+        }
+    }
 
     let all = discover::discover(&repo_root, bench_filter.as_deref(), suite_tag.as_deref())?;
     let runnable: Vec<&Discovered> = all.iter().filter(|b| !b.toml.is_broken()).collect();
@@ -297,6 +332,14 @@ fn cmd_run(
     }
 
     if save {
+        // Sample again: a long suite heats the machine under itself, so a run
+        // that started at 100 can finish throttled. That can't be refused
+        // retroactively — the work is done — so it's recorded and flagged.
+        let speed_end = results::cpu_speed_limit();
+        let suspect = results::suspect_reason(speed_start, speed_end);
+        if let Some(reason) = &suspect {
+            println!("WARNING: run marked suspect ({reason}); excluded from trends by default");
+        }
         let file = results::ResultsFile {
             schema: 1,
             timestamp_utc: results::now_utc_timestamp(),
@@ -308,6 +351,12 @@ fn cmd_run(
                 warmup: warmup_override.unwrap_or(3),
                 iters: iters_override.unwrap_or(10),
             },
+            env: Some(results::RunEnv {
+                cpu_speed_limit_start: speed_start,
+                cpu_speed_limit_end: speed_end,
+                load_avg_1m: results::load_avg_1m(),
+                suspect,
+            }),
             benchmarks: bench_results,
         };
         let path = results::save(&repo_root, &file)?;
