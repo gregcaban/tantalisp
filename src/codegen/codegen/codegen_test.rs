@@ -2283,6 +2283,61 @@ mod codegen_test {
         assert_eq!(lisp.eval("(count (list (Point 1 2) (Point 3 4)))").unwrap(), "2");
     }
 
+    // ============================================================================
+    // Sums (defsum) — Phase S
+    // ============================================================================
+
+    #[test]
+    fn test_defsum_define_construct_display() {
+        let mut lisp = new_bare();
+        lisp.eval("(defsum Shape (Circle [r@Int]) (Rect [w@Int h@Int]))").unwrap();
+        assert_eq!(lisp.eval("(Circle 3)").unwrap(), "#Circle{:r 3}",
+            "variants construct and display like any record");
+        assert_eq!(lisp.eval("(Rect. 2 4)").unwrap(), "#Rect{:w 2 :h 4}",
+            "the dot-constructor surface works for variants too");
+    }
+
+    #[test]
+    fn test_defsum_cross_line_field_access_and_equality() {
+        let mut lisp = new_bare();
+        lisp.eval("(defsum Shape (Circle [r@Int]) (Rect [w@Int h@Int]))").unwrap();
+        lisp.eval("(def c (Circle 5))").unwrap();
+        assert_eq!(lisp.eval("(.r c)").unwrap(), "5");
+        assert_eq!(lisp.eval("(= c (Circle 5))").unwrap(), "true");
+        assert_eq!(lisp.eval("(= c (Circle 6))").unwrap(), "false");
+        assert_eq!(lisp.eval("(= (Circle 2) (Rect 2 2))").unwrap(), "false",
+            "variants are nominally distinct");
+    }
+
+    #[test]
+    fn test_sibling_variants_phi_to_the_sum() {
+        // §11.1's whole point: the phi after (if c (Circle 1) (Rect 2 3))
+        // joins to SumT(Shape) — a codegen-legal boxed type — instead of
+        // collapsing to an anonymous union. Both branches must run.
+        let mut lisp = new_bare();
+        lisp.eval("(defsum Shape (Circle [r@Int]) (Rect [w@Int h@Int]))").unwrap();
+        lisp.eval("(def pick (fn [c] (if c (Circle 1) (Rect 2 3))))").unwrap();
+        assert_eq!(lisp.eval("(pick true)").unwrap(), "#Circle{:r 1}");
+        assert_eq!(lisp.eval("(pick false)").unwrap(), "#Rect{:w 2 :h 3}");
+    }
+
+    #[test]
+    fn test_defsum_fieldless_variants() {
+        let mut lisp = new_bare();
+        lisp.eval("(defsum Color (Red) (Green) (Blue))").unwrap();
+        assert_eq!(lisp.eval("(= (Red) (Red))").unwrap(), "true");
+        assert_eq!(lisp.eval("(= (Red) (Green))").unwrap(), "false");
+    }
+
+    #[test]
+    fn test_defsum_variant_constructor_through_indirect_call() {
+        // The §7.5 both-compile-paths gate for defsum's constructors.
+        let mut lisp = new_bare();
+        lisp.eval("(defsum Shape (Circle [r@Int]) (Rect [w@Int h@Int]))").unwrap();
+        lisp.eval("(def mk (fn [f] (f 7)))").unwrap();
+        assert_eq!(lisp.eval("(mk Circle)").unwrap(), "#Circle{:r 7}");
+    }
+
     #[test]
     fn test_deftype_redefinition_mints_a_new_identity() {
         // Redefinition allocates a fresh TypeId; old instances keep the old id

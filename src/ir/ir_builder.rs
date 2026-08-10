@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use anyhow::{anyhow, bail, Result};
 use crate::ir::compilation_state::CompilationState;
-use crate::ir::special_forms::{is_aget, is_alength, is_array, is_aset, is_at_op, is_def, is_defmacro, is_defprotocol, is_deftype, is_do, is_extend_type, is_fn, is_if, is_in_ns, is_let, is_make_array, is_new, is_nil, is_prim_op, is_quote, is_satisfies, is_special_form};
+use crate::ir::special_forms::{is_aget, is_alength, is_array, is_aset, is_at_op, is_def, is_defmacro, is_defprotocol, is_defsum, is_deftype, is_do, is_extend_type, is_fn, is_if, is_in_ns, is_let, is_make_array, is_new, is_nil, is_prim_op, is_quote, is_satisfies, is_special_form};
 use crate::ir::type_applicator::{coerce, CoerceAction};
 use crate::ir::type_reader::read_type_in_scope;
 use crate::ir::ir_types::{Rep, TypeId, TypeRep};
@@ -265,6 +265,13 @@ impl<'n> IrLoweringContext<'n> {
             [e, SExpr::Symbol(_, var_sym), val] if is_def(e) => self.lower_def(var_sym, val),
             [e, SExpr::Symbol(_, ty_name), SExpr::Vector(fields)] if is_deftype(e) =>
                 self.lower_deftype(ty_name, fields),
+            [e, SExpr::Symbol(_, sum_name), variant_forms @ ..] if is_defsum(e) => {
+                let sum_name = sum_name.clone();
+                self.lower_defsum(&sum_name, variant_forms)
+            }
+            [e, ..] if is_defsum(e) =>
+                bail!("defsum: expected (defsum Name (Variant [field@Type …]) …), found {}",
+                    SExpr::List(items.to_vec())),
             [e, SExpr::Symbol(_, proto_name), method_decls @ ..] if is_defprotocol(e) =>
                 self.lower_defprotocol(proto_name, &[], method_decls),
             // Parametric form: (defprotocol (Seq T) (first [s] (? T)) …)
@@ -1077,9 +1084,17 @@ impl<'n> IrLoweringContext<'n> {
     /// binding, `defs` (value position). A later `(def Point …)` shadows the
     /// value; the type-position meaning is unaffected.
     fn lower_deftype(&mut self, name: &str, fields: &[SExpr]) -> Result<SsaId> {
+        self.lower_record_def(name, fields, None).map(|(_, store_id)| store_id)
+    }
+
+    /// The shared registration/constructor machinery behind `deftype` and each
+    /// `defsum` variant — the only difference is the owning sum recorded on
+    /// the `TypeDef` (from which `record_type` derives `Type::Record.sum`).
+    fn lower_record_def(&mut self, name: &str, fields: &[SExpr], sum: Option<TypeId>)
+        -> Result<(TypeId, SsaId)> {
         // Register-then-patch so a field type can name the type being defined
         // (`(deftype Tree [value@Int kids@(list Tree)])`).
-        let tid = self.namespaces.add_type_def(TypeDef::Record { name: name.to_string(), fields: vec![], sum: None });
+        let tid = self.namespaces.add_type_def(TypeDef::Record { name: name.to_string(), fields: vec![], sum });
         let record_ty = self.namespaces.record_type(tid);
         self.namespaces.define_type(name, record_ty.clone());
 
@@ -1181,7 +1196,51 @@ impl<'n> IrLoweringContext<'n> {
         let store_id = store_dest.id;
         let bb = self.current_block()?;
         bb.emit(Instruction::StoreGlobal { dest: store_dest, sym_id, val_id: closure_id, expected_type: Some(func_type) });
-        Ok(store_id)
+        Ok((tid, store_id))
+    }
+
+    /// `(defsum Shape (Circle [r@Float]) (Rect [w@Float h@Float]))` — a
+    /// closed nominal union (§11.1). Each variant is a full record (own
+    /// `TypeId`, own constructor) born with `sum: Some(sum_tid)`; the sum
+    /// itself is `Type::SumT` in type position and exists only in the type
+    /// system — there is no runtime "Shape" value and no `Shape` constructor.
+    ///
+    /// The sum name registers BEFORE the variants so a recursive sum
+    /// (`(defsum Tree (Leaf [v@Int]) (Node [l@Tree r@Tree]))`) can name
+    /// itself in variant fields — same two-step as recursive `deftype`.
+    fn lower_defsum(&mut self, name: &str, variant_forms: &[SExpr]) -> Result<SsaId> {
+        if variant_forms.is_empty() {
+            bail!("defsum {name}: at least one variant required");
+        }
+        let sum_tid = self.namespaces.add_type_def(
+            TypeDef::Sum { name: name.to_string(), variants: vec![] });
+        self.namespaces.define_type(name, Type::SumT(sum_tid));
+
+        let mut variant_tids = Vec::with_capacity(variant_forms.len());
+        let mut seen = HashSet::new();
+        let mut last_store = None;
+        for form in variant_forms {
+            let (vname, vfields) = match form {
+                SExpr::List(items) => match items.as_slice() {
+                    [SExpr::Symbol(_, vname), SExpr::Vector(vfields)] => (vname, vfields.as_slice()),
+                    [SExpr::Symbol(_, vname)] => (vname, [].as_slice()),
+                    _ => bail!("defsum {name}: malformed variant '{form}' — expected (Name [field@Type …])"),
+                },
+                _ => bail!("defsum {name}: malformed variant '{form}' — expected (Name [field@Type …])"),
+            };
+            if !seen.insert(vname.clone()) {
+                bail!("defsum {name}: duplicate variant '{vname}'");
+            }
+            let (vtid, store_id) = self.lower_record_def(vname, vfields, Some(sum_tid))?;
+            variant_tids.push(vtid);
+            last_store = Some(store_id);
+        }
+
+        match self.namespaces.type_def_mut(sum_tid) {
+            Some(TypeDef::Sum { variants, .. }) => *variants = variant_tids,
+            _ => bail!("defsum {name}: sum def vanished during registration"),
+        }
+        Ok(last_store.expect("at least one variant lowered"))
     }
 
     /// `(.field receiver)` — user-defined-types §7.3. A receiver statically
