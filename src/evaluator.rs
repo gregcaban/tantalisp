@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use crate::ir::special_forms::{ DEF, DEFMACRO, DO, FN, IF, IN_NS, LET, NIL, is_quote};
+use crate::ir::special_forms::{ AT_OP, DEF, DEFMACRO, DO, FN, IF, IN_NS, LET, NIL, is_quote};
 use crate::ir::namespaces::{CORE_NAMESPACE_NAME, Namespaces};
 use crate::{MacroEvaluator, ir::{ir_types::SymbolId}, parser::SExpr};
 use anyhow::{anyhow, bail, Result};
@@ -550,11 +550,14 @@ impl Interpreter {
                 }
                 let mut scope = locals.clone();
                 for pair in bindings.chunks(2) {
-                    let [SExpr::Symbol(_, name), val] = pair else {
-                        bail!("let: binding name must be a bare symbol, found {}", pair[0]);
+                    let [target, val] = pair else {
+                        bail!("let: bindings must come in name/value pairs, found a lone {}", pair[0]);
+                    };
+                    let Some(name) = binding_name(target) else {
+                        bail!("let: binding name must be a symbol (optionally annotated), found {}", target);
                     };
                     let v = self.eval_expr(ns, &mut scope, val.clone())?;
-                    scope.insert(name.clone(), v);
+                    scope.insert(name.to_string(), v);
                 }
                 let mut result = SExpr::List(vec![]);
                 for e in body {
@@ -605,11 +608,10 @@ impl Interpreter {
                     // Inherit caller's locals so the body can see lexical surroundings.
                     let mut new_locals = locals.clone();
                     for (i, p) in params.iter().enumerate() {
-                        if let SExpr::Symbol(_, param_sym) = p {
-                            new_locals.insert(param_sym.to_string(), sexprs[i + 1].clone());
-                        } else {
+                        let Some(param_sym) = binding_name(p) else {
                             bail!("Function parameter must be a symbol, got: {:?}", p);
-                        }
+                        };
+                        new_locals.insert(param_sym.to_string(), sexprs[i + 1].clone());
                     }
                     let expanded = self.eval_expr(ns, &mut new_locals, body.clone())?;
                     self.eval_expr(ns, locals, expanded)
@@ -640,14 +642,13 @@ impl Interpreter {
                     // Inherit caller's locals (matches existing dynamic-ish semantics).
                     let mut new_locals = locals.clone();
                     for (i, p) in fixed_params.iter().enumerate() {
-                        if let SExpr::Symbol(_, param_sym) = p {
-                            new_locals.insert(param_sym.to_string(), args[i].clone());
-                        } else {
+                        let Some(param_sym) = binding_name(p) else {
                             bail!("Function parameter must be a symbol, got: {:?}", p);
-                        }
+                        };
+                        new_locals.insert(param_sym.to_string(), args[i].clone());
                     }
                     if let Some(rp) = rest_param {
-                        let SExpr::Symbol(_, rest_sym) = rp else {
+                        let Some(rest_sym) = binding_name(rp) else {
                             bail!("Function rest parameter must be a symbol, got: {:?}", rp);
                         };
                         new_locals.insert(rest_sym.to_string(),
@@ -669,6 +670,24 @@ impl MacroEvaluator for Interpreter {
     }
 }
 
+
+/// The name a binding form binds, ignoring any type annotation.
+///
+/// The reader turns `x@Int` into `(@ x Int)`, so a param or `let` target may
+/// arrive as either a bare `Symbol` or that three-element list. The
+/// interpreter is untyped, so the annotation is simply dropped — but it must
+/// not be an ERROR, or an annotated prelude (`(defn take [n@Int coll] …)`)
+/// stops loading in `--interpreter` mode.
+fn binding_name(target: &SExpr) -> Option<&str> {
+    match target {
+        SExpr::Symbol(_, name) => Some(name),
+        SExpr::List(parts) => match &parts[..] {
+            [SExpr::Symbol(_, at), SExpr::Symbol(_, name), _] if at == AT_OP => Some(name),
+            _ => None,
+        },
+        _ => None,
+    }
+}
 
 //TODO - this needs some actual design and thinking
 fn is_expr_true(pred_value: SExpr) -> bool {
@@ -760,6 +779,14 @@ mod evaluator_tests {
         assert_eq!(lisp.eval("(filter (fn [x] (> x 1)) (list 1 2 3))").unwrap(), "(2 3)");
         assert_eq!(lisp.eval("(reverse (list 1 2 3))").unwrap(), "(3 2 1)");
         assert_eq!(lisp.eval("(take 2 (range 9))").unwrap(), "(0 1)");
+        // The L1 control-flow macros expand and run here too — and `take`'s
+        // `n@Int` annotation above is why the evaluator's binding arms had to
+        // learn to drop annotations (see `binding_name`).
+        assert_eq!(lisp.eval("(and 1 2 3)").unwrap(), "3");
+        assert_eq!(lisp.eval("(or nil 2)").unwrap(), "2");
+        assert_eq!(lisp.eval("(cond false 1 :else 2)").unwrap(), "2");
+        assert_eq!(lisp.eval("(-> 5 (* 2))").unwrap(), "10");
+        assert_eq!(lisp.eval("(inc 5)").unwrap(), "6");
         // A JIT-only name fails HONESTLY — the old parallel interner aliased
         // foreign ids into unrelated builtin slots (seq silently called str).
         let e = lisp.eval("(reduce-internal (list 1) 0 0)").unwrap_err().to_string();
