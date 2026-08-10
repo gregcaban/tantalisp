@@ -1079,7 +1079,7 @@ impl<'n> IrLoweringContext<'n> {
     fn lower_deftype(&mut self, name: &str, fields: &[SExpr]) -> Result<SsaId> {
         // Register-then-patch so a field type can name the type being defined
         // (`(deftype Tree [value@Int kids@(list Tree)])`).
-        let tid = self.namespaces.add_type_def(TypeDef::Record { name: name.to_string(), fields: vec![] });
+        let tid = self.namespaces.add_type_def(TypeDef::Record { name: name.to_string(), fields: vec![], sum: None });
         let record_ty = self.namespaces.record_type(tid);
         self.namespaces.define_type(name, record_ty.clone());
 
@@ -1198,7 +1198,7 @@ impl<'n> IrLoweringContext<'n> {
         match recv_ty {
             Type::Record { tid, .. } => {
                 let (index, field_ty) = match self.namespaces.type_def(tid) {
-                    Some(TypeDef::Record { name, fields }) => {
+                    Some(TypeDef::Record { name, fields, .. }) => {
                         match fields.iter().position(|(n, _)| n == field) {
                             Some(i) => (i as u32, fields[i].1.clone()),
                             None => bail!("no field :{field} on {name}"),

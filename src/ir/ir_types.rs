@@ -142,6 +142,15 @@ pub enum Type {
     /// `Namespaces::record_type`, never ad hoc, so structural `Eq`/`Hash`
     /// stay sound.
     Record { tid: TypeId, sum: Option<TypeId> },
+    /// A sum type (`defsum`) — a CLOSED, NOMINAL union of record variants
+    /// (Phase S). Unlike `Union` it does not collapse: joining two sibling
+    /// variants yields `SumT(their sum)`, which is what lets a phi over
+    /// `(if c (Circle. r) (Rect. w h))` keep a type `match` can be exhaustive
+    /// over. Concrete (it names a fixed runtime shape: some `TAG_RECORD`
+    /// variant of a known closed set), always `Rep::Boxed`, and legal in
+    /// codegen — the runtime value IS a record; the sum exists only in the
+    /// type system. `tid` indexes a `TypeDef::Sum` in `Namespaces::type_defs`.
+    SumT(TypeId),
     /// A protocol used as a type (`x@Show`, `(Seq Int)`) — an inference-side
     /// CONSTRAINT, like `Numeric`: not concrete, never keys a clone, sanitized
     /// to `Any` before rep assignment, and must never reach codegen. The args
@@ -202,8 +211,9 @@ impl Rep {
             | Type::Bottom
             // Nil has no native form — it is the boxed TAG_NIL singleton.
             | Type::Nil
-            // Records are heap LispVals (all fields boxed until Phase X).
-            | Type::Record { .. }
+            // Records are heap LispVals (all fields boxed until Phase X);
+            // a sum-typed value IS a record at runtime, so same answer.
+            | Type::Record { .. } | Type::SumT(_)
             // Protocol/Var are sanitized to Any before rep assignment; Boxed
             // is the harmless answer if one is ever asked about early.
             | Type::Protocol(..) | Type::Var(_)
@@ -545,6 +555,7 @@ impl Type {
                     | Type::Any
                     | Type::Nil // nil boxes are alloc_lisp_val'd like any other
                     | Type::Record { .. }
+                    | Type::SumT(_) // a sum value is a record heap value
                     | Type::Array(_) => true, // the handle is RC'd; elements never are
                 Type::Map(..) | Type::Set(..) | Type::Bottom | Type::Numeric
                 | Type::Protocol(..) | Type::Var(_) => false,
@@ -569,6 +580,12 @@ impl Type {
             // (param typed Nil) flow into list-op dispatch rows, and nil-punning
             // recursion bases keep typing.
             (Nil, List(_)) => true,
+            // A variant record is a subtype of its owning sum — the whole
+            // point of denormalizing `sum` into the value (decision 1): this
+            // arm is context-free, and it is what makes most-specific-wins
+            // dispatch order `Record(v) < SumT(s) < Any` fall out of the
+            // method table with no changes there.
+            (Record { sum: Some(s), .. }, SumT(target)) => s == target,
             // ...and conversely a List whose ELEMENT type is uninhabited can
             // only ever be the empty list, i.e. nil — which is how a `nil`/`'()`
             // literal (typed `List(Bottom)`) satisfies a `(? T)` annotation.
@@ -640,6 +657,17 @@ impl Type {
             // list" is not a distinct type. Nil unions with non-list types
             // through the concrete-concrete arm below.
             (Nil, List(t)) | (List(t), Nil) => List(t.clone()),
+            // Sibling variants of one sum join TO THE SUM, not to a Union —
+            // the closed-nominal-union rule (§11.1). This is what lets the phi
+            // after `(if c (Circle. r) (Rect. w h))` keep a type `match` can
+            // later be exhaustive over. Same-tid records already returned via
+            // the equality fast path, so reaching here means distinct
+            // variants. MUST stay above the generic concrete‑concrete arm.
+            (Record { sum: Some(s1), .. }, Record { sum: Some(s2), .. }) if s1 == s2 =>
+                SumT(*s1),
+            // A sum absorbs its own variants (Record <: SumT).
+            (SumT(s), Record { sum: Some(s2), .. })
+            | (Record { sum: Some(s2), .. }, SumT(s)) if s == s2 => SumT(*s),
             // Note: why not (Int | Float) => Numeric
             // join feeds phi nodes. A phi merging an unboxed i64 (Int) and an unboxed f64 (Float) 
             // has no single native representation and needs to be boxed, this is handled by collape_union
@@ -728,6 +756,12 @@ impl Type {
             // list) — satisfiable, not a contradiction. Lets @Nil narrow a
             // list, and a nil literal meet a `(? T)` union member.
             (Nil, List(_)) | (List(_), Nil) => Nil,
+            // A value that is both "some variant of sum s" and "specifically
+            // variant v of s" is exactly v — how a `match` arm narrows a
+            // SumT-typed scrutinee to the matched variant. Different sums
+            // (and a record of a DIFFERENT sum) fall through to Bottom.
+            (SumT(s), r @ Record { sum: Some(s2), .. })
+            | (r @ Record { sum: Some(s2), .. }, SumT(s)) if s == s2 => r.clone(),
             // Typed Collections, return join of element type
             (List(ty1), List(ty2)) => List(Box::new(ty1.meet(ty2))),
             (Vector(ty1), Vector(ty2)) => Vector(Box::new(ty1.meet(ty2))),
@@ -902,6 +936,7 @@ impl fmt::Display for Type {
             // Bare Display has no access to the def table; IR dumps and error
             // messages that can reach a `&Namespaces` use `display_with`.
             Type::Record { tid, .. } => write!(f, "#<record:{}>", tid.0),
+            Type::SumT(tid) => write!(f, "#<sum:{}>", tid.0),
             Type::Protocol(tid, args) => {
                 write!(f, "#<protocol:{}", tid.0)?;
                 if !args.is_empty() {
@@ -951,6 +986,7 @@ impl Ord for Type {
             // Records - by id (the sum field is determined by the id, see the
             // variant's invariant, so it cannot affect ordering)
             (Record { tid: a, .. }, Record { tid: b, .. }) => a.cmp(b),
+            (SumT(a), SumT(b)) => a.cmp(b),
             (Protocol(a, a_args), Protocol(b, b_args)) => a.cmp(b).then_with(|| a_args.cmp(b_args)),
             (Var(a), Var(b)) => a.cmp(b),
             
@@ -991,6 +1027,9 @@ impl Ord for Type {
 
             (Record { .. }, _) => Ordering::Less,
             (_, Record { .. }) => Ordering::Greater,
+
+            (SumT(_), _) => Ordering::Less,
+            (_, SumT(_)) => Ordering::Greater,
 
             (Protocol(..), _) => Ordering::Less,
             (_, Protocol(..)) => Ordering::Greater,
@@ -1604,6 +1643,68 @@ use super::*;
         assert_eq!(Rep::canonical(&rec(0)), Rep::Boxed, "records are heap LispVals");
         assert!(rec(0).needs_rc(Rep::Boxed));
         assert!(rec(0).cap_depth() == rec(0), "an id is not a level of nesting");
+    }
+
+    // --- Type::SumT lattice arms (Phase S commit 1) -----------------------
+
+    fn variant(tid: u32, sum: u32) -> Type {
+        Type::Record { tid: TypeId(tid), sum: Some(TypeId(sum)) }
+    }
+    fn sum_t(tid: u32) -> Type { Type::SumT(TypeId(tid)) }
+
+    #[test]
+    fn variant_is_a_subtype_of_its_own_sum_only() {
+        assert!(variant(1, 0).is_subtype_of(&sum_t(0)));
+        assert!(!variant(1, 0).is_subtype_of(&sum_t(9)), "wrong sum");
+        assert!(!rec(1).is_subtype_of(&sum_t(0)), "a plain deftype record belongs to no sum");
+        assert!(!sum_t(0).is_subtype_of(&variant(1, 0)), "the sum is wider than any variant");
+        assert!(sum_t(0).is_subtype_of(&sum_t(0)));
+        assert!(sum_t(0).is_subtype_of(&Type::Any));
+        assert!(Type::Bottom.is_subtype_of(&sum_t(0)));
+    }
+
+    #[test]
+    fn sibling_variants_join_to_their_sum_not_a_union() {
+        // The closed-nominal-union rule (§11.1): the phi after
+        // `(if c (Circle. r) (Rect. w h))` keeps a type `match` can be
+        // exhaustive over, instead of collapsing into an anonymous Union.
+        assert_eq!(variant(1, 0).join(&variant(2, 0)), sum_t(0));
+        // A sum absorbs its own variants…
+        assert_eq!(sum_t(0).join(&variant(1, 0)), sum_t(0));
+        assert_eq!(variant(1, 0).join(&sum_t(0)), sum_t(0));
+        // …but variants of DIFFERENT sums, or a variant and a sumless
+        // record, union like any concrete pair.
+        assert_eq!(variant(1, 0).join(&variant(3, 2)),
+            Type::Union(vec![variant(1, 0), variant(3, 2)]));
+        assert_eq!(variant(1, 0).join(&rec(5)),
+            Type::Union(vec![variant(1, 0), rec(5)]));
+        assert_eq!(sum_t(0).join(&sum_t(2)), Type::Union(vec![sum_t(0), sum_t(2)]));
+        assert_eq!(sum_t(0).join(&Type::Bottom), sum_t(0));
+        assert_eq!(sum_t(0).join(&Type::Any), Type::Any);
+    }
+
+    #[test]
+    fn match_arm_meet_narrows_a_sum_to_the_matched_variant() {
+        // How a `match` arm types its field binds: SumT ∧ variant = variant.
+        assert_eq!(sum_t(0).meet(&variant(1, 0)), variant(1, 0));
+        assert_eq!(variant(1, 0).meet(&sum_t(0)), variant(1, 0));
+        // Wrong sum / no sum / different sum: contradiction.
+        assert_eq!(sum_t(0).meet(&variant(3, 2)), Type::Bottom);
+        assert_eq!(sum_t(0).meet(&rec(5)), Type::Bottom);
+        assert_eq!(sum_t(0).meet(&sum_t(2)), Type::Bottom);
+        assert_eq!(sum_t(0).meet(&sum_t(0)), sum_t(0));
+        assert_eq!(Type::Any.meet(&sum_t(0)), sum_t(0));
+    }
+
+    #[test]
+    fn sum_t_is_concrete_boxed_and_rc_managed() {
+        // Concrete on purpose: `(extend-type Shape …)`'s concreteness gate
+        // must admit a sum, and a SumT names a fixed runtime shape (some
+        // TAG_RECORD variant of a closed set).
+        assert!(sum_t(0).is_concrete());
+        assert_eq!(sum_t(0).sanitize_abstract(), sum_t(0));
+        assert_eq!(Rep::canonical(&sum_t(0)), Rep::Boxed);
+        assert!(sum_t(0).needs_rc(Rep::Boxed));
     }
 
 

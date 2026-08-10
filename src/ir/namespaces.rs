@@ -7,14 +7,19 @@ use crate::{ir::{ir_types::{Operator, SymbolId, Type, TypeId, ground_types}, met
 /// as stored `Type` values (the indirection is inside the `Type`, which is
 /// what makes recursive types like `(deftype Tree [kids@(list Tree)])` work).
 pub enum TypeDef {
-    Record { name: String, fields: Vec<(String, Type)> },
+    /// `sum` is the owning sum when this record was registered as a `defsum`
+    /// variant, `None` for plain `deftype` records. It lives HERE, not just in
+    /// `Type::Record`, so `record_type` can derive it — the "same `tid` ⇒ same
+    /// `sum`" invariant is structural, not caller-discipline.
+    Record { name: String, fields: Vec<(String, Type)>, sum: Option<TypeId> },
     /// A protocol declaration. `params` are its type variables (empty for
     /// non-parametric protocols like `Show`; kept an ordered list so
     /// constructor-kinded params stay an additive extension — the HKT note).
     /// `methods` are (name, id) pairs — the declared sigs live on the
     /// `MethodEntry` the id resolves to, not duplicated here.
     Protocol { name: String, params: Vec<String>, methods: Vec<(String, MethodId)> },
-    // Phase S adds: Sum { name, variants: Vec<TypeId> }
+    /// A sum type (`defsum`) — the closed set of variant record `TypeId`s.
+    Sum { name: String, variants: Vec<TypeId> },
 }
 
 impl TypeDef {
@@ -22,6 +27,7 @@ impl TypeDef {
         match self {
             TypeDef::Record { name, .. } => name,
             TypeDef::Protocol { name, .. } => name,
+            TypeDef::Sum { name, .. } => name,
         }
     }
 }
@@ -366,12 +372,25 @@ impl Namespaces {
     }
 
     /// The ONE constructor for `Type::Record` values — upholds the variant's
-    /// invariant that `sum` is a function of `tid` (fixed at definition time;
-    /// always `None` for `deftype` records, `Some` only for `defsum` variants
-    /// once Phase S exists).
+    /// invariant that `sum` is a function of `tid` by DERIVING it from the
+    /// registered `TypeDef::Record` (fixed at definition time; `None` for
+    /// `deftype` records, `Some` for `defsum` variants).
     pub fn record_type(&self, tid: TypeId) -> Type {
-        debug_assert!(self.type_def(tid).is_some(), "record_type for unregistered {tid:?}");
-        Type::Record { tid, sum: None }
+        let sum = match self.type_def(tid) {
+            Some(TypeDef::Record { sum, .. }) => *sum,
+            _ => {
+                debug_assert!(false, "record_type for unregistered/non-record {tid:?}");
+                None
+            }
+        };
+        Type::Record { tid, sum }
+    }
+
+    /// The `Type` for a sum definition, with the same registration guard.
+    pub fn sum_type(&self, tid: TypeId) -> Type {
+        debug_assert!(matches!(self.type_def(tid), Some(TypeDef::Sum { .. })),
+            "sum_type for a non-sum {tid:?}");
+        Type::SumT(tid)
     }
 
     // --- the implements relation (§9.4) -----------------------------------
@@ -429,6 +448,9 @@ impl Namespaces {
             Type::Record { tid, .. } => self.type_def(*tid)
                 .map(|d| d.name().to_string())
                 .unwrap_or_else(|| format!("#<record:{}>", tid.0)),
+            Type::SumT(tid) => self.type_def(*tid)
+                .map(|d| d.name().to_string())
+                .unwrap_or_else(|| format!("#<sum:{}>", tid.0)),
             Type::Protocol(tid, args) => {
                 let name = self.type_def(*tid)
                     .map(|d| d.name().to_string())
@@ -660,6 +682,7 @@ mod type_def_tests {
         let tid = nss.add_type_def(TypeDef::Record {
             name: "Point".to_string(),
             fields: vec![("x".to_string(), Type::Int), ("y".to_string(), Type::Int)],
+            sum: None,
         });
         let ty = nss.record_type(tid);
         nss.define_type("Point", ty.clone());
@@ -675,7 +698,7 @@ mod type_def_tests {
         // (deftype Tree [value@Int kids@(list Tree)]) — the name must exist
         // before its own field types can be read.
         let mut nss = Namespaces::new_default();
-        let tid = nss.add_type_def(TypeDef::Record { name: "Tree".to_string(), fields: vec![] });
+        let tid = nss.add_type_def(TypeDef::Record { name: "Tree".to_string(), fields: vec![], sum: None });
         let tree_ty = nss.record_type(tid);
         nss.define_type("Tree", tree_ty.clone());
 
@@ -700,10 +723,30 @@ mod type_def_tests {
         // REPL redefinition semantics build on this: re-registering a name
         // allocates a fresh TypeId; old instances keep the old identity.
         let mut nss = Namespaces::new_default();
-        let a = nss.add_type_def(TypeDef::Record { name: "P".to_string(), fields: vec![] });
-        let b = nss.add_type_def(TypeDef::Record { name: "P".to_string(), fields: vec![] });
+        let a = nss.add_type_def(TypeDef::Record { name: "P".to_string(), fields: vec![], sum: None });
+        let b = nss.add_type_def(TypeDef::Record { name: "P".to_string(), fields: vec![], sum: None });
         assert_ne!(a, b);
         assert_ne!(nss.record_type(a), nss.record_type(b), "nominal identity is the id, not the name");
+    }
+
+    #[test]
+    fn record_type_derives_sum_membership_from_the_def() {
+        // The "same tid ⇒ same sum" invariant is structural: `sum` lives on
+        // the TypeDef and `record_type` reads it — callers cannot disagree.
+        let mut nss = Namespaces::new_default();
+        let sum_tid = nss.add_type_def(TypeDef::Sum { name: "Shape".to_string(), variants: vec![] });
+        let circle = nss.add_type_def(TypeDef::Record {
+            name: "Circle".to_string(), fields: vec![], sum: Some(sum_tid) });
+        let plain = nss.add_type_def(TypeDef::Record {
+            name: "Point".to_string(), fields: vec![], sum: None });
+
+        assert_eq!(nss.record_type(circle), Type::Record { tid: circle, sum: Some(sum_tid) });
+        assert_eq!(nss.record_type(plain), Type::Record { tid: plain, sum: None });
+        assert_eq!(nss.sum_type(sum_tid), Type::SumT(sum_tid));
+        assert!(nss.record_type(circle).is_subtype_of(&nss.sum_type(sum_tid)));
+
+        nss.define_type("Shape", nss.sum_type(sum_tid));
+        assert_eq!(nss.display_type(&Type::SumT(sum_tid)), "Shape");
     }
 }
 
