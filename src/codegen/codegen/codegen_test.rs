@@ -3750,7 +3750,12 @@ mod codegen_test {
         // holding an unterminated block) — so the assertions after the forced
         // failure ARE the test.
         let mut lisp = new_bare();
-        lisp.eval("(def brk (fn [x] (cons 1 x)))").unwrap();
+        // The body keeps a ListCons so the finder below is unchanged, but the
+        // FAILURE now comes from the call position: consing onto a non-list
+        // tail became legal on 2026-08-11 (improper lists are representable at
+        // runtime and were already reachable through `Any`), so it no longer
+        // fails emission and cannot serve as the vehicle.
+        lisp.eval("(def brk (fn [f] (cons 1 (f))))").unwrap();
 
         {
             let Tantalisp { namespaces, backend, .. } = &mut lisp;
@@ -3769,18 +3774,52 @@ mod codegen_test {
                                 op: crate::ir::ir_types::Operator::ListCons, .. })))
                 .map(|(id, _)| id)
                 .expect("brk's function must exist");
-            // Int is not a valid cons tail (unlike Nil) — inference tolerates
-            // it (NoMethod falls back to the operator rule) but the ListCons
-            // codegen gate bails mid-emission, exactly boyer's shape.
+            // An Int is not callable — inference tolerates the shape but the
+            // call-position gate bails mid-emission, exactly boyer's shape.
             let err = codegen.specialize_for_types(cs, namespaces, fid, vec![Type::Int])
-                .expect_err("cons onto an Int-typed param must fail emission");
-            assert!(err.to_string().contains("expects argument of type List"), "got: {err}");
+                .expect_err("calling an Int-typed param must fail emission");
+            assert!(err.to_string().contains("only Type::Function allowed in call position"),
+                    "got: {err}");
         }
 
         // Module survived the failed batch: the session keeps working…
         assert_eq!(lisp.eval("(+ 1 2)").unwrap(), "3");
         // …including the function whose specialization just failed.
-        assert_eq!(lisp.eval("(brk (list 5))").unwrap(), "(1 5)");
+        assert_eq!(lisp.eval("(brk (fn [] (list 5)))").unwrap(), "(1 5)");
+    }
+
+    #[test]
+    fn test_improper_cons_compiles_and_prints_dotted() {
+        // Found porting microKanren (2026-08-11). The runtime cons cell holds
+        // a plain boxed LispVal as its tail and has ALWAYS accepted a non-list
+        // one — `(cons a b)` worked whenever inference produced `Any`. The
+        // codegen gate rejected it only when the type happened to be CONCRETE,
+        // so an improper pair was reachable dynamically but unwritable as a
+        // literal. Both halves are pinned here: it compiles, and it prints in
+        // dotted notation instead of silently dropping the tail (which made
+        // `(cons 1 2)` display as `(1)`, indistinguishable from a real list).
+        assert_result("(cons 1 2)", "(1 . 2)");
+        assert_result("(cons 1 \"a\")", "(1 . a)");
+        assert_result("(cons 1 (cons 2 3))", "(1 2 . 3)");
+        // Proper lists are unchanged.
+        assert_result("(cons 1 nil)", "(1)");
+        assert_result("(cons 1 (list 2))", "(1 2)");
+        // `rest` of an improper pair yields the tail itself.
+        assert_result("(rest (cons 1 2))", "2");
+        assert_result("(first (cons 1 2))", "1");
+    }
+
+    #[test]
+    fn test_improper_list_from_a_macro_is_a_clean_error() {
+        // `SExpr` has no dotted-pair form, so macro output that is an improper
+        // list cannot be represented as source. It used to be TRUNCATED
+        // silently — the tail vanished and the macro expanded into subtly
+        // wrong code. Now that `(cons a b)` compiles for any `b`, this is
+        // reachable from ordinary macro output, so it must say so.
+        let mut lisp = new_bare();
+        lisp.eval("(defmacro bad [] (cons 1 2))").unwrap();
+        let err = lisp.eval("(bad)").unwrap_err();
+        assert!(err.to_string().contains("improper list"), "got: {err}");
     }
 
     // --- protocols: parametric (Phase P commit 5) ----------------------------

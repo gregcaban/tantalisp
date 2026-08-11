@@ -2881,7 +2881,8 @@ the function batch was discarded and the session continues", f.name);
                 match args {
                     [new_elem_id, lst_id] => {
                         let (TypeRep { ty: new_elem_ty, rep: new_elem_rep }, new_elem_val) = self.lookup_ssa_id_with_type(new_elem_id)?;
-                        let (TypeRep { ty: lst_ty, .. }, lst_val) = self.lookup_ssa_id_with_type(lst_id)?;
+                        let (TypeRep { ty: lst_ty, rep: lst_rep }, lst_val) = self.lookup_ssa_id_with_type(lst_id)?;
+                        let lst_rep = *lst_rep;
                         // release those borrowed values above by derefing / cloning, so that we can borrow mut self again below
                         let new_elem_val = *new_elem_val;
                         let new_elem_rep = *new_elem_rep;
@@ -2909,7 +2910,26 @@ the function batch was discarded and the session continues", f.name);
                                     }
 
                                 },
-                                _ => bail!("Operator::ListCons expects argument of type List! Got: {}", lst_ty)
+                                // An IMPROPER tail. The runtime cons cell holds
+                                // a plain boxed LispVal and has never required
+                                // a list, so `(cons a b)` with a non-list `b`
+                                // already worked whenever the tail's type was
+                                // Any — rejecting it only when inference
+                                // happened to produce a CONCRETE type was an
+                                // inconsistency, not a safety property, and it
+                                // made improper pairs unwritable as literals
+                                // while remaining reachable dynamically. Box
+                                // the tail exactly as the head is boxed.
+                                _ => {
+                                    let new_elem_ptr = self.box_value(new_elem_val, &new_elem_ty, new_elem_rep)?;
+                                    let tail_ptr = self.box_value(lst_val, &lst_ty, lst_rep)?;
+                                    let new_lst_ptr = self.emit_cons(new_elem_ptr, tail_ptr)?;
+                                    if dest.rep() == Rep::Native {
+                                        Ok(self.unbox_list(new_lst_ptr)?.as_basic_value_enum())
+                                    } else {
+                                        Ok(new_lst_ptr.as_basic_value_enum())
+                                    }
+                                }
                             }
                         
                     },
@@ -3998,6 +4018,9 @@ fn lisp_val_to_string(lisp_val_ptr: *mut LispValLayout) -> Result<String> {
             let cons_cell = cons_cell_ptr_from_data_ptr(lisp_val.data);
             let mut cons_cell_maybe = unsafe { cons_cell.as_ref() };
             let mut list_contents = vec![];
+            // Mirrors `runtime::lisp_val_to_display_string`: an improper tail
+            // prints in dotted notation instead of being silently dropped.
+            let mut improper_tail: Option<*mut LispValLayout> = None;
             while let Some(cons_cell_ref) = cons_cell_maybe {
                 let current_str = lisp_val_to_string(cons_cell_ref.head)?;
                 list_contents.push(current_str);
@@ -4010,7 +4033,9 @@ fn lisp_val_to_string(lisp_val_ptr: *mut LispValLayout) -> Result<String> {
                         let next_cons_cell = cons_cell_ptr_from_data_ptr(tail_val.data);
                         cons_cell_maybe = unsafe { next_cons_cell.as_ref() };
                     } else {
-                        // Tail is nil or something else, stop iteration
+                        if tail_val.tag != TAG_NIL {
+                            improper_tail = Some(cons_cell_ref.tail);
+                        }
                         cons_cell_maybe = None;
                     }
                 } else {
@@ -4018,7 +4043,11 @@ fn lisp_val_to_string(lisp_val_ptr: *mut LispValLayout) -> Result<String> {
                 }
             }
 
-            Ok(format!("({})", list_contents.join(" ")))
+            match improper_tail {
+                Some(tail) => Ok(format!("({} . {})", list_contents.join(" "),
+                                         lisp_val_to_string(tail)?)),
+                None => Ok(format!("({})", list_contents.join(" "))),
+            }
         }
         TAG_NIL => Ok("nil".to_string()),
         TAG_LAMBDA => Ok("#<lambda>".to_string()), // Lambda
@@ -4116,6 +4145,17 @@ pub fn lisp_val_to_sexpr(lisp_val_ptr: *mut LispValLayout) -> Result<SExpr> {
                         let next_cons_cell = cons_cell_ptr_from_data_ptr(tail_val.data);
                         cons_cell_maybe = unsafe { next_cons_cell.as_ref() };
                     } else {
+                        // `SExpr` has no dotted-pair form, so an improper list
+                        // cannot be represented as source. Say so instead of
+                        // silently dropping the tail — the truncated form would
+                        // expand into subtly wrong code. Improper lists became
+                        // writable on 2026-08-11, so this is now reachable from
+                        // an ordinary `(cons a b)` in macro output.
+                        if tail_val.tag != TAG_NIL {
+                            bail!("cannot convert an improper list to source: \
+                                   its tail is a {}, and dotted pairs have no \
+                                   reader syntax", runtime::tag_name(tail_val.tag));
+                        }
                         cons_cell_maybe = None;
                     }
                 } else {
