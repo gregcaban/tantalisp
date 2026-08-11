@@ -127,16 +127,36 @@ impl<'a> Tokenizer<'a> {
         }
     }
 
+    /// A string literal, with the escapes `\n` `\t` `\r` `\\` and `\"`. An
+    /// unknown escape is an error rather than a silent pass-through — a
+    /// mistyped `\d` that quietly became a literal `\d` is the sort of
+    /// invisible wrong answer this project refuses to ship.
+    ///
+    /// `\0` is deliberately NOT accepted: a `TAG_STRING`'s payload is a
+    /// nul-terminated C string, so an interior nul would truncate the value
+    /// (or fail in `CString::new`) far from the source that wrote it.
     fn consume_string(&mut self) -> Result<Token> {
         // consume opening quote
         self.consume();
-        let str_contents = self.consume_while(|ch| ch != '"');
-        if self.consume() != Some('"') {
-            bail!("Encountered unterminated string!");
+        let mut str_contents = String::new();
+        loop {
+            match self.consume() {
+                None => bail!("Encountered unterminated string!"),
+                Some('"') => break,
+                Some('\\') => match self.consume() {
+                    None => bail!("Encountered unterminated string!"),
+                    Some('n') => str_contents.push('\n'),
+                    Some('t') => str_contents.push('\t'),
+                    Some('r') => str_contents.push('\r'),
+                    Some('\\') => str_contents.push('\\'),
+                    Some('"') => str_contents.push('"'),
+                    Some(other) => bail!("Unsupported string escape: \\{}", other),
+                },
+                Some(ch) => str_contents.push(ch),
+            }
         }
 
-        Ok(Token::String(str_contents)) // TODO need to handle quoted strings "adssa \" asdas "
-
+        Ok(Token::String(str_contents))
     }
 
     fn consume_symbol(&mut self) -> Result<Token> {
@@ -798,9 +818,42 @@ mod lexer_tests {
     }
 
     #[test]
-    #[ignore] // Not yet implemented
     fn string_with_escaped_quote() {
         assert_eq!(tokenize(r#""hello \"world\"""#).unwrap(),
             vec![Token::string(r#"hello "world""#)])
+    }
+
+    #[test]
+    fn string_escapes_are_interpreted() {
+        // Until 2026-08-11 the lexer did no unescaping at all, so "\n" was a
+        // literal backslash-n and no string could contain a newline.
+        assert_eq!(tokenize(r#""a\nb""#).unwrap(), vec![Token::string("a\nb")]);
+        assert_eq!(tokenize(r#""a\tb""#).unwrap(), vec![Token::string("a\tb")]);
+        assert_eq!(tokenize(r#""a\rb""#).unwrap(), vec![Token::string("a\rb")]);
+    }
+
+    #[test]
+    fn nul_escape_is_rejected_because_strings_are_nul_terminated() {
+        // A TAG_STRING payload is a C string; an interior nul would truncate
+        // the value far from the source that wrote it.
+        assert!(tokenize(r#""a\0b""#).is_err());
+    }
+
+    #[test]
+    fn escaped_backslash_is_one_backslash() {
+        // core.tlsp's `strseq-elems` prints char literals and needs this.
+        assert_eq!(tokenize(r#""\\""#).unwrap(), vec![Token::string("\\")]);
+        assert_eq!(tokenize(r#""\\n""#).unwrap(), vec![Token::string("\\n")]);
+    }
+
+    #[test]
+    fn unknown_escape_is_an_error_not_a_silent_passthrough() {
+        let err = tokenize(r#""a\db""#).unwrap_err();
+        assert!(err.to_string().contains("Unsupported string escape"), "got: {err}");
+    }
+
+    #[test]
+    fn unterminated_string_after_escape() {
+        assert!(tokenize(r#""abc\"#).is_err());
     }
 }

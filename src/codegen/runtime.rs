@@ -2453,7 +2453,7 @@ pub extern "C" fn runtime_array_len(arr: *mut LispValLayout) -> i64 {
     }
 }
 
-fn tag_name(tag: u8) -> &'static str {
+pub(crate) fn tag_name(tag: u8) -> &'static str {
     match tag {
         TAG_INT => "Int",
         TAG_FLOAT => "Float",
@@ -2598,15 +2598,32 @@ pub fn lisp_val_to_display_string(val: *mut LispValLayout) -> String {
             TAG_NIL => "nil".to_string(),
             TAG_LAMBDA => "#<lambda>".to_string(),
             TAG_LIST => {
+                // An IMPROPER list — one whose final tail is neither the end
+                // of the chain nor nil — prints in dotted notation. Dropping
+                // the tail silently made `(cons "a" "b")` render as `("a")`,
+                // indistinguishable from the proper one-element list it is
+                // not, so a CORRECT relational answer like `(_.0 . _.1)`
+                // looked wrong. `improper_tail` is only ever set to a
+                // non-TAG_LIST value, so the recursion below cannot loop.
                 let mut parts = Vec::new();
                 let mut cur = val;
-                while !cur.is_null() && (*cur).tag == TAG_LIST {
+                let mut improper_tail: *mut LispValLayout = std::ptr::null_mut();
+                while !cur.is_null() {
+                    if (*cur).tag != TAG_LIST {
+                        if (*cur).tag != TAG_NIL { improper_tail = cur; }
+                        break;
+                    }
                     let cell = (*cur).data as *mut ConsCellLayout;
                     if cell.is_null() { break; }
                     parts.push(lisp_val_to_display_string((*cell).head));
                     cur = (*cell).tail;
                 }
-                format!("({})", parts.join(" "))
+                if improper_tail.is_null() {
+                    format!("({})", parts.join(" "))
+                } else {
+                    format!("({} . {})", parts.join(" "),
+                            lisp_val_to_display_string(improper_tail))
+                }
             }
             TAG_VECTOR => {
                 let tl_vec = &*((*val).data as *const TlVector);
@@ -2884,6 +2901,57 @@ mod record_tests {
         assert!(!lisp_val_equal(p1, q), "identical fields must not cross nominal types");
 
         for r in [p1, p2, p3, q] { lisp_val_decref(r); }
+    }
+
+    fn str_val(s: &str) -> *mut LispValLayout {
+        let v = alloc_lisp_val();
+        let c = std::ffi::CString::new(s).unwrap();
+        unsafe { (*v).tag = TAG_STRING; (*v).data = c.into_raw() as i64; }
+        v
+    }
+
+    fn nil_val() -> *mut LispValLayout {
+        let v = alloc_lisp_val();
+        unsafe { (*v).tag = TAG_NIL; }
+        v
+    }
+
+    /// `(cons head tail)` at the runtime layer — the tail is a plain LispVal,
+    /// which is exactly why an improper tail is representable at all.
+    fn cons_val(head: *mut LispValLayout, tail: *mut LispValLayout) -> *mut LispValLayout {
+        let cell = alloc_cons_cell();
+        unsafe {
+            (*cell).head = head;
+            (*cell).tail = tail;
+            let v = alloc_lisp_val();
+            (*v).tag = TAG_LIST;
+            (*v).data = cell as i64;
+            v
+        }
+    }
+
+    #[test]
+    fn improper_list_prints_in_dotted_notation() {
+        // Until 2026-08-11 the display walk stopped at a non-list tail and
+        // DISCARDED it, so `(cons 1 "a")` printed as `(1)` — identical to the
+        // proper one-element list it is not. That made a correct miniKanren
+        // answer `(_.0 . _.1)` look wrong; found porting microKanren.
+        // Strings render unquoted here — this is the `display` path, not `pr`.
+        let improper = cons_val(int_val(1), str_val("a"));
+        assert_eq!(lisp_val_to_display_string(improper), "(1 . a)");
+
+        let proper = cons_val(int_val(1), nil_val());
+        assert_eq!(lisp_val_to_display_string(proper), "(1)");
+
+        // A longer chain reports only the final tail as dotted.
+        let long = cons_val(int_val(1), cons_val(int_val(2), int_val(3)));
+        assert_eq!(lisp_val_to_display_string(long), "(1 2 . 3)");
+
+        // A null tail is the other spelling of "end of list".
+        let null_tail = cons_val(int_val(9), std::ptr::null_mut());
+        assert_eq!(lisp_val_to_display_string(null_tail), "(9)");
+
+        for v in [improper, proper, long, null_tail] { lisp_val_decref(v); }
     }
 
     #[test]
