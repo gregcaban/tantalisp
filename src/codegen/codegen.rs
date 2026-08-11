@@ -1506,7 +1506,7 @@ the function batch was discarded and the session continues", f.name);
                 };
                 let result = self.builder.build_call(
                     self.runtime_vector_new_fn, &[arr_alloca.into(), count_val.into()], "vec_new"
-                )?.try_as_basic_value().left().ok_or(anyhow!("runtime_vector_new returned void"))?;
+                )?.try_as_basic_value().basic().ok_or(anyhow!("runtime_vector_new returned void"))?;
                 self.bind_ssa(dest, result);
                 Ok(())
             },
@@ -1534,7 +1534,7 @@ the function batch was discarded and the session continues", f.name);
                     self.builder.build_store(v_gep, v_ptr)?;
                 }
                 let result = self.builder.build_call(self.runtime_map_new_fn, &[keys_alloca.into(), vals_alloca.into(), count_val.into()], "map_new")?
-                    .try_as_basic_value().left().ok_or(anyhow!("runtime_map_new returned void"))?;
+                    .try_as_basic_value().basic().ok_or(anyhow!("runtime_map_new returned void"))?;
                 self.bind_ssa(dest, result);
                 Ok(())
             },
@@ -1551,7 +1551,7 @@ the function batch was discarded and the session continues", f.name);
                     self.builder.build_store(gep, elem_ptr)?;
                 }
                 let result = self.builder.build_call(self.runtime_set_new_fn, &[arr_alloca.into(), count_val.into()], "set_new")?
-                    .try_as_basic_value().left().ok_or(anyhow!("runtime_set_new returned void"))?;
+                    .try_as_basic_value().basic().ok_or(anyhow!("runtime_set_new returned void"))?;
                 self.bind_ssa(dest, result);
                 Ok(())
             },
@@ -1612,7 +1612,7 @@ the function batch was discarded and the session continues", f.name);
                         self.ctx.i32_type().const_int(arg_count as u64, false).into(),
                     ],
                     "method_dispatch",
-                )?.try_as_basic_value().left()
+                )?.try_as_basic_value().basic()
                     .ok_or(anyhow!("runtime_method_dispatch returned void"))?;
 
                 // Boxed ptr out of the runtime; unbox if the dest is native.
@@ -1661,7 +1661,7 @@ the function batch was discarded and the session continues", f.name);
                     self.runtime_record_new_fn,
                     &[tid_val.into(), count_val.into(), arr_alloca.into()],
                     "record_new",
-                )?.try_as_basic_value().left().ok_or(anyhow!("runtime_record_new returned void"))?;
+                )?.try_as_basic_value().basic().ok_or(anyhow!("runtime_record_new returned void"))?;
                 self.bind_ssa(dest, result);
                 Ok(())
             },
@@ -1700,7 +1700,7 @@ the function batch was discarded and the session continues", f.name);
         }
         let id32 = self.builder.build_call(self.runtime_record_type_id_fn,
             &[val.into_pointer_value().into()], "record_type_id")?
-            .try_as_basic_value().left()
+            .try_as_basic_value().basic()
             .ok_or(anyhow!("runtime_record_type_id returned void"))?
             .into_int_value();
         let id64 = self.builder.build_int_z_extend(id32, self.ctx.i64_type(), "record_type_id_i64")?;
@@ -1722,7 +1722,7 @@ the function batch was discarded and the session continues", f.name);
         };
         let nil = self.builder.build_call(self.match_no_variant_error_handler_fn,
             &[arg.into()], "match_fail")?
-            .try_as_basic_value().left()
+            .try_as_basic_value().basic()
             .ok_or(anyhow!("match_no_variant_error_handler returned void"))?;
         self.bind_ssa(dest, nil);
         Ok(())
@@ -1744,7 +1744,7 @@ the function batch was discarded and the session continues", f.name);
         let len_val = self.get_int_operand(*len)?;
         let arr = self.builder.build_call(self.runtime_array_new_fn,
             &[tag_val.into(), len_val.into()], "make_array")?
-            .try_as_basic_value().left().ok_or(anyhow!("runtime_array_new returned void"))?;
+            .try_as_basic_value().basic().ok_or(anyhow!("runtime_array_new returned void"))?;
         self.bind_ssa(dest, arr);
         Ok(())
     }
@@ -1770,7 +1770,7 @@ the function batch was discarded and the session continues", f.name);
         let count_val = self.ctx.i64_type().const_int(count as u64, false);
         let arr = self.builder.build_call(self.runtime_array_from_values_fn,
             &[tag_val.into(), arr_alloca.into(), count_val.into()], "array_from")?
-            .try_as_basic_value().left().ok_or(anyhow!("runtime_array_from_values returned void"))?;
+            .try_as_basic_value().basic().ok_or(anyhow!("runtime_array_from_values returned void"))?;
         self.bind_ssa(dest, arr);
         Ok(())
     }
@@ -1783,7 +1783,7 @@ the function batch was discarded and the session continues", f.name);
         let val = self.ensure_boxed(value)?;
         let result = self.builder.build_call(self.runtime_satisfies_fn,
             &[pid.into(), val.into()], "satisfies")?
-            .try_as_basic_value().left().ok_or(anyhow!("runtime_satisfies returned void"))?;
+            .try_as_basic_value().basic().ok_or(anyhow!("runtime_satisfies returned void"))?;
         self.bind_ssa(dest, result);
         Ok(())
     }
@@ -1865,7 +1865,7 @@ the function batch was discarded and the session continues", f.name);
             let i = self.ensure_boxed(idx)?;
             let out = self.builder.build_call(self.runtime_array_get_fn,
                 &[a.into(), i.into()], "aget_generic")?
-                .try_as_basic_value().left().ok_or(anyhow!("runtime_array_get returned void"))?;
+                .try_as_basic_value().basic().ok_or(anyhow!("runtime_array_get returned void"))?;
             self.bind_ssa(dest, out);
         }
         Ok(())
@@ -1923,7 +1923,7 @@ the function batch was discarded and the session continues", f.name);
         let v = self.ensure_boxed(value)?;
         let out = self.builder.build_call(self.runtime_array_set_fn,
             &[a.into(), i.into(), v.into()], "aset_generic")?
-            .try_as_basic_value().left().ok_or(anyhow!("runtime_array_set returned void"))?;
+            .try_as_basic_value().basic().ok_or(anyhow!("runtime_array_set returned void"))?;
         // The runtime returns the stored value +1; nothing binds it — release.
         self.builder.build_call(self.release_fn, &[out.into()], "")?;
         Ok(())
@@ -1953,7 +1953,7 @@ the function batch was discarded and the session continues", f.name);
             let a = self.ensure_boxed(arr)?;
             let len = self.builder.build_call(self.runtime_array_len_fn,
                 &[a.into()], "alength_generic")?
-                .try_as_basic_value().left().ok_or(anyhow!("runtime_array_len returned void"))?;
+                .try_as_basic_value().basic().ok_or(anyhow!("runtime_array_len returned void"))?;
             self.bind_ssa(dest, len);
         }
         Ok(())
@@ -2087,7 +2087,7 @@ the function batch was discarded and the session continues", f.name);
             env_ptr.into(),
             symbol_index_val.into()
         ], "load_global")?;
-        let call_result = call_val.try_as_basic_value().left().ok_or(anyhow!("Failed to get call result as basic value"))?;
+        let call_result = call_val.try_as_basic_value().basic().ok_or(anyhow!("Failed to get call result as basic value"))?;
 
         self.bind_ssa(dest, call_result);
 
@@ -2118,7 +2118,7 @@ the function batch was discarded and the session continues", f.name);
         ], "store_global")?;
         let call_result = call_val
                 .try_as_basic_value()
-                .left()
+                .basic()
                 .ok_or(anyhow!("Failed to get call result as basic value"))?;
 
         self.bind_ssa(dest, call_result);
@@ -2207,7 +2207,7 @@ the function batch was discarded and the session continues", f.name);
                     .collect::<Result<_>>()?;
                 arg_vals.extend(user_args);
                 let call_val = self.builder.build_call(func_val, &arg_vals, "direct_function_call")?;
-                let call_result = call_val.try_as_basic_value().left().ok_or(anyhow!("Failed to get call result as basic value"))?;
+                let call_result = call_val.try_as_basic_value().basic().ok_or(anyhow!("Failed to get call result as basic value"))?;
                 self.bind_ssa(dest, call_result);
                 Ok(())
             }
@@ -2297,7 +2297,7 @@ the function batch was discarded and the session continues", f.name);
                     ],
                     "specialize_and_call"
                 )?;
-                let call_result = call_val.try_as_basic_value().left()
+                let call_result = call_val.try_as_basic_value().basic()
                     .ok_or(anyhow!("Failed to get call result as basic value"))?;
                 self.builder.build_unconditional_branch(merge_bb)?;
                 let call_bb_end = self.builder.get_insert_block()
@@ -2309,7 +2309,8 @@ the function batch was discarded and the session continues", f.name);
                     self.value_not_a_function_error_handler_fn,
                     &[tag.into()],
                     "not_a_function")?
-                    .try_as_basic_value().left()
+                    .try_as_basic_value()
+                    .basic()
                     .ok_or(anyhow!("value_not_a_function_error_handler returned void"))?;
                 self.builder.build_unconditional_branch(merge_bb)?;
                 let not_fn_bb_end = self.builder.get_insert_block()
@@ -2379,7 +2380,7 @@ the function batch was discarded and the session continues", f.name);
             .collect::<Result<_>>()?;
         arg_vals.extend(user_args);
         let call_val = self.builder.build_call(func_val, &arg_vals, "direct_function_call")?;
-        let call_result = call_val.try_as_basic_value().left().ok_or(anyhow!("Failed to get call result as basic value"))?;
+        let call_result = call_val.try_as_basic_value().basic().ok_or(anyhow!("Failed to get call result as basic value"))?;
         self.bind_ssa(dest, call_result);
         Ok(())
     }
@@ -2650,7 +2651,7 @@ the function batch was discarded and the session continues", f.name);
                     a1.into()
                 ], "runtime_equals")?
                 .try_as_basic_value()
-                .left()
+                .basic()
                 .ok_or(anyhow!("runtime_equals error"))?; 
             let boolean_result = self.unbox_bool(result.into_pointer_value())?;
             if negate {
@@ -2739,7 +2740,7 @@ the function batch was discarded and the session continues", f.name);
                     alloca
                 };
                 let result = self.builder.build_call(self.runtime_list_concat_fn, &[arr_alloca.into(), count_val.into()], "list_concat")?
-                    .try_as_basic_value().left().ok_or(anyhow!("runtime_list_concat returned void"))?;
+                    .try_as_basic_value().basic().ok_or(anyhow!("runtime_list_concat returned void"))?;
                 Ok(result)
             },
             Operator::Str => {
@@ -2767,7 +2768,7 @@ the function batch was discarded and the session continues", f.name);
                     alloca
                 };
                 let result = self.builder.build_call(self.runtime_str_fn, &[arr_alloca.into(), count_val.into()], "str_concat")?
-                    .try_as_basic_value().left().ok_or(anyhow!("runtime_str returned void"))?;
+                    .try_as_basic_value().basic().ok_or(anyhow!("runtime_str returned void"))?;
                 Ok(result)
             },
             Operator::Println => {
@@ -2782,7 +2783,7 @@ the function batch was discarded and the session continues", f.name);
                             Rep::Native => self.box_value(val, &ty, rep)?
                         };
                         let result = self.builder.build_call(self.runtime_println_fn, &[val_ptr.into()], "println")?
-                            .try_as_basic_value().left().ok_or(anyhow!("runtime_println returned void"))?;
+                            .try_as_basic_value().basic().ok_or(anyhow!("runtime_println returned void"))?;
                         Ok(result)
                     }
                     _ => bail!("println expects 1 argument"),
@@ -2805,7 +2806,7 @@ the function batch was discarded and the session continues", f.name);
             Operator::NanoTime => {
                 if !args.is_empty() { bail!("nano-time expects no arguments"); }
                 Ok(self.builder.build_call(self.runtime_nano_time_fn, &[], "nano_time")?
-                    .try_as_basic_value().left().ok_or(anyhow!("runtime_nano_time returned void"))?)
+                    .try_as_basic_value().basic().ok_or(anyhow!("runtime_nano_time returned void"))?)
             },
             Operator::Require => {
                 match args {
@@ -2819,7 +2820,7 @@ the function batch was discarded and the session continues", f.name);
                                     &[ tantalisp_handle.into(),  val_ptr.into()], 
                                     "require")?
                             .try_as_basic_value()
-                            .left()
+                            .basic()
                             .ok_or(anyhow!("runtime_require returned void"))?;
 
                             Ok(result)
@@ -2845,7 +2846,7 @@ the function batch was discarded and the session continues", f.name);
                             self.runtime_record_get_dyn_fn,
                             &[handle.into(), recv_ptr.into(), name_ptr.into()],
                             "record_get_dyn",
-                        )?.try_as_basic_value().left()
+                        )?.try_as_basic_value().basic()
                             .ok_or(anyhow!("runtime_record_get_dyn returned void"))?;
                         Ok(result)
                     }
@@ -2982,7 +2983,7 @@ the function batch was discarded and the session continues", f.name);
                 }
                 Ok(self.builder.build_call(
                     self.runtime_vector_new_fn, &[arr_alloca.into(), count_val.into()], "vec_new"
-                )?.try_as_basic_value().left().ok_or(anyhow!("runtime_vector_new returned void"))?)
+                )?.try_as_basic_value().basic().ok_or(anyhow!("runtime_vector_new returned void"))?)
             },
             Operator::VectorGet => {
                 // (nth vec idx) -> element
@@ -2996,7 +2997,7 @@ the function batch was discarded and the session continues", f.name);
                 };
                 Ok(self.builder.build_call(
                     self.runtime_vector_get_fn, &[vec_val.into(), idx_i64.into()], "vec_get"
-                )?.try_as_basic_value().left().ok_or(anyhow!("runtime_vector_get returned void"))?)
+                )?.try_as_basic_value().basic().ok_or(anyhow!("runtime_vector_get returned void"))?)
             },
             Operator::VectorSet => {
                 // (assoc vec idx val) -> new vec
@@ -3016,7 +3017,7 @@ the function batch was discarded and the session continues", f.name);
                 };
                 Ok(self.builder.build_call(
                     self.runtime_vector_set_fn, &[vec_val.into(), idx_i64.into(), new_ptr.into()], "vec_set"
-                )?.try_as_basic_value().left().ok_or(anyhow!("runtime_vector_set returned void"))?)
+                )?.try_as_basic_value().basic().ok_or(anyhow!("runtime_vector_set returned void"))?)
             },
             Operator::VectorLen => {
                 // (count vec) -> int
@@ -3024,14 +3025,14 @@ the function batch was discarded and the session continues", f.name);
                 let vec_val = *self.lookup_ssa_id(&args[0])?;
                 Ok(self.builder.build_call(
                     self.runtime_vector_len_fn, &[vec_val.into()], "vec_len"
-                )?.try_as_basic_value().left().ok_or(anyhow!("runtime_vector_len returned void"))?)
+                )?.try_as_basic_value().basic().ok_or(anyhow!("runtime_vector_len returned void"))?)
             },
             Operator::VectorPush => {
                 if args.len() != 2 { bail!("VectorPush expects 2 args (vec, val)"); }
                 let vec_val = *self.lookup_ssa_id(&args[0])?;
                 let elem_ptr = self.boxed_operand(&args[1])?;
                 Ok(self.builder.build_call(self.runtime_vector_push_fn, &[vec_val.into(), elem_ptr.into()], "vec_push")?
-                    .try_as_basic_value().left().ok_or(anyhow!("vec_push void"))?)
+                    .try_as_basic_value().basic().ok_or(anyhow!("vec_push void"))?)
             },
             Operator::MapNew => {
                 let count = args.len() / 2;
@@ -3049,14 +3050,14 @@ the function batch was discarded and the session continues", f.name);
                     self.builder.build_store(v_gep, v_ptr)?;
                 }
                 Ok(self.builder.build_call(self.runtime_map_new_fn, &[keys_alloca.into(), vals_alloca.into(), count_val.into()], "map_new")?
-                    .try_as_basic_value().left().ok_or(anyhow!("map_new void"))?)
+                    .try_as_basic_value().basic().ok_or(anyhow!("map_new void"))?)
             },
             Operator::MapGet => {
                 if args.len() != 2 { bail!("MapGet expects 2 args (map, key)"); }
                 let map_val = *self.lookup_ssa_id(&args[0])?;
                 let key_ptr = self.boxed_operand(&args[1])?;
                 Ok(self.builder.build_call(self.runtime_map_get_fn, &[map_val.into(), key_ptr.into()], "map_get")?
-                    .try_as_basic_value().left().ok_or(anyhow!("map_get void"))?)
+                    .try_as_basic_value().basic().ok_or(anyhow!("map_get void"))?)
             },
             Operator::MapAssoc => {
                 if args.len() != 3 { bail!("MapAssoc expects 3 args (map, key, val)"); }
@@ -3064,46 +3065,46 @@ the function batch was discarded and the session continues", f.name);
                 let key_ptr = self.boxed_operand(&args[1])?;
                 let val_ptr = self.boxed_operand(&args[2])?;
                 Ok(self.builder.build_call(self.runtime_map_assoc_fn, &[map_val.into(), key_ptr.into(), val_ptr.into()], "map_assoc")?
-                    .try_as_basic_value().left().ok_or(anyhow!("map_assoc void"))?)
+                    .try_as_basic_value().basic().ok_or(anyhow!("map_assoc void"))?)
             },
             Operator::MapDissoc => {
                 if args.len() != 2 { bail!("MapDissoc expects 2 args (map, key)"); }
                 let map_val = *self.lookup_ssa_id(&args[0])?;
                 let key_ptr = self.boxed_operand(&args[1])?;
                 Ok(self.builder.build_call(self.runtime_map_dissoc_fn, &[map_val.into(), key_ptr.into()], "map_dissoc")?
-                    .try_as_basic_value().left().ok_or(anyhow!("map_dissoc void"))?)
+                    .try_as_basic_value().basic().ok_or(anyhow!("map_dissoc void"))?)
             },
             Operator::MapContains => {
                 if args.len() != 2 { bail!("MapContains expects 2 args (map, key)"); }
                 let map_val = *self.lookup_ssa_id(&args[0])?;
                 let key_ptr = self.boxed_operand(&args[1])?;
                 Ok(self.builder.build_call(self.runtime_map_contains_fn, &[map_val.into(), key_ptr.into()], "map_contains")?
-                    .try_as_basic_value().left().ok_or(anyhow!("map_contains void"))?)
+                    .try_as_basic_value().basic().ok_or(anyhow!("map_contains void"))?)
             },
             Operator::MapKeys => {
                 if args.len() != 1 { bail!("MapKeys expects 1 arg (map)"); }
                 let map_val = *self.lookup_ssa_id(&args[0])?;
                 Ok(self.builder.build_call(self.runtime_map_keys_fn, &[map_val.into()], "map_keys")?
-                    .try_as_basic_value().left().ok_or(anyhow!("map_keys void"))?)
+                    .try_as_basic_value().basic().ok_or(anyhow!("map_keys void"))?)
             },
             Operator::MapVals => {
                 if args.len() != 1 { bail!("MapVals expects 1 arg (map)"); }
                 let map_val = *self.lookup_ssa_id(&args[0])?;
                 Ok(self.builder.build_call(self.runtime_map_vals_fn, &[map_val.into()], "map_vals")?
-                    .try_as_basic_value().left().ok_or(anyhow!("map_vals void"))?)
+                    .try_as_basic_value().basic().ok_or(anyhow!("map_vals void"))?)
             },
             Operator::MapLen => {
                 if args.len() != 1 { bail!("MapLen expects 1 arg (map)"); }
                 let map_val = *self.lookup_ssa_id(&args[0])?;
                 Ok(self.builder.build_call(self.runtime_map_len_fn, &[map_val.into()], "map_len")?
-                    .try_as_basic_value().left().ok_or(anyhow!("map_len void"))?)
+                    .try_as_basic_value().basic().ok_or(anyhow!("map_len void"))?)
             },
             Operator::MapMerge => {
                 if args.len() != 2 { bail!("MapMerge expects 2 args (map1, map2)"); }
                 let m1 = *self.lookup_ssa_id(&args[0])?;
                 let m2 = *self.lookup_ssa_id(&args[1])?;
                 Ok(self.builder.build_call(self.runtime_map_merge_fn, &[m1.into(), m2.into()], "map_merge")?
-                    .try_as_basic_value().left().ok_or(anyhow!("map_merge void"))?)
+                    .try_as_basic_value().basic().ok_or(anyhow!("map_merge void"))?)
             },
             Operator::SetNew => {
                 let count = args.len();
@@ -3116,55 +3117,55 @@ the function batch was discarded and the session continues", f.name);
                     self.builder.build_store(gep, arg_ptr)?;
                 }
                 Ok(self.builder.build_call(self.runtime_set_new_fn, &[arr_alloca.into(), count_val.into()], "set_new")?
-                    .try_as_basic_value().left().ok_or(anyhow!("set_new void"))?)
+                    .try_as_basic_value().basic().ok_or(anyhow!("set_new void"))?)
             },
             Operator::SetContains => {
                 if args.len() != 2 { bail!("SetContains expects 2 args (set, elem)"); }
                 let set_val = *self.lookup_ssa_id(&args[0])?;
                 let elem_ptr = self.boxed_operand(&args[1])?;
                 Ok(self.builder.build_call(self.runtime_set_contains_fn, &[set_val.into(), elem_ptr.into()], "set_contains")?
-                    .try_as_basic_value().left().ok_or(anyhow!("set_contains void"))?)
+                    .try_as_basic_value().basic().ok_or(anyhow!("set_contains void"))?)
             },
             Operator::SetAdd => {
                 if args.len() != 2 { bail!("SetAdd expects 2 args (set, elem)"); }
                 let set_val = *self.lookup_ssa_id(&args[0])?;
                 let elem_ptr = self.boxed_operand(&args[1])?;
                 Ok(self.builder.build_call(self.runtime_set_add_fn, &[set_val.into(), elem_ptr.into()], "set_add")?
-                    .try_as_basic_value().left().ok_or(anyhow!("set_add void"))?)
+                    .try_as_basic_value().basic().ok_or(anyhow!("set_add void"))?)
             },
             Operator::SetRemove => {
                 if args.len() != 2 { bail!("SetRemove expects 2 args (set, elem)"); }
                 let set_val = *self.lookup_ssa_id(&args[0])?;
                 let elem_ptr = self.boxed_operand(&args[1])?;
                 Ok(self.builder.build_call(self.runtime_set_remove_fn, &[set_val.into(), elem_ptr.into()], "set_remove")?
-                    .try_as_basic_value().left().ok_or(anyhow!("set_remove void"))?)
+                    .try_as_basic_value().basic().ok_or(anyhow!("set_remove void"))?)
             },
             Operator::SetUnion => {
                 if args.len() != 2 { bail!("SetUnion expects 2 args"); }
                 let s1 = *self.lookup_ssa_id(&args[0])?;
                 let s2 = *self.lookup_ssa_id(&args[1])?;
                 Ok(self.builder.build_call(self.runtime_set_union_fn, &[s1.into(), s2.into()], "set_union")?
-                    .try_as_basic_value().left().ok_or(anyhow!("set_union void"))?)
+                    .try_as_basic_value().basic().ok_or(anyhow!("set_union void"))?)
             },
             Operator::SetIntersection => {
                 if args.len() != 2 { bail!("SetIntersection expects 2 args"); }
                 let s1 = *self.lookup_ssa_id(&args[0])?;
                 let s2 = *self.lookup_ssa_id(&args[1])?;
                 Ok(self.builder.build_call(self.runtime_set_intersection_fn, &[s1.into(), s2.into()], "set_intersection")?
-                    .try_as_basic_value().left().ok_or(anyhow!("set_intersection void"))?)
+                    .try_as_basic_value().basic().ok_or(anyhow!("set_intersection void"))?)
             },
             Operator::SetDifference => {
                 if args.len() != 2 { bail!("SetDifference expects 2 args"); }
                 let s1 = *self.lookup_ssa_id(&args[0])?;
                 let s2 = *self.lookup_ssa_id(&args[1])?;
                 Ok(self.builder.build_call(self.runtime_set_difference_fn, &[s1.into(), s2.into()], "set_difference")?
-                    .try_as_basic_value().left().ok_or(anyhow!("set_difference void"))?)
+                    .try_as_basic_value().basic().ok_or(anyhow!("set_difference void"))?)
             },
             Operator::SetLen => {
                 if args.len() != 1 { bail!("SetLen expects 1 arg (set)"); }
                 let set_val = *self.lookup_ssa_id(&args[0])?;
                 Ok(self.builder.build_call(self.runtime_set_len_fn, &[set_val.into()], "set_len")?
-                    .try_as_basic_value().left().ok_or(anyhow!("set_len void"))?)
+                    .try_as_basic_value().basic().ok_or(anyhow!("set_len void"))?)
             },
             Operator::StringConcat => todo!(),
             Operator::StringLen => todo!(),
@@ -3189,13 +3190,13 @@ the function batch was discarded and the session continues", f.name);
                     _ => unreachable!(),
                 };
                 Ok(self.builder.build_call(func, &[coll.into()], name)?
-                    .try_as_basic_value().left().ok_or(anyhow!("{} returned void", name))?)
+                    .try_as_basic_value().basic().ok_or(anyhow!("{} returned void", name))?)
             }
             Operator::CharInt => {
                 if args.len() != 1 { bail!("char-int expects 1 argument"); }
                 let c = self.ensure_boxed(&args[0])?;
                 Ok(self.builder.build_call(self.runtime_char_int_fn, &[c.into()], "char_int")?
-                    .try_as_basic_value().left().ok_or(anyhow!("runtime_char_int returned void"))?)
+                    .try_as_basic_value().basic().ok_or(anyhow!("runtime_char_int returned void"))?)
             }
             Operator::Get | Operator::Nth | Operator::Conj | Operator::ContainsQ
             | Operator::CharAt => {
@@ -3218,14 +3219,14 @@ the function batch was discarded and the session continues", f.name);
                     _ => unreachable!(),
                 };
                 Ok(self.builder.build_call(func, &[a0.into(), a1.into()], name)?
-                    .try_as_basic_value().left().ok_or(anyhow!("{} returned void", name))?)
+                    .try_as_basic_value().basic().ok_or(anyhow!("{} returned void", name))?)
             }
             Operator::Assoc => {
                 let coll = self.ensure_boxed(&args[0])?;
                 let key = self.ensure_boxed(&args[1])?;
                 let val = self.ensure_boxed(&args[2])?;
                 Ok(self.builder.build_call(self.runtime_poly_assoc_fn, &[coll.into(), key.into(), val.into()], "assoc")?
-                    .try_as_basic_value().left().ok_or(anyhow!("assoc returned void"))?)
+                    .try_as_basic_value().basic().ok_or(anyhow!("assoc returned void"))?)
             }
 
         }
@@ -3785,7 +3786,7 @@ the function batch was discarded and the session continues", f.name);
     fn call_alloc_fn(&self, alloc_fn: FunctionValue<'ctx>, args: &[BasicMetadataValueEnum<'ctx>]) -> Result<PointerValue<'ctx>> {
         let ptr = self.builder
             .build_call(alloc_fn,  args, "call_alloc_fn")?.try_as_basic_value()
-            .left()
+            .basic()
             .ok_or(anyhow!("Failed to call call_alloc_fn" ))?;
     
         let val_ptr = self.builder
