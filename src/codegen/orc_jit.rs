@@ -189,6 +189,63 @@ mod orc_jit_test {
         let f: extern "C" fn(i64) -> i64 = unsafe { std::mem::transmute(fn_ptr as usize) };
         assert_eq!(f(expected_result), expected_result)
 
-        
+
+    }
+
+    /// The runtime-boundary prove-out: an IR module CALLS a defined absolute symbol,
+    /// forcing materialization to resolve an undefined reference against the absolute
+    /// definition — what every tantalisp module will do against the runtime symbols.
+    #[test]
+    fn module_calls_absolute_symbol() {
+        extern "C" fn native_id(x: i64) -> i64 {
+            x
+        }
+
+        let mut jit = LLJit::new().expect("LLJit::new failed");
+        jit.define_absolute_symbol("native_id", native_id as *const () as u64)
+            .expect("define_absolute_symbol failed");
+
+        let ctx = Box::leak(Box::new(unsafe { Context::new(jit.raw_context()) }));
+        let module = ctx.create_module("line0");
+        let builder = ctx.create_builder();
+        let i64_ty = ctx.i64_type();
+
+        // Declaration only (no body): an undefined reference the JITDylib must resolve.
+        let id_fn_ty = i64_ty.fn_type(&[i64_ty.into()], false);
+        let id_decl = module.add_function("native_id", id_fn_ty, None);
+
+        let answer = module.add_function("answer", i64_ty.fn_type(&[], false), None);
+        builder.position_at_end(ctx.append_basic_block(answer, "entry"));
+        let forty_two = i64_ty.const_int(42, false);
+        let call = builder
+            .build_call(id_decl, &[forty_two.into()], "call_native_id")
+            .expect("build_call failed");
+        let ret = call.try_as_basic_value().basic().expect("native_id returns a value");
+        builder.build_return(Some(&ret)).expect("build_return failed");
+
+        jit.add_module(module).expect("add_module failed");
+
+        let addr = jit.lookup("answer").expect("lookup failed");
+        let f: extern "C" fn() -> i64 = unsafe { std::mem::transmute(addr as usize) };
+        assert_eq!(f(), 42)
+    }
+
+    /// Covers the dispose-on-failure branch in define_absolute_symbols (Define's
+    /// ownership is inverted: failure leaves the MU with the caller) and pins the
+    /// duplicate-name failure mode as a clean error, not UB — the session-unique
+    /// emitted-names invariant relies on this being loud.
+    #[test]
+    fn duplicate_absolute_symbol_is_a_clean_error() {
+        extern "C" fn native_id(x: i64) -> i64 {
+            x
+        }
+
+        let mut jit = LLJit::new().expect("LLJit::new failed");
+        jit.define_absolute_symbol("dup", native_id as *const () as u64)
+            .expect("first define failed");
+
+        let second = jit.define_absolute_symbol("dup", native_id as *const () as u64);
+        let msg = second.expect_err("second define of the same name must error").to_string();
+        assert!(msg.contains("dup"), "error should name the offending symbol, got: {msg}");
     }
 }
