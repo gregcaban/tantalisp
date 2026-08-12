@@ -32,6 +32,12 @@ pub struct CompilationState {
     pub next_function_id: u32,
     pub next_ssa_id: u32,  // Global SSA ID counter (unique across all functions)
 
+    /// Bumped once per lower_program call; makes each line's entry-function
+    /// NAME session-unique (`<toplevel>_{N}`). The entry keeps FunctionId(0) —
+    /// only the LLVM symbol name varies, because a JITDylib (ORC migration)
+    /// treats emitted names as permanent and rejects redefinition.
+    pub eval_counter: u64,
+
     pub entry_fn_id: Option<FunctionId>
 }
 
@@ -50,6 +56,7 @@ impl CompilationState {
             intrinsic_wrappers: HashMap::new(),
             next_function_id: 0,
             next_ssa_id: 0,
+            eval_counter: 0,
             entry_fn_id: None,
         }
     }

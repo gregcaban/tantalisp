@@ -257,6 +257,10 @@ pub struct CodeGen<'ctx> {
     functions: HashMap<SpecializationKey, FunctionValue<'ctx>>,
     // Track which FunctionIds have been emitted to LLVM (for incremental compilation)
     emitted_functions: HashSet<FunctionId>,
+    /// LLVM name of the previously-emitted entry function. Entry names are
+    /// session-unique (`<toplevel>_{N}`) since the ORC prep work, so deleting
+    /// the old one requires remembering its name — cs only holds the current.
+    last_entry_name: Option<String>,
 
     pending_phis: Vec<(PhiValue<'ctx>, Vec<(SsaId, BlockId)>)>,
     function_interner: FunctionSpecializationInterner,
@@ -331,11 +335,15 @@ impl<'ctx> CodeGen<'ctx> {
         // Coarse but correct; refine to per-method purging if profiles care.
         unsafe { (*self.method_dispatch_cache).clear(); }
 
-        // Delete old entry function from LLVM module and our tracking maps
-        if let Some(entry_fn) = cs.get_entry_fn() {
-            if let Some(llvm_fn) = self.module.get_function(&entry_fn.name) {
+        // Delete old entry function from LLVM module and our tracking maps.
+        // Entry names are session-unique now, so the old one is found via
+        // last_entry_name — cs already holds the CURRENT line's entry.
+        if let Some(prev_name) = self.last_entry_name.take() {
+            if let Some(llvm_fn) = self.module.get_function(&prev_name) {
                 unsafe { llvm_fn.delete(); }
             }
+        }
+        if let Some(entry_fn) = cs.get_entry_fn() {
             self.emitted_functions.remove(&entry_fn.id);
         }
 
@@ -346,6 +354,7 @@ impl<'ctx> CodeGen<'ctx> {
         }
 
         let entry_fn_name = self.emit_ns(cs)?;
+        self.last_entry_name = Some(entry_fn_name.clone());
 
 
         if self.debug {
@@ -387,11 +396,14 @@ impl<'ctx> CodeGen<'ctx> {
             self.debug
         )?;      
 
-        // Delete old entry function from LLVM module and our tracking maps
-        if let Some(entry_fn) = cs.get_entry_fn() {
-            if let Some(llvm_fn) = self.module.get_function(&entry_fn.name) {
+        // Delete old entry function from LLVM module and our tracking maps.
+        // Same unique-entry-name handling as repl_compile.
+        if let Some(prev_name) = self.last_entry_name.take() {
+            if let Some(llvm_fn) = self.module.get_function(&prev_name) {
                 unsafe { llvm_fn.delete(); }
             }
+        }
+        if let Some(entry_fn) = cs.get_entry_fn() {
             self.emitted_functions.remove(&entry_fn.id);
         }
 
@@ -402,6 +414,7 @@ impl<'ctx> CodeGen<'ctx> {
         }
 
         let entry_fn_name = self.emit_ns(cs)?;
+        self.last_entry_name = Some(entry_fn_name.clone());
 
 
         if self.debug {
@@ -1089,12 +1102,96 @@ impl<'ctx> CodeGen<'ctx> {
             basic_blocks: HashMap::new(),
             functions: HashMap::new(),
             emitted_functions: HashSet::new(),
+            last_entry_name: None,
             execution_engines: Vec::new(),
             function_interner: FunctionSpecializationInterner::new(),
             pending_phis: Vec::new()
         }
     }
 
+
+    /// The runtime ABI as data: every (LLVM symbol name, Rust fn address) pair
+    /// JIT'd code may reference. Single source of truth — consumed by the
+    /// per-engine add_global_mapping replay today, and by
+    /// `LLJit::define_absolute_symbols` (one batch, once per session) at the
+    /// ORC flip. Names must match the `module.add_function` declarations in
+    /// `CodeGen::new`; `create_execution_engine_for_repl` verifies each name
+    /// resolves against the module on every engine creation.
+    pub(crate) fn runtime_symbol_table() -> Vec<(&'static str, usize)> {
+        macro_rules! sym {
+            ($f:ident) => { (stringify!($f), $f as *const () as usize) };
+            ($name:ident, $f:path) => { (stringify!($name), $f as *const () as usize) };
+        }
+        vec![
+            sym!(runtime_get_var),
+            sym!(runtime_set_var),
+            sym!(lisp_val_incref),
+            sym!(lisp_val_decref),
+            sym!(alloc_lisp_val),
+            sym!(alloc_cons_cell),
+            sym!(alloc_string),
+            sym!(alloc_closure),
+            sym!(lisp_val_print_refcount),
+            sym!(runtime_lookup_fn),
+            sym!(runtime_register_fn),
+            sym!(runtime_specialize_and_call),
+            sym!(value_not_a_function_error_handler),
+            sym!(type_assert_error_handler),
+            sym!(runtime_record_new, runtime::runtime_record_new),
+            sym!(runtime_record_get_dyn, runtime::runtime_record_get_dyn),
+            sym!(record_type_error_handler, runtime::record_type_error_handler),
+            sym!(runtime_record_type_id, runtime::runtime_record_type_id),
+            sym!(match_no_variant_error_handler, runtime::match_no_variant_error_handler),
+            sym!(runtime_array_new, runtime::runtime_array_new),
+            sym!(runtime_array_from_values, runtime::runtime_array_from_values),
+            sym!(runtime_array_get, runtime::runtime_array_get),
+            sym!(runtime_array_set, runtime::runtime_array_set),
+            sym!(runtime_array_len, runtime::runtime_array_len),
+            sym!(array_bounds_error_handler, runtime::array_bounds_error_handler),
+            sym!(runtime_method_dispatch, runtime::runtime_method_dispatch),
+            sym!(runtime_println),
+            sym!(runtime_nano_time),
+            sym!(runtime_equals),
+            sym!(runtime_require),
+            sym!(runtime_list_concat),
+            sym!(runtime_str),
+            sym!(runtime_vector_new),
+            sym!(runtime_vector_get),
+            sym!(runtime_vector_set),
+            sym!(runtime_vector_len),
+            sym!(runtime_vector_push),
+            sym!(runtime_map_new),
+            sym!(runtime_map_get),
+            sym!(runtime_map_assoc),
+            sym!(runtime_map_dissoc),
+            sym!(runtime_map_contains),
+            sym!(runtime_map_len),
+            sym!(runtime_map_keys),
+            sym!(runtime_map_vals),
+            sym!(runtime_map_merge),
+            sym!(runtime_set_new),
+            sym!(runtime_set_contains),
+            sym!(runtime_set_add),
+            sym!(runtime_set_remove),
+            sym!(runtime_set_union),
+            sym!(runtime_set_intersection),
+            sym!(runtime_set_difference),
+            sym!(runtime_set_len),
+            sym!(runtime_poly_count),
+            sym!(runtime_poly_first),
+            sym!(runtime_poly_rest),
+            sym!(runtime_poly_seq),
+            sym!(runtime_poly_get),
+            sym!(runtime_poly_nth),
+            sym!(runtime_char_at, runtime::runtime_char_at),
+            sym!(runtime_char_int, runtime::runtime_char_int),
+            sym!(runtime_satisfies, runtime::runtime_satisfies),
+            sym!(runtime_poly_conj),
+            sym!(runtime_poly_assoc),
+            sym!(runtime_poly_contains),
+            sym!(runtime_poly_empty_q),
+        ]
+    }
 
     fn create_execution_engine_for_repl(&mut self) -> Result<&ExecutionEngine<'ctx>> {
         // Clone the module so the original isn't consumed
@@ -1124,97 +1221,17 @@ impl<'ctx> CodeGen<'ctx> {
             .create_jit_execution_engine(inkwell::OptimizationLevel::Aggressive)
             .map_err(|e| anyhow!("Failed to create JIT execution engine: {}", e))?;
 
-        // Register our runtime helper functions with the JIT
-        // This tells the JIT where to find these symbols at runtime
-
-        // Map them to the actual Rust function addresses
-        engine.add_global_mapping(&self.runtime_get_var_fn, runtime_get_var as *const () as usize);
-
-        engine.add_global_mapping(&self.runtime_set_var_fn, runtime_set_var as *const () as usize);
-
-        engine.add_global_mapping(&self.retain_fn, lisp_val_incref as *const () as usize);
-
-        engine.add_global_mapping(&self.release_fn, lisp_val_decref as *const () as usize);
-
-        // Map allocation functions
-        engine.add_global_mapping(&self.alloc_lisp_val_fn, alloc_lisp_val as *const () as usize);
-
-        engine.add_global_mapping(&self.alloc_cons_cell_fn, alloc_cons_cell as *const () as usize);
-
-        engine.add_global_mapping(&self.alloc_string_fn, alloc_string as *const () as usize);
-
-        engine.add_global_mapping(&self.alloc_closure_val_fn, alloc_closure as *const () as usize);
-
-        engine.add_global_mapping(&self.print_refcount_fn, lisp_val_print_refcount as *const () as usize);
-
-        engine.add_global_mapping(&self.runtime_lookup_function_fn, runtime_lookup_fn as *const () as usize);
-
-        engine.add_global_mapping(&self.runtime_register_function_fn, runtime_register_fn as *const () as usize);
-
-        engine.add_global_mapping(&self.runtime_specialize_and_call_fn, runtime_specialize_and_call as *const () as usize);
-        engine.add_global_mapping(&self.value_not_a_function_error_handler_fn, value_not_a_function_error_handler as *const () as usize);
-        engine.add_global_mapping(&self.type_assert_error_handler_fn, type_assert_error_handler as *const () as usize);
-
-        engine.add_global_mapping(&self.runtime_record_new_fn, runtime::runtime_record_new as *const () as usize);
-        engine.add_global_mapping(&self.runtime_record_get_dyn_fn, runtime::runtime_record_get_dyn as *const () as usize);
-        engine.add_global_mapping(&self.record_type_error_handler_fn, runtime::record_type_error_handler as *const () as usize);
-        engine.add_global_mapping(&self.runtime_record_type_id_fn, runtime::runtime_record_type_id as *const () as usize);
-        engine.add_global_mapping(&self.match_no_variant_error_handler_fn, runtime::match_no_variant_error_handler as *const () as usize);
-        engine.add_global_mapping(&self.runtime_array_new_fn, runtime::runtime_array_new as *const () as usize);
-        engine.add_global_mapping(&self.runtime_array_from_values_fn, runtime::runtime_array_from_values as *const () as usize);
-        engine.add_global_mapping(&self.runtime_array_get_fn, runtime::runtime_array_get as *const () as usize);
-        engine.add_global_mapping(&self.runtime_array_set_fn, runtime::runtime_array_set as *const () as usize);
-        engine.add_global_mapping(&self.runtime_array_len_fn, runtime::runtime_array_len as *const () as usize);
-        engine.add_global_mapping(&self.array_bounds_error_handler_fn, runtime::array_bounds_error_handler as *const () as usize);
-        engine.add_global_mapping(&self.runtime_method_dispatch_fn, runtime::runtime_method_dispatch as *const () as usize);
-
-        // I/O FFI
-        engine.add_global_mapping(&self.runtime_println_fn, runtime_println as *const () as usize);
-        engine.add_global_mapping(&self.runtime_nano_time_fn, runtime_nano_time as *const () as usize);
-
-        // runtime_equals
-        engine.add_global_mapping(&self.runtime_equals_fn, runtime_equals as *const () as usize);
-
-        // runtime require FFI
-        engine.add_global_mapping(&self.runtime_require_fn, runtime_require as *const () as usize);
-        // Collection FFI
-        engine.add_global_mapping(&self.runtime_list_concat_fn, runtime_list_concat as *const () as usize);
-        engine.add_global_mapping(&self.runtime_str_fn, runtime_str as *const () as usize);
-        engine.add_global_mapping(&self.runtime_vector_new_fn, runtime_vector_new as *const () as usize);
-        engine.add_global_mapping(&self.runtime_vector_get_fn, runtime_vector_get as *const () as usize);
-        engine.add_global_mapping(&self.runtime_vector_set_fn, runtime_vector_set as *const () as usize);
-        engine.add_global_mapping(&self.runtime_vector_len_fn, runtime_vector_len as *const () as usize);
-        engine.add_global_mapping(&self.runtime_vector_push_fn, runtime_vector_push as *const () as usize);
-        engine.add_global_mapping(&self.runtime_map_new_fn, runtime_map_new as *const () as usize);
-        engine.add_global_mapping(&self.runtime_map_get_fn, runtime_map_get as *const () as usize);
-        engine.add_global_mapping(&self.runtime_map_assoc_fn, runtime_map_assoc as *const () as usize);
-        engine.add_global_mapping(&self.runtime_map_dissoc_fn, runtime_map_dissoc as *const () as usize);
-        engine.add_global_mapping(&self.runtime_map_contains_fn, runtime_map_contains as *const () as usize);
-        engine.add_global_mapping(&self.runtime_map_len_fn, runtime_map_len as *const () as usize);
-        engine.add_global_mapping(&self.runtime_map_keys_fn, runtime_map_keys as *const () as usize);
-        engine.add_global_mapping(&self.runtime_map_vals_fn, runtime_map_vals as *const () as usize);
-        engine.add_global_mapping(&self.runtime_map_merge_fn, runtime_map_merge as *const () as usize);
-        engine.add_global_mapping(&self.runtime_set_new_fn, runtime_set_new as *const () as usize);
-        engine.add_global_mapping(&self.runtime_set_contains_fn, runtime_set_contains as *const () as usize);
-        engine.add_global_mapping(&self.runtime_set_add_fn, runtime_set_add as *const () as usize);
-        engine.add_global_mapping(&self.runtime_set_remove_fn, runtime_set_remove as *const () as usize);
-        engine.add_global_mapping(&self.runtime_set_union_fn, runtime_set_union as *const () as usize);
-        engine.add_global_mapping(&self.runtime_set_intersection_fn, runtime_set_intersection as *const () as usize);
-        engine.add_global_mapping(&self.runtime_set_difference_fn, runtime_set_difference as *const () as usize);
-        engine.add_global_mapping(&self.runtime_set_len_fn, runtime_set_len as *const () as usize);
-        engine.add_global_mapping(&self.runtime_poly_count_fn, runtime_poly_count as *const () as usize);
-        engine.add_global_mapping(&self.runtime_poly_first_fn, runtime_poly_first as *const () as usize);
-        engine.add_global_mapping(&self.runtime_poly_rest_fn, runtime_poly_rest as *const () as usize);
-        engine.add_global_mapping(&self.runtime_poly_seq_fn, runtime_poly_seq as *const () as usize);
-        engine.add_global_mapping(&self.runtime_poly_get_fn, runtime_poly_get as *const () as usize);
-        engine.add_global_mapping(&self.runtime_poly_nth_fn, runtime_poly_nth as *const () as usize);
-        engine.add_global_mapping(&self.runtime_char_at_fn, runtime::runtime_char_at as *const () as usize);
-        engine.add_global_mapping(&self.runtime_char_int_fn, runtime::runtime_char_int as *const () as usize);
-        engine.add_global_mapping(&self.runtime_satisfies_fn, runtime::runtime_satisfies as *const () as usize);
-        engine.add_global_mapping(&self.runtime_poly_conj_fn, runtime_poly_conj as *const () as usize);
-        engine.add_global_mapping(&self.runtime_poly_assoc_fn, runtime_poly_assoc as *const () as usize);
-        engine.add_global_mapping(&self.runtime_poly_contains_fn, runtime_poly_contains as *const () as usize);
-        engine.add_global_mapping(&self.runtime_poly_empty_q_fn, runtime_poly_empty_q as *const () as usize);
+        // Register our runtime helper functions with the JIT: replay the runtime
+        // symbol table into this engine. At the ORC flip this per-engine replay
+        // becomes a single one-time define_absolute_symbols call from the same
+        // table. add_global_mapping keys on the symbol NAME under the hood, so
+        // resolving the FunctionValue from self.module is equivalent to the old
+        // per-field references.
+        for (name, addr) in Self::runtime_symbol_table() {
+            let f = self.module.get_function(name)
+                .ok_or_else(|| anyhow!("runtime symbol '{name}' in table but not declared in module"))?;
+            engine.add_global_mapping(&f, addr);
+        }
 
         // Store the engine to keep JIT-compiled code alive
         // Function pointers stored in runtime_env point to code in these engines

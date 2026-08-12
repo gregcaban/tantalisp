@@ -195,6 +195,7 @@ impl<'n> IrLoweringContext<'n> {
             // if it's the first time this Namespace is used, we need to bump next_function_id
             self.compilation_state.next_function_id += 1;
         }
+        self.compilation_state.eval_counter += 1;
 
         self.current_function_id = toplevel_id;
 
@@ -233,10 +234,10 @@ impl<'n> IrLoweringContext<'n> {
         // finish the function and add it to namespace
         let func = self.builder.finish(
             toplevel_id,
-            "<toplevel>".to_string(),
+            format!("<toplevel>_{}", self.compilation_state.eval_counter),
             vec![],
-            Type::Any,  
-            true,  
+            Type::Any,
+            true,
         );
         self.compilation_state.add_function(func);
         self.compilation_state.set_entry_fn(toplevel_id);
