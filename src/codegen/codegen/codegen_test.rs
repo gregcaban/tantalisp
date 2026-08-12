@@ -22,7 +22,7 @@ mod codegen_test {
     /// Tantalisp — would let every test use a real stdlib without the current per-test
     /// compilation cost. Requires clonable LLVM Context/Module state; non-trivial.
     fn new_bare() -> Tantalisp<'static> {
-        Tantalisp::new_without_prelude(DEBUG_MODE, false, false)
+        Tantalisp::new_without_prelude(DEBUG_MODE, false, false).expect("Failed Tantalisp::new_without_prelude ")
     }
 
 
@@ -1977,7 +1977,7 @@ mod codegen_test {
     #[test]
     fn test_interpreter_backend_smoke() {
         // Backend::Interpreted through the same enum-dispatched eval path.
-        let mut lisp = Tantalisp::new_without_prelude(DEBUG_MODE, true, false);
+        let mut lisp = Tantalisp::new_without_prelude(DEBUG_MODE, true, false).expect("Failed Tantalisp::new_without_prelude");
         lisp.eval("(def inc (fn [x] (+ x 1)))").unwrap();
         assert_eq!(lisp.eval("(inc 41)").unwrap(), "42");
     }
@@ -2103,7 +2103,7 @@ mod codegen_test {
     #[test]
     fn test_nano_time_monotonic_interpreter() {
         // Backend parity (see bug #12 / parity TODO): same source, interpreted.
-        let mut lisp = Tantalisp::new_without_prelude(DEBUG_MODE, true, false);
+        let mut lisp = Tantalisp::new_without_prelude(DEBUG_MODE, true, false).expect("Failed Tantalisp::new_without_prelude");
         let t0: i64 = lisp.eval("(nano-time)").unwrap().parse().unwrap();
         let t1: i64 = lisp.eval("(nano-time)").unwrap().parse().unwrap();
         assert!(t1 >= t0, "nano-time went backwards: {t0} -> {t1}");
@@ -2181,7 +2181,7 @@ mod codegen_test {
 
     #[test]
     fn test_type_predicates_interpreter_parity() {
-        let mut lisp = Tantalisp::new_without_prelude(DEBUG_MODE, true, false);
+        let mut lisp = Tantalisp::new_without_prelude(DEBUG_MODE, true, false).expect("Failed Tantalisp::new_without_prelude");
         assert_eq!(lisp.eval("(symbol? (quote a))").unwrap(), "true");
         assert_eq!(lisp.eval("(number? 3)").unwrap(), "true");
         assert_eq!(lisp.eval("(list? (list 1))").unwrap(), "true");
@@ -3759,7 +3759,7 @@ mod codegen_test {
 
         {
             let Tantalisp { namespaces, backend, .. } = &mut lisp;
-            let Backend::Jit { codegen, cs } = backend else { panic!("JIT expected") };
+            let Backend::Jit { codegen, cs, jit } = backend else { panic!("JIT expected") };
             // The lambda ORIGINAL (what runtime_specialize is called with):
             // not an entry point, not itself a clone — and specifically brk's
             // body (the one with a ListCons): since core.tlsp, cs also holds
@@ -3776,7 +3776,7 @@ mod codegen_test {
                 .expect("brk's function must exist");
             // An Int is not callable — inference tolerates the shape but the
             // call-position gate bails mid-emission, exactly boyer's shape.
-            let err = codegen.specialize_for_types(cs, namespaces, fid, vec![Type::Int])
+            let err = codegen.specialize_for_types(jit, cs, namespaces, fid, vec![Type::Int])
                 .expect_err("calling an Int-typed param must fail emission");
             assert!(err.to_string().contains("only Type::Function allowed in call position"),
                     "got: {err}");

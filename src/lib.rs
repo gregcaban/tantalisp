@@ -15,6 +15,7 @@ use rustyline::DefaultEditor;
 use lexer::tokenize;
 use parser::parse;
 use codegen::CodeGen;
+use codegen::orc_jit::LLJit;
 
 // Re-export Environment for REPL
 pub use evaluator::Interpreter;
@@ -38,7 +39,8 @@ pub struct Tantalisp<'l> {
 pub enum Backend<'l> {
     Jit {
         codegen: CodeGen<'l>,
-        cs: CompilationState
+        cs: CompilationState,
+        jit: LLJit,
     }, 
     Interpreted(Interpreter),
 }
@@ -50,18 +52,19 @@ pub trait MacroEvaluator {
 struct JitEvaluator<'a, 'l> {
     codegen: &'a mut CodeGen<'l>,
     cs: &'a mut CompilationState,
+    jit: &'a mut LLJit,
     tantalisp_ptr: *mut std::ffi::c_void,
 }
 
 impl MacroEvaluator for JitEvaluator<'_, '_> {
     fn eval(&mut self, ns: &mut Namespaces,  expr: &SExpr) -> Result<SExpr> {
-        self.codegen.eval_to_sexpr(self.cs, ns, expr, self.tantalisp_ptr)
+        self.codegen.eval_to_sexpr(self.jit, self.cs, ns, expr, self.tantalisp_ptr)
     }
 }
 
 impl<'l> Tantalisp<'l> {
     pub fn new(debug_mode: bool, interpreted_mode: bool, print_ir: bool) -> Result<Self> {
-        let mut lisp = Self::new_without_prelude(debug_mode, interpreted_mode, print_ir);
+        let mut lisp = Self::new_without_prelude(debug_mode, interpreted_mode, print_ir)?;
         lisp.load_prelude()?;
         Ok(lisp)
     }
@@ -70,34 +73,43 @@ impl<'l> Tantalisp<'l> {
     /// prelude functions (arithmetic, basic if/fn/let, etc.) — skipping the 15-form
     /// prelude compile per-test was ~8x faster in practice. Normal users should
     /// use `new()`.
-    pub fn new_without_prelude(debug_mode: bool, interpreted_mode: bool, print_ir: bool) -> Self {
+    pub fn new_without_prelude(debug_mode: bool, interpreted_mode: bool, print_ir: bool) -> Result<Self> {
         if interpreted_mode {
             let mut namespaces = Namespaces::new(DEFAULT_NAMESPACE_NAME);
             let interpreter = Interpreter::new(&mut namespaces);
             // NOTE: core.tlsp is NOT loaded in interpreted mode — the
             // evaluator lacks in-ns/defprotocol (bug #12's backend drift).
-            Self {
+            Ok(Self {
                 debug_mode,
                 print_ir,
                 backend: Backend::Interpreted(interpreter),
                 macro_expander: MacroExpander::new(),
                 namespaces,
-            }
+            })
         } else {
+            let mut lljit = LLJit::new()?;
+            // define runtime symbols once
+            let symbols:Vec<(&str, u64)> = CodeGen::runtime_symbol_table()
+                .into_iter()
+                .map(|(n, a)| (n, a as u64))
+                .collect();
+            lljit.define_absolute_symbols(&symbols)?;
+
             // allocate Ctx and don't store it, it will outlive codegen
-            // TODO - find a more correct solution, but it's late
-            let ctx = Box::leak(Box::new(Context::create()));
+            let ctx = Box::leak(Box::new(unsafe {Context::new(lljit.raw_context())}));
+            
             let mut lisp = Self {
                 debug_mode,
                 print_ir,
                 macro_expander: MacroExpander::new(),
                 namespaces: Namespaces::new(DEFAULT_NAMESPACE_NAME),
                 backend: Backend::Jit {
+                    jit: lljit,
                     codegen: CodeGen::new(ctx, debug_mode),
                     cs: CompilationState::new() }
             };
             lisp.load_core();
-            lisp
+            Ok(lisp)
         }
     }
 
@@ -225,12 +237,12 @@ impl<'l> Tantalisp<'l> {
                 let expanded = self.macro_expander.expand(&mut self.namespaces, interpreter, expr)?;
                 Ok(interpreter.eval(&mut self.namespaces, vec![expanded])?.to_string())
             },
-            Backend::Jit { codegen, cs } => {
-                let mut jit_evaluator = JitEvaluator { codegen, cs, tantalisp_ptr};
+            Backend::Jit { codegen, cs, jit } => {
+                let mut jit_evaluator = JitEvaluator { codegen, cs, jit, tantalisp_ptr};
                 let expanded = self.macro_expander.expand(&mut self.namespaces, &mut jit_evaluator, expr)?;
                 lower_to_ir(cs, &mut self.namespaces, &[expanded], self.debug_mode)?;
 
-                codegen.repl_compile(cs, tantalisp_ptr)
+                codegen.repl_compile(jit, cs, tantalisp_ptr)
             }
         }
 

@@ -4,16 +4,16 @@ use std::{
 };
 
 use crate::{
-    Backend, Tantalisp, codegen::runtime::{
-        self, DispatchCache, JitCompilerHandle, TAG_FLOAT, TAG_KEYWORD, TAG_LIST, TAG_RECORD, TAG_SYMBOL, alloc_closure, alloc_cons_cell, alloc_lisp_val, alloc_string, lisp_val_decref, lisp_val_incref, lisp_val_print_refcount, runtime_equals, runtime_get_var, runtime_list_concat, runtime_lookup_fn, runtime_map_assoc, runtime_map_contains, runtime_map_dissoc, runtime_map_get, runtime_map_keys, runtime_map_len, runtime_map_merge, runtime_map_new, runtime_map_vals, runtime_nano_time, runtime_poly_assoc, runtime_poly_conj, runtime_poly_contains, runtime_poly_count, runtime_poly_empty_q, runtime_poly_first, runtime_poly_get, runtime_poly_nth, runtime_poly_rest, runtime_poly_seq, runtime_println, runtime_register_fn, runtime_str, runtime_require, runtime_set_add, runtime_set_contains, runtime_set_difference, runtime_set_intersection, runtime_set_len, runtime_set_new, runtime_set_remove, runtime_set_union, runtime_set_var, runtime_specialize_and_call, runtime_vector_get, runtime_vector_len, runtime_vector_new, runtime_vector_push, runtime_vector_set, type_assert_error_handler, value_not_a_function_error_handler
-    }, ir::{
+    Backend, Tantalisp, codegen::{orc_jit::LLJit, runtime::{
+        self, DispatchCache, JitCompilerHandle, TAG_FLOAT, TAG_KEYWORD, TAG_LIST, TAG_RECORD, TAG_SYMBOL, alloc_closure, alloc_cons_cell, alloc_lisp_val, alloc_string, lisp_val_decref, lisp_val_incref, lisp_val_print_refcount, runtime_equals, runtime_get_var, runtime_list_concat, runtime_lookup_fn, runtime_map_assoc, runtime_map_contains, runtime_map_dissoc, runtime_map_get, runtime_map_keys, runtime_map_len, runtime_map_merge, runtime_map_new, runtime_map_vals, runtime_nano_time, runtime_poly_assoc, runtime_poly_conj, runtime_poly_contains, runtime_poly_count, runtime_poly_empty_q, runtime_poly_first, runtime_poly_get, runtime_poly_nth, runtime_poly_rest, runtime_poly_seq, runtime_println, runtime_register_fn, runtime_require, runtime_set_add, runtime_set_contains, runtime_set_difference, runtime_set_intersection, runtime_set_len, runtime_set_new, runtime_set_remove, runtime_set_union, runtime_set_var, runtime_specialize_and_call, runtime_str, runtime_vector_get, runtime_vector_len, runtime_vector_new, runtime_vector_push, runtime_vector_set, type_assert_error_handler, value_not_a_function_error_handler
+    }}, ir::{
         abstract_interpreter::AbstractInterpreter, compilation_state::{CompilationState, SpecKey}, instructions::{self, Function, Instruction, Terminator}, ir_types::{BlockId, Constant, FunctionId, FunctionSpecializationInterner, Operator, Rep, SpecAbi, SpecializationKey, SsaId, SymbolId, Type, TypeId as IrTypeId, TypeRep, TypedValue}, lower_to_ir, ref_count_optimizer::RefCountOptimizer, type_applicator::{CoerceAction, TypeApplicator, coerce}
     }, parser::SExpr
 };
 use crate::ir::namespaces::Namespaces;
 use anyhow::{Result, anyhow, bail};
 use inkwell::{
-    AddressSpace, FloatPredicate, IntPredicate, basic_block::BasicBlock, builder::Builder, context::Context, execution_engine::{ExecutionEngine, JitFunction}, module::Module, passes::PassBuilderOptions, targets::{CodeModel, InitializationConfig, RelocMode, Target, TargetMachine}, types::{BasicMetadataTypeEnum, BasicTypeEnum, FunctionType, PointerType, StructType}, values::{BasicMetadataValueEnum, BasicValue, BasicValueEnum, FloatValue, FunctionValue, InstructionValue, IntValue, PhiValue, PointerValue}
+    AddressSpace, FloatPredicate, IntPredicate, basic_block::BasicBlock, builder::Builder, context::Context, module::Module, passes::PassBuilderOptions, targets::{CodeModel, InitializationConfig, RelocMode, Target, TargetMachine}, types::{BasicMetadataTypeEnum, BasicTypeEnum, FunctionType, PointerType, StructType}, values::{BasicMetadataValueEnum, BasicValue, BasicValueEnum, FloatValue, FunctionValue, InstructionValue, IntValue, PhiValue, PointerValue}
 };
 
 #[cfg(target_pointer_width = "64")]
@@ -36,7 +36,7 @@ fn specialize_trampoline(
         // Split borrow: the specialization pipeline mutates the backend while
         // reading the method table (inference sites 1–3) from namespaces.
         let Tantalisp { namespaces, backend, .. } = t;
-        let Backend::Jit { codegen, cs } = backend else {
+        let Backend::Jit { codegen, cs, jit } = backend else {
             return std::ptr::null();
         };
         let arg_tags = std::slice::from_raw_parts(arg_tags_ptr, arg_count as usize);
@@ -48,7 +48,7 @@ fn specialize_trampoline(
         // panic, but a degraded session beats no session — and the batch
         // emitter has already kept the LLVM module itself consistent.
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            codegen.runtime_specialize(cs, namespaces, function_id, arg_tags)
+            codegen.runtime_specialize(jit, cs, namespaces, function_id, arg_tags)
         })).unwrap_or_else(|payload| {
             runtime::set_runtime_error(format!(
                 "internal compiler panic during runtime specialization of function {}: {}",
@@ -112,13 +112,13 @@ fn method_resolve_trampoline(
     unsafe {
         let t = &mut *(tantalisp_ptr as *mut Tantalisp);
         let Tantalisp { namespaces, backend, .. } = t;
-        let Backend::Jit { codegen, cs } = backend else {
+        let Backend::Jit { codegen, cs, jit } = backend else {
             return std::ptr::null();
         };
         let keys = std::slice::from_raw_parts(type_keys_ptr, arg_count as usize);
         // Same panic containment as specialize_trampoline — see there.
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            codegen.runtime_resolve_method(cs, namespaces, method_id, keys)
+            codegen.runtime_resolve_method(jit, cs, namespaces, method_id, keys)
         })).unwrap_or_else(|payload| {
             runtime::set_runtime_error(format!(
                 "internal compiler panic during method dispatch of method {}: {}",
@@ -532,14 +532,7 @@ impl<'ctx> RuntimeFns<'ctx> {
 
 pub struct CodeGen<'ctx> {
     ctx: &'ctx Context,
-    /// Current per-batch emission module (ORC Phase B2): all emission targets
-    /// this; each batch gets a fresh one via begin_batch_module, linked into
-    /// session_module on success or dropped wholesale on failure.
     module: Module<'ctx>,
-    /// The accumulated session module MCJIT executes from (engine creation
-    /// clones it). Dies at the ORC flip, when batches go straight to the
-    /// JITDylib instead of being linked here.
-    session_module: Module<'ctx>,
     batch_counter: u64,
     builder: Builder<'ctx>,
     // Middle-end pass target — LLVM runs no IR passes without one (the engine's
@@ -592,17 +585,8 @@ pub struct CodeGen<'ctx> {
     functions: HashMap<SpecializationKey, FunctionValue<'ctx>>,
     // Track which FunctionIds have been emitted to LLVM (for incremental compilation)
     emitted_functions: HashSet<FunctionId>,
-    /// LLVM name of the previously-emitted entry function. Entry names are
-    /// session-unique (`<toplevel>_{N}`) since the ORC prep work, so deleting
-    /// the old one requires remembering its name — cs only holds the current.
-    last_entry_name: Option<String>,
-
     pending_phis: Vec<(PhiValue<'ctx>, Vec<(SsaId, BlockId)>)>,
     function_interner: FunctionSpecializationInterner,
-
-    // Keep execution engines alive so JIT-compiled code remains valid
-    // Function pointers stored in runtime_env point to code in these engines
-    execution_engines: Vec<ExecutionEngine<'ctx>>,
 }
 
 /// Binary arithmetic op over two same-typed operands. `$get` is the operand
@@ -660,7 +644,7 @@ macro_rules! numeric_binop {
 
 
 impl<'ctx> CodeGen<'ctx> {
-    pub fn repl_compile(&mut self, cs: &mut CompilationState, tantalisp_ptr: *mut std::ffi::c_void) -> Result<String> {
+    pub fn repl_compile(&mut self, jit: &mut LLJit, cs: &mut CompilationState, tantalisp_ptr: *mut std::ffi::c_void) -> Result<String> {
 
         // A new eval line may define globals a previously-failed runtime
         // specialization was missing — give those tag tuples a fresh attempt.
@@ -670,14 +654,6 @@ impl<'ctx> CodeGen<'ctx> {
         // Coarse but correct; refine to per-method purging if profiles care.
         unsafe { (*self.method_dispatch_cache).clear(); }
 
-        // Delete old entry function from LLVM module and our tracking maps.
-        // Entry names are session-unique now, so the old one is found via
-        // last_entry_name — cs already holds the CURRENT line's entry.
-        if let Some(prev_name) = self.last_entry_name.take() {
-            if let Some(llvm_fn) = self.session_module.get_function(&prev_name) {
-                unsafe { llvm_fn.delete(); }
-            }
-        }
         if let Some(entry_fn) = cs.get_entry_fn() {
             self.emitted_functions.remove(&entry_fn.id);
         }
@@ -688,25 +664,16 @@ impl<'ctx> CodeGen<'ctx> {
             println!("--------------------------\n");
         }
 
-        let entry_fn_name = self.emit_ns(cs)?;
-        self.last_entry_name = Some(entry_fn_name.clone());
-
-
-        if self.debug {
-            println!("-------- LLVM IR ---------");
-            self.session_module.print_to_stderr();
-            println!("--------------------------");
-        }
-
-        let engine = self.create_execution_engine_for_repl()?;
+        let entry_fn_name = self.emit_ns(jit, cs)?;
 
         unsafe {
             type MainFunc = unsafe extern "C" fn() -> *mut LispValLayout;
-            let jit_function: JitFunction<MainFunc> = engine.get_function(&entry_fn_name)?;
+            let addr:u64 = jit.lookup(&entry_fn_name)?;
+            let main_fn: MainFunc = std::mem::transmute(addr as usize) ;
 
             // Guard restores the previous handle on drop (success, `?`, or panic).
             let _handle_scope = self.setup_compiler_handle(tantalisp_ptr);
-            let lisp_val_ptr = jit_function.call();
+            let lisp_val_ptr = main_fn();
 
             if let Some(err) = runtime::take_runtime_error() {
                 bail!(err);
@@ -722,7 +689,7 @@ impl<'ctx> CodeGen<'ctx> {
         }
     }
 
-    pub fn eval_to_sexpr(&mut self, cs: &mut CompilationState, ns: &mut Namespaces, expr: &SExpr, tantalisp_ptr: *mut std::ffi::c_void) -> Result<SExpr> {
+    pub fn eval_to_sexpr(&mut self, jit: &mut LLJit, cs: &mut CompilationState, ns: &mut Namespaces, expr: &SExpr, tantalisp_ptr: *mut std::ffi::c_void) -> Result<SExpr> {
 
         lower_to_ir(
                 cs,
@@ -731,13 +698,6 @@ impl<'ctx> CodeGen<'ctx> {
             self.debug
         )?;      
 
-        // Delete old entry function from LLVM module and our tracking maps.
-        // Same unique-entry-name handling as repl_compile.
-        if let Some(prev_name) = self.last_entry_name.take() {
-            if let Some(llvm_fn) = self.session_module.get_function(&prev_name) {
-                unsafe { llvm_fn.delete(); }
-            }
-        }
         if let Some(entry_fn) = cs.get_entry_fn() {
             self.emitted_functions.remove(&entry_fn.id);
         }
@@ -748,25 +708,16 @@ impl<'ctx> CodeGen<'ctx> {
             println!("--------------------------\n");
         }
 
-        let entry_fn_name = self.emit_ns(cs)?;
-        self.last_entry_name = Some(entry_fn_name.clone());
-
-
-        if self.debug {
-            println!("-------- LLVM IR ---------");
-            self.session_module.print_to_stderr();
-            println!("--------------------------");
-        }
-
-        let engine = self.create_execution_engine_for_repl()?;
+        let entry_fn_name = self.emit_ns(jit, cs)?;
 
         unsafe {
             type MainFunc = unsafe extern "C" fn() -> *mut LispValLayout;
-            let jit_function: JitFunction<MainFunc> = engine.get_function(&entry_fn_name)?;
+            let addr: u64 = jit.lookup(&entry_fn_name)?;
+            let main_fn: MainFunc = std::mem::transmute(addr as usize);
 
             // Guard restores the previous handle on drop (success, `?`, or panic).
             let _handle_scope = self.setup_compiler_handle(tantalisp_ptr);
-            let lisp_val_ptr = jit_function.call();
+            let lisp_val_ptr = main_fn();
 
             if let Some(err) = runtime::take_runtime_error() {
                 bail!(err);
@@ -816,21 +767,21 @@ impl<'ctx> CodeGen<'ctx> {
         }
     }
 
-    fn runtime_specialize_inner(&mut self, cs: &mut CompilationState, nss: &Namespaces, function_id: u32, arg_tags: &[u8]) -> Result<usize> {
+    fn runtime_specialize_inner(&mut self,jit: &mut LLJit,  cs: &mut CompilationState, nss: &Namespaces, function_id: u32, arg_tags: &[u8]) -> Result<usize> {
         // Tag-typed specialization: the runtime tags become the clone's param
         // types, with the AllBoxed ABI (every param (T, Boxed), boxed return)
         // required by the universal indirect call site.
         let param_types: Vec<Type> = arg_tags.iter()
             .map(|&tag| CodeGen::lisp_val_tag_to_type(tag))
             .collect::<Result<Vec<Type>>>()?;
-        self.specialize_for_types(cs, nss, FunctionId(function_id), param_types)
+        self.specialize_for_types(jit, cs, nss, FunctionId(function_id), param_types)
     }
 
     /// The type-driven core of runtime specialization, shared by the
     /// tag-keyed function path above and method dispatch (§9.3), whose keys
     /// carry MORE than a tag — a record's nominal identity — so its param
     /// types can be precise `Record(tid)`s rather than tag-erased `Any`s.
-    fn specialize_for_types(&mut self, cs: &mut CompilationState, nss: &Namespaces, func_id: FunctionId, param_types: Vec<Type>) -> Result<usize> {
+    fn specialize_for_types(&mut self, jit: &mut LLJit, cs: &mut CompilationState, nss: &Namespaces, func_id: FunctionId, param_types: Vec<Type>) -> Result<usize> {
         let no_fn_ids: Vec<Option<FunctionId>> = vec![None; param_types.len()];
 
         // Create specialized clone and analyze
@@ -891,20 +842,15 @@ impl<'ctx> CodeGen<'ctx> {
         // Two-pass via the guarded batch emitter: declare ALL signatures first
         // (a clone body may DirectCall a sibling from this batch), then emit.
         let batch: Vec<FunctionId> = to_compile.iter().map(|(id, _)| *id).collect();
-        self.emit_function_batch(cs, &batch)?;
+        self.emit_function_batch(jit, cs, &batch)?;
 
         let fn_name = cs.functions.get(&clone_id)
             .map(|f| f.name.clone())
             .ok_or(anyhow!("runtime_specialise: requested clone {clone_id} missing after emission"))?;
 
-        // Create a new execution engine from the updated module
-        self.create_execution_engine_for_repl().and_then(|engine| {
-             match engine.get_function_address(&fn_name) {
-                Ok(addr) => Ok(addr),
-                Err(e) => bail!(e),
-            }
-        })
-
+        // The clone's module is already in the JITDylib (emit_function_batch
+        // added it); lookup triggers materialization on first use.
+        jit.lookup(&fn_name).map(|addr| addr as usize)
     }
 
     /// §9.3's resolve-and-compile: map runtime type keys back to `Type`s
@@ -928,7 +874,7 @@ impl<'ctx> CodeGen<'ctx> {
         }
     }
 
-    fn runtime_resolve_method(&mut self, cs: &mut CompilationState, nss: &Namespaces, method_id: u32, type_keys: &[u64]) -> *const u8 {
+    fn runtime_resolve_method(&mut self, jit: &mut LLJit, cs: &mut CompilationState, nss: &Namespaces, method_id: u32, type_keys: &[u64]) -> *const u8 {
         use crate::ir::method_table::{MethodBody, Resolution};
         let mid = SymbolId(method_id);
         let method_name = nss.symbol_name(mid).unwrap_or("?").to_string();
@@ -988,7 +934,7 @@ impl<'ctx> CodeGen<'ctx> {
             },
         };
 
-        match self.specialize_for_types(cs, nss, impl_fid, arg_types) {
+        match self.specialize_for_types(jit, cs, nss, impl_fid, arg_types) {
             Ok(addr) => addr as *const u8,
             Err(e) => {
                 runtime::set_runtime_error(format!(
@@ -1001,8 +947,8 @@ impl<'ctx> CodeGen<'ctx> {
     /// Runtime specialization: compile a new version of a function for specific arg types.
     /// Called from the JitCompilerHandle callback during JIT execution.
     /// Returns the function pointer for the new specialization, or null on failure.
-    fn runtime_specialize(&mut self, cs: &mut CompilationState, nss: &Namespaces, function_id: u32, arg_tags: &[u8]) -> *const u8 {
-        match self.runtime_specialize_inner(cs, nss, function_id, arg_tags) {
+    fn runtime_specialize(&mut self, jit: &mut LLJit, cs: &mut CompilationState, nss: &Namespaces, function_id: u32, arg_tags: &[u8]) -> *const u8 {
+        match self.runtime_specialize_inner(jit, cs, nss, function_id, arg_tags) {
             Ok(addr) => addr as *const u8,
             Err(e) => {
                 // Null tells the caller to fall back to the all-Any function-table
@@ -1039,7 +985,7 @@ impl<'ctx> CodeGen<'ctx> {
     }
 
     pub fn new(ctx: &'ctx Context, debug_mode: bool) -> Self {
-        let module = ctx.create_module("tantalisp_main");
+        let module = ctx.create_module("batch_0");
         let builder = ctx.create_builder();
 
         // TargetMachine for the middle-end pass pipeline (run_passes needs one).
@@ -1058,17 +1004,6 @@ impl<'ctx> CodeGen<'ctx> {
                 CodeModel::JITDefault,
             )
             .expect("failed to create native target machine");
-
-        // Stamp the module with the real target triple + datalayout. Without
-        // this the module has NO datalayout, and any pass that computes type
-        // layouts (instcombine's GEP→byte-offset canonicalization, notably)
-        // uses default struct layout — LispValLayout's i64 data field lands at
-        // offset 4 instead of the ABI-correct 8, disagreeing with the Rust
-        // #[repr(C)] structs in runtime.rs → miscompile/segfault (bug #13).
-        // The execution engine used to stamp this implicitly, but only at
-        // engine creation — too late for the pass pipeline, which runs first.
-        module.set_triple(&triple);
-        module.set_data_layout(&target_machine.get_target_data().get_data_layout());
 
         // Ptr type
         let ptr_type = ctx.ptr_type(AddressSpace::default());
@@ -1114,9 +1049,7 @@ impl<'ctx> CodeGen<'ctx> {
 
         Self {
             ctx,
-            session_module: module,
-            // Placeholder until the first begin_batch_module; never emitted into.
-            module: ctx.create_module("batch_0"),
+            module,
             batch_counter: 0,
             builder,
             ptr_type,
@@ -1143,21 +1076,37 @@ impl<'ctx> CodeGen<'ctx> {
             basic_blocks: HashMap::new(),
             functions: HashMap::new(),
             emitted_functions: HashSet::new(),
-            last_entry_name: None,
-            execution_engines: Vec::new(),
             function_interner: FunctionSpecializationInterner::new(),
             pending_phis: Vec::new()
         }
     }
 
+    /// Middle-end IR pass pipeline, run per batch module before the JIT
+    /// handoff. Without this NOTHING optimizes our IR — the backend's codegen
+    /// opt level (Aggressive, set in LLJit::new's TargetMachine) is
+    /// backend-only. Order matters: simplifycfg first, because our
+    /// if-emission always merges through a phi block, so calls are never in
+    /// literal tail position until the CFG is normalized; tailcallelim then
+    /// turns direct recursive tail calls (the div2/sum shape) into loops —
+    /// dropping it silently reintroduces the div2 stack overflow.
+    /// TANTALISP_LLVM_PASSES overrides the pipeline (new-PM syntax, e.g.
+    /// "default<O1>") for benchmarking pass configurations without a rebuild.
+    /// The default is the measured sweet spot; see
+    /// proposals/benchmark-driven-optimization.md.
+    fn llvm_opto_passes() -> String {
+        match std::env::var("TANTALISP_LLVM_PASSES") {
+            Ok(p) if !p.trim().is_empty() => p,
+            _ => "function(simplifycfg,instcombine,tailcallelim)".to_string(),
+        }
+    }
 
     /// The runtime ABI as data: every (LLVM symbol name, Rust fn address) pair
     /// JIT'd code may reference. Single source of truth — consumed by the
     /// per-engine add_global_mapping replay today, and by
     /// `LLJit::define_absolute_symbols` (one batch, once per session) at the
     /// ORC flip. Names must match the `module.add_function` declarations in
-    /// `CodeGen::new`; `create_execution_engine_for_repl` verifies each name
-    /// resolves against the module on every engine creation.
+    /// `CodeGen::new`; a name/declaration mismatch surfaces as a loud
+    /// "Symbols not found" at first materialization of a referencing module.
     pub(crate) fn runtime_symbol_table() -> Vec<(&'static str, usize)> {
         macro_rules! sym {
             ($f:ident) => { (stringify!($f), $f as *const () as usize) };
@@ -1234,56 +1183,7 @@ impl<'ctx> CodeGen<'ctx> {
         ]
     }
 
-    fn create_execution_engine_for_repl(&mut self) -> Result<&ExecutionEngine<'ctx>> {
-        // Clone the module so the original isn't consumed
-        let module_clone = self.session_module.clone();
-
-        // Middle-end IR passes. Without this NOTHING optimizes our IR — the
-        // engine's OptimizationLevel below is backend-only. simplifycfg first:
-        // our if-emission always merges through a phi block, so calls are never
-        // in literal tail position until the CFG is normalized; tailcallelim
-        // then turns direct recursive tail calls (div2/sum shape) into loops.
-        // Run on the clone: the source module stays as emitted (debug dumps
-        // show honest pre-pass IR, and repeated optimization can't compound).
-        // TANTALISP_LLVM_PASSES overrides the pipeline (new-PM syntax, e.g.
-        // "default<O1>") — for benchmarking pass configurations without a
-        // rebuild. The default is the measured sweet spot; see
-        // proposals/benchmark-driven-optimization.md.
-        let pipeline = match std::env::var("TANTALISP_LLVM_PASSES") {
-            Ok(p) if !p.trim().is_empty() => p,
-            _ => "function(simplifycfg,instcombine,tailcallelim)".to_string(),
-        };
-        module_clone
-            .run_passes(&pipeline, &self.target_machine, PassBuilderOptions::create())
-            .map_err(|e| anyhow!("LLVM pass pipeline '{}' failed: {}", pipeline, e))?;
-
-        // Create execution engine from the clone
-        let engine = module_clone
-            .create_jit_execution_engine(inkwell::OptimizationLevel::Aggressive)
-            .map_err(|e| anyhow!("Failed to create JIT execution engine: {}", e))?;
-
-        // Register our runtime helper functions with the JIT: replay the runtime
-        // symbol table into this engine. At the ORC flip this per-engine replay
-        // becomes a single one-time define_absolute_symbols call from the same
-        // table. add_global_mapping keys on the symbol NAME under the hood, so
-        // resolving the FunctionValue from self.module is equivalent to the old
-        // per-field references.
-        for (name, addr) in Self::runtime_symbol_table() {
-            let f = self.session_module.get_function(name)
-                .ok_or_else(|| anyhow!("runtime symbol '{name}' in table but not declared in module"))?;
-            engine.add_global_mapping(&f, addr);
-        }
-
-        // Store the engine to keep JIT-compiled code alive
-        // Function pointers stored in runtime_env point to code in these engines
-        self.execution_engines.push(engine);
-
-        Ok(self.execution_engines.last().unwrap())
-    }
-
-
-
-    fn emit_ns(&mut self, ns: &mut CompilationState) -> Result<String> {
+    fn emit_ns(&mut self, jit: &mut LLJit, ns: &mut CompilationState) -> Result<String> {
         // Incremental compilation: only compile functions not already emitted
         let new_functions: Vec<FunctionId> = ns.functions.keys()
             .filter(|fid| !self.emitted_functions.contains(fid))
@@ -1319,7 +1219,7 @@ impl<'ctx> CodeGen<'ctx> {
             })
             .cloned()
             .collect();
-        self.emit_function_batch(ns, &batch)?;
+        self.emit_function_batch(jit, ns, &batch)?;
 
         let entry_fn = ns
             .get_entry_fn()
@@ -1347,7 +1247,7 @@ impl<'ctx> CodeGen<'ctx> {
     /// Deleting the WHOLE batch on failure is sound: nothing emitted before
     /// this batch can reference a batch function (older bodies were emitted
     /// when these didn't exist), and intra-batch references die together.
-    fn emit_function_batch(&mut self, cs: &mut CompilationState, batch: &[FunctionId]) -> Result<()> {
+    fn emit_function_batch(&mut self, jit: &mut LLJit, cs: &mut CompilationState, batch: &[FunctionId]) -> Result<()> {
         self.begin_batch_module();
 
         let result = (|| -> Result<()> {
@@ -1369,13 +1269,22 @@ the function batch was discarded and the session continues", f.name);
             }
             Ok(())
         })().and_then(|()| {
-            // Batch is valid: move it into the session module (MCJIT executes
-            // from there until the ORC flip). link_in_module CONSUMES the batch
-            // module — every FunctionValue pointing into it dangles, which is
-            // why begin_batch_module clears self.functions each batch.
+            // Batch is valid: optimize, then hand it to the JITDylib.
+            // add_module CONSUMES the batch module — every FunctionValue
+            // pointing into it dangles, which is why begin_batch_module
+            // clears self.functions each batch. Cross-batch calls were
+            // emitted against declarations; the dylib joins them to
+            // definitions by name at materialization.
             let batch_module = std::mem::replace(&mut self.module, self.ctx.create_module("batch_done"));
-            self.session_module.link_in_module(batch_module)
-                .map_err(|e| anyhow!("linking batch into session module failed: {e}"))
+            if self.debug {
+                println!("-------- LLVM IR (batch) ---------");
+                batch_module.print_to_stderr();
+                println!("----------------------------------");
+            }
+            let opto_pipeline = Self::llvm_opto_passes();
+            batch_module.run_passes(&opto_pipeline, &self.target_machine, PassBuilderOptions::create())?;
+            jit.add_module(batch_module)?;
+            Ok(())
         });
 
         if let Err(e) = result {
@@ -1404,15 +1313,22 @@ the function batch was discarded and the session continues", f.name);
         Ok(())
     }
 
-    /// Start a fresh per-batch emission module (ORC Phase B2). Runtime
-    /// declarations are re-made against it and the callee FunctionValue cache
-    /// is cleared — values cached from previous batches died when their module
-    /// was consumed by link_in_module.
+    /// Start a fresh per-batch emission module. Runtime declarations are
+    /// re-made against it and the callee FunctionValue cache is cleared —
+    /// values cached from previous batches died when their module was consumed
+    /// by `jit.add_module`.
     fn begin_batch_module(&mut self) {
         self.batch_counter += 1;
         let m = self.ctx.create_module(&format!("batch_{}", self.batch_counter));
-        // Same triple/datalayout as the session module: passes compute layouts
-        // from it (bug #13), and llvm refuses to link modules that disagree.
+        // Stamp the real triple + datalayout BEFORE any passes run. Without a
+        // datalayout, any pass that computes type layouts (instcombine's
+        // GEP→byte-offset canonicalization, notably) uses default struct
+        // rules — LispValLayout's i64 data field lands at offset 4 instead of
+        // the ABI-correct 8, disagreeing with the #[repr(C)] structs in
+        // runtime.rs → miscompile/segfault (bug #13). MCJIT used to stamp
+        // this implicitly at engine creation — too late for the pass
+        // pipeline, and gone entirely since the ORC flip; this is now the
+        // ONLY place the invariant is enforced.
         m.set_triple(&self.target_machine.get_triple());
         m.set_data_layout(&self.target_machine.get_target_data().get_data_layout());
         self.rt = RuntimeFns::declare(self.ctx, &m, self.ptr_type);
