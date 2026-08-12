@@ -1,14 +1,16 @@
+use std::ffi::{CStr, CString};
+
 use anyhow::{Result, anyhow};
-use inkwell::{llvm_sys::{core::{LLVMSetDataLayout, LLVMSetTarget}, error::{LLVMDisposeErrorMessage, LLVMErrorRef, LLVMGetErrorMessage}, orc2::{LLVMOrcCreateNewThreadSafeContext, LLVMOrcCreateNewThreadSafeModule, LLVMOrcDisposeThreadSafeContext, LLVMOrcExecutorAddress, LLVMOrcThreadSafeContextGetContext, LLVMOrcThreadSafeContextRef, lljit::{LLVMOrcCreateLLJIT, LLVMOrcCreateLLJITBuilder, LLVMOrcDisposeLLJIT, LLVMOrcLLJITAddLLVMIRModule, LLVMOrcLLJITBuilderRef, LLVMOrcLLJITGetDataLayoutStr, LLVMOrcLLJITGetMainJITDylib, LLVMOrcLLJITGetTripleString, LLVMOrcLLJITLookup, LLVMOrcLLJITRef}}, prelude::LLVMContextRef}, module::Module, targets::{InitializationConfig, Target}};
-pub struct OrcJit {
-    orc_jit: LLVMOrcLLJITRef,
+use inkwell::{llvm_sys::{core::{LLVMSetDataLayout, LLVMSetTarget}, error::{LLVMDisposeErrorMessage, LLVMErrorRef, LLVMGetErrorMessage}, orc2::{LLVMJITEvaluatedSymbol, LLVMJITSymbolFlags, LLVMJITSymbolGenericFlags::{LLVMJITSymbolGenericFlagsCallable, LLVMJITSymbolGenericFlagsExported}, LLVMOrcAbsoluteSymbols, LLVMOrcCSymbolMapPair, LLVMOrcCSymbolMapPairs, LLVMOrcCreateNewThreadSafeContext, LLVMOrcCreateNewThreadSafeModule, LLVMOrcDisposeMaterializationUnit, LLVMOrcDisposeThreadSafeContext, LLVMOrcExecutorAddress, LLVMOrcJITDylibDefine, LLVMOrcThreadSafeContextGetContext, LLVMOrcThreadSafeContextRef, lljit::{LLVMOrcCreateLLJIT, LLVMOrcCreateLLJITBuilder, LLVMOrcDisposeLLJIT, LLVMOrcLLJITAddLLVMIRModule, LLVMOrcLLJITBuilderRef, LLVMOrcLLJITGetDataLayoutStr, LLVMOrcLLJITGetMainJITDylib, LLVMOrcLLJITGetTripleString, LLVMOrcLLJITLookup, LLVMOrcLLJITMangleAndIntern, LLVMOrcLLJITRef}}, prelude::LLVMContextRef}, module::Module, targets::{InitializationConfig, Target}};
+pub struct LLJit {
+    jit: LLVMOrcLLJITRef,
     tsc: LLVMOrcThreadSafeContextRef
 }
 
-impl Drop for OrcJit {
+impl Drop for LLJit {
     fn drop(&mut self) {
         unsafe {
-            if let Err(e) = consume_error(LLVMOrcDisposeLLJIT(self.orc_jit)) {
+            if let Err(e) = consume_error(LLVMOrcDisposeLLJIT(self.jit)) {
                 eprintln!("OrcJit::Drop err: {e}");
             }
             LLVMOrcDisposeThreadSafeContext(self.tsc);
@@ -16,8 +18,8 @@ impl Drop for OrcJit {
     }
 }
 
-impl OrcJit {
-    pub fn new() -> Result<OrcJit> {
+impl LLJit {
+    pub fn new() -> Result<LLJit> {
         let mut jit: LLVMOrcLLJITRef = std::ptr::null_mut();
 
         Target::initialize_native(&InitializationConfig::default()).map_err(|s| anyhow!(s))?;
@@ -29,7 +31,7 @@ impl OrcJit {
         }
 
         let tsc = unsafe { LLVMOrcCreateNewThreadSafeContext() };
-        Ok(OrcJit {orc_jit: jit, tsc})
+        Ok(LLJit {jit, tsc})
     }
 
     /// The raw context living inside the session ThreadSafeContext.
@@ -44,32 +46,75 @@ impl OrcJit {
         unsafe { LLVMOrcThreadSafeContextGetContext(self.tsc) }
     }
 
+    /// Add one line's module.
     pub fn add_module(&mut self, module: Module) -> Result<()> {
         unsafe {
             let m_ref = module.as_mut_ptr();
-            LLVMSetDataLayout(m_ref, LLVMOrcLLJITGetDataLayoutStr(self.orc_jit));
-            LLVMSetTarget(m_ref, LLVMOrcLLJITGetTripleString(self.orc_jit));
+            LLVMSetDataLayout(m_ref, LLVMOrcLLJITGetDataLayoutStr(self.jit));
+            LLVMSetTarget(m_ref, LLVMOrcLLJITGetTripleString(self.jit));
             std::mem::forget(module); // the TSM owns it from the next line on
             let tsm = LLVMOrcCreateNewThreadSafeModule(m_ref, self.tsc);
-            let dylib = LLVMOrcLLJITGetMainJITDylib(self.orc_jit);
-            let err = LLVMOrcLLJITAddLLVMIRModule(self.orc_jit, dylib, tsm);
+            let dylib = LLVMOrcLLJITGetMainJITDylib(self.jit);
+            let err = LLVMOrcLLJITAddLLVMIRModule(self.jit, dylib, tsm);
             consume_error(err)?;
             Ok(())
         }
     }
 
+    /// Resolve a function address (LLVMOrcLLJITLookup — handles mangling)
     pub fn lookup(&self, name: &str) -> Result<u64> {
         unsafe {
             let mut addr: LLVMOrcExecutorAddress = 0;
             let c_name = std::ffi::CString::new(name)?;
-            let err = LLVMOrcLLJITLookup(self.orc_jit, &mut addr, c_name.as_ptr());
+            let err = LLVMOrcLLJITLookup(self.jit, &mut addr, c_name.as_ptr());
             consume_error(err)?;
             Ok(addr)
         }
     }
 
+    /// Define an absolute symbol (FFI: defnative's cached dlsym address).
     pub fn define_absolute_symbol(&mut self, name: &str, addr: u64) -> Result<()> {
-        todo!();
+        self.define_absolute_symbols(&[(name, addr)])
+    }
+
+    pub fn define_absolute_symbols(&mut self, symbols: &[(&str, u64)]) -> Result<()> {
+         unsafe {
+            let symbols1 = symbols.iter().map(|(name, addr)| {
+                let c_name = std::ffi::CString::new(*name)?;
+                Ok((c_name, *addr))
+            }).collect::<Result<Vec<(CString, u64)>>>()?;
+
+            let mut map_pairs:Vec<LLVMOrcCSymbolMapPair> = symbols1.iter().map(|(c_name, addr)| {
+
+                let mangled_entry = LLVMOrcLLJITMangleAndIntern(self.jit, c_name.as_ptr());
+
+                LLVMOrcCSymbolMapPair {
+                    Name: mangled_entry,
+                    Sym: LLVMJITEvaluatedSymbol {
+                        Address: *addr,
+                        Flags: LLVMJITSymbolFlags {                    
+                            GenericFlags: LLVMJITSymbolGenericFlagsExported as u8
+                            | LLVMJITSymbolGenericFlagsCallable as u8,
+                            TargetFlags: 0
+                        }
+                    },
+                }
+            }).collect();
+   
+
+ 
+            let mu = LLVMOrcAbsoluteSymbols(
+                map_pairs.as_mut_ptr(), map_pairs.len());
+            let dylib = LLVMOrcLLJITGetMainJITDylib(self.jit);
+            let err = LLVMOrcJITDylibDefine(dylib, mu);
+            if !err.is_null()  {
+                // ownership of materialization_unit stayed with caller due to error, we need to explicitly clean up
+                // when can define fail? This name is already used in this dylib!
+                LLVMOrcDisposeMaterializationUnit(mu);
+            }
+            consume_error(err)?;
+        }
+        Ok(())       
     }
 
     /// Attach a search generator for a loaded dylib (FFI: native-load).
@@ -79,25 +124,27 @@ impl OrcJit {
 }
 
 unsafe fn consume_error(err: LLVMErrorRef) -> Result<()> {
-    if err.is_null() { return Ok(())};
-    let c_msg = LLVMGetErrorMessage(err);
-    let msg = std::ffi::CStr::from_ptr(c_msg).to_string_lossy().into_owned();
-    LLVMDisposeErrorMessage(c_msg);
-    Err(anyhow!("LLJIT: {msg}"))
+    unsafe {
+        if err.is_null() { return Ok(())};
+        let c_msg = LLVMGetErrorMessage(err);
+        let msg = std::ffi::CStr::from_ptr(c_msg).to_string_lossy().into_owned();
+        LLVMDisposeErrorMessage(c_msg);
+        Err(anyhow!("LLJIT: {msg}"))
+    }
 }
 
 #[cfg(test)]
 mod orc_jit_test {
     use inkwell::context::Context;
 
-use super::*;
+    use super::*;
 
     #[test]
     fn create_orc_jit() {
         let fn_name = "answer";
         let expected_result:i64 = 42;
 
-        let mut jit = OrcJit::new().expect("OrcJit::new failed");
+        let mut jit = LLJit::new().expect("OrcJit::new failed");
 
         let ctx = Box::leak(Box::new(unsafe { Context::new(jit.raw_context())}));
         
@@ -117,6 +164,30 @@ use super::*;
         let f: extern "C" fn() -> i64 = unsafe { std::mem::transmute(ans_fn_ptr as usize) };
 
         assert_eq!(f(), expected_result)
+
+        
+    }
+
+
+    #[test]
+    fn define_absolute_symbol() {
+        let fn_name = "id";
+        let expected_result:i64 = 42;
+
+        extern "C" fn id(x: i64) -> i64  {
+            x
+        }
+
+
+        let mut jit = LLJit::new().expect("OrcJit::new failed");
+
+        jit.define_absolute_symbol(fn_name, id as *const () as u64).expect("define_absolute_symbol failed");
+
+
+        let fn_ptr = jit.lookup(fn_name).expect("jit.lookup failed");
+
+        let f: extern "C" fn(i64) -> i64 = unsafe { std::mem::transmute(fn_ptr as usize) };
+        assert_eq!(f(expected_result), expected_result)
 
         
     }
