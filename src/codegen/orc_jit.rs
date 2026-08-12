@@ -3,7 +3,7 @@ use std::os::raw::c_void;
 use std::sync::Mutex;
 
 use anyhow::{Result, anyhow};
-use inkwell::{llvm_sys::{core::{LLVMSetDataLayout, LLVMSetTarget}, error::{LLVMDisposeErrorMessage, LLVMErrorRef, LLVMGetErrorMessage}, orc2::{LLVMJITEvaluatedSymbol, LLVMJITSymbolFlags, LLVMJITSymbolGenericFlags::{LLVMJITSymbolGenericFlagsCallable, LLVMJITSymbolGenericFlagsExported}, LLVMOrcAbsoluteSymbols, LLVMOrcCSymbolMapPair, LLVMOrcCreateNewThreadSafeContext, LLVMOrcCreateNewThreadSafeModule, LLVMOrcDisposeMaterializationUnit, LLVMOrcDisposeThreadSafeContext, LLVMOrcExecutionSessionSetErrorReporter, LLVMOrcExecutorAddress, LLVMOrcJITDylibDefine, LLVMOrcThreadSafeContextGetContext, LLVMOrcThreadSafeContextRef, lljit::{LLVMOrcCreateLLJIT, LLVMOrcCreateLLJITBuilder, LLVMOrcDisposeLLJIT, LLVMOrcLLJITAddLLVMIRModule, LLVMOrcLLJITBuilderRef, LLVMOrcLLJITGetDataLayoutStr, LLVMOrcLLJITGetExecutionSession, LLVMOrcLLJITGetMainJITDylib, LLVMOrcLLJITGetTripleString, LLVMOrcLLJITLookup, LLVMOrcLLJITMangleAndIntern, LLVMOrcLLJITRef}}, prelude::LLVMContextRef}, module::Module, targets::{InitializationConfig, Target}};
+use inkwell::{OptimizationLevel, llvm_sys::{core::{LLVMSetDataLayout, LLVMSetTarget}, error::{LLVMDisposeErrorMessage, LLVMErrorRef, LLVMGetErrorMessage}, orc2::{LLVMJITEvaluatedSymbol, LLVMJITSymbolFlags, LLVMJITSymbolGenericFlags::{LLVMJITSymbolGenericFlagsCallable, LLVMJITSymbolGenericFlagsExported}, LLVMOrcAbsoluteSymbols, LLVMOrcCSymbolMapPair, LLVMOrcCreateNewThreadSafeContext, LLVMOrcCreateNewThreadSafeModule, LLVMOrcDisposeMaterializationUnit, LLVMOrcDisposeThreadSafeContext, LLVMOrcExecutionSessionSetErrorReporter, LLVMOrcExecutorAddress, LLVMOrcJITDylibDefine, LLVMOrcJITTargetMachineBuilderCreateFromTargetMachine, LLVMOrcThreadSafeContextGetContext, LLVMOrcThreadSafeContextRef, lljit::{LLVMOrcCreateLLJIT, LLVMOrcCreateLLJITBuilder, LLVMOrcDisposeLLJIT, LLVMOrcLLJITAddLLVMIRModule, LLVMOrcLLJITBuilderRef, LLVMOrcLLJITBuilderSetJITTargetMachineBuilder, LLVMOrcLLJITGetDataLayoutStr, LLVMOrcLLJITGetExecutionSession, LLVMOrcLLJITGetMainJITDylib, LLVMOrcLLJITGetTripleString, LLVMOrcLLJITLookup, LLVMOrcLLJITMangleAndIntern, LLVMOrcLLJITRef}}, prelude::LLVMContextRef}, module::Module, targets::{CodeModel, InitializationConfig, RelocMode, Target, TargetMachine}};
 pub struct LLJit {
     jit: LLVMOrcLLJITRef,
     tsc: LLVMOrcThreadSafeContextRef,
@@ -36,8 +36,24 @@ impl LLJit {
 
         Target::initialize_native(&InitializationConfig::default()).map_err(|s| anyhow!(s))?;
 
+        let llvm_triple = TargetMachine::get_default_triple();
+        let tm = Target::from_triple(&llvm_triple)
+            .map_err(|e| anyhow!("failed to resolve native target triple: {e}"))?
+            .create_target_machine(&llvm_triple, 
+                &TargetMachine::get_host_cpu_name().to_string(), 
+                &TargetMachine::get_host_cpu_features().to_string(),
+                OptimizationLevel::Aggressive, 
+                RelocMode::Default, 
+                CodeModel::JITDefault)
+            .ok_or_else(|| anyhow!("failed to create native target machine"))?;
+
         unsafe {
+            let jtmb = LLVMOrcJITTargetMachineBuilderCreateFromTargetMachine(
+                    tm.as_mut_ptr());
+            // jtmb took ownership of TargetMachine         
+            std::mem::forget(tm);
             let bld: LLVMOrcLLJITBuilderRef = LLVMOrcCreateLLJITBuilder();
+            LLVMOrcLLJITBuilderSetJITTargetMachineBuilder(bld, jtmb);
             let err = LLVMOrcCreateLLJIT(&mut jit, bld);
             consume_error(err)?
         }
