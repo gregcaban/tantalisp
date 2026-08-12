@@ -59,7 +59,7 @@ mod ir_lowering_tests {
         let ns = lower_expr_to_namespace(&expr).expect("Failed to lower");
 
         let toplevel = get_toplevel_function(&ns).expect("No toplevel function");
-        assert_eq!(toplevel.name, "<toplevel>");
+        assert!(toplevel.name.starts_with("<toplevel>_"), "entry names are session-unique, got: {}", toplevel.name);
         assert!(toplevel.params.is_empty());
 
         // Should have at least one const instruction
