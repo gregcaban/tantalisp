@@ -203,14 +203,15 @@ mod macro_expander_tests {
 
     fn new_lisp() -> Tantalisp<'static> {
         Tantalisp::new_without_prelude(false, false, false)
+            .expect("Failed Tantalisp::new_without_prelude ")
     }
 
     fn new_jit<'a, 'l>(t: &'a mut Tantalisp<'l>) -> JitEvaluator<'a, 'l> {
         // let mut t = Tantalisp::new(false, false, false).expect("Failed to init Tantalisp");
         let tantalisp_ptr =  t as *mut Tantalisp as *mut std::ffi::c_void;
         match &mut t.backend {
-            Backend::Jit { codegen, cs } => 
-                JitEvaluator { codegen, cs, tantalisp_ptr },
+            Backend::Jit { codegen, cs, jit } => 
+                JitEvaluator { codegen, cs, jit, tantalisp_ptr },
             Backend::Interpreted(_) => panic!("new_jit called on interpreted backend"),
         }
         

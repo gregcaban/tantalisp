@@ -20,6 +20,7 @@ fn fresh() -> Tantalisp<'static> {
     // small-index path of `runtime_set_var`, where the shift bug bit
     // hardest.
     Tantalisp::new_without_prelude(false, false, false)
+        .expect("Failed Tantalisp::new_without_prelude ")
 }
 
 // ---------------------------------------------------------------------------

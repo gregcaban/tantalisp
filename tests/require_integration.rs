@@ -15,6 +15,7 @@ use tantalisp::Tantalisp;
 fn fresh() -> Tantalisp<'static> {
     // JIT mode, no prelude (tests don't need it and skipping it is much faster).
     Tantalisp::new_without_prelude(false, false, false)
+        .expect("Failed Tantalisp::new_without_prelude ")
 }
 
 #[test]
