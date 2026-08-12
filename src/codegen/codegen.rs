@@ -532,7 +532,15 @@ impl<'ctx> RuntimeFns<'ctx> {
 
 pub struct CodeGen<'ctx> {
     ctx: &'ctx Context,
+    /// Current per-batch emission module (ORC Phase B2): all emission targets
+    /// this; each batch gets a fresh one via begin_batch_module, linked into
+    /// session_module on success or dropped wholesale on failure.
     module: Module<'ctx>,
+    /// The accumulated session module MCJIT executes from (engine creation
+    /// clones it). Dies at the ORC flip, when batches go straight to the
+    /// JITDylib instead of being linked here.
+    session_module: Module<'ctx>,
+    batch_counter: u64,
     builder: Builder<'ctx>,
     // Middle-end pass target — LLVM runs no IR passes without one (the engine's
     // OptimizationLevel only tunes backend codegen).
@@ -666,7 +674,7 @@ impl<'ctx> CodeGen<'ctx> {
         // Entry names are session-unique now, so the old one is found via
         // last_entry_name — cs already holds the CURRENT line's entry.
         if let Some(prev_name) = self.last_entry_name.take() {
-            if let Some(llvm_fn) = self.module.get_function(&prev_name) {
+            if let Some(llvm_fn) = self.session_module.get_function(&prev_name) {
                 unsafe { llvm_fn.delete(); }
             }
         }
@@ -686,7 +694,7 @@ impl<'ctx> CodeGen<'ctx> {
 
         if self.debug {
             println!("-------- LLVM IR ---------");
-            self.module.print_to_stderr();
+            self.session_module.print_to_stderr();
             println!("--------------------------");
         }
 
@@ -726,7 +734,7 @@ impl<'ctx> CodeGen<'ctx> {
         // Delete old entry function from LLVM module and our tracking maps.
         // Same unique-entry-name handling as repl_compile.
         if let Some(prev_name) = self.last_entry_name.take() {
-            if let Some(llvm_fn) = self.module.get_function(&prev_name) {
+            if let Some(llvm_fn) = self.session_module.get_function(&prev_name) {
                 unsafe { llvm_fn.delete(); }
             }
         }
@@ -746,7 +754,7 @@ impl<'ctx> CodeGen<'ctx> {
 
         if self.debug {
             println!("-------- LLVM IR ---------");
-            self.module.print_to_stderr();
+            self.session_module.print_to_stderr();
             println!("--------------------------");
         }
 
@@ -1106,7 +1114,10 @@ impl<'ctx> CodeGen<'ctx> {
 
         Self {
             ctx,
-            module,
+            session_module: module,
+            // Placeholder until the first begin_batch_module; never emitted into.
+            module: ctx.create_module("batch_0"),
+            batch_counter: 0,
             builder,
             ptr_type,
             lisp_val_type,
@@ -1225,7 +1236,7 @@ impl<'ctx> CodeGen<'ctx> {
 
     fn create_execution_engine_for_repl(&mut self) -> Result<&ExecutionEngine<'ctx>> {
         // Clone the module so the original isn't consumed
-        let module_clone = self.module.clone();
+        let module_clone = self.session_module.clone();
 
         // Middle-end IR passes. Without this NOTHING optimizes our IR — the
         // engine's OptimizationLevel below is backend-only. simplifycfg first:
@@ -1258,7 +1269,7 @@ impl<'ctx> CodeGen<'ctx> {
         // resolving the FunctionValue from self.module is equivalent to the old
         // per-field references.
         for (name, addr) in Self::runtime_symbol_table() {
-            let f = self.module.get_function(name)
+            let f = self.session_module.get_function(name)
                 .ok_or_else(|| anyhow!("runtime symbol '{name}' in table but not declared in module"))?;
             engine.add_global_mapping(&f, addr);
         }
@@ -1337,6 +1348,8 @@ impl<'ctx> CodeGen<'ctx> {
     /// this batch can reference a batch function (older bodies were emitted
     /// when these didn't exist), and intra-batch references die together.
     fn emit_function_batch(&mut self, cs: &mut CompilationState, batch: &[FunctionId]) -> Result<()> {
+        self.begin_batch_module();
+
         let result = (|| -> Result<()> {
             for fid in batch {
                 self.declare_function(cs, *fid)?;
@@ -1355,14 +1368,23 @@ the function batch was discarded and the session continues", f.name);
                 }
             }
             Ok(())
-        })();
+        })().and_then(|()| {
+            // Batch is valid: move it into the session module (MCJIT executes
+            // from there until the ORC flip). link_in_module CONSUMES the batch
+            // module — every FunctionValue pointing into it dangles, which is
+            // why begin_batch_module clears self.functions each batch.
+            let batch_module = std::mem::replace(&mut self.module, self.ctx.create_module("batch_done"));
+            self.session_module.link_in_module(batch_module)
+                .map_err(|e| anyhow!("linking batch into session module failed: {e}"))
+        });
 
         if let Err(e) = result {
+            // Containment is wholesale now: drop the batch module (whichever of
+            // batch/placeholder self.module currently holds). The session module
+            // was never touched, so no per-function LLVM deletion is needed.
+            self.module = self.ctx.create_module("batch_discarded");
             for fid in batch {
                 if let Some(f) = cs.functions.get(fid) {
-                    if let Some(llvm_f) = self.module.get_function(&f.name) {
-                        unsafe { llvm_f.delete(); }
-                    }
                     let param_types: Vec<Type> = f.params.iter().map(|p| p.ty().clone()).collect();
                     let key = self.function_key(*fid, &param_types);
                     self.functions.remove(&key);
@@ -1380,6 +1402,23 @@ the function batch was discarded and the session continues", f.name);
             return Err(e);
         }
         Ok(())
+    }
+
+    /// Start a fresh per-batch emission module (ORC Phase B2). Runtime
+    /// declarations are re-made against it and the callee FunctionValue cache
+    /// is cleared — values cached from previous batches died when their module
+    /// was consumed by link_in_module.
+    fn begin_batch_module(&mut self) {
+        self.batch_counter += 1;
+        let m = self.ctx.create_module(&format!("batch_{}", self.batch_counter));
+        // Same triple/datalayout as the session module: passes compute layouts
+        // from it (bug #13), and llvm refuses to link modules that disagree.
+        m.set_triple(&self.target_machine.get_triple());
+        m.set_data_layout(&self.target_machine.get_target_data().get_data_layout());
+        self.rt = RuntimeFns::declare(self.ctx, &m, self.ptr_type);
+        self.module = m;
+        self.functions.clear();
+        self.current_function = None;
     }
 
     /// Declare a function's LLVM signature from its IR params/return and
@@ -1418,7 +1457,7 @@ the function batch was discarded and the session continues", f.name);
     fn emit_fn_body(&mut self, f: &Function, ns: &CompilationState) -> Result<()> {
         // Function already declared and registered in pass 1, just get it
         let arg_types: Vec<Type> = f.params.iter().map(|p| p.ty().clone()).collect();
-        let fn_val = self.lookup_function(f.id, &arg_types)?;
+        let fn_val = self.lookup_function(ns, f.id, &arg_types)?;
 
         self.current_function = Some(fn_val);
 
@@ -2247,7 +2286,7 @@ the function batch was discarded and the session continues", f.name);
             (Type::Function { .. } | Type::Any, Some(func_id)) if !target_has_captures && !is_original => {
                 let f = ns.lookup_function(func_id).ok_or(anyhow!("emit_call: FunctionId {:?} not in namespace", func_id))?;
                 let param_types: Vec<Type> = f.params.iter().map(|p| p.ty().clone()).collect();
-                let func_val = self.lookup_function(func_id, &param_types)?;
+                let func_val = self.lookup_function(ns, func_id, &param_types)?;
                 let mut arg_vals: Vec<BasicMetadataValueEnum> = Vec::new();
                 let user_args: Vec<BasicMetadataValueEnum> = args.iter()
                     .map(|a| Ok((*self.lookup_ssa_id(a)?).into()))
@@ -2403,7 +2442,7 @@ the function batch was discarded and the session continues", f.name);
         let f = ns.lookup_function(func).ok_or(anyhow!("emit_direct_call: FunctionId {:?} not in namespace", func))?;
         let param_types: Vec<Type> = f.params.iter().map(|p| p.ty().clone()).collect();
 
-        let func_val = self.lookup_function(func, &param_types)?;
+        let func_val = self.lookup_function(ns, func, &param_types)?;
         let has_captures = f.blocks.iter()
             .flat_map(|bb| bb.instructions.iter())
             .any(|i| matches!(i, Instruction::LoadCapture { .. }));
@@ -2492,11 +2531,21 @@ the function batch was discarded and the session continues", f.name);
         self.emitted_functions.insert(id);
     }
 
-    fn lookup_function(&mut self, id: FunctionId, arg_types: &[Type]) -> Result<FunctionValue<'ctx>> {
-        let fn_spec_key = self.function_key(id, &arg_types);
-        self.functions.get(&fn_spec_key)
-            .copied()
-            .ok_or(anyhow!("Function: {:?} not found with types {:?}", id, arg_types))
+    fn lookup_function(&mut self, ns: &CompilationState, id: FunctionId, arg_types: &[Type]) -> Result<FunctionValue<'ctx>> {
+        let fn_spec_key = self.function_key(id, arg_types);
+        if let Some(f) = self.functions.get(&fn_spec_key) {
+            return Ok(*f);
+        }
+        // Cross-batch reference: the callee was emitted in an earlier batch,
+        // whose module is already linked into the session. Declare it in the
+        // CURRENT batch module — the linker joins declaration to definition
+        // by name when this batch is linked in.
+        if self.emitted_functions.contains(&id) {
+            self.declare_function(ns, id)?;
+            return self.functions.get(&fn_spec_key).copied()
+                .ok_or(anyhow!("re-declared {:?} but key not registered (arg-type mismatch? {:?})", id, arg_types));
+        }
+        Err(anyhow!("Function: {:?} not found with types {:?}", id, arg_types))
     }
     
     fn emit_unbox(&mut self, dest: &TypedValue, value: &SsaId, expected_type: &Type) -> Result<()> {
