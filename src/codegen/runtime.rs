@@ -414,6 +414,22 @@ pub extern "C" fn type_assert_error_handler(actual_tag: u8, expected_tag: u8) {
     set_runtime_error_if_unset(format!("Error: type assertion failed — value has tag {actual_tag}, expected tag {expected_tag}"));
 }
 
+/// Tag guard for the map-only and set-only primops (core-stdlib.md §9.2h).
+/// These helpers cast the receiver's `data` straight to `TlMap`/`TlSet`, so a
+/// wrong receiver — `(keys [1 2])`, a record, a lambda — was an immediate
+/// SIGSEGV with no message. Same graceful-trap contract as the handlers above:
+/// record the error and have the op return nil (0 for the len helpers).
+fn receiver_tag_ok(op: &str, ptr: *mut LispValLayout, expected: u8) -> bool {
+    let actual = if ptr.is_null() { None } else { Some(unsafe { (*ptr).tag }) };
+    if actual == Some(expected) {
+        return true;
+    }
+    let found = actual.map_or("null", tag_name);
+    set_runtime_error_if_unset(format!(
+        "Error: {op}: expected a {}, found {found}", tag_name(expected)));
+    false
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn runtime_get_var(
     env_ptr: *mut std::ffi::c_void,
@@ -1235,6 +1251,7 @@ pub extern "C" fn runtime_map_new(keys: *const *mut LispValLayout, vals: *const 
 
 #[unsafe(no_mangle)]
 pub extern "C" fn runtime_map_get(map_ptr: *mut LispValLayout, key_ptr: *mut LispValLayout) -> *mut LispValLayout {
+    if !receiver_tag_ok("get", map_ptr, TAG_MAP) { return alloc_lisp_val(); }
     unsafe {
         let tl_map = &*((*map_ptr).data as *const TlMap);
         if let Some(key) = lisp_val_to_map_key(key_ptr) {
@@ -1250,6 +1267,7 @@ pub extern "C" fn runtime_map_get(map_ptr: *mut LispValLayout, key_ptr: *mut Lis
 
 #[unsafe(no_mangle)]
 pub extern "C" fn runtime_map_assoc(map_ptr: *mut LispValLayout, key_ptr: *mut LispValLayout, val: *mut LispValLayout) -> *mut LispValLayout {
+    if !receiver_tag_ok("assoc", map_ptr, TAG_MAP) { return alloc_lisp_val(); }
     unsafe {
         let tl_map = &*((*map_ptr).data as *const TlMap);
         let mut new_map = tl_map.0.clone();
@@ -1269,6 +1287,7 @@ pub extern "C" fn runtime_map_assoc(map_ptr: *mut LispValLayout, key_ptr: *mut L
 
 #[unsafe(no_mangle)]
 pub extern "C" fn runtime_map_dissoc(map_ptr: *mut LispValLayout, key_ptr: *mut LispValLayout) -> *mut LispValLayout {
+    if !receiver_tag_ok("dissoc", map_ptr, TAG_MAP) { return alloc_lisp_val(); }
     unsafe {
         let tl_map = &*((*map_ptr).data as *const TlMap);
         let mut new_map = tl_map.0.clone();
@@ -1286,6 +1305,7 @@ pub extern "C" fn runtime_map_dissoc(map_ptr: *mut LispValLayout, key_ptr: *mut 
 
 #[unsafe(no_mangle)]
 pub extern "C" fn runtime_map_contains(map_ptr: *mut LispValLayout, key_ptr: *mut LispValLayout) -> *mut LispValLayout {
+    if !receiver_tag_ok("contains?", map_ptr, TAG_MAP) { return alloc_lisp_val(); }
     unsafe {
         let tl_map = &*((*map_ptr).data as *const TlMap);
         let contains = if let Some(key) = lisp_val_to_map_key(key_ptr) {
@@ -1302,6 +1322,7 @@ pub extern "C" fn runtime_map_contains(map_ptr: *mut LispValLayout, key_ptr: *mu
 
 #[unsafe(no_mangle)]
 pub extern "C" fn runtime_map_len(map_ptr: *mut LispValLayout) -> i64 {
+    if !receiver_tag_ok("count", map_ptr, TAG_MAP) { return 0; }
     unsafe {
         let tl_map = &*((*map_ptr).data as *const TlMap);
         tl_map.0.len() as i64
@@ -1310,6 +1331,7 @@ pub extern "C" fn runtime_map_len(map_ptr: *mut LispValLayout) -> i64 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn runtime_map_keys(map_ptr: *mut LispValLayout) -> *mut LispValLayout {
+    if !receiver_tag_ok("keys", map_ptr, TAG_MAP) { return alloc_lisp_val(); }
     unsafe {
         let tl_map = &*((*map_ptr).data as *const TlMap);
         // Build a list of keys
@@ -1320,6 +1342,7 @@ pub extern "C" fn runtime_map_keys(map_ptr: *mut LispValLayout) -> *mut LispValL
 
 #[unsafe(no_mangle)]
 pub extern "C" fn runtime_map_vals(map_ptr: *mut LispValLayout) -> *mut LispValLayout {
+    if !receiver_tag_ok("vals", map_ptr, TAG_MAP) { return alloc_lisp_val(); }
     unsafe {
         let tl_map = &*((*map_ptr).data as *const TlMap);
         let val_ptrs: Vec<*mut LispValLayout> = tl_map.0.values().map(|rc| rc.share_out()).collect();
@@ -1329,6 +1352,8 @@ pub extern "C" fn runtime_map_vals(map_ptr: *mut LispValLayout) -> *mut LispValL
 
 #[unsafe(no_mangle)]
 pub extern "C" fn runtime_map_merge(map1_ptr: *mut LispValLayout, map2_ptr: *mut LispValLayout) -> *mut LispValLayout {
+    if !receiver_tag_ok("merge", map1_ptr, TAG_MAP)
+        || !receiver_tag_ok("merge", map2_ptr, TAG_MAP) { return alloc_lisp_val(); }
     unsafe {
         let tl_map1 = &*((*map1_ptr).data as *const TlMap);
         let tl_map2 = &*((*map2_ptr).data as *const TlMap);
@@ -1370,6 +1395,7 @@ pub extern "C" fn runtime_set_new(elements: *const *mut LispValLayout, count: u6
 
 #[unsafe(no_mangle)]
 pub extern "C" fn runtime_set_contains(set_ptr: *mut LispValLayout, key_ptr: *mut LispValLayout) -> *mut LispValLayout {
+    if !receiver_tag_ok("contains?", set_ptr, TAG_SET) { return alloc_lisp_val(); }
     unsafe {
         let tl_set = &*((*set_ptr).data as *const TlSet);
         let contains = if let Some(key) = lisp_val_to_map_key(key_ptr) {
@@ -1386,6 +1412,7 @@ pub extern "C" fn runtime_set_contains(set_ptr: *mut LispValLayout, key_ptr: *mu
 
 #[unsafe(no_mangle)]
 pub extern "C" fn runtime_set_add(set_ptr: *mut LispValLayout, val: *mut LispValLayout) -> *mut LispValLayout {
+    if !receiver_tag_ok("conj", set_ptr, TAG_SET) { return alloc_lisp_val(); }
     unsafe {
         let tl_set = &*((*set_ptr).data as *const TlSet);
         let mut new_set = tl_set.0.clone();
@@ -1402,6 +1429,7 @@ pub extern "C" fn runtime_set_add(set_ptr: *mut LispValLayout, val: *mut LispVal
 
 #[unsafe(no_mangle)]
 pub extern "C" fn runtime_set_remove(set_ptr: *mut LispValLayout, val: *mut LispValLayout) -> *mut LispValLayout {
+    if !receiver_tag_ok("disj", set_ptr, TAG_SET) { return alloc_lisp_val(); }
     unsafe {
         let tl_set = &*((*set_ptr).data as *const TlSet);
         let mut new_set = tl_set.0.clone();
@@ -1418,6 +1446,8 @@ pub extern "C" fn runtime_set_remove(set_ptr: *mut LispValLayout, val: *mut Lisp
 
 #[unsafe(no_mangle)]
 pub extern "C" fn runtime_set_union(set1_ptr: *mut LispValLayout, set2_ptr: *mut LispValLayout) -> *mut LispValLayout {
+    if !receiver_tag_ok("union", set1_ptr, TAG_SET)
+        || !receiver_tag_ok("union", set2_ptr, TAG_SET) { return alloc_lisp_val(); }
     unsafe {
         let tl_set1 = &*((*set1_ptr).data as *const TlSet);
         let tl_set2 = &*((*set2_ptr).data as *const TlSet);
@@ -1431,6 +1461,8 @@ pub extern "C" fn runtime_set_union(set1_ptr: *mut LispValLayout, set2_ptr: *mut
 
 #[unsafe(no_mangle)]
 pub extern "C" fn runtime_set_intersection(set1_ptr: *mut LispValLayout, set2_ptr: *mut LispValLayout) -> *mut LispValLayout {
+    if !receiver_tag_ok("intersection", set1_ptr, TAG_SET)
+        || !receiver_tag_ok("intersection", set2_ptr, TAG_SET) { return alloc_lisp_val(); }
     unsafe {
         let tl_set1 = &*((*set1_ptr).data as *const TlSet);
         let tl_set2 = &*((*set2_ptr).data as *const TlSet);
@@ -1444,6 +1476,8 @@ pub extern "C" fn runtime_set_intersection(set1_ptr: *mut LispValLayout, set2_pt
 
 #[unsafe(no_mangle)]
 pub extern "C" fn runtime_set_difference(set1_ptr: *mut LispValLayout, set2_ptr: *mut LispValLayout) -> *mut LispValLayout {
+    if !receiver_tag_ok("difference", set1_ptr, TAG_SET)
+        || !receiver_tag_ok("difference", set2_ptr, TAG_SET) { return alloc_lisp_val(); }
     unsafe {
         let tl_set1 = &*((*set1_ptr).data as *const TlSet);
         let tl_set2 = &*((*set2_ptr).data as *const TlSet);
@@ -1457,6 +1491,7 @@ pub extern "C" fn runtime_set_difference(set1_ptr: *mut LispValLayout, set2_ptr:
 
 #[unsafe(no_mangle)]
 pub extern "C" fn runtime_set_len(set_ptr: *mut LispValLayout) -> i64 {
+    if !receiver_tag_ok("count", set_ptr, TAG_SET) { return 0; }
     unsafe {
         let tl_set = &*((*set_ptr).data as *const TlSet);
         tl_set.0.len() as i64
@@ -2467,6 +2502,9 @@ pub(crate) fn tag_name(tag: u8) -> &'static str {
         TAG_NIL => "Nil",
         TAG_ARRAY => "Array",
         TAG_RECORD => "Record",
+        TAG_LAMBDA => "Function",
+        TAG_SYMBOL => "Symbol",
+        TAG_KEYWORD => "Keyword",
         _ => "?",
     }
 }

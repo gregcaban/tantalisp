@@ -32,6 +32,33 @@ pub fn run(expr: &str) -> (bool, String) {
     (out.status.success(), String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+/// Like `run`, but distinguishes a clean error exit from a crash: returns the
+/// exit code (`None` means killed by a signal — segfault/abort), stdout, and
+/// stderr. For tests asserting a graceful runtime ERROR, where `run`'s
+/// `status.success()` cannot tell "exit 1 with a message" from SIGSEGV.
+pub fn run_with_stderr(expr: &str) -> (Option<i32>, String, String) {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_tantalisp"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("failed to spawn tantalisp binary");
+
+    child
+        .stdin
+        .take()
+        .expect("child stdin")
+        .write_all(expr.as_bytes())
+        .expect("write expr to child stdin");
+
+    let out = child.wait_with_output().expect("wait for child");
+    (
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
 /// Assert the binary evaluated `expr` cleanly and printed `expected` somewhere
 /// in its output. A crash (segfault / abort) fails here instead of aborting the
 /// whole test binary.

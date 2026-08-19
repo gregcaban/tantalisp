@@ -130,34 +130,42 @@ fn a_boolean_search_walk_specializes() {
 /// **Not from the core-library work — found 2026-08-10 while checking whether
 /// `assoc`/`dissoc` reach records, and the worst thing in this file.**
 ///
-/// The map-only and set-only runtime helpers reinterpret their receiver's
-/// `data` field as a `TlMap`/`TlSet` with **no tag check** — see
-/// `runtime_map_dissoc`, which does `&*((*map_ptr).data as *const TlMap)`
-/// unconditionally. Hand one a record (whose `data` is a `RecordLayout`) or a
-/// vector (a `TlVector`) and it reads one type as another: immediate SIGSEGV,
-/// no error, no message.
+/// FIXED (2026-08-18): the map-only and set-only runtime helpers used to
+/// reinterpret their receiver's `data` field as a `TlMap`/`TlSet` with no tag
+/// check, so a record or a vector receiver was an immediate SIGSEGV with no
+/// message. `receiver_tag_ok` in `runtime.rs` now guards every one of them
+/// (same graceful-trap contract as `value_not_a_function_error_handler`):
+/// the op records a runtime error and returns nil instead of crashing.
 ///
-/// `required_arg_types` declares `[Map, Any]` for these, so the type system is
-/// *supposed* to prevent it, and does not. Both layers are missing a guard.
-///
-/// This is reachable from an ordinary typo — `(keys [1 2])` — which makes it
-/// the most loaded footgun currently in the language. It also strengthens the
-/// case for the `Lookup`/`Associative` protocols in `core-stdlib.md` §6: a
-/// dispatch miss is a clean "no method for (Vector, Int)" error, where a raw
-/// primop is a crash.
+/// Still open, tracked separately: `required_arg_types` declares `[Map, Any]`
+/// for these and the emit layer does not enforce it, so a statically-known
+/// wrong receiver compiles and fails only at runtime. The protocol answer
+/// (`Lookup`/`Associative`, core-stdlib.md §6) would make it a clean
+/// compile-time "no method for (Vector, Int)" instead.
 #[test]
-#[ignore = "known bug: map/set-only primops segfault on a wrong receiver"]
 fn map_only_operators_reject_a_wrong_receiver() {
-    for src in [
-        "(deftype P [x@Int y@Int]) (println (dissoc (P. 1 2) :x))",
-        "(deftype P [x@Int y@Int]) (println (keys (P. 1 2)))",
-        "(deftype P [x@Int y@Int]) (println (merge (P. 1 2) {:z 3}))",
-        "(println (keys [1 2]))",
-        "(println (dissoc [1 2] 0))",
-        "(println (union [1] #{2}))",
+    for (src, expected) in [
+        ("(deftype P [x@Int y@Int]) (println (dissoc (P. 1 2) :x))",
+         "dissoc: expected a Map, found Record"),
+        ("(deftype P [x@Int y@Int]) (println (keys (P. 1 2)))",
+         "keys: expected a Map, found Record"),
+        ("(deftype P [x@Int y@Int]) (println (merge (P. 1 2) {:z 3}))",
+         "merge: expected a Map, found Record"),
+        ("(println (keys [1 2]))", "keys: expected a Map, found Vector"),
+        ("(println (vals [1 2]))", "vals: expected a Map, found Vector"),
+        ("(println (dissoc [1 2] 0))", "dissoc: expected a Map, found Vector"),
+        ("(println (union [1] #{2}))", "union: expected a Set, found Vector"),
+        ("(println (disj [1] 1))", "disj: expected a Set, found Vector"),
+        ("(println (intersection [1] #{2}))",
+         "intersection: expected a Set, found Vector"),
+        ("(println (difference [1] #{2}))",
+         "difference: expected a Set, found Vector"),
     ] {
-        let (ok, out) = run(src);
-        assert!(ok, "SEGFAULT (no tag check on the receiver): {src}\n{out}");
+        let (code, out, err) = common::run_with_stderr(src);
+        assert!(code.is_some(),
+            "SEGFAULT (no tag check on the receiver): {src}\n--- stdout ---\n{out}\n--- stderr ---\n{err}");
+        assert!(err.contains(expected),
+            "wrong receiver must produce a clean `{expected}` error: {src}\n--- stdout ---\n{out}\n--- stderr ---\n{err}");
     }
 }
 
