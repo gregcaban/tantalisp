@@ -1736,6 +1736,57 @@ impl<'n> IrLoweringContext<'n> {
         Ok(result_id)
     }
 
+    /// `(first xs d)` ≡ `(if (seq xs) (first (seq xs)) d)`, built directly on
+    /// SSA values so it needs no gensym and no `let`.
+    ///
+    /// Both halves go through the method table, so a user `Seqable`/`Seq`
+    /// impl serves them exactly as it serves the bare arity — which is the
+    /// whole reason this is desugared rather than given a dispatch row of its
+    /// own (`Operator::defaulted_arity`).
+    ///
+    /// `d` is lowered by the caller, in the entry block: a call evaluates all
+    /// its arguments, and Clojure's `(nth coll i not-found)` is no different.
+    ///
+    /// After phase 3b's trap this reads as its own proof: `(first s)` runs
+    /// only on the arm where `(seq xs)` was truthy, so it can never be the
+    /// call that traps.
+    fn emit_first_with_default(&mut self, ns: &str, coll: SsaId, default: SsaId)
+        -> Result<SsaId> {
+        let coll_ty = self.get_ssa_type(coll)?.ty;
+        let seq_val = self.lower_via_method_table(ns, "seq", vec![coll], &[coll_ty])?
+            .ok_or_else(|| anyhow!("first: core/seq is missing from the method table"))?;
+
+        let truthy_bb = self.builder.fresh_bloc();
+        let falsy_bb = self.builder.fresh_bloc();
+        let merge_bb = self.builder.fresh_bloc();
+
+        let entry_bb = self.current_block()?;
+        entry_bb.terminate(Terminator::Branch {
+            condition: seq_val, truthy_block: truthy_bb, falsy_block: falsy_bb });
+
+        self.builder.switch_block(truthy_bb);
+        let seq_ty = self.get_ssa_type(seq_val)?.ty;
+        let t_val = self.lower_via_method_table(ns, "first", vec![seq_val], &[seq_ty])?
+            .ok_or_else(|| anyhow!("first: core/first is missing from the method table"))?;
+        self.current_block()?.terminate(Terminator::Jump { target: merge_bb });
+        let t_end_block = self.builder.current_block;
+
+        self.builder.switch_block(falsy_bb);
+        self.current_block()?.terminate(Terminator::Jump { target: merge_bb });
+        let f_end_block = self.builder.current_block;
+
+        self.builder.switch_block(merge_bb);
+        let phi_type = self.get_ssa_type(t_val)?.ty
+            .join(&self.get_ssa_type(default)?.ty);
+        let result = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, phi_type);
+        let result_id = result.id;
+        self.current_block()?.emit(Instruction::Phi { dest: result, incoming: vec![
+            (t_val, t_end_block),
+            (default, f_end_block),
+        ] });
+        Ok(result_id)
+    }
+
     fn free_var_collector(&self, expr: &SExpr, bound: &HashSet<String>, free: &mut HashSet<String>) {
         match expr {
             SExpr::Symbol(ns, name) if self.namespaces.is_current(ns)
@@ -2033,6 +2084,21 @@ impl<'n> IrLoweringContext<'n> {
                             .expect("entry existed a moment ago");
                     }
                     return Ok(acc);
+                }
+                // `(first xs d)` — the defaulted arity, desugared rather
+                // than dispatched. See `Operator::defaulted_arity`: `first`
+                // has real user impls, so an Intrinsic row at arity 2 would
+                // answer for receivers whose arity-1 answer is a Function.
+                // `seeded_operator`, not `intrinsic_core`: core.tlsp's
+                // `(defprotocol (Seq T) (first …))` adoption rebuilds the
+                // rows and clears `intrinsic_core`, so this call would not be
+                // recognised as `first` at all past the prelude.
+                let is_first_with_default = arg_vals.len() == 2 && self.namespaces
+                    .resolve_method(ns, sym)
+                    .and_then(|(_, me)| me.seeded_operator())
+                    .is_some_and(|op| op == Operator::First);
+                if is_first_with_default {
+                    return self.emit_first_with_default(ns, arg_vals[0], arg_vals[1]);
                 }
                 if let Some(id) = self.lower_via_method_table(ns, sym, arg_vals.clone(), &arg_types)? {
                     return Ok(id);

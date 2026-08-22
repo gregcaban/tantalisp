@@ -452,11 +452,17 @@
 ;;
 ;; Under nil-punning `rest` and `next` coincide (core-stdlib.md §7); `next` is
 ;; defined anyway so ported code reads naturally.
+;;
+;; These are the CLOJURE-COMPATIBLE nil-returning accessors — (second [1]) is
+;; nil, not an error — so they use `first`'s defaulted arity to say so.
+;; `first` itself traps on an empty seq now (§3.1); the whole point of the
+;; escape hatch is that a function whose contract really is "nil when absent"
+;; opts in, at its own definition, where a reader can see it.
 (defn next   [coll] (seq (rest coll)))
-(defn second [coll] (first (rest coll)))
-(defn ffirst [coll] (first (first coll)))
-(defn fnext  [coll] (first (rest coll)))
-(defn nfirst [coll] (rest (first coll)))
+(defn second [coll] (first (rest coll) nil))
+(defn ffirst [coll] (first (first coll nil) nil))
+(defn fnext  [coll] (first (rest coll) nil))
+(defn nfirst [coll] (rest (first coll nil)))
 (defn nnext  [coll] (rest (rest coll)))
 
 (defn last-helper [s]

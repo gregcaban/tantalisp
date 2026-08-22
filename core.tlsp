@@ -22,8 +22,16 @@
 ;; steppers lean on it: (if s … (rest s)). A future rest/next split may
 ;; restore a never-nil rest; until then nil-punning IS the contract.
 ;; Law: (cons (first s) (rest s)) ≡ s  (element-wise, when rest is not nil)
+;;
+;; `first` is an ACCESS: it declares T and TRAPS on an empty seq
+;; (partial-operations-and-optional-types.md §3.1). It was `(? T)` "only
+;; because elements may BE nil" — but that ambiguity came from demanding
+;; TOTALITY from first, not from first. Emptiness is a property of the
+;; collection, and (seq xs) is how you ask. Want a default instead of a trap?
+;; (first xs d), which is T ⊔ typeof(d) — so (first xs nil) gives you the old
+;; (? T) back, explicitly, at the one call site that wanted it.
 (defprotocol (Seq T)
-  (first [s] (? T))          ;; (? T) only because elements may BE nil
+  (first [s] T)
   (rest  [s] (? (Seq T))))
 
 ;; Entry point + nil-punning site: nil ⇔ empty, else a non-empty (Seq T).
@@ -39,6 +47,8 @@
   (count [c] Int))
 
 ;; Law: effectively O(1)/O(log n); (nth c i) ≡ element i of (seq c).
+;; ACCESS, like `first`: T is honest because an out-of-range index traps.
+;; (nth c i d) is the defaulted arity.
 (defprotocol (Indexed T)
   (nth [c i] T))
 
@@ -129,9 +139,9 @@
 (deftype VecSeq [v@[Any] idx@Int])
 
 (extend-type VecSeq (Seq Any)
-  (first [s] (if (< (.idx s) (count (.v s)))
-               (nth (.v s) (.idx s))
-               nil))
+  ;; The bounds test WAS the nil arm; `nth` now makes exactly that check and
+  ;; traps on it, so the impl is the access it always meant to be.
+  (first [s] (nth (.v s) (.idx s)))
   (rest  [s] (if (< (+ (.idx s) 1) (count (.v s)))
                (VecSeq. (.v s) (+ (.idx s) 1))
                nil)))
@@ -169,8 +179,9 @@
 ;; A string is its OWN seq (like a list): (seq s) is the string itself, so
 ;; entry costs nothing and (first "ab") just works. Stepping hands off to
 ;; StrSeq, a byte-offset cursor — (char-at s i) decodes the char at BYTE
-;; offset i (nil past the end), and the step size derives from the
-;; codepoint, so stepping stays O(1) on multibyte text.
+;; offset i (it TRAPS past the end; (char-at s i nil) is the form that asks
+;; rather than asserts), and the step size derives from the codepoint, so
+;; stepping stays O(1) on multibyte text.
 
 ;; UTF-8 byte width of a char, from its codepoint.
 (def char-width (fn [c]
@@ -179,22 +190,27 @@
 
 (deftype StrSeq [s@String idx@Int])
 
+;; `first` is the ACCESS — bare (char-at s i), which traps past the end, so
+;; the impl declares Char honestly. Everything below it asks IS there a char
+;; here?, which is the QUERY, and spells it (char-at s i nil).
 (extend-type StrSeq (Seq Char)
   (first [ss] (char-at (.s ss) (.idx ss)))
-  (rest  [ss] (let [c (char-at (.s ss) (.idx ss))]
+  (rest  [ss] (let [c (char-at (.s ss) (.idx ss) nil)]
                 (if c
                   (let [j (+ (.idx ss) (char-width c))]
-                    (if (char-at (.s ss) j) (StrSeq. (.s ss) j) nil))
+                    (if (char-at (.s ss) j nil) (StrSeq. (.s ss) j) nil))
                   nil))))
 
+;; String emptiness IS char-at's miss — so this is the QUERY arity, and the
+;; reason the defaulted form had to exist before the traps did.
 (extend-type StrSeq (Seqable Char)
-  (seq [ss] (if (char-at (.s ss) (.idx ss)) ss nil)))
+  (seq [ss] (if (char-at (.s ss) (.idx ss) nil) ss nil)))
 
 ;; Counted deviation from the O(1) law: a char count is a walk — but
 ;; deftype's auto-Counted default (field count = 2) would be silently
 ;; wrong, so a correct O(n) impl replaces it.
 (def strseq-count (fn [s i acc]
-  (let [c (char-at s i)]
+  (let [c (char-at s i nil)]
     (if c (strseq-count s (+ i (char-width c)) (+ acc 1)) acc))))
 
 (extend-type StrSeq (Counted Any)
@@ -204,29 +220,29 @@
 ;; backslash. Whitespace chars show as `\ ` rather than Clojure's `\space`;
 ;; revisit if it ever matters.
 (def strseq-elems (fn [s i]
-  (let [c (char-at s i)]
+  (let [c (char-at s i nil)]
     (if c
       (let [j (+ i (char-width c))]
-        (if (char-at s j)
+        (if (char-at s j nil)
           (str "\\" c " " (strseq-elems s j))
           (str "\\" c)))
       ""))))
 
 (extend-type StrSeq Show
-  (show [ss] (if (char-at (.s ss) (.idx ss))
+  (show [ss] (if (char-at (.s ss) (.idx ss) nil)
                (str "(" (strseq-elems (.s ss) (.idx ss)) ")")
                "()")))
 
 ;; The flip: String replaces its builtin Intrinsic rows for seq/first/rest.
 (extend-type String (Seqable Char)
-  (seq [s] (if (char-at s 0) s nil)))
+  (seq [s] (if (char-at s 0 nil) s nil)))
 
 (extend-type String (Seq Char)
   (first [s] (char-at s 0))
-  (rest  [s] (let [c (char-at s 0)]
+  (rest  [s] (let [c (char-at s 0 nil)]
                (if c
                  (let [j (char-width c)]
-                   (if (char-at s j) (StrSeq. s j) nil))
+                   (if (char-at s j nil) (StrSeq. s j) nil))
                  nil))))
 
 ;; ---- Reducible impls (SP3): internal iteration, THE perf backbone ----
@@ -261,7 +277,7 @@
 
 ;; String: char-at byte stepping — no StrSeq allocation per step.
 (def str-reduce-loop (fn [s f acc i]
-  (let [ch (char-at s i)]
+  (let [ch (char-at s i nil)]
     (if ch
       (str-reduce-loop s f (f acc ch) (+ i (char-width ch)))
       acc))))
