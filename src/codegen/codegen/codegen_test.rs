@@ -4265,6 +4265,129 @@ mod codegen_test {
             "a (? Char) discharged by an `if` must not demote the self-call");
     }
 
+    // ============================================================================
+    // Introspection — (type x) / (typeof e)
+    // ============================================================================
+
+    #[test]
+    fn test_type_reports_the_runtime_tag_as_a_keyword() {
+        let mut lisp = new_bare();
+        assert_eq!(lisp.eval("(type 5)").unwrap(), ":Int");
+        assert_eq!(lisp.eval("(type 1.5)").unwrap(), ":Float");
+        assert_eq!(lisp.eval("(type \\a)").unwrap(), ":Char");
+        assert_eq!(lisp.eval("(type true)").unwrap(), ":Bool");
+        assert_eq!(lisp.eval("(type \"hi\")").unwrap(), ":String");
+        assert_eq!(lisp.eval("(type :k)").unwrap(), ":Keyword");
+        assert_eq!(lisp.eval("(type nil)").unwrap(), ":Nil");
+        assert_eq!(lisp.eval("(type (list 1 2))").unwrap(), ":List");
+        assert_eq!(lisp.eval("(type [1 2])").unwrap(), ":Vector");
+        assert_eq!(lisp.eval("(type {:a 1})").unwrap(), ":Map");
+        assert_eq!(lisp.eval("(type (hash-set 1))").unwrap(), ":Set");
+        assert_eq!(lisp.eval("(type (fn [x] x))").unwrap(), ":Function");
+        assert_eq!(lisp.eval("(type (make-array Int 2))").unwrap(), ":Array");
+    }
+
+    #[test]
+    fn test_type_of_a_record_is_its_own_name_not_record() {
+        // One TAG_RECORD for every deftype, so the tag alone would answer
+        // `:Record` for all of them — the def table supplies the name.
+        let mut lisp = new_bare();
+        lisp.eval("(deftype Point [x@Int y@Int])").unwrap();
+        assert_eq!(lisp.eval("(type (Point. 1 2))").unwrap(), ":Point");
+        lisp.eval("(defsum Shape (Circle [r@Int]) (Rect [w@Int h@Int]))").unwrap();
+        assert_eq!(lisp.eval("(type (Circle. 3))").unwrap(), ":Circle",
+            "a defsum variant answers with the VARIANT, which is the record");
+    }
+
+    #[test]
+    fn test_type_result_is_a_comparable_keyword() {
+        // The reason (type x) returns a keyword rather than a string: it is
+        // usable as a value, not just printable.
+        let mut lisp = new_bare();
+        assert_eq!(lisp.eval("(= (type 5) :Int)").unwrap(), "true");
+        assert_eq!(lisp.eval("(= (type 5) (type 6))").unwrap(), "true");
+        assert_eq!(lisp.eval("(= (type 5) (type 5.0))").unwrap(), "false");
+    }
+
+    #[test]
+    fn test_type_cannot_see_the_representation() {
+        // Documented limitation: (type x) reads the runtime TAG, so a native
+        // Int and a boxed Int are indistinguishable. `(typeof e)` is the half
+        // that can tell them apart.
+        let mut lisp = new_bare();
+        lisp.eval("(def f (fn [x@Int] (type x)))").unwrap();
+        assert_eq!(lisp.eval("(f 5)").unwrap(), ":Int");
+        lisp.eval("(def g (fn [x] (type x)))").unwrap();
+        assert_eq!(lisp.eval("(g 5)").unwrap(), ":Int");
+    }
+
+    #[test]
+    fn test_typeof_reports_the_static_type_and_representation() {
+        let mut lisp = new_bare();
+        assert_eq!(lisp.eval("(typeof 5)").unwrap(), "Int^Native");
+        assert_eq!(lisp.eval("(typeof 1.5)").unwrap(), "Float^Native");
+        assert_eq!(lisp.eval("(typeof \"hi\")").unwrap(), "String^Boxed");
+        assert_eq!(lisp.eval("(typeof (list 1 2))").unwrap(), "List<Int>^Boxed");
+        assert_eq!(lisp.eval("(typeof [1 2])").unwrap(), "Vector<Int>^Boxed");
+        assert_eq!(lisp.eval("(typeof (if true 1 \"s\"))").unwrap(), "(Int | String)^Boxed",
+            "a phi over two branches is where a union actually shows up");
+    }
+
+    #[test]
+    fn test_typeof_answers_per_specialized_clone() {
+        // The reason it is an instruction resolved after inference rather
+        // than a build-time constant fold: ONE source form, one answer per
+        // clone. This is what makes it the acceptance test for a
+        // monomorphization claim.
+        let mut lisp = new_bare();
+        lisp.eval("(def g (fn [x] (typeof x)))").unwrap();
+        assert_eq!(lisp.eval("(g 5)").unwrap(), "Int^Native");
+        assert_eq!(lisp.eval("(g \"s\")").unwrap(), "String^Boxed");
+        assert_eq!(lisp.eval("(g 1.5)").unwrap(), "Float^Native");
+    }
+
+    #[test]
+    fn test_typeof_names_records_and_sum_variants() {
+        let mut lisp = new_bare();
+        lisp.eval("(deftype Point [x@Int y@Int])").unwrap();
+        assert_eq!(lisp.eval("(typeof (Point. 1 2))").unwrap(), "Point^Boxed",
+            "the def table is reachable, so not #<record:N>");
+    }
+
+    #[test]
+    fn test_typeof_separates_the_lying_access_op_from_the_honest_query_op() {
+        // The pair this instrument exists to make visible
+        // (partial-operations-and-optional-types.md §3.3): `nth` declares the
+        // bare element type today and returns nil out of range — a confessed
+        // lie — while `get` is honest about being partial. Phase 3 makes the
+        // FIRST of these true by trapping; when it lands, this assertion is
+        // unchanged and the comment goes away.
+        let mut lisp = new_bare();
+        lisp.eval("(def v [1 2 3])").unwrap();
+        assert_eq!(lisp.eval("(typeof (nth v 0))").unwrap(), "Int^Boxed");
+        assert_eq!(lisp.eval("(typeof (get {:a 1} :a))").unwrap(), "(Int | Nil)^Boxed");
+    }
+
+    #[test]
+    fn test_typeof_survives_the_runtime_specialization_path() {
+        // A lambda handed to a HOF reaches codegen through
+        // `runtime_specialize`, which runs its OWN pass pipeline — the same
+        // place a Narrow used to hit its unreachable! arm (SP1 commit 1).
+        // `lower_typeof` has to be in both pipelines or this panics.
+        let mut lisp = new_lisp();
+        assert_eq!(lisp.eval("(map (fn [x] (typeof x)) (list 1 2))").unwrap(),
+            "(Int^Native Int^Native)");
+        assert_eq!(lisp.eval("(map (fn [x] (typeof x)) (list \"a\"))").unwrap(),
+            "(String^Boxed)");
+    }
+
+    #[test]
+    fn test_typeof_is_arity_checked() {
+        let mut lisp = new_bare();
+        assert!(lisp.eval("(typeof)").is_err());
+        assert!(lisp.eval("(typeof 1 2)").is_err());
+    }
+
     /// Define `def_src`, call it via `call_src`, and report whether the
     /// newest-compiled function contains a `DirectCall` to itself.
     ///

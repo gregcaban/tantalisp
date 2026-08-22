@@ -20,6 +20,11 @@ pub(crate) const NEW: &str = "new";
 /// function: the first operand is a TYPE name, resolved at build time exactly
 /// as `extend-type` resolves its protocol heads.
 pub(crate) const SATISFIES: &str = "satisfies?";
+/// `(typeof e)` — the STATIC inferred type + representation of `e`, as a
+/// String. A special form, not a function: the answer is not a value the
+/// runtime has, it is compiler state, and it is resolved after inference.
+/// `(type x)` is the runtime-tag half of the pair and IS an ordinary primop.
+pub(crate) const TYPEOF: &str = "typeof";
 // Native-array vocabulary (native-arrays.md) — deliberately `a`-prefixed and
 // reserved: arrays are not collections and own their own words.
 pub(crate) const MAKE_ARRAY: &str = "make-array";
@@ -27,7 +32,7 @@ pub(crate) const ARRAY: &str = "array";
 pub(crate) const AGET: &str = "aget";
 pub(crate) const ASET: &str = "aset!";
 pub(crate) const ALENGTH: &str = "alength";
-pub(crate) const SPECIAL_FORMS: &[&str] = &[IF, FN, DEF, LET, DO, DEFMACRO, IN_NS, NIL, QUOTE, AT_OP, DEFTYPE, DEFSUM, MATCH, DEFPROTOCOL, EXTEND_TYPE, NEW, SATISFIES, MAKE_ARRAY, ARRAY, AGET, ASET, ALENGTH];
+pub(crate) const SPECIAL_FORMS: &[&str] = &[IF, FN, DEF, LET, DO, DEFMACRO, IN_NS, NIL, QUOTE, AT_OP, DEFTYPE, DEFSUM, MATCH, DEFPROTOCOL, EXTEND_TYPE, NEW, SATISFIES, TYPEOF, MAKE_ARRAY, ARRAY, AGET, ASET, ALENGTH];
 pub(crate) fn is_special_form(s: &str) -> bool {SPECIAL_FORMS.contains(&s)}
 pub(crate) fn is_quote(e: &SExpr) -> bool { matches!(e, SExpr::Symbol(_, q) if q == QUOTE)}
 pub(crate) fn is_if(e: &SExpr) -> bool { matches!(e, SExpr::Symbol(_, n) if n == IF)}
@@ -46,6 +51,7 @@ pub(crate) fn is_defprotocol(e: &SExpr) -> bool { matches!(e, SExpr::Symbol(_, n
 pub(crate) fn is_extend_type(e: &SExpr) -> bool { matches!(e, SExpr::Symbol(_, n) if n == EXTEND_TYPE)}
 pub(crate) fn is_new(e: &SExpr) -> bool { matches!(e, SExpr::Symbol(_, n) if n == NEW)}
 pub(crate) fn is_satisfies(e: &SExpr) -> bool { matches!(e, SExpr::Symbol(_, n) if n == SATISFIES)}
+pub(crate) fn is_typeof(e: &SExpr) -> bool { matches!(e, SExpr::Symbol(_, n) if n == TYPEOF)}
 pub(crate) fn is_make_array(e: &SExpr) -> bool { matches!(e, SExpr::Symbol(_, n) if n == MAKE_ARRAY)}
 pub(crate) fn is_array(e: &SExpr) -> bool { matches!(e, SExpr::Symbol(_, n) if n == ARRAY)}
 pub(crate) fn is_aget(e: &SExpr) -> bool { matches!(e, SExpr::Symbol(_, n) if n == AGET)}

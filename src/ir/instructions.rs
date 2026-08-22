@@ -201,6 +201,19 @@ pub enum Instruction {
         protocol: TypeId,
         value: SsaId
     },
+    // `(typeof e)` — the STATIC counterpart of the `type` operator: the
+    // inferred type and representation of `value`, as a String. Carries no
+    // meaningful type at build time (inference has not run yet); a late
+    // TypeApplicator pass reads `value`'s finalized `(Type, Rep)` and
+    // replaces the whole instruction with a `Const`, so it never reaches
+    // codegen — the same shape as `TypeAssert`. BORROWS its value.
+    //
+    // Deliberately not folded at build time: the answer differs per
+    // specialized clone, which is exactly what makes it an instrument.
+    TypeOf {
+        dest: TypedValue,
+        value: SsaId
+    },
     // The scrutinee's nominal type id as a native Int — `match`'s test key
     // (§11.2). Codegen calls `runtime_record_type_id`, which answers u32::MAX
     // for a non-record, so a non-record scrutinee falls through every variant
@@ -247,6 +260,7 @@ impl Instruction {
                     | Instruction::ArrayGet { dest, .. }
                     | Instruction::ArrayLen { dest, .. }
                     | Instruction::Satisfies { dest, .. }
+                    | Instruction::TypeOf { dest, .. }
                     | Instruction::RecordTypeId { dest, .. }
                     | Instruction::MatchFail { dest, .. }
                     | Instruction::Coerce { dest, ..  } => Some(dest),
@@ -282,6 +296,7 @@ impl Instruction {
             | Instruction::ArrayGet { dest, .. }
             | Instruction::ArrayLen { dest, .. }
             | Instruction::Satisfies { dest, .. }
+            | Instruction::TypeOf { dest, .. }
             | Instruction::RecordTypeId { dest, .. }
             | Instruction::MatchFail { dest, .. }
             | Instruction::Coerce { dest, ..  } => Some(dest),
@@ -578,6 +593,11 @@ impl Instruction {
                     protocol: *protocol,
                     value: remap_ssa(value),
                 },
+            Instruction::TypeOf { dest, value } =>
+                Instruction::TypeOf {
+                    dest: remap_tv(dest),
+                    value: remap_ssa(value),
+                },
             Instruction::RecordTypeId { dest, value } =>
                 Instruction::RecordTypeId {
                     dest: remap_tv(dest),
@@ -631,6 +651,7 @@ impl Instruction {
             Instruction::ArraySet { arr, idx, value } => vec![*arr, *idx, *value],
             Instruction::ArrayLen { arr, .. } => vec![*arr],
             Instruction::Satisfies { value, .. } => vec![*value],
+            Instruction::TypeOf { value, .. } => vec![*value],
             Instruction::RecordTypeId { value, .. } => vec![*value],
             Instruction::MatchFail { value, .. } => vec![*value],
         }
@@ -1006,6 +1027,8 @@ impl fmt::Display for Instruction {
                 write!(f, "  {} = arraylen {}", dest, arr),
             Instruction::Satisfies { dest, protocol, value } =>
                 write!(f, "  {} = satisfies? #{} {}", dest, protocol.0, value),
+            Instruction::TypeOf { dest, value } =>
+                write!(f, "  {} = typeof {}", dest, value),
             Instruction::RecordTypeId { dest, value } =>
                 write!(f, "  {} = recordtypeid {}", dest, value),
             Instruction::MatchFail { dest, value } =>

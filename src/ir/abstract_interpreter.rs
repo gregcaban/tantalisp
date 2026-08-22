@@ -797,6 +797,10 @@ impl<'n> AbstractInterpreter<'n> {
             // be — no transfer work, and deliberately no constant folding
             // (see the instruction's comment).
             Instruction::Satisfies { .. } => Ok(Type::Bool),
+            // `typeof` reports the type it is HANDED, so its own dest is a
+            // String from the start; the applicator turns it into the
+            // constant with the answer in it.
+            Instruction::TypeOf { .. } => Ok(Type::String),
             // The nominal id is a native Int whatever the scrutinee is —
             // non-records read as the never-matching sentinel at runtime.
             Instruction::RecordTypeId { .. } => Ok(Type::Int),

@@ -2509,6 +2509,59 @@ pub(crate) fn tag_name(tag: u8) -> &'static str {
     }
 }
 
+/// `(type x)` — the RUNTIME tag of a value, as a keyword (`:Int`, `:List`,
+/// `:Nil`). A record answers with its own type NAME (`:Point`), not `:Record`
+/// — the tag is one for every `deftype`, and the name is what the caller
+/// means by "what is this"; it falls back to `:Record` outside an execution
+/// window, where the def table is unreachable.
+///
+/// Deliberately tag-level: it cannot see the static type, the representation
+/// or which specialization ran — `(type 5)` is `:Int` whether the value lived
+/// natively in a register or boxed on the heap. `(typeof e)` is the static
+/// half of the pair (partial-operations-and-optional-types.md §3.3).
+#[unsafe(no_mangle)]
+pub extern "C" fn runtime_type_keyword(val: *mut LispValLayout) -> *mut LispValLayout {
+    // A null pointer is the absent value, same reading as everywhere else.
+    let name = if val.is_null() {
+        "Nil".to_string()
+    } else {
+        let tag = unsafe { (*val).tag };
+        if tag == TAG_RECORD {
+            record_type_name(val).unwrap_or_else(|| "Record".to_string())
+        } else {
+            tag_name(tag).to_string()
+        }
+    };
+    let result = alloc_lisp_val();
+    unsafe {
+        (*result).tag = TAG_KEYWORD;
+        let c_str = std::ffi::CString::new(name).unwrap_or_default();
+        (*result).data = c_str.into_raw() as i64;
+    }
+    result
+}
+
+/// The `deftype` name behind a TAG_RECORD value, via the same
+/// `ACTIVE_TANTALISP` hook `record_show_string` uses. `None` outside an
+/// execution window or for an unregistered `type_id`.
+fn record_type_name(val: *mut LispValLayout) -> Option<String> {
+    let ptr = ACTIVE_TANTALISP.with(|slot| slot.get());
+    if ptr.is_null() {
+        return None;
+    }
+    let type_id = unsafe {
+        let layout = (*val).data as *const RecordLayout;
+        if layout.is_null() {
+            return None;
+        }
+        (*layout).type_id
+    };
+    let t = unsafe { &*(ptr as *const Tantalisp) };
+    t.namespaces
+        .type_def(crate::ir::ir_types::TypeId(type_id))
+        .map(|d| d.name().to_string())
+}
+
 /// `(array T v1 v2 …)` / `(array T coll)` — build from values, or copy from
 /// a single list/vector argument. Elements coerce widen-only.
 #[unsafe(no_mangle)]

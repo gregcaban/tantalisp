@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use anyhow::{anyhow, bail, Result};
 use crate::ir::compilation_state::CompilationState;
-use crate::ir::special_forms::{is_aget, is_alength, is_array, is_aset, is_at_op, is_def, is_defmacro, is_defprotocol, is_defsum, is_deftype, is_do, is_extend_type, is_fn, is_if, is_in_ns, is_let, is_make_array, is_match, is_new, is_nil, is_prim_op, is_quote, is_satisfies, is_special_form};
+use crate::ir::special_forms::{is_aget, is_alength, is_array, is_aset, is_at_op, is_def, is_defmacro, is_defprotocol, is_defsum, is_deftype, is_do, is_extend_type, is_fn, is_if, is_in_ns, is_let, is_make_array, is_match, is_new, is_nil, is_prim_op, is_quote, is_satisfies, is_special_form, is_typeof};
 use crate::ir::type_applicator::{coerce, CoerceAction};
 use crate::ir::type_reader::read_type_in_scope;
 use crate::ir::ir_types::{Rep, TypeId, TypeRep};
@@ -336,6 +336,10 @@ impl<'n> IrLoweringContext<'n> {
                 self.lower_satisfies(proto_form, val_e),
             [e, ..] if is_satisfies(e) =>
                 bail!("satisfies?: expected (satisfies? Protocol value), found {}", SExpr::List(items.to_vec())),
+            // (typeof e) — static type + rep of `e`, resolved after inference.
+            [e, val_e] if is_typeof(e) => self.lower_typeof(val_e),
+            [e, ..] if is_typeof(e) =>
+                bail!("typeof: expected (typeof expr), found {}", SExpr::List(items.to_vec())),
             // ---- Native arrays (native-arrays.md Phase A) ----
             [e, ty_form, len_e] if is_make_array(e) => {
                 let elem = self.extract_array_elem_type(ty_form)?;
@@ -1077,6 +1081,21 @@ impl<'n> IrLoweringContext<'n> {
     /// explicit type arguments are accepted and ignored — membership is per
     /// protocol, and the bound arguments a registration carries are inference
     /// information, not part of the runtime question.
+    /// `(typeof e)` — emit the operand, then a `TypeOf` placeholder whose
+    /// dest is already the `String` the answer will be. The answer itself is
+    /// not knowable here: inference has not run, and the same source lowers
+    /// into every specialized clone with a different one. `TypeApplicator`
+    /// fills it in per clone.
+    fn lower_typeof(&mut self, val_e: &SExpr) -> Result<SsaId> {
+        let value = self.lower_expr(val_e)?;
+        let dest = self.builder.fresh_ssa(
+            &mut self.compilation_state.next_ssa_id, Type::String);
+        let dest_id = dest.id;
+        let bb = self.current_block()?;
+        bb.emit(Instruction::TypeOf { dest, value });
+        Ok(dest_id)
+    }
+
     fn lower_satisfies(&mut self, proto_form: &SExpr, val_e: &SExpr) -> Result<SsaId> {
         let proto_ty = self.extract_type(proto_form)
             .map_err(|e| anyhow!("satisfies?: unknown protocol '{proto_form}' ({e})"))?;

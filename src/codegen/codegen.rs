@@ -5,7 +5,7 @@ use std::{
 
 use crate::{
     Backend, Tantalisp, codegen::{orc_jit::LLJit, runtime::{
-        self, DispatchCache, JitCompilerHandle, TAG_FLOAT, TAG_KEYWORD, TAG_LIST, TAG_RECORD, TAG_SYMBOL, alloc_closure, alloc_cons_cell, alloc_lisp_val, alloc_string, lisp_val_decref, lisp_val_incref, lisp_val_print_refcount, runtime_equals, runtime_get_var, runtime_list_concat, runtime_lookup_fn, runtime_map_assoc, runtime_map_contains, runtime_map_dissoc, runtime_map_get, runtime_map_keys, runtime_map_len, runtime_map_merge, runtime_map_new, runtime_map_vals, runtime_nano_time, runtime_poly_assoc, runtime_poly_conj, runtime_poly_contains, runtime_poly_count, runtime_poly_empty_q, runtime_poly_first, runtime_poly_get, runtime_poly_nth, runtime_poly_rest, runtime_poly_seq, runtime_println, runtime_register_fn, runtime_require, runtime_set_add, runtime_set_contains, runtime_set_difference, runtime_set_intersection, runtime_set_len, runtime_set_new, runtime_set_remove, runtime_set_union, runtime_set_var, runtime_specialize_and_call, runtime_str, runtime_vector_get, runtime_vector_len, runtime_vector_new, runtime_vector_push, runtime_vector_set, type_assert_error_handler, value_not_a_function_error_handler
+        self, DispatchCache, JitCompilerHandle, TAG_FLOAT, TAG_KEYWORD, TAG_LIST, TAG_RECORD, TAG_SYMBOL, alloc_closure, alloc_cons_cell, alloc_lisp_val, alloc_string, lisp_val_decref, lisp_val_incref, lisp_val_print_refcount, runtime_equals, runtime_get_var, runtime_list_concat, runtime_lookup_fn, runtime_map_assoc, runtime_map_contains, runtime_map_dissoc, runtime_map_get, runtime_map_keys, runtime_map_len, runtime_map_merge, runtime_map_new, runtime_map_vals, runtime_nano_time, runtime_poly_assoc, runtime_poly_conj, runtime_poly_contains, runtime_poly_count, runtime_poly_empty_q, runtime_poly_first, runtime_poly_get, runtime_poly_nth, runtime_poly_rest, runtime_poly_seq, runtime_println, runtime_register_fn, runtime_require, runtime_set_add, runtime_set_contains, runtime_set_difference, runtime_set_intersection, runtime_set_len, runtime_set_new, runtime_set_remove, runtime_set_union, runtime_set_var, runtime_specialize_and_call, runtime_str, runtime_type_keyword, runtime_vector_get, runtime_vector_len, runtime_vector_new, runtime_vector_push, runtime_vector_set, type_assert_error_handler, value_not_a_function_error_handler
     }}, ir::{
         abstract_interpreter::AbstractInterpreter, compilation_state::{CompilationState, SpecKey}, instructions::{self, Function, Instruction, Terminator}, ir_types::{BlockId, Constant, FunctionId, FunctionSpecializationInterner, Operator, Rep, SpecAbi, SpecializationKey, SsaId, SymbolId, Type, TypeId as IrTypeId, TypeRep, TypedValue}, lower_to_ir, ref_count_optimizer::RefCountOptimizer, type_applicator::{CoerceAction, TypeApplicator, coerce}
     }, parser::SExpr
@@ -207,6 +207,7 @@ pub(crate) struct RuntimeFns<'ctx> {
     runtime_poly_nth_fn: FunctionValue<'ctx>,
     runtime_char_at_fn: FunctionValue<'ctx>,
     runtime_char_int_fn: FunctionValue<'ctx>,
+    runtime_type_keyword_fn: FunctionValue<'ctx>,
     runtime_satisfies_fn: FunctionValue<'ctx>,
     runtime_poly_conj_fn: FunctionValue<'ctx>,
     runtime_poly_assoc_fn: FunctionValue<'ctx>,
@@ -449,6 +450,8 @@ impl<'ctx> RuntimeFns<'ctx> {
         let runtime_char_at_fn = module.add_function("runtime_char_at", poly_2_fn_type, None);
         let runtime_char_int_fn = module.add_function("runtime_char_int",
             ctx.i64_type().fn_type(&[ptr_type.into()], false), None);
+        // (type x) -> boxed Keyword
+        let runtime_type_keyword_fn = module.add_function("runtime_type_keyword", poly_1_fn_type, None);
         // (satisfies? P x) -> boxed Bool; P is a protocol TypeId, not a value
         let runtime_satisfies_fn = module.add_function("runtime_satisfies",
             ptr_type.fn_type(&[ctx.i32_type().into(), ptr_type.into()], false), None);
@@ -521,6 +524,7 @@ impl<'ctx> RuntimeFns<'ctx> {
             runtime_poly_nth_fn,
             runtime_char_at_fn,
             runtime_char_int_fn,
+            runtime_type_keyword_fn,
             runtime_satisfies_fn,
             runtime_poly_conj_fn,
             runtime_poly_assoc_fn,
@@ -823,6 +827,12 @@ impl<'ctx> CodeGen<'ctx> {
                 .clone();
             TypeApplicator::rewrite_calls(cs, nss, &mut clone_fn, &spec_cache);
             TypeApplicator::apply_types(cs, &mut clone_fn, *abi);
+            // Same reason as lower_type_asserts below: a `(typeof e)` inside
+            // a lambda that only ever reaches codegen through runtime
+            // specialization would hit TypeOf's unreachable! arm. apply_all
+            // order — right after apply_types, which finalizes the types it
+            // reports.
+            TypeApplicator::lower_typeof(cs, nss, &mut clone_fn);
             if *abi == SpecAbi::AllBoxed {
                 // The indirect-call ABI needs a boxed return even when the
                 // body now computes a native scalar (see normalize_boxed_return).
@@ -1175,6 +1185,7 @@ impl<'ctx> CodeGen<'ctx> {
             sym!(runtime_poly_nth),
             sym!(runtime_char_at, runtime::runtime_char_at),
             sym!(runtime_char_int, runtime::runtime_char_int),
+            sym!(runtime_type_keyword, runtime::runtime_type_keyword),
             sym!(runtime_satisfies, runtime::runtime_satisfies),
             sym!(runtime_poly_conj),
             sym!(runtime_poly_assoc),
@@ -1685,6 +1696,8 @@ the function batch was discarded and the session continues", f.name);
                 self.emit_record_type_id(dest, value),
             Instruction::MatchFail { dest, value } =>
                 self.emit_match_fail(dest, value),
+            Instruction::TypeOf { .. } =>
+                unreachable!("TypeOf must be lowered to a Const by TypeApplicator::lower_typeof before codegen"),
         }
     }
 
@@ -3203,6 +3216,12 @@ the function batch was discarded and the session continues", f.name);
                 };
                 Ok(self.builder.build_call(func, &[coll.into()], name)?
                     .try_as_basic_value().basic().ok_or(anyhow!("{} returned void", name))?)
+            }
+            Operator::TypeName => {
+                if args.len() != 1 { bail!("type expects 1 argument"); }
+                let v = self.ensure_boxed(&args[0])?;
+                Ok(self.builder.build_call(self.rt.runtime_type_keyword_fn, &[v.into()], "type_kw")?
+                    .try_as_basic_value().basic().ok_or(anyhow!("runtime_type_keyword returned void"))?)
             }
             Operator::CharInt => {
                 if args.len() != 1 { bail!("char-int expects 1 argument"); }
