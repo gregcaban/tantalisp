@@ -255,7 +255,7 @@
 ;; Type => impl entry at the Top type — every specific impl beats it.
 
 (def reduce-seq-walk (fn [f acc s]
-  (if s
+  (if (seq s)
     (reduce-seq-walk f (f acc (first s)) (rest s))
     acc)))
 
