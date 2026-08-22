@@ -1126,6 +1126,11 @@ pub enum Operator {
         IsSet,
         // I/O
         Println,
+        // `(type x)` — the runtime TAG of a value as a keyword (`:Int`,
+        // `:Point`). The dynamic half of the introspection pair; the static
+        // half is the `typeof` special form, which needs the inferred type
+        // and so cannot be an operator.
+        TypeName,
         // Monotonic clock in nanoseconds (benchmarking/timing)
         NanoTime,
         // (str a b …) — variadic display-form concatenation (Show groundwork)
@@ -1195,6 +1200,7 @@ pub(crate) const PRIMOP_NAMES: &[(&str, Operator)] = &[
     ("set?", Operator::IsSet),
     // I/O
     ("println", Operator::Println),
+    ("type", Operator::TypeName),
     ("nano-time", Operator::NanoTime),
     ("str", Operator::Str),
     ("char-at", Operator::CharAt),
@@ -1264,6 +1270,7 @@ impl Operator {
             IsSymbol | IsKeyword | IsString | IsList | IsNil | IsNumber | IsInt
             | IsFloat | IsChar | IsBool | IsFn | IsMap | IsVector | IsSet => vec![Type::Any],
             Println => vec![Type::Any],
+            TypeName => vec![Type::Any],
             NanoTime => vec![],
             Str => vec![],
             CharAt => vec![Type::String, Type::Int],
@@ -1355,6 +1362,7 @@ impl Operator {
             "set?" => Some(Operator::IsSet),
             // I/O
             "println" => Some(Operator::Println),
+            "type" => Some(Operator::TypeName),
             "nano-time" => Some(Operator::NanoTime),
             "str" => Some(Operator::Str),
             "char-at" => Some(Operator::CharAt),
@@ -1514,6 +1522,9 @@ impl Operator {
             IsSymbol | IsKeyword | IsString | IsList | IsNil | IsNumber | IsInt
             | IsFloat | IsChar | IsBool | IsFn | IsMap | IsVector | IsSet => Type::Bool,
             Println => Type::Any, // returns nil
+            // A keyword. There is no `Type::Keyword` — keywords are `Any`
+            // everywhere (`Constant::Keyword::ty()` says so too).
+            TypeName => Type::Any,
             NanoTime => Type::Int,
             Str => Type::String,
             CharAt => Type::Nil.join(&Type::Char), // (? Char) — nil past the end
@@ -1529,7 +1540,7 @@ impl Operator {
             // -> *mut LispValLayout
             Count | First | Rest | Seq | EmptyQ | Get | Nth | Conj | ContainsQ
             | SetContains | MapGet | MapContains | ListHead | VectorGet
-            | RecordGetDyn | CharAt => Rep::Boxed,
+            | RecordGetDyn | CharAt | TypeName => Rep::Boxed,
             // everything else: rep follows the type
             _ => Rep::canonical(ty),
         }

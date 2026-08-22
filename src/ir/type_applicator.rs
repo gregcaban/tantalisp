@@ -5,7 +5,7 @@ use crate::ir::ir_types::SpecAbi;
 use crate::ir::namespaces::{Namespaces, CORE_NAMESPACE_NAME};
 
 use super::instructions::{Function, Instruction, SsaInfo, Terminator};
-use super::ir_types::{BlockId, FunctionId, Rep, SsaId, Type, TypeRep, TypedValue};
+use super::ir_types::{BlockId, Constant, FunctionId, Rep, SsaId, Type, TypeRep, TypedValue};
 #[cfg(test)]
 use super::ir_types::Operator;
 
@@ -821,6 +821,47 @@ impl TypeApplicator {
     /// Register all SSA types from a function's instruction dest types and
     /// normalize phi inputs. Used for originals that skip full type inference
     /// but still need consistent SSA types for codegen.
+    /// Resolve every `(typeof e)` — replace the `TypeOf` placeholder with the
+    /// `String` constant naming `e`'s finalized `(Type, Rep)`. Must run AFTER
+    /// `apply_types` (the dest types and reps are only final there) and
+    /// before codegen, which has no arm for `TypeOf`.
+    ///
+    /// Per FUNCTION, not per source form: the same `(typeof x)` in an
+    /// original and in each of its specialized clones resolves separately,
+    /// which is the whole point — it is how you see that a clone
+    /// monomorphized. The original's pristine `lowered_ir` snapshot is taken
+    /// before this runs, so runtime-minted clones still carry the placeholder
+    /// and answer for themselves.
+    ///
+    /// The rep is spelled out (`^Native` / `^Boxed`) rather than following
+    /// the IR-dump convention of leaving Native unmarked: this is read by a
+    /// user who did not write the dump format.
+    pub fn lower_typeof(ns: &mut CompilationState, nss: &Namespaces, f: &mut Function) {
+        for bb in &mut f.blocks {
+            for instr in &mut bb.instructions {
+                let Instruction::TypeOf { dest, value } = instr else { continue };
+                let (ty, rep) = match ns.lookup_ssa_info(value) {
+                    Some(info) => (info.ty.clone(), info.rep),
+                    // No recorded info means nothing ever typed this SSA;
+                    // `Any` is what codegen would assume of it too.
+                    None => (Type::Any, Rep::Boxed),
+                };
+                // A function type already renders with an arrow, so the
+                // rep suffix would read as belonging to the RETURN type.
+                let shown = match ty {
+                    Type::Function { .. } => format!("({})", nss.display_type(&ty)),
+                    _ => nss.display_type(&ty),
+                };
+                let rendered = format!("{}^{}", shown,
+                    match rep { Rep::Native => "Native", Rep::Boxed => "Boxed" });
+                *instr = Instruction::Const {
+                    dest: dest.clone(),
+                    value: Constant::String(rendered),
+                };
+            }
+        }
+    }
+
     pub fn register_and_normalize(ns: &mut CompilationState, func_id: &FunctionId) {
         let f = match ns.functions.get(func_id) {
             Some(f) => f,
@@ -861,6 +902,7 @@ impl TypeApplicator {
                 let mut function = ns.functions.get(&func_id).unwrap().clone();
                 Self::rewrite_calls(ns, nss, &mut function, spec_cache);
                 Self::apply_types(ns, &mut function, SpecAbi::Canonical);
+                Self::lower_typeof(ns, nss, &mut function);
                 Self::insert_numeric_coercions(ns, nss, &mut function);
                 Self::normalize_call_args(ns, &mut function)?;
                 Self::lower_type_asserts(ns, &mut function)?;
@@ -873,6 +915,12 @@ impl TypeApplicator {
                     }
                 }
                 Self::register_and_normalize(ns, &func_id);
+                // After the pristine snapshot above, so a runtime clone
+                // minted from `lowered_ir` still resolves for itself.
+                if let Some(mut f) = ns.functions.get(&func_id).cloned() {
+                    Self::lower_typeof(ns, nss, &mut f);
+                    ns.functions.insert(func_id, f);
+                }
             }
         }
 
