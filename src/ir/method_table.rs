@@ -162,6 +162,31 @@ impl MethodEntry {
     /// The adopted COLLECTION ops answer `None` even with no user impl: their
     /// rows were rebuilt per receiver type precisely so an unmatched receiver
     /// stays dynamic (`builtin_dispatch_rows`), which a shortcut would starve.
+    /// The builtin operator this entry STANDS FOR, whatever has happened to it
+    /// since — the identity, not the authority.
+    ///
+    /// `intrinsic_core` answers only while the operator still gets to decide
+    /// what a call lowers to: adopting a collection op under a protocol
+    /// rebuilds its rows and clears it (`define_or_adopt_method`), so
+    /// `core.tlsp`'s `(defprotocol (Seq T) (first …))` makes `first` answer
+    /// `None` there. The rebuilt rows are still `Intrinsic(First)`, which is
+    /// what this reads. Aliases fall out for free — `head` and `car` intern
+    /// distinct core symbols but seed the same rows.
+    ///
+    /// Use this to RECOGNISE an operator (is this call `first`?); use
+    /// `intrinsic_only` to decide whether to emit its PrimOp.
+    pub fn seeded_operator(&self) -> Option<Operator> {
+        if let MethodKind::Operator(op) = self.kind {
+            return Some(op);
+        }
+        self.intrinsic_core
+            .or(self.default_intrinsic)
+            .or_else(|| self.impls.iter().find_map(|mi| match mi.body {
+                MethodBody::Intrinsic(op) => Some(op),
+                MethodBody::Function(_) => None,
+            }))
+    }
+
     pub fn intrinsic_only(&self) -> Option<Operator> {
         let op = self.intrinsic_core?;
         let untouched = self.fallback.is_none()
@@ -380,11 +405,23 @@ pub fn builtin_dispatch_rows(op: &Operator, arity: usize) -> Option<Vec<MethodIm
             receivers.push(Type::Array(Box::new(elem)));
         }
     }
-    Some(receivers.into_iter().map(|recv| {
-        let mut dispatch = vec![recv];
-        dispatch.extend(std::iter::repeat(Type::Any).take(arity - 1));
-        let return_type = op.result_type_rep(&dispatch);
-        MethodImpl { dispatch, return_type, body: MethodBody::Intrinsic(*op) }
+    // Both arities where the operator has a defaulted form: the protocol
+    // declares ONE arity, but `(first xs d)` must keep resolving after the
+    // adoption rebuilds these rows, and `dispatch_match` requires exact
+    // arity so the two rows can never shadow each other. `core.tlsp`'s own
+    // string seq depends on this — `(seq s)` for a String is
+    // `(if (char-at s 0 nil) s nil)`.
+    let arities: Vec<usize> = match op.defaulted_arity() {
+        Some(d) if d != arity => vec![arity, d],
+        _ => vec![arity],
+    };
+    Some(receivers.into_iter().flat_map(|recv| {
+        arities.iter().map(move |n| {
+            let mut dispatch = vec![recv.clone()];
+            dispatch.extend(std::iter::repeat(Type::Any).take(n - 1));
+            let return_type = op.result_type_rep(&dispatch);
+            MethodImpl { dispatch, return_type, body: MethodBody::Intrinsic(*op) }
+        }).collect::<Vec<_>>()
     }).collect())
 }
 

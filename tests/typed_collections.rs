@@ -87,8 +87,16 @@ fn empty_and_mixed_sequences_compose() {
 }
 
 #[test]
-fn element_read_of_empty_sequence_is_nil() {
-    // `first` is partial: nil, not a trap, when the result is only inspected.
-    assert_evals("(first '())", "nil");
-    assert_evals("(first (rest (list 1)))", "nil");
+fn element_read_of_empty_sequence_traps() {
+    // `first` is partial and says so by DIVERGING, not by widening its type
+    // (partial-operations-and-optional-types.md §3.1) — so an empty read is
+    // an error at the read, and the defaulted arity is how you ask for nil.
+    // `run_with_stderr`, not `assert_evals`: a trap exits 1 with the message
+    // on stderr, and the harness's success check cannot tell that from a
+    // SIGSEGV — which is the whole reason these tests run out-of-process.
+    let (code, _out, err) = common::run_with_stderr("(first '())");
+    assert_eq!(code, Some(1), "a trap must EXIT cleanly, not crash: {err}");
+    assert!(err.contains("first: empty collection"), "{err}");
+    assert_evals("(first '() nil)", "nil");
+    assert_evals("(first (rest (list 1)) nil)", "nil");
 }

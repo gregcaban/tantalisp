@@ -1280,9 +1280,48 @@ impl Operator {
         }
     }
 
+    /// The extra trailing NOT-FOUND argument this operator accepts, if any —
+    /// `(nth xs i d)`, `(first xs d)`, `(get m k d)`, `(char-at s i d)`.
+    ///
+    /// One rule covers the whole family: the defaulted result is
+    /// `T ⊔ typeof(d)`, so `(first xs nil)` DERIVES `(? T)` rather than
+    /// needing a special case, and `(get m k 0)` sheds the `Nil` the bare
+    /// arity carries. For the ACCESS operators this is the escape hatch that
+    /// makes trapping (§3.1) safe rather than merely strict; for `get`, the
+    /// query operator, it is how a caller tells "absent" from "present and
+    /// nil".
+    ///
+    /// `Some(n)` is the DEFAULTED arity, not the bare one.
+    pub(crate) fn defaulted_arity(&self) -> Option<usize> {
+        use Operator::*;
+        match self {
+            Nth | Get | CharAt => Some(3),
+            // `first` is deliberately ABSENT. Its defaulted arity cannot be a
+            // dispatch row: it is the one member of the family with real user
+            // impls (`VecSeq`, `StrSeq`, `String` in core.tlsp), and an
+            // Intrinsic row at arity 2 would answer for a receiver whose
+            // arity-1 answer comes from a Function impl. `IrBuilder`
+            // desugars `(first xs d)` to `(if (seq xs) (first xs) d)` instead,
+            // which routes both halves through ordinary dispatch.
+            _ => None,
+        }
+    }
+
+    /// The bare arity's required types with a trailing `Any` for the default.
+    /// `Any` because a default is any value at all — it is joined into the
+    /// result, never narrowed against.
+    pub(crate) fn defaulted_arg_types(&self) -> Option<Vec<Type>> {
+        let n = self.defaulted_arity()?;
+        let mut args = self.required_arg_types();
+        while args.len() < n {
+            args.push(Type::Any);
+        }
+        Some(args)
+    }
+
     pub(crate) fn possible_arg_types(&self) -> Vec<Vec<Type>> {
         let arg_types = self.required_arg_types();
-        if arg_types.iter().any(|t| t == &Type::Numeric) {
+        let tuples = if arg_types.iter().any(|t| t == &Type::Numeric) {
             let mut concrete_arg_types = vec![];
             for concrete_ty in &[Type::Int, Type::Float] {
                 let mut new_arg_types = vec![];
@@ -1299,7 +1338,15 @@ impl Operator {
             concrete_arg_types
         } else {
             vec![arg_types]
+        };
+        // The defaulted arity is a SEPARATE dispatch row, not a widening of
+        // the bare one: `MethodImpl::dispatch_match` requires exact arity, so
+        // the two never shadow each other.
+        let mut tuples = tuples;
+        if let Some(defaulted) = self.defaulted_arg_types() {
+            tuples.push(defaulted);
         }
+        tuples
     }
 
     pub(crate) fn primop_names() -> &'static[(&'static str, Operator)] {
@@ -1393,6 +1440,19 @@ impl Operator {
         // arg_type access helpers 
         let arg = |i: usize| arg_types.get(i);
         let arg_or_any = |i: usize| arg_types.get(i).unwrap_or(&Type::Any);
+        // The type of a NOT-FOUND default.
+        //
+        // NOTE the spelling: a `nil` LITERAL is typed `List(Bottom)`, not
+        // `Nil` — the lattice identifies an uninhabitable list with nil
+        // (`test_empty_list_is_nil_…`) — so `(nth xs i nil)` derives
+        // `(T | List<Bottom>)` where §3.1 says `(? T)`. That is cosmetic:
+        // `narrow_truthy` treats a `List(Bottom)` member as nil-shaped and
+        // discharges it exactly like `Nil` (`narrow_truthy_discharges_nil_…`
+        // asserts this), and neither spelling is concrete. Deliberately NOT
+        // papered over here — phase 2 disentangles `nil` from `'()` and fixes
+        // `Constant::Nil::ty()` at the source, which fixes every spelling of
+        // it at once.
+        let default_ty = |i: usize| arg_types.get(i).cloned();
         match self {
             Add | Sub | Mul | Div | Mod => {
                 let known: Vec<&Type> = arg_types.iter()
@@ -1423,13 +1483,18 @@ impl Operator {
             ListHead | VectorGet => arg(0).and_then(Type::elem).cloned().unwrap_or(Type::Any),
 
             // PROJECT — `first` ITERATES, so a Map yields an entry, not a value.
+            // The element type is honest: an empty collection traps rather
+            // than answering nil (§3.1). The defaulted `(first xs d)` never
+            // reaches here — IrBuilder desugars it (see `defaulted_arity`),
+            // so the `T ⊔ typeof(d)` rule falls out of the phi instead.
             First => arg(0).and_then(Type::seq_elem).unwrap_or(Type::Any),
 
             // PROJECT — `get`/`nth` INDEX.
             //
             // `get` is PARTIAL: a missing key yields nil (runtime_poly_get
             // returns a fresh nil rather than trapping), so its result is
-            // `(? V)`, exactly as CharAt below is `(? Char)`. Without the Nil
+            // `(? V)` — `get` is a QUERY (§2), so a miss is a normal outcome
+            // it reports in the value dimension. Without the Nil
             // join a miss lands in a dest typed `Int` and the checked unbox
             // fires — `(get-in {:a 1} [:x])` failed with "type assertion
             // failed — value has tag 4, expected tag 0".
@@ -1439,23 +1504,32 @@ impl Operator {
                     Some(coll) => coll.elem().cloned().unwrap_or(Type::Any),
                     None => Type::Any,
                 };
-                Type::Nil.join(&v)
+                // With a default the `Nil` is not automatic — `(get m k 0)`
+                // is `Int`, and only `(get m k nil)` is `(? V)`.
+                match default_ty(2) {
+                    Some(d) => v.join(&d),
+                    None => Type::Nil.join(&v),
+                }
             }
-            // `nth` is partial in exactly the same way, and DELIBERATELY does
-            // not say so. Giving it `(? T)` measured as a hard regression:
-            // the union defeats `tailcallelim` on an index loop
-            //   (fn [i n acc] (if (< i n) (recur (+ i 1) n (+ acc (nth v i))) acc))
-            // which went from 127 ms/1M iterations to a STACK OVERFLOW, and
-            // `nth` is the indexing primitive on the hot path (core.tlsp's
-            // vec-reduce-loop, VecSeq stepping). The narrow typing is a known,
-            // measured trade: an out-of-range `nth` whose dest was inferred
-            // concrete can still trip the checked unbox. Revisit once a
-            // union-typed value can stay in a native tail position.
-            Nth => match arg(0) {
-                Some(Type::Map(_, v_ty)) => (**v_ty).clone(),
-                Some(coll) => coll.elem().cloned().unwrap_or(Type::Any),
-                None => Type::Any,
-            },
+            // `nth` is partial too, and says the element type ANYWAY — but
+            // it is no longer a lie: an out-of-range index traps
+            // (`runtime_poly_nth`), so partiality lives in the divergence
+            // dimension and `T` is the type of every value this can return.
+            // §3.1. Until 2026-08-22 this arm was the confessed lie of the
+            // library, kept because `(? T)` measured as a hard regression
+            // (a 1M index loop went 127 ms → STACK OVERFLOW); trapping keeps
+            // the speed and drops the lie. `(nth xs i d)` is `T ⊔ typeof(d)`.
+            Nth => {
+                let v = match arg(0) {
+                    Some(Type::Map(_, v_ty)) => (**v_ty).clone(),
+                    Some(coll) => coll.elem().cloned().unwrap_or(Type::Any),
+                    None => Type::Any,
+                };
+                match default_ty(2) {
+                    Some(d) => v.join(&d),
+                    None => v,
+                }
+            }
             MapGet => arg(0).and_then(Type::map_value).cloned().unwrap_or(Type::Any),
 
             // REST — PRESERVES the container (and a not-yet-derived one stays
@@ -1527,7 +1601,15 @@ impl Operator {
             TypeName => Type::Any,
             NanoTime => Type::Int,
             Str => Type::String,
-            CharAt => Type::Nil.join(&Type::Char), // (? Char) — nil past the end
+            // `Char`, not `(? Char)`: the bare arity is an ACCESS and traps
+            // past the end (§3.1). core.tlsp uses it both ways and now SAYS
+            // which — `(char-at s i)` where a char must be there, and
+            // `(char-at s i nil)`, which is `(? Char)` by the same one rule
+            // every default follows, where the question is whether one is.
+            CharAt => match default_ty(2) {
+                Some(d) => Type::Char.join(&d),
+                None => Type::Char,
+            },
             CharInt => Type::Int,
             Require => Type::Any, // returns nil
             RecordGetDyn => Type::Any, // unknown field of an unknown record

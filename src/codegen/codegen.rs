@@ -5,7 +5,7 @@ use std::{
 
 use crate::{
     Backend, Tantalisp, codegen::{orc_jit::LLJit, runtime::{
-        self, DispatchCache, JitCompilerHandle, TAG_FLOAT, TAG_KEYWORD, TAG_LIST, TAG_RECORD, TAG_SYMBOL, alloc_closure, alloc_cons_cell, alloc_lisp_val, alloc_string, lisp_val_decref, lisp_val_incref, lisp_val_print_refcount, runtime_equals, runtime_get_var, runtime_list_concat, runtime_lookup_fn, runtime_map_assoc, runtime_map_contains, runtime_map_dissoc, runtime_map_get, runtime_map_keys, runtime_map_len, runtime_map_merge, runtime_map_new, runtime_map_vals, runtime_nano_time, runtime_poly_assoc, runtime_poly_conj, runtime_poly_contains, runtime_poly_count, runtime_poly_empty_q, runtime_poly_first, runtime_poly_get, runtime_poly_nth, runtime_poly_rest, runtime_poly_seq, runtime_println, runtime_register_fn, runtime_require, runtime_set_add, runtime_set_contains, runtime_set_difference, runtime_set_intersection, runtime_set_len, runtime_set_new, runtime_set_remove, runtime_set_union, runtime_set_var, runtime_specialize_and_call, runtime_str, runtime_type_keyword, runtime_vector_get, runtime_vector_len, runtime_vector_new, runtime_vector_push, runtime_vector_set, type_assert_error_handler, value_not_a_function_error_handler
+        self, DispatchCache, JitCompilerHandle, TAG_FLOAT, TAG_KEYWORD, TAG_LIST, TAG_RECORD, TAG_SYMBOL, alloc_closure, alloc_cons_cell, alloc_lisp_val, alloc_string, lisp_val_decref, lisp_val_incref, lisp_val_print_refcount, runtime_equals, runtime_get_var, runtime_list_concat, runtime_lookup_fn, runtime_map_assoc, runtime_map_contains, runtime_map_dissoc, runtime_map_get, runtime_map_keys, runtime_map_len, runtime_map_merge, runtime_map_new, runtime_map_vals, runtime_nano_time, runtime_poly_assoc, runtime_poly_conj, runtime_poly_contains, runtime_poly_count, runtime_poly_empty_q, runtime_poly_first, runtime_poly_get, runtime_poly_get_default, runtime_poly_nth, runtime_poly_nth_default, runtime_poly_rest, runtime_poly_seq, runtime_println, runtime_register_fn, runtime_require, runtime_set_add, runtime_set_contains, runtime_set_difference, runtime_set_intersection, runtime_set_len, runtime_set_new, runtime_set_remove, runtime_set_union, runtime_set_var, runtime_specialize_and_call, runtime_str, runtime_type_keyword, runtime_vector_get, runtime_vector_len, runtime_vector_new, runtime_vector_push, runtime_vector_set, type_assert_error_handler, value_not_a_function_error_handler
     }}, ir::{
         abstract_interpreter::AbstractInterpreter, compilation_state::{CompilationState, SpecKey}, instructions::{self, Function, Instruction, Terminator}, ir_types::{BlockId, Constant, FunctionId, FunctionSpecializationInterner, Operator, Rep, SpecAbi, SpecializationKey, SsaId, SymbolId, Type, TypeId as IrTypeId, TypeRep, TypedValue}, lower_to_ir, ref_count_optimizer::RefCountOptimizer, type_applicator::{CoerceAction, TypeApplicator, coerce}
     }, parser::SExpr
@@ -208,6 +208,11 @@ pub(crate) struct RuntimeFns<'ctx> {
     runtime_char_at_fn: FunctionValue<'ctx>,
     runtime_char_int_fn: FunctionValue<'ctx>,
     runtime_type_keyword_fn: FunctionValue<'ctx>,
+    // Defaulted arities (§3.1's escape hatch): same walk, a miss yields the
+    // trailing argument instead of a fresh nil.
+    runtime_poly_nth_default_fn: FunctionValue<'ctx>,
+    runtime_poly_get_default_fn: FunctionValue<'ctx>,
+    runtime_char_at_default_fn: FunctionValue<'ctx>,
     runtime_satisfies_fn: FunctionValue<'ctx>,
     runtime_poly_conj_fn: FunctionValue<'ctx>,
     runtime_poly_assoc_fn: FunctionValue<'ctx>,
@@ -452,6 +457,12 @@ impl<'ctx> RuntimeFns<'ctx> {
             ctx.i64_type().fn_type(&[ptr_type.into()], false), None);
         // (type x) -> boxed Keyword
         let runtime_type_keyword_fn = module.add_function("runtime_type_keyword", poly_1_fn_type, None);
+        let runtime_poly_nth_default_fn =
+            module.add_function("runtime_poly_nth_default", poly_3_fn_type, None);
+        let runtime_poly_get_default_fn =
+            module.add_function("runtime_poly_get_default", poly_3_fn_type, None);
+        let runtime_char_at_default_fn =
+            module.add_function("runtime_char_at_default", poly_3_fn_type, None);
         // (satisfies? P x) -> boxed Bool; P is a protocol TypeId, not a value
         let runtime_satisfies_fn = module.add_function("runtime_satisfies",
             ptr_type.fn_type(&[ctx.i32_type().into(), ptr_type.into()], false), None);
@@ -525,6 +536,9 @@ impl<'ctx> RuntimeFns<'ctx> {
             runtime_char_at_fn,
             runtime_char_int_fn,
             runtime_type_keyword_fn,
+            runtime_poly_nth_default_fn,
+            runtime_poly_get_default_fn,
+            runtime_char_at_default_fn,
             runtime_satisfies_fn,
             runtime_poly_conj_fn,
             runtime_poly_assoc_fn,
@@ -1185,7 +1199,10 @@ impl<'ctx> CodeGen<'ctx> {
             sym!(runtime_poly_nth),
             sym!(runtime_char_at, runtime::runtime_char_at),
             sym!(runtime_char_int, runtime::runtime_char_int),
-            sym!(runtime_type_keyword, runtime::runtime_type_keyword),
+            sym!(runtime_type_keyword),
+            sym!(runtime_poly_nth_default),
+            sym!(runtime_poly_get_default),
+            sym!(runtime_char_at_default, runtime::runtime_char_at_default),
             sym!(runtime_satisfies, runtime::runtime_satisfies),
             sym!(runtime_poly_conj),
             sym!(runtime_poly_assoc),
@@ -1434,7 +1451,11 @@ the function batch was discarded and the session continues", f.name);
         // Return rep is the type's canonical rep for now (a rep field on
         // Function returns arrives with the M2 boxed-return clone shape).
         Ok(match (Rep::canonical(return_type), return_type) {
-            (Rep::Native, Type::Int) => self.ctx.i64_type().fn_type(&param_types, false),
+            // Char joins Int on i64: `metadata_type`/`type_to_basic_type`
+            // have always said so; this table missed it only because no
+            // function could RETURN a native Char until `char-at` shed its
+            // `(? Char)` (§3.1) and `(first "s")` became `Char`.
+            (Rep::Native, Type::Int | Type::Char) => self.ctx.i64_type().fn_type(&param_types, false),
             (Rep::Native, Type::Float) => self.ctx.f64_type().fn_type(&param_types, false),
             (Rep::Native, Type::Bool) => self.ctx.bool_type().fn_type(&param_types, false),
             (_, Type::Bottom) | (Rep::Native, _) =>
@@ -2273,20 +2294,21 @@ the function batch was discarded and the session continues", f.name);
                 )?;
 
                 for (i, a) in args.iter().enumerate() {
-                    let val = *self.lookup_ssa_id(a)?;
-                    let boxed = if val.is_int_value() {
-                        let ty = if val.into_int_value().get_type() == self.ctx.bool_type() {
-                            Type::Bool
-                        } else {
-                            Type::Int
-                        };
-                        self.box_value(val, &ty, Rep::Native)?
-                    } else if val.is_float_value() {
-                        let ty = Type::Float;
-                        self.box_value(val, &ty, Rep::Native)?
-                    } else {
-                        val.into_pointer_value()
-                    };
+                    // Box from the SSA's DECLARED (Type, Rep), never from the
+                    // LLVM value kind: native Char and native Int are both
+                    // i64, so sniffing boxes a Char as TAG_INT — `(map f "ab")`
+                    // handed its lambda a boxed 97, which then keyed
+                    // `runtime_specialize_and_call` on TAG_INT and specialized
+                    // the lambda for the wrong type. Latent since Char existed;
+                    // reachable once `char-at` shed its `(? Char)` (§3.1) and a
+                    // native Char could reach a HOF. Same rule
+                    // `emit_type_pred` already spells out.
+                    //
+                    // NOT `ensure_boxed`: this array borrows its pointer args
+                    // (no retain), and that is the existing contract here.
+                    let (tr, val) = self.lookup_ssa_id_with_type(a)?;
+                    let (ty, rep, val) = (tr.ty.clone(), tr.rep, *val);
+                    let boxed = self.box_value_by_type(&ty, rep, val)?;
                     let slot = unsafe {
                         self.builder.build_gep(self.ptr_type, args_array, &[
                             self.ctx.i32_type().const_int(i as u64, false)
@@ -3196,6 +3218,22 @@ the function batch was discarded and the session continues", f.name);
             Operator::StringLen => todo!(),
 
             // Polymorphic collection operations — all go through runtime dispatch
+            // The defaulted arities (§3.1). Placed BEFORE the bare arms so
+            // the arity, not the operator, picks the runtime entry point.
+            Operator::Nth | Operator::Get | Operator::CharAt if args.len() == 3 => {
+                let a0 = self.ensure_boxed(&args[0])?;
+                let a1 = self.ensure_boxed(&args[1])?;
+                let dflt = self.ensure_boxed(&args[2])?;
+                let (func, name) = match op {
+                    Operator::Nth => (self.rt.runtime_poly_nth_default_fn, "nth_default"),
+                    Operator::Get => (self.rt.runtime_poly_get_default_fn, "get_default"),
+                    Operator::CharAt => (self.rt.runtime_char_at_default_fn, "char_at_default"),
+                    _ => unreachable!(),
+                };
+                Ok(self.builder.build_call(func, &[a0.into(), a1.into(), dflt.into()], name)?
+                    .try_as_basic_value().basic()
+                    .ok_or(anyhow!("{name} returned void"))?)
+            }
             Operator::Count | Operator::First | Operator::Rest | Operator::Seq | Operator::EmptyQ => {
                 let coll = self.ensure_boxed(&args[0])?;
                 let func = match op {

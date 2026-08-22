@@ -425,9 +425,43 @@ fn receiver_tag_ok(op: &str, ptr: *mut LispValLayout, expected: u8) -> bool {
         return true;
     }
     let found = actual.map_or("null", tag_name);
+    // No "Error: " prefix — the REPL adds one, and `68dccda` shipped these
+    // reading "Error: Error: keys: …".
     set_runtime_error_if_unset(format!(
-        "Error: {op}: expected a {}, found {found}", tag_name(expected)));
+        "{op}: expected a {}, found {found}", tag_name(expected)));
     false
+}
+
+/// An ACCESS operator missed: `(first '())`, `(nth xs 99)`, `(char-at s 99)`.
+///
+/// Partiality lives in the divergence dimension rather than the value
+/// dimension (partial-operations-and-optional-types.md §2), which is what
+/// lets `first`/`nth`/`char-at` declare the ELEMENT type honestly instead of
+/// `(? T)`. The QUERY operators — `get`, `seq`, `contains?` — keep answering
+/// nil, and every one of these has a defaulted arity that opts back out.
+///
+/// Same graceful contract as `receiver_tag_ok` and `array_bounds_error_handler`
+/// (which `aget` has always used): record the error, return nil, and let the
+/// REPL surface it after the call returns. Not a process abort — a nil
+/// flowing into a concrete dest may trip the checked unbox first, but the
+/// FIRST error recorded is this one, and that is what gets reported.
+fn access_miss(op: &str, detail: String) -> *mut LispValLayout {
+    set_runtime_error_if_unset(format!("{op}: {detail}"));
+    alloc_lisp_val()
+}
+
+/// How many elements a receiver has, for an out-of-range message. O(n) on a
+/// list — this is the error path, and a message that names the length is
+/// worth a walk that only happens once. The boxed count is dropped again
+/// immediately, so it owns nothing by the time the message is built.
+fn receiver_len(coll: *mut LispValLayout) -> i64 {
+    if coll.is_null() {
+        return 0;
+    }
+    let boxed = runtime_poly_count(coll);
+    let n = if boxed.is_null() { 0 } else { unsafe { (*boxed).data } };
+    lisp_val_decref(boxed);
+    n
 }
 
 #[unsafe(no_mangle)]
@@ -1675,45 +1709,70 @@ pub extern "C" fn runtime_poly_count(coll: *mut LispValLayout) -> *mut LispValLa
     result
 }
 
-/// first: returns first element or nil
-#[unsafe(no_mangle)]
-pub extern "C" fn runtime_poly_first(coll: *mut LispValLayout) -> *mut LispValLayout {
-    let result = unsafe {
+/// The body of `first`, with a MISS as `None` rather than a fresh nil.
+///
+/// Split out so the bare and defaulted arities share one walk and differ only
+/// in what a miss means — which is also the single place phase 3b turns a
+/// miss into a trap. Every arm that used to `alloc_lisp_val()` is a miss.
+///
+/// `coll` is borrowed: the RefCountOptimizer releases it at its last use, and
+/// runtime ops must not touch input refcounts (single-ownership model). A hit
+/// is therefore returned already owned (increfed / shared out).
+fn poly_first_opt(coll: *mut LispValLayout) -> Option<*mut LispValLayout> {
+    unsafe {
+        if coll.is_null() { return None; }
         match (*coll).tag {
-            TAG_NIL => alloc_lisp_val(), // nil
+            TAG_NIL => None,
             TAG_LIST => {
                 let cell = (*coll).data as *mut ConsCellLayout;
+                if cell.is_null() { return None; }
                 let head = (*cell).head;
                 lisp_val_incref(head);
-                head
+                Some(head)
             }
             TAG_VECTOR => {
                 let tl_vec = &*((*coll).data as *const TlVector);
-                match tl_vec.0.get(0) {
-                    Some(rc) => rc.share_out(),
-                    None => alloc_lisp_val(), // nil
-                }
+                tl_vec.0.get(0).map(|rc| rc.share_out())
             }
             TAG_MAP => {
                 let tl_map = &*((*coll).data as *const TlMap);
-                match tl_map.0.iter().next() {
-                    Some((k, v)) => map_entry_vector(k, v),
-                    None => alloc_lisp_val(),
-                }
+                tl_map.0.iter().next().map(|(k, v)| map_entry_vector(k, v))
             }
             TAG_SET => {
                 let tl_set = &*((*coll).data as *const TlSet);
-                match tl_set.0.iter().next() {
-                    Some(k) => map_key_to_lisp_val(k),
-                    None => alloc_lisp_val(),
-                }
+                tl_set.0.iter().next().map(map_key_to_lisp_val)
             }
-            _ => alloc_lisp_val(),
+            _ => None,
         }
-    };
-    // coll is borrowed: the RefCountOptimizer releases it at its last use.
-    // Runtime ops must not touch input refcounts (single-ownership model).
-    result
+    }
+}
+
+/// `first`: the first element — an ACCESS, so an empty collection TRAPS
+/// rather than answering nil (§3.1). `(first xs d)` is the way to ask for a
+/// default; it desugars to `(if (seq xs) (first xs) d)`, so the guarded call
+/// can never be the one that trips this.
+///
+/// This includes `(first nil)`, which Clojure answers nil for. The
+/// nil-punning that survives is the punning on TOTAL operators — `(count nil)`
+/// is still 0, `(conj nil x)` is still `(x)` — because their answers are not
+/// lies about a missing element.
+#[unsafe(no_mangle)]
+pub extern "C" fn runtime_poly_first(coll: *mut LispValLayout) -> *mut LispValLayout {
+    poly_first_opt(coll).unwrap_or_else(|| {
+        let what = if coll.is_null() { "null" } else { tag_name(unsafe { (*coll).tag }) };
+        access_miss("first", format!("empty collection ({what}) has no first element"))
+    })
+}
+
+/// A borrowed default handed back as an owned result. Null (an absent value
+/// at the ABI boundary) becomes a fresh nil rather than a null deref.
+fn share_default(default: *mut LispValLayout) -> *mut LispValLayout {
+    if default.is_null() {
+        alloc_lisp_val()
+    } else {
+        lisp_val_incref(default);
+        default
+    }
 }
 
 /// rest: returns remaining elements as a list, or nil if empty/single
@@ -1830,115 +1889,130 @@ pub extern "C" fn runtime_poly_seq(coll: *mut LispValLayout) -> *mut LispValLayo
     result
 }
 
-/// get: retrieve by key/index, nil if not found
-#[unsafe(no_mangle)]
-pub extern "C" fn runtime_poly_get(coll: *mut LispValLayout, key: *mut LispValLayout) -> *mut LispValLayout {
-    let result = unsafe {
+/// The body of `get`, with a MISS as `None` (see `poly_first_opt`).
+fn poly_get_opt(coll: *mut LispValLayout, key: *mut LispValLayout)
+    -> Option<*mut LispValLayout> {
+    unsafe {
+        if coll.is_null() || key.is_null() { return None; }
         match (*coll).tag {
             TAG_VECTOR => {
                 if (*key).tag == TAG_INT {
                     let idx = (*key).data;
+                    if idx < 0 { return None; }
                     let tl_vec = &*((*coll).data as *const TlVector);
-                    match tl_vec.0.get(idx as usize) {
-                        Some(rc) => rc.share_out(),
-                        None => alloc_lisp_val(),
-                    }
+                    tl_vec.0.get(idx as usize).map(|rc| rc.share_out())
                 } else {
-                    alloc_lisp_val()
+                    None
                 }
             }
             TAG_MAP => {
-                if let Some(map_key) = lisp_val_to_map_key(key) {
-                    let tl_map = &*((*coll).data as *const TlMap);
-                    match tl_map.0.get(&map_key) {
-                        Some(rc) => rc.share_out(),
-                        None => alloc_lisp_val(),
-                    }
-                } else {
-                    alloc_lisp_val()
-                }
+                let map_key = lisp_val_to_map_key(key)?;
+                let tl_map = &*((*coll).data as *const TlMap);
+                tl_map.0.get(&map_key).map(|rc| rc.share_out())
             }
             TAG_SET => {
-                if let Some(map_key) = lisp_val_to_map_key(key) {
-                    let tl_set = &*((*coll).data as *const TlSet);
-                    if tl_set.0.contains(&map_key) {
-                        // Return the element itself (like Clojure)
-                        map_key_to_lisp_val(&map_key)
-                    } else {
-                        alloc_lisp_val()
-                    }
-                } else {
-                    alloc_lisp_val()
-                }
+                let map_key = lisp_val_to_map_key(key)?;
+                let tl_set = &*((*coll).data as *const TlSet);
+                // Return the element itself (like Clojure)
+                tl_set.0.contains(&map_key).then(|| map_key_to_lisp_val(&map_key))
             }
-            // (get p :x) — field by name; nil on a non-field key, like maps.
+            // (get p :x) — field by name; a miss on a non-field key, like maps.
             TAG_RECORD => {
-                match record_field_index_by_key(coll, key) {
-                    Some(i) => {
-                        let layout = (*coll).data as *const RecordLayout;
-                        let field = *(*layout).fields.as_ptr().add(i);
-                        lisp_val_incref(field);
-                        field
-                    }
-                    None => alloc_lisp_val(),
-                }
+                let i = record_field_index_by_key(coll, key)?;
+                let layout = (*coll).data as *const RecordLayout;
+                let field = *(*layout).fields.as_ptr().add(i);
+                lisp_val_incref(field);
+                Some(field)
             }
-            _ => alloc_lisp_val(),
+            _ => None,
         }
-    };
-    result
+    }
 }
 
-/// nth: retrieve by numeric index (list + vector)
+/// get: retrieve by key/index, nil if not found. `get` is a QUERY operator —
+/// a miss is a normal outcome, so this one keeps returning nil where `first`
+/// and `nth` trap (§2's access/query split).
 #[unsafe(no_mangle)]
-pub extern "C" fn runtime_poly_nth(coll: *mut LispValLayout, index: *mut LispValLayout) -> *mut LispValLayout {
-    let idx = unsafe { (*index).data } as usize;
-    let result = unsafe {
+pub extern "C" fn runtime_poly_get(coll: *mut LispValLayout, key: *mut LispValLayout) -> *mut LispValLayout {
+    poly_get_opt(coll, key).unwrap_or_else(|| alloc_lisp_val())
+}
+
+/// `(get m k d)` — the defaulted arity. Unlike `first`/`nth` this one is not
+/// an escape hatch from a trap; it is how you tell "absent" from "present and
+/// nil", and it makes the result type `V ⊔ typeof(d)` instead of `(? V)`.
+#[unsafe(no_mangle)]
+pub extern "C" fn runtime_poly_get_default(
+    coll: *mut LispValLayout, key: *mut LispValLayout,
+    default: *mut LispValLayout) -> *mut LispValLayout {
+    poly_get_opt(coll, key).unwrap_or_else(|| share_default(default))
+}
+
+/// The body of `nth`, with an out-of-range index (or a non-indexable
+/// receiver) as `None` (see `poly_first_opt`).
+fn poly_nth_opt(coll: *mut LispValLayout, index: *mut LispValLayout)
+    -> Option<*mut LispValLayout> {
+    unsafe {
+        if coll.is_null() || index.is_null() { return None; }
+        let raw = (*index).data;
+        // A negative index is out of range, not a huge unsigned one.
+        if raw < 0 { return None; }
+        let idx = raw as usize;
         match (*coll).tag {
             TAG_STRING => {
                 // CHAR index (agrees with count/seq), not byte index.
                 let cstr = (*coll).data as *const i8;
-                let c = if cstr.is_null() { None } else {
-                    std::ffi::CStr::from_ptr(cstr).to_string_lossy().chars().nth(idx)
-                };
-                match c {
-                    Some(c) => {
-                        let v = alloc_lisp_val();
-                        (*v).tag = TAG_CHAR;
-                        (*v).data = c as i64;
-                        return v;
-                    }
-                    None => alloc_lisp_val(),
-                }
+                if cstr.is_null() { return None; }
+                let c = std::ffi::CStr::from_ptr(cstr).to_string_lossy().chars().nth(idx)?;
+                let v = alloc_lisp_val();
+                (*v).tag = TAG_CHAR;
+                (*v).data = c as i64;
+                Some(v)
             }
             TAG_VECTOR => {
                 let tl_vec = &*((*coll).data as *const TlVector);
-                match tl_vec.0.get(idx) {
-                    Some(rc) => rc.share_out(),
-                    None => alloc_lisp_val(),
-                }
+                tl_vec.0.get(idx).map(|rc| rc.share_out())
             }
             TAG_LIST => {
                 let mut cur = coll;
                 for _ in 0..idx {
-                    if (*cur).tag != TAG_LIST { return alloc_lisp_val(); }
+                    if (*cur).tag != TAG_LIST { return None; }
                     let cell = (*cur).data as *mut ConsCellLayout;
+                    if cell.is_null() { return None; }
                     cur = (*cell).tail;
+                    if cur.is_null() { return None; }
                 }
-                if (*cur).tag == TAG_LIST {
-                    let cell = (*cur).data as *mut ConsCellLayout;
-                    let head = (*cell).head;
-                    lisp_val_incref(head);
-                    head
-                } else {
-                    alloc_lisp_val()
-                }
+                if (*cur).tag != TAG_LIST { return None; }
+                let cell = (*cur).data as *mut ConsCellLayout;
+                if cell.is_null() { return None; }
+                let head = (*cell).head;
+                lisp_val_incref(head);
+                Some(head)
             }
-            _ => alloc_lisp_val(),
+            _ => None,
         }
-    };
-    // coll and index are borrowed: released by the RefCountOptimizer at last use.
-    result
+    }
+}
+
+/// nth: retrieve by numeric index (list + vector + string)
+///
+/// `coll` and `index` are borrowed: released by the RefCountOptimizer at
+/// last use.
+#[unsafe(no_mangle)]
+pub extern "C" fn runtime_poly_nth(coll: *mut LispValLayout, index: *mut LispValLayout) -> *mut LispValLayout {
+    poly_nth_opt(coll, index).unwrap_or_else(|| {
+        let idx = if index.is_null() { 0 } else { unsafe { (*index).data } };
+        let what = if coll.is_null() { "null" } else { tag_name(unsafe { (*coll).tag }) };
+        access_miss("nth", format!(
+            "index {idx} out of range for {what} of length {}", receiver_len(coll)))
+    })
+}
+
+/// `(nth xs i d)` — the defaulted arity (§3.1's escape hatch).
+#[unsafe(no_mangle)]
+pub extern "C" fn runtime_poly_nth_default(
+    coll: *mut LispValLayout, index: *mut LispValLayout,
+    default: *mut LispValLayout) -> *mut LispValLayout {
+    poly_nth_opt(coll, index).unwrap_or_else(|| share_default(default))
 }
 
 /// conj: type-aware add — prepend for lists, append for vectors, add for sets, assoc pair for maps
@@ -2302,41 +2376,59 @@ pub extern "C" fn runtime_str(args: *const *mut LispValLayout, count: u64) -> *m
 }
 
 /// `(char-at s i)` — the char starting at BYTE offset `i` of a UTF-8
-/// string; boxed Char, or nil past the end / on a non-boundary offset /
-/// on a non-string receiver. THE low-level primitive StrSeq steps on
-/// (byte offsets keep stepping O(1); the byte width derives from the
-/// codepoint in userland).
+/// string. THE low-level primitive StrSeq steps on (byte offsets keep
+/// stepping O(1); the byte width derives from the codepoint in userland).
+///
+/// An ACCESS: past the end, on a non-boundary offset, or on a non-string
+/// receiver it TRAPS. `core.tlsp` uses it BOTH ways and says which is which
+/// — `(char-at s i)` where a char must be there (the `first` impls),
+/// `(char-at s i nil)` where the question is whether one is (`seq`, `rest`,
+/// `strseq-count`). String emptiness is the latter.
+fn char_at_opt(s: *mut LispValLayout, index: *mut LispValLayout) -> Option<char> {
+    unsafe {
+        if s.is_null() || (*s).tag != TAG_STRING || index.is_null() {
+            return None;
+        }
+        let cstr = (*s).data as *const i8;
+        if cstr.is_null() { return None; }
+        let bytes = std::ffi::CStr::from_ptr(cstr).to_bytes();
+        let idx = (*index).data;
+        if idx < 0 || idx as usize >= bytes.len() {
+            return None;
+        }
+        std::str::from_utf8(&bytes[idx as usize..])
+            .ok()
+            .and_then(|rest| rest.chars().next())
+    }
+}
+
+fn boxed_char(c: char) -> *mut LispValLayout {
+    let v = alloc_lisp_val();
+    unsafe {
+        (*v).tag = TAG_CHAR;
+        (*v).data = c as i64;
+    }
+    v
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn runtime_char_at(s: *mut LispValLayout, index: *mut LispValLayout) -> *mut LispValLayout {
-    let decoded = unsafe {
-        if s.is_null() || (*s).tag != TAG_STRING || index.is_null() {
-            None
-        } else {
-            let cstr = (*s).data as *const i8;
-            if cstr.is_null() { None } else {
-                let bytes = std::ffi::CStr::from_ptr(cstr).to_bytes();
-                let idx = (*index).data;
-                if idx < 0 || idx as usize >= bytes.len() {
-                    None
-                } else {
-                    std::str::from_utf8(&bytes[idx as usize..])
-                        .ok()
-                        .and_then(|rest| rest.chars().next())
-                }
-            }
-        }
-    };
-    let result = alloc_lisp_val();
-    unsafe {
-        match decoded {
-            Some(c) => {
-                (*result).tag = TAG_CHAR;
-                (*result).data = c as i64;
-            }
-            None => (*result).tag = TAG_NIL,
-        }
-    }
-    result
+    char_at_opt(s, index).map(boxed_char).unwrap_or_else(|| {
+        let idx = if index.is_null() { 0 } else { unsafe { (*index).data } };
+        access_miss("char-at", format!(
+            "byte offset {idx} is past the end of the string, or not a char boundary"))
+    })
+}
+
+/// `(char-at s i d)` — the defaulted arity. This is the form `core.tlsp`'s
+/// string seq is written against: `(seq s)` for a String is literally
+/// `(if (char-at s 0 nil) s nil)`, i.e. string emptiness IS char-at's miss.
+/// The bare arity is the ACCESS (it feeds `first`); this one is the QUERY.
+#[unsafe(no_mangle)]
+pub extern "C" fn runtime_char_at_default(
+    s: *mut LispValLayout, index: *mut LispValLayout,
+    default: *mut LispValLayout) -> *mut LispValLayout {
+    char_at_opt(s, index).map(boxed_char).unwrap_or_else(|| share_default(default))
 }
 
 /// `(char-int c)` — the Unicode codepoint of a Char, as a raw i64
