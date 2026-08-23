@@ -4756,6 +4756,53 @@ mod codegen_test {
     }
 
     #[test]
+    fn test_pprint_breaks_only_where_a_collection_nests() {
+        // `println` puts a nested value on ONE line, which is unreadable past
+        // two levels — and `(fn-type f)` answers exactly that. `pprint` breaks
+        // a collection across lines ONLY when it contains another collection,
+        // so a leaf like `{:type "Int" :rep :Native}` stays inline where the
+        // break would be pure noise.
+        let mut lisp = new_lisp();
+        // leaf collections: inline, no newline at all
+        assert_eq!(lisp.eval("(pp-str [1 2 3] 0)").unwrap(), "[1 2 3]");
+        assert_eq!(lisp.eval("(pp-str (list 1 2) 0)").unwrap(), "(1 2)");
+        // nesting: broken, and the inner leaf still inline
+        assert_eq!(lisp.eval("(pp-str [[1 2]] 0)").unwrap(), "[\n  [1 2]\n]");
+        // strings are QUOTED, unlike the ordinary printer — `{:type "Int"}`
+        // and a bare `Int` are different answers and unquoted output cannot
+        // say which one you got.
+        assert_eq!(lisp.eval("(pp-str \"hi\" 0)").unwrap(), "\"hi\"");
+        assert_eq!(lisp.eval("(pp-str [\"a\"] 0)").unwrap(), "[\"a\"]");
+        // empty collections do not sprout a blank line
+        assert_eq!(lisp.eval("(pp-str [] 0)").unwrap(), "[]");
+        assert_eq!(lisp.eval("(pp-str {} 0)").unwrap(), "{}");
+    }
+
+    #[test]
+    fn test_pprint_accepts_a_scalar_via_pp_boxed() {
+        // `pprint` hands `pp-str` a BOXED value on purpose. Without it a
+        // statically scalar argument specializes `pp-str` with `x@Int` and
+        // its UNREACHABLE `(keys x)` branch is compiled against an Int
+        // receiver — `runtime_map_keys(i64)`, an LLVM verification failure.
+        //
+        // The workaround has to be a UNION, because an annotation cannot
+        // widen: `(@ x Any)` infers `meet(Int, Any)` = `Int` and is then
+        // elided as `coerce(Int^Native -> Int^Native)`. A union's rep is
+        // boxed and `meet` cannot erase it. Both halves are pinned as
+        // `#[ignore]`d repros in `tests/known_footguns.rs`; when either is
+        // fixed, `pp-boxed` should become deletable.
+        let mut lisp = new_lisp();
+        assert_eq!(lisp.eval("(get (inferred-type (pp-boxed 5)) :rep)").unwrap(), ":Boxed",
+            "pp-boxed exists to change the REP, which is what the failure keys on");
+        assert_eq!(lisp.eval("(pp-boxed 5)").unwrap(), "5", "…and is identity at runtime");
+        // the cases that did not compile before it
+        assert_eq!(lisp.eval("(pp-str (pp-boxed 5) 0)").unwrap(), "5");
+        assert_eq!(lisp.eval("(pp-str (pp-boxed \"hi\") 0)").unwrap(), "\"hi\"");
+        // …and a collection still formats through the same path
+        assert_eq!(lisp.eval("(pp-str (pp-boxed [[1]]) 0)").unwrap(), "[\n  [1]\n]");
+    }
+
+    #[test]
     fn test_fn_type_impls_covers_intrinsic_rows_and_is_empty_for_a_plain_fn() {
         let mut lisp = new_bare();
         // `count` is an adopted polymorphic operator: user `Function` impls
