@@ -2712,7 +2712,7 @@ pub(crate) fn tag_name(tag: u8) -> &'static str {
 ///
 /// Deliberately tag-level: it cannot see the static type, the representation
 /// or which specialization ran — `(type 5)` is `:Int` whether the value lived
-/// natively in a register or boxed on the heap. `(typeof e)` is the static
+/// natively in a register or boxed on the heap. `(inferred-type e)` is the static
 /// half of the pair (partial-operations-and-optional-types.md §3.3).
 #[unsafe(no_mangle)]
 pub extern "C" fn runtime_type_keyword(val: *mut LispValLayout) -> *mut LispValLayout {

@@ -876,12 +876,12 @@ impl<'ctx> CodeGen<'ctx> {
                 .clone();
             TypeApplicator::rewrite_calls(cs, nss, &mut clone_fn, &spec_cache);
             TypeApplicator::apply_types(cs, &mut clone_fn, *abi);
-            // Same reason as lower_type_asserts below: a `(typeof e)` inside
+            // Same reason as lower_type_asserts below: a `(inferred-type e)` inside
             // a lambda that only ever reaches codegen through runtime
-            // specialization would hit TypeOf's unreachable! arm. apply_all
+            // specialization would hit InferredType's unreachable! arm. apply_all
             // order — right after apply_types, which finalizes the types it
             // reports.
-            TypeApplicator::lower_typeof(cs, nss, &mut clone_fn);
+            TypeApplicator::lower_inferred_type(cs, nss, &mut clone_fn);
             if *abi == SpecAbi::AllBoxed {
                 // The indirect-call ABI needs a boxed return even when the
                 // body now computes a native scalar (see normalize_boxed_return).
@@ -1745,8 +1745,8 @@ the function batch was discarded and the session continues", f.name);
                 self.emit_record_type_id(dest, value),
             Instruction::MatchFail { dest, value } =>
                 self.emit_match_fail(dest, value),
-            Instruction::TypeOf { .. } =>
-                unreachable!("TypeOf must be lowered to a Const by TypeApplicator::lower_typeof before codegen"),
+            Instruction::InferredType { .. } =>
+                unreachable!("InferredType must be lowered to a Const by TypeApplicator::lower_inferred_type before codegen"),
         }
     }
 
