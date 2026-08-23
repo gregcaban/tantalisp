@@ -392,12 +392,10 @@ impl Instruction {
                 Operator::ListCons |
                 Operator::VectorNew |
                 Operator::MapNew |
-                Operator::SetNew |
-                Operator::StringConcat => args.clone(),
+                Operator::SetNew => args.clone(),
 
                 // These operations BORROW (don't consume):
-                // - ListHead/ListTail: Return reference to head/tail, don't own the list
-                // - VectorGet/VectorSet: Access elements without taking ownership
+                // - ListHead: returns a reference to the head, doesn't own the list
                 // - Arithmetic/Comparisons: Pure operations, don't transfer ownership
                 _ => vec![]
             }

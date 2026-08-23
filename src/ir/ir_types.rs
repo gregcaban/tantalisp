@@ -1062,42 +1062,35 @@ pub enum Operator {
         // Comparisons
         Lt, Gt, Eq, Le, Ge, Ne,
         // Logical
-        And, Or, Not,
+        Or, Not,
         // List operations
         ListNew,
         ListConcat,
         ListCons,
+        /// The monomorphic, no-tag-test head load. **Currently unreachable** —
+        /// `first`/`head`/`car` all lower to `First`, which calls
+        /// `runtime_poly_first_fn`. Kept ON PURPOSE, unlike the rest of the
+        /// superseded monomorphic family (deleted 2026-08-23b): waking it is a
+        /// named perf item in `partial-operations-and-optional-types.md`,
+        /// because every seq step currently pays an opaque out-of-line call
+        /// that LLVM cannot fold against the enclosing guard. What is missing
+        /// is the SELECTION logic — choosing this over `First` when the
+        /// receiver's type is statically a List — not this emission.
         ListHead,
-        ListTail,
-        ListLen,
         // Vector operations
         VectorNew,
-        VectorGet,
-        VectorSet,
-        VectorLen,
-        VectorPush,
         // Map operations
         MapNew,
-        MapGet,
-        MapAssoc,
         MapDissoc,
-        MapContains,
         MapKeys,
         MapVals,
-        MapLen,
         MapMerge,
         // Set operations
         SetNew,
-        SetContains,
-        SetAdd,
         SetRemove,
         SetUnion,
         SetIntersection,
         SetDifference,
-        SetLen,
-        // String operations
-        StringConcat,
-        StringLen,
         // Polymorphic collection operations (runtime tag dispatch)
         Count,       // count: any collection or string → Int
         Conj,        // conj: add element (type-aware)
@@ -1234,35 +1227,22 @@ impl Operator {
             Add | Sub | Mul | Div | Mod => vec![Type::Numeric, Type::Numeric],
             Lt | Gt | Le | Ge => vec![Type::Numeric, Type::Numeric],
             Eq | Ne => vec![Type::Any, Type::Any],
-            And | Or => vec![Type::Bool, Type::Bool],
+            Or => vec![Type::Bool, Type::Bool],
             Not => vec![Type::Bool],
-            ListHead | ListTail | ListLen => vec![Type::list_of_any()],
+            ListHead => vec![Type::list_of_any()],
             ListCons => vec![Type::Any, Type::list_of_any()],
             ListNew | ListConcat => vec![],
-            VectorGet => vec![Type::vector_of_any(), Type::Int],
-            VectorSet => vec![Type::vector_of_any(), Type::Int, Type::Any],
-            VectorLen => vec![Type::vector_of_any()],
             VectorNew => vec![],
-            VectorPush => vec![Type::vector_of_any(), Type::Any],
             MapNew => vec![],
-            MapGet => vec![Type::map_of_any(), Type::Any],
-            MapAssoc => vec![Type::map_of_any(), Type::Any, Type::Any],
             MapDissoc => vec![Type::map_of_any(), Type::Any],
-            MapContains => vec![Type::map_of_any(), Type::Any],
             MapKeys => vec![Type::map_of_any()],
             MapVals => vec![Type::map_of_any()],
-            MapLen => vec![Type::map_of_any()],
             MapMerge => vec![Type::map_of_any(), Type::map_of_any()],
             SetNew => vec![],
-            SetContains => vec![Type::set_of_any(), Type::Any],
-            SetAdd => vec![Type::set_of_any(), Type::Any],
             SetRemove => vec![Type::set_of_any(), Type::Any],
             SetUnion => vec![Type::set_of_any(), Type::set_of_any()],
             SetIntersection => vec![Type::set_of_any(), Type::set_of_any()],
             SetDifference => vec![Type::set_of_any(), Type::set_of_any()],
-            SetLen => vec![Type::set_of_any()],
-            StringConcat => vec![Type::String, Type::String],
-            StringLen => vec![Type::String],
             // Polymorphic ops: first arg is any collection, no backward narrowing
             Count | EmptyQ | Seq | First | Rest => vec![Type::Any],
             Conj => vec![Type::Any, Type::Any],
@@ -1472,7 +1452,7 @@ impl Operator {
                 }
             },
             Lt | Gt | Eq | Le | Ge | Ne => Type::Bool,
-            And | Or => Type::Bool,
+            Or => Type::Bool,
             Not => {
                     if matches!(arg_types.first(), Some(Type::Bool)) {
                         Type::Bool
@@ -1481,7 +1461,7 @@ impl Operator {
                     }
             },
             // PROJECT — `ListHead`/`VectorGet` are the monomorphic list/vector
-            ListHead | VectorGet => arg(0).and_then(Type::elem).cloned().unwrap_or(Type::Any),
+            ListHead => arg(0).and_then(Type::elem).cloned().unwrap_or(Type::Any),
 
             // PROJECT — `first` ITERATES, so a Map yields an entry, not a value.
             // The element type is honest: an empty collection traps rather
@@ -1531,11 +1511,9 @@ impl Operator {
                     None => v,
                 }
             }
-            MapGet => arg(0).and_then(Type::map_value).cloned().unwrap_or(Type::Any),
-
             // REST — PRESERVES the container (and a not-yet-derived one stays
             // not-yet-derived, same rule as `with_elem`).
-            ListTail | Rest =>
+            Rest =>
                 arg(0).filter(|t| t.elem().is_some() || t.map_key().is_some()
                     || matches!(t, Type::Bottom))
                     .cloned().unwrap_or(Type::Any),
@@ -1561,9 +1539,6 @@ impl Operator {
             },
             // WIDEN — note `cons`'s container is arg 1; every other op's is arg 0.
             ListCons => arg(1).map(|c| c.with_elem(arg_or_any(0))).unwrap_or(Type::Any),
-            VectorPush | SetAdd => arg(0).map(|c| c.with_elem(arg_or_any(1)))
-                .unwrap_or(Type::Any),
-            VectorSet => arg(0).map(|c| c.with_elem(arg_or_any(2))).unwrap_or(Type::Any),
 
             // WIDEN, Map explicit 
             Conj => match arg(0) {
@@ -1573,7 +1548,7 @@ impl Operator {
             },
             // WIDEN, Map explicit — `(assoc m k v)` widens both parameters from
             // SEPARATE args. 
-            Assoc | MapAssoc => match arg(0) {
+            Assoc => match arg(0) {
                 Some(Type::Map(k_ty, v_ty)) =>
                     Type::map(k_ty.join(arg_or_any(1)), v_ty.join(arg_or_any(2))),
                 Some(vec @ Type::Vector(..)) => vec.with_elem(arg_or_any(2)),
@@ -1595,12 +1570,8 @@ impl Operator {
             MapVals => arg(0).and_then(Type::map_value).cloned().map(Type::list)
                 .unwrap_or(Type::list_of_any()),
 
-            MapContains => Type::Bool,
-            ListLen | VectorLen | MapLen | SetLen => Type::Int,
-            StringConcat => Type::String,
-            StringLen => Type::Int,
             Count => Type::Int, 
-            EmptyQ | ContainsQ | SetContains => Type::Bool, 
+            EmptyQ | ContainsQ => Type::Bool,
             IsSymbol | IsKeyword | IsString | IsList | IsNil | IsNumber | IsInt
             | IsFloat | IsChar | IsBool | IsFn | IsMap | IsVector | IsSet => Type::Bool,
             Println => Type::Any, // returns nil
@@ -1629,8 +1600,7 @@ impl Operator {
         match self {
             // -> *mut LispValLayout
             Count | First | Rest | Seq | EmptyQ | Get | Nth | Conj | ContainsQ
-            | SetContains | MapGet | MapContains | ListHead | VectorGet
-            | RecordGetDyn | CharAt | TypeName => Rep::Boxed,
+            | ListHead | RecordGetDyn | CharAt | TypeName => Rep::Boxed,
             // everything else: rep follows the type
             _ => Rep::canonical(ty),
         }
@@ -2108,7 +2078,6 @@ use super::*;
     #[test]
     fn test_required_arg_types_logical() {
         use Operator::*;
-        assert_eq!(And.required_arg_types(), vec![Type::Bool, Type::Bool]);
         assert_eq!(Or.required_arg_types(), vec![Type::Bool, Type::Bool]);
         assert_eq!(Not.required_arg_types(), vec![Type::Bool]);
     }
@@ -2119,24 +2088,12 @@ use super::*;
         assert_eq!(ListNew.required_arg_types(), vec![]);
         assert_eq!(ListCons.required_arg_types(), vec![Type::Any, Type::list_of_any()]);
         assert_eq!(ListHead.required_arg_types(), vec![Type::list_of_any()]);
-        assert_eq!(ListTail.required_arg_types(), vec![Type::list_of_any()]);
-        assert_eq!(ListLen.required_arg_types(), vec![Type::list_of_any()]);
     }
 
     #[test]
     fn test_required_arg_types_vector() {
         use Operator::*;
         assert_eq!(VectorNew.required_arg_types(), vec![]);
-        assert_eq!(VectorGet.required_arg_types(), vec![Type::vector_of_any(), Type::Int]);
-        assert_eq!(VectorSet.required_arg_types(), vec![Type::vector_of_any(), Type::Int, Type::Any]);
-        assert_eq!(VectorLen.required_arg_types(), vec![Type::vector_of_any()]);
-    }
-
-    #[test]
-    fn test_required_arg_types_string() {
-        use Operator::*;
-        assert_eq!(StringConcat.required_arg_types(), vec![Type::String, Type::String]);
-        assert_eq!(StringLen.required_arg_types(), vec![Type::String]);
     }
 
     #[test]
@@ -2152,7 +2109,7 @@ use super::*;
             assert_eq!(result, Type::Numeric,
                 "{:?} with its Numeric required args should return Numeric", op);
         }
-        for op in [Lt, Gt, Le, Ge, Eq, Ne, And, Or] {
+        for op in [Lt, Gt, Le, Ge, Eq, Ne, Or] {
             let required = op.required_arg_types();
             let result = op.result_type(&required);
             assert_eq!(result, Type::Bool, "{:?} with required args should return Bool", op);
@@ -2355,7 +2312,7 @@ use super::*;
         //
         // Route 1: every element READ is boxed regardless of what it reads.
         use Operator::*;
-        for op in [First, Get, Nth, Rest, Seq, Count, ListHead, VectorGet, MapGet] {
+        for op in [First, Get, Nth, Rest, Seq, Count, ListHead] {
             assert_eq!(Rep::Boxed, op.dest_rep(&Type::Numeric),
                 "{op:?} must box its dest — a Numeric element would otherwise
                  land in a register with no decided width");
@@ -2678,14 +2635,12 @@ use super::*;
         assert_eq!(Type::list(Int), ListCons.result_type(&[Int, Type::list(Bottom)]));
         assert_eq!(Type::list(Union(vec![Int, String])),
             ListCons.result_type(&[String, Type::list(Int)]));
-        // Everyone else's container is arg 0.
+        // Everyone else's container is arg 0. `Conj` is the surviving WIDEN
+        // op now that the monomorphic family is gone (2026-08-23b).
         assert_eq!(Type::vector(Union(vec![Int, String])),
-            VectorPush.result_type(&[Type::vector(Int), String]));
+            Conj.result_type(&[Type::vector(Int), String]));
         assert_eq!(Type::set(Union(vec![Int, String])),
-            SetAdd.result_type(&[Type::set(Int), String]));
-        // VectorSet's value is arg 2 — arg 1 is the INDEX and must not be joined.
-        assert_eq!(Type::vector(Union(vec![Int, String])),
-            VectorSet.result_type(&[Type::vector(Int), Int, String]));
+            Conj.result_type(&[Type::set(Int), String]));
     }
 
     #[test]
@@ -2742,13 +2697,13 @@ use super::*;
         assert_eq!(Any, ListHead.result_type(&[list.clone()]));
         assert_eq!(list, Rest.result_type(&[list.clone()]));
         assert_eq!(list, ListCons.result_type(&[Any, list.clone()]));
-        assert_eq!(vector, VectorPush.result_type(&[vector.clone(), Any]));
+        assert_eq!(vector, Conj.result_type(&[vector.clone(), Any]));
         // Non-collection / missing args degrade to Any, never to Bottom: a
         // Bottom claim would make the value vanish from every phi it reaches.
         assert_eq!(Any, First.result_type(&[Int]));
         assert_eq!(Any, First.result_type(&[]));
         assert_eq!(Any, ListCons.result_type(&[]));
-        assert_eq!(Any, VectorPush.result_type(&[Int, Int]));
+        assert_eq!(Any, Conj.result_type(&[Int, Int]));
     }
 
     #[test]

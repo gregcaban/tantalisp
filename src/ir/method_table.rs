@@ -529,7 +529,7 @@ mod method_table_tests {
         // Nothing to expand: required_arg_types has no Numeric.
         assert_eq!(dispatches(&entry(Operator::Not)), vec![vec![Type::Bool]]);
         assert_eq!(dispatches(&entry(Operator::Eq)), vec![vec![Type::Any, Type::Any]]);
-        assert_eq!(dispatches(&entry(Operator::StringLen)), vec![vec![Type::String]]);
+        assert_eq!(dispatches(&entry(Operator::CharInt)), vec![vec![Type::Char]]);
     }
 
     #[test]
