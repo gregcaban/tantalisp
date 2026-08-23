@@ -4472,6 +4472,37 @@ mod codegen_test {
     }
 
     #[test]
+    fn assoc_preserves_the_element_tag_for_every_scalar_type() {
+        // Characterization, NOT a regression test — read the note below
+        // before trusting it to pin anything.
+        //
+        // `assoc` on a vector goes through `Operator::Assoc` and
+        // `runtime_poly_assoc`. It does NOT reach `Operator::VectorSet`:
+        // only `("vec", VectorNew)` has a source-name mapping, and nothing in
+        // `src/` constructs `VectorGet`/`VectorSet` at all — they are dead
+        // code, the same status as `Operator::ListHead`.
+        //
+        // That matters because `VectorSet` *does* contain the boxing-by-LLVM-
+        // value-kind defect (`is_pointer_value()` else `box_int`, which
+        // cannot tell native Char, Bool and Int apart — they are all `i64`).
+        // It was fixed 2026-08-23b, but **an A/B confirmed the pre-fix build
+        // passes this test too**, because this test never reaches it. Anyone
+        // waking `VectorSet` needs a test that actually constructs the
+        // instruction; this one will not warn them.
+        //
+        // What it does cover is worth having on its own: the polymorphic
+        // assoc path preserving the runtime TAG of each scalar type.
+        // `(type x)` is the runtime tag, so it asserts what was stored rather
+        // than what it prints as.
+        let mut lisp = new_bare();
+        assert_eq!(lisp.eval("(type (nth (assoc [1 2] 0 \\a) 0))").unwrap(), ":Char");
+        assert_eq!(lisp.eval("(nth (assoc [1 2] 0 \\a) 0)").unwrap(), "\\a");
+        assert_eq!(lisp.eval("(type (nth (assoc [1 2] 0 true) 0))").unwrap(), ":Bool");
+        assert_eq!(lisp.eval("(type (nth (assoc [1 2] 0 7) 0))").unwrap(), ":Int");
+        assert_eq!(lisp.eval("(type (nth (assoc [1 2] 0 1.5) 0))").unwrap(), ":Float");
+    }
+
+    #[test]
     fn test_typeof_answers_per_specialized_clone() {
         // The reason it is an instruction resolved after inference rather
         // than a build-time constant fold: ONE source form, one answer per
