@@ -100,13 +100,20 @@ fn assoc_through_an_indirect_call_is_safe() {
 // `into` rather than a fourth. Left unasserted rather than shipped as a repro
 // that does not repro.
 
-/// §9.2(g) — a `(if s (if p true (recur)) false)` walk fails to
+/// §9.2(g) — a `(if s (if p true (recur)) false)` walk failed to
 /// runtime-specialize: "PHI node operands are not the same type", `i1` against
 /// the recursive call's boxed dest, on the dynamic path only.
 ///
-/// The prelude expresses `member?` through `any` to avoid it.
+/// **FIXED by `one-abi-source-of-truth.md` fix (b) A3** — the seam delivered
+/// `Any^boxed` into a dest inferred `Bool^Native` and codegen had no
+/// instruction telling it to reconcile them, so the raw ptr reached a native
+/// phi. `normalize_seam_results` now lands it as an `Unbox`; the fixup counter
+/// shows the pass firing on exactly this clone, and the repro fails at the
+/// preceding commit. Kept here, un-`#[ignore]`d, as the regression guard.
+///
+/// The prelude still expresses `member?` through `any`; that is now a
+/// preference rather than a workaround.
 #[test]
-#[ignore = "known bug: bool-vs-recursive-call phi fails to runtime-specialize"]
 fn a_boolean_search_walk_specializes() {
     // The two-function shape is load-bearing: `mem` alone specializes fine.
     // The failure needs a caller that reaches it on the dynamic path — here

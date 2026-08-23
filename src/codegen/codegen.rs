@@ -557,8 +557,7 @@ impl<'ctx> RuntimeFns<'ctx> {
     }
 }
 
-/// Which reference the caller of [`CodeGen::box_value`] (and therefore
-/// [`CodeGen::emit_coerce`]) receives back.
+/// Which reference the caller of [`CodeGen::box_value`] receives back.
 ///
 /// Boxing a Native scalar always mints a fresh LispVal at rc 1 — an owned
 /// reference either way. The choice only bites on the *pass-through* case,
@@ -874,31 +873,25 @@ impl<'ctx> CodeGen<'ctx> {
             let mut clone_fn = cs.functions.get(id)
                 .ok_or(anyhow!("runtime_specialise: Function not found for clone_id: {id}"))?
                 .clone();
-            TypeApplicator::rewrite_calls(cs, nss, &mut clone_fn, &spec_cache);
-            TypeApplicator::apply_types(cs, &mut clone_fn, *abi);
-            // Same reason as lower_type_asserts below: a `(inferred-type e)` inside
-            // a lambda that only ever reaches codegen through runtime
-            // specialization would hit InferredType's unreachable! arm. apply_all
-            // order — right after apply_types, which finalizes the types it
-            // reports.
-            TypeApplicator::lower_inferred_type(cs, nss, &mut clone_fn);
-            if *abi == SpecAbi::AllBoxed {
-                // The indirect-call ABI needs a boxed return even when the
-                // body now computes a native scalar (see normalize_boxed_return).
-                TypeApplicator::normalize_boxed_return(cs, &mut clone_fn);
-            }
-            TypeApplicator::insert_numeric_coercions(cs, nss, &mut clone_fn);
-            TypeApplicator::normalize_call_args(cs, &mut clone_fn)?;
-            // Was MISSING from this path until SP1 commit 1: a TypeAssert (an
-            // annotated param) or Narrow (occurrence narrowing — present in
-            // every `(if s …)` body a HOF pulls through here) surviving into
-            // codegen hits its unreachable! arm. apply_all order.
-            TypeApplicator::lower_type_asserts(cs, &mut clone_fn)?;
-            // apply_all order: LAST of the applicator passes, so it sees final
-            // reps. Must run BEFORE RefCountOptimizer — the whole reason this
-            // boxing lives in the IR is so the refcount pass can see it and
-            // place the release (one-abi-source-of-truth.md §4.2).
-            TypeApplicator::normalize_operand_reps(cs, &mut clone_fn)?;
+            // ONE pass list, shared with `apply_all` — this used to be a
+            // hand-maintained second copy and drifted three times; a pass
+            // missing here is a silent miscompile confined to runtime-minted
+            // clones. `abi` is the only thing the two paths legitimately
+            // differ on (one-abi-source-of-truth.md §4.3).
+            TypeApplicator::run_pipeline(cs, nss, &mut clone_fn, *abi, &spec_cache)?;
+            cs.functions.insert(*id, clone_fn);
+        }
+
+        // SECOND SWEEP, for the same reason the emitter declares all
+        // signatures before emitting any body: a call seam's result arrives in
+        // the CALLEE's return rep, and `apply_types` only finalizes that in
+        // the loop above. RefCountOptimizer runs here too — after the boxes
+        // it has to place releases for exist.
+        for (id, _) in &to_compile {
+            let mut clone_fn = cs.functions.get(id)
+                .ok_or(anyhow!("runtime_specialise: clone {id} vanished before the rep sweep"))?
+                .clone();
+            TypeApplicator::finalize_reps(cs, &mut clone_fn)?;
             RefCountOptimizer::run(&mut clone_fn)?;
             cs.functions.insert(*id, clone_fn);
         }
@@ -1498,12 +1491,13 @@ the function batch was discarded and the session continues", f.name);
         if matches!(return_type, Type::Bottom) {
             bail!("Cannot compute_fn_signature returning abstract {return_type} type");
         }
-        // Return rep is the type's canonical rep for now (a rep field on
-        // Function returns arrives with the M2 boxed-return clone shape).
-        // The table itself is `llvm_type`'s — this arm used to be a third
-        // copy of it, which is how a native `Char` return stayed
-        // inexpressible long after `metadata_type` said `Char` was `i64`.
-        let ret = self.llvm_type(&TypeRep::of(return_type.clone()))
+        // `TypeRep::of_return` is THE rule for a return's rep, shared with
+        // the IR's `normalize_seam_results` so the signature this emits and
+        // the rep a caller expects cannot be derived differently. The LLVM
+        // table is `llvm_type`'s — this arm used to be a third copy of it,
+        // which is how a native `Char` return stayed inexpressible long after
+        // `metadata_type` said `Char` was `i64`.
+        let ret = self.llvm_type(&TypeRep::of_return(return_type))
             .map_err(|e| anyhow!("Cannot compute_fn_signature returning {return_type}: {e}"))?;
         Ok(ret.fn_type(&param_types, false))
     }
@@ -1693,9 +1687,10 @@ the function batch was discarded and the session continues", f.name);
                 )?.try_as_basic_value().basic()
                     .ok_or(anyhow!("runtime_method_dispatch returned void"))?;
 
-                // Boxed ptr out of the runtime; land it at the dest's rep.
-                let bound = self.land_boxed_result(dest, result, "MethodCall")?;
-                self.bind_ssa(dest, bound);
+                // A boxed ptr out of the runtime, and the IR now SAYS so:
+                // `normalize_seam_results` gave this dest the boxed rep and
+                // put any landing coercion in the block as a real instruction.
+                self.bind_ssa(dest, result);
                 Ok(())
             },
             Instruction::MakeRecord { dest, type_id, args } => {
@@ -2108,9 +2103,7 @@ the function batch was discarded and the session continues", f.name);
         Ok(())
     }
 
-    /// The only native→native widening the language has. Value-level so that
-    /// `emit_coerce` and the `Instruction::Coerce` arm share one implementation
-    /// rather than each growing its own.
+    /// The only native→native widening the language has.
     fn build_int_to_float(&mut self, v: IntValue<'ctx>) -> Result<FloatValue<'ctx>> {
         Ok(self.builder.build_signed_int_to_float(v, self.ctx.f64_type(), "i64 to f64 coercion")?)
     }
@@ -2397,15 +2390,13 @@ the function batch was discarded and the session continues", f.name);
                 self.builder.position_at_end(merge_bb);
                 let phi = self.builder.build_phi(self.ptr_type, "call_result")?;
                 phi.add_incoming(&[(&call_result, call_bb_end), (&err_val, not_fn_bb_end)]);
-                // The trampoline ABI returns a boxed ptr, but when the callee's
-                // function type is statically known, `apply_types` records this
-                // dest at the return type's CANONICAL rep — honor it, same
-                // boundary contract as MethodCall's dynamic path. (Found via a
-                // `match` arm calling an immediately-invoked lambda: the raw
-                // ptr flowed into a native-int phi and failed verification.)
-                let phi_val = phi.as_basic_value();
-                let bound = self.land_boxed_result(dest, phi_val, "indirect call")?;
-                self.bind_ssa(dest, bound);
+                // The trampoline ABI returns a boxed ptr and the dest's rep now
+                // says exactly that — `normalize_seam_results` reconciles it in
+                // the IR, where `RefCountOptimizer` can see the box and release
+                // it. (This seam used to reconcile inline against a dest
+                // `apply_types` had recorded at the CANONICAL rep, which both
+                // hid a leak and made the rep a lie.)
+                self.bind_ssa(dest, phi.as_basic_value());
 
                 // This IR block split into multiple LLVM blocks; `merge_bb` is now
                 // its exit. Re-point the block map so the IR-block terminator emits
@@ -2553,68 +2544,6 @@ the function batch was discarded and the session continues", f.name);
             Type::String => self.unbox_string(ptr)?.into(),
             _ => bail!("Cannot unbox to type: {}", ty)
         })
-    }
-
-    /// **The emission counterpart of [`coerce`].**
-    ///
-    /// `coerce()` already decides WHAT has to happen to move a value between
-    /// two `TypeRep`s; this emits it. Every boxed↔native boundary should go
-    /// through the pair, so that the decision and the emission cannot drift
-    /// apart — which is the failure mode this whole file's group B was built
-    /// out of (`one-abi-source-of-truth.md`).
-    ///
-    /// `own` only matters when the result is a pass-through boxed ptr; see
-    /// [`BoxOwnership`].
-    fn emit_coerce(
-        &mut self,
-        val: BasicValueEnum<'ctx>,
-        from: &TypeRep,
-        to: &TypeRep,
-        own: BoxOwnership,
-    ) -> Result<BasicValueEnum<'ctx>> {
-        Ok(match coerce(from, to)? {
-            // Boxed→Boxed is the one Elide where `own` still means something:
-            // the value is already the ptr the caller wanted, so nothing is
-            // emitted, but an OWNED result still has to carry a reference.
-            // Without this, `emit_coerce(v, boxed, boxed, Owned)` and
-            // `box_value(v, ty, Boxed, Owned)` — the same request, two
-            // spellings — would disagree about the refcount. Unreachable
-            // today (the only caller borrows); wrong to leave as a trap.
-            CoerceAction::Elide => {
-                if own == BoxOwnership::Owned && from.rep == Rep::Boxed {
-                    self.call_retain(val)?;
-                }
-                val
-            }
-            CoerceAction::Box => self.box_value(val, &from.ty, from.rep, own)?.into(),
-            CoerceAction::UnboxChecked => self.unbox_to(val.into_pointer_value(), &to.ty)?,
-            CoerceAction::Coerce { from, to } => match (&from, &to) {
-                (Type::Int, Type::Float) => self.build_int_to_float(val.into_int_value())?.into(),
-                _ => bail!("emit_coerce: no emit path for the native widening {from} -> {to}"),
-            },
-        })
-    }
-
-    /// Land a value that arrived as a boxed ptr from an ALL-POINTER seam
-    /// (`runtime_method_dispatch`, the trampoline, `runtime_specialize_and_call`)
-    /// at the rep `apply_types` recorded for `dest`.
-    ///
-    /// These seams carry no rep information of their own — a `transmute` to
-    /// `fn(ptr, …) -> ptr` has no type checking — so the reconciliation has to
-    /// happen here, by hand, against what the IR says the dest is. Doing it
-    /// once means the seams cannot disagree with each other.
-    ///
-    /// The result is a BORROW: the seam returns a value the runtime already
-    /// owns, and the `RefCountOptimizer` governs this SSA's lifetime.
-    fn land_boxed_result(
-        &mut self,
-        dest: &TypedValue,
-        ptr: BasicValueEnum<'ctx>,
-        seam: &str,
-    ) -> Result<BasicValueEnum<'ctx>> {
-        let from = TypeRep::boxed(dest.ty.ty.clone());
-        self.emit_coerce(ptr, &from, &dest.ty, BoxOwnership::Borrowed)
-            .map_err(|e| anyhow!("{seam} result cannot be landed at dest {}: {e}", dest.ty))
     }
 
     fn emit_unbox(&mut self, dest: &TypedValue, value: &SsaId, expected_type: &Type) -> Result<()> {

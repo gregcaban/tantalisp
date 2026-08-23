@@ -258,6 +258,24 @@ impl TypeRep {
     pub fn native(ty: Type) -> TypeRep {
         TypeRep { ty, rep: Rep::Native }
     }
+
+    /// **The representation a function delivers its RETURN value in** — the
+    /// one rule, in one place.
+    ///
+    /// `Function` carries a bare `return_type` and no rep field, so the rep is
+    /// derived, and it was derived independently by `compute_fn_signature`
+    /// (deciding the LLVM signature) and by every caller-side seam (deciding
+    /// what arrived). Two derivations of one fact, with nothing checking they
+    /// agree, is the shape `one-abi-source-of-truth.md` exists to remove — so
+    /// both now call this.
+    ///
+    /// An `AllBoxed` clone gets a boxed return WITHOUT a second rule here:
+    /// `normalize_boxed_return` rewrites its `return_type` to `Any`, whose
+    /// canonical rep is already `Boxed`. That is why no rep field is needed
+    /// yet — and when one arrives, this is the only arm that changes.
+    pub fn of_return(return_type: &Type) -> TypeRep {
+        TypeRep::of(return_type.clone())
+    }
 }
 
 impl Type {
