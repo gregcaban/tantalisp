@@ -2327,7 +2327,7 @@ pub extern "C" fn runtime_poly_contains(coll: *mut LispValLayout, key: *mut Lisp
     result
 }
 
-/// empty?: is collection empty → returns boxed bool
+/// empty?: is collection empty → returns a RAW i64 0/1 (see below)
 #[unsafe(no_mangle)]
 pub extern "C" fn runtime_poly_empty_q(coll: *mut LispValLayout) -> i64 {
     // A RAW i64 (0/1), not a boxed Bool. `empty?` is the guard of every seq

@@ -3252,7 +3252,7 @@ the function batch was discarded and the session continues", f.name);
                     raw.into_int_value(),
                     self.ctx.i64_type().const_zero(),
                     "empty_q_bit")?;
-                Ok(self.box_bool(bit)?.into())
+                Ok(bit.into())
             }
             Operator::Count | Operator::First | Operator::Rest | Operator::Seq => {
                 let coll = self.ensure_boxed(&args[0])?;
