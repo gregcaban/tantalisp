@@ -494,11 +494,16 @@ mod ir_lowering_tests {
         let ns = lower_expr_to_namespace(&expr).expect("Failed to lower");
         let toplevel = get_toplevel_function(&ns).expect("No toplevel function");
 
-        // Empty quoted list should emit nil (Unit constant)
-        let unit_count = count_instructions(toplevel, |inst| {
+        // `'()` lowers to the EmptyList constant, not to nil — phase 2 gave
+        // the empty list its own value, reversing the early `'()`-is-nil call.
+        let empty_count = count_instructions(toplevel, |inst| {
+            matches!(inst, Instruction::Const { value: Constant::EmptyList, .. })
+        });
+        assert_eq!(empty_count, 1, "'() should lower to Constant::EmptyList");
+        let nil_count = count_instructions(toplevel, |inst| {
             matches!(inst, Instruction::Const { value: Constant::Nil, .. })
         });
-        assert_eq!(unit_count, 1, "Empty quoted list should be Unit/nil");
+        assert_eq!(nil_count, 0, "…and NOT to nil");
     }
 
     #[test]

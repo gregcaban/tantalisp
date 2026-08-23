@@ -109,6 +109,26 @@ fn builtin_seq(args: &[SExpr]) -> Result<SExpr> {
     }
 }
 
+/// `(empty? coll)` — the emptiness QUESTION the total seq protocol is built
+/// around (partial-operations-and-optional-types.md §3.2). The prelude guards
+/// every walk with it, so the interpreter needs it or nothing loads.
+///
+/// nil counts as empty, matching the JIT's `runtime_poly_empty_q`.
+fn builtin_empty_q(args: &[SExpr]) -> Result<SExpr> {
+    let [coll] = args else { bail!("empty? requires exactly 1 argument") };
+    let empty = match coll {
+        SExpr::List(xs) | SExpr::Vector(xs) | SExpr::Set(xs) => xs.is_empty(),
+        SExpr::Map(pairs) => pairs.is_empty(),
+        SExpr::String(s) => s.is_empty(),
+        // The interpreter has no distinct nil variant — nil is the empty
+        // list here — so `SExpr::List([])` above already covers it.
+        // Not a collection: no elements to speak of, same answer the JIT's
+        // builtin gives for an unrecognised receiver.
+        _ => true,
+    };
+    Ok(SExpr::Bool(empty))
+}
+
 fn builtin_cons(args: &[SExpr]) -> Result<SExpr> {
     if args.len() != 2 {
         bail!("cons requires exactly 2 arguments");
@@ -396,6 +416,7 @@ impl Interpreter {
             ("cons", builtin_cons),
             ("concat", builtin_concat),
             ("seq", builtin_seq),
+            ("empty?", builtin_empty_q),
             ("first", builtin_first),
             ("rest", builtin_rest),
             ("car", builtin_first),

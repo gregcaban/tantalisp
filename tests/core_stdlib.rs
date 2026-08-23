@@ -253,7 +253,7 @@ fn empty_and_into_preserve_the_collection_kind() {
         ("(empty {:a 1})", "{}"),
         ("(empty #{1})", "#{}"),
         // '() IS nil in Tantalisp — nil-punning (core-stdlib.md §7)
-        ("(empty '(1))", "nil"),
+        ("(empty '(1))", "()"),   // an empty LIST, not nil
         ("(not-empty [])", "nil"),
         ("(not-empty [1])", "[1]"),
         ("(into [] '(1 2))", "[1 2]"),
@@ -301,11 +301,11 @@ fn slicing() {
 fn slicing_past_the_end() {
     evals(&[
         ("(take-last 9 [1 2 3])", "(1 2 3)"),
-        ("(drop-last 9 [1 2 3])", "nil"),
-        ("(take -1 [1 2 3])", "nil"),
+        ("(drop-last 9 [1 2 3])", "()"),
+        ("(take -1 [1 2 3])", "()"),
         ("(drop -1 [1 2 3])", "(1 2 3)"),
-        ("(take 0 [1 2 3])", "nil"),
-        ("(drop 9 [1 2 3])", "nil"),
+        ("(take 0 [1 2 3])", "()"),
+        ("(drop 9 [1 2 3])", "()"),
     ]);
 }
 
@@ -346,7 +346,7 @@ fn sorting() {
     evals(&[
         ("(sort [3 1 2])", "(1 2 3)"),
         ("(sort (list 5 3 9 1 4))", "(1 3 4 5 9)"),
-        ("(sort [])", "nil"),
+        ("(sort [])", "()"),
         ("(sort [1])", "(1)"),
         ("(sort-by (fn [x] (- 0 x)) [1 3 2])", "(3 2 1)"),
         ("(sort-with > [1 3 2])", "(3 2 1)"),

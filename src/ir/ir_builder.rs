@@ -252,7 +252,7 @@ impl<'n> IrLoweringContext<'n> {
 
     fn lower_list(&mut self, items:&[SExpr]) -> Result<SsaId> {
         match items {
-            [] => self.emit_nil(),
+            [] => self.emit_empty_list(),
             [e, SExpr::Symbol(_, ns_name)] if is_in_ns(e) => self.emit_in_ns(ns_name),
             [op, e, ty] if is_at_op(op) => {
                 let id = self.lower_expr(e)?;
@@ -510,7 +510,7 @@ impl<'n> IrLoweringContext<'n> {
 
     fn emit_quoted(&mut self, e: &SExpr) -> Result<SsaId> {
          match e {
-                SExpr::List(xs) if xs.is_empty() => self.emit_nil(),
+                SExpr::List(xs) if xs.is_empty() => self.emit_empty_list(),
                 SExpr::List(xs) => {
                     let quoted_xs: Vec<SExpr> = xs.iter()
                         .map(|x| SExpr::quoted(x.clone()))
@@ -1629,6 +1629,13 @@ impl<'n> IrLoweringContext<'n> {
         self.emit_constant(Type::list(Type::Bottom), Constant::Nil)
     }
 
+    /// `()` — the empty LIST, not nil. Phase 2 separates them
+    /// (partial-operations-and-optional-types.md §3.2): `(if '() 1 2)` is now
+    /// `1` and `(= '() nil)` is now false, both intended.
+    fn emit_empty_list(&mut self) -> Result<SsaId> {
+        self.emit_constant(Type::list(Type::Bottom), Constant::EmptyList)
+    }
+
     fn emit_type_assert(&mut self, value: SsaId, ty: &Type) -> Result<SsaId> {
         let dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, ty.clone());
         let dest_id = dest.id;
@@ -1736,8 +1743,8 @@ impl<'n> IrLoweringContext<'n> {
         Ok(result_id)
     }
 
-    /// `(first xs d)` ≡ `(if (seq xs) (first (seq xs)) d)`, built directly on
-    /// SSA values so it needs no gensym and no `let`.
+    /// `(first xs d)` ≡ `(if (empty? s) d (first s))` where `s` is `(seq xs)`,
+    /// built directly on SSA values so it needs no gensym and no `let`.
     ///
     /// Both halves go through the method table, so a user `Seqable`/`Seq`
     /// impl serves them exactly as it serves the bare arity — which is the
@@ -1747,9 +1754,13 @@ impl<'n> IrLoweringContext<'n> {
     /// `d` is lowered by the caller, in the entry block: a call evaluates all
     /// its arguments, and Clojure's `(nth coll i not-found)` is no different.
     ///
-    /// After phase 3b's trap this reads as its own proof: `(first s)` runs
-    /// only on the arm where `(seq xs)` was truthy, so it can never be the
-    /// call that traps.
+    /// The test is `empty?`, NOT the truthiness of `(seq xs)`: `seq` is TOTAL,
+    /// so its result is always truthy and branching on it would take the
+    /// then-arm for an empty collection and trap in `first` — the exact
+    /// behaviour this arity exists to avoid.
+    ///
+    /// With that test, this reads as its own proof: `(first s)` runs only on
+    /// the non-empty arm, so it can never be the call that traps.
     fn emit_first_with_default(&mut self, ns: &str, coll: SsaId, default: SsaId)
         -> Result<SsaId> {
         let coll_ty = self.get_ssa_type(coll)?.ty;
@@ -1760,9 +1771,15 @@ impl<'n> IrLoweringContext<'n> {
         let falsy_bb = self.builder.fresh_bloc();
         let merge_bb = self.builder.fresh_bloc();
 
+        let seq_ty0 = self.get_ssa_type(seq_val)?.ty;
+        let is_empty = self.lower_via_method_table(ns, "empty?", vec![seq_val], &[seq_ty0])?
+            .ok_or_else(|| anyhow!("first: core/empty? is missing from the method table"))?;
+
+        // Branches are ordered (empty → default, else → first), so the
+        // TRUTHY arm is the default and the FALSY arm does the read.
         let entry_bb = self.current_block()?;
         entry_bb.terminate(Terminator::Branch {
-            condition: seq_val, truthy_block: truthy_bb, falsy_block: falsy_bb });
+            condition: is_empty, truthy_block: falsy_bb, falsy_block: truthy_bb });
 
         self.builder.switch_block(truthy_bb);
         let seq_ty = self.get_ssa_type(seq_val)?.ty;
@@ -2146,7 +2163,14 @@ impl<'n> IrLoweringContext<'n> {
             }
             let rest_elems: Vec<SsaId> = arg_vals.split_off(fixed);
             let rest = if rest_elems.is_empty() {
-                self.emit_nil()?
+                // `()`, not nil. Clojure binds nil for an empty `& xs`, but
+                // that was only expressible here because `Nil` used to be a
+                // subtype of every list; phase 2 made them disjoint, so nil
+                // in a `List<Any>` rest param is now a type ERROR. `()` gives
+                // the same answers to everything that reads it — `(count ())`
+                // is 0, `(cons x ())` is `(x)`, `(seq ())` is nil — and it
+                // makes the declared param type true.
+                self.emit_empty_list()?
             } else {
                 let elem_ty = Type::join_all(
                     rest_elems.iter()

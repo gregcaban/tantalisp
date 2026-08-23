@@ -83,7 +83,8 @@ fn empty_and_mixed_sequences_compose() {
     assert_evals("(count (concat '() (list 1 2)))", "2");
     assert_evals("(sum (concat (list 1 2) '()))", "3");
     assert_evals("(count (map (fn [x] x) '()))", "0");
-    assert_evals("(reverse '())", "nil");
+    // An empty LIST since phase 2, not nil — `'()` is a value now.
+    assert_evals("(reverse '())", "()");
 }
 
 #[test]

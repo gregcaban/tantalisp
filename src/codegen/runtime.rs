@@ -756,9 +756,11 @@ pub extern "C" fn runtime_specialize_and_call(
                             "variadic function (id {function_id}) takes at least {fixed} argument(s), got {raw_count}"));
                         return alloc_nil();
                     }
-                    // Build the rest list right-to-left (empty rest ⇒ nil —
-                    // Clojure's `& xs` with no extra args binds nil).
-                    let mut tail = alloc_nil();
+                    // Build the rest list right-to-left. Empty rest ⇒ `()`,
+                    // matching the build-time packing in `IrBuilder::emit_call`
+                    // — the rest param is declared `List<Any>` and since phase 2
+                    // nil is not a list, so it must actually BE one.
+                    let mut tail = runtime_empty_list();
                     for i in (fixed..raw_count).rev() {
                         let elem = *args.add(i);
                         lisp_val_incref(elem);
@@ -891,6 +893,9 @@ pub extern "C" fn lisp_val_incref(val: *mut LispValLayout) {
         return;
     }
     unsafe {
+        if (*val).refcount == IMMORTAL_RC {
+            return;
+        }
         (*val).refcount += 1;
     }
 }
@@ -903,6 +908,9 @@ pub extern "C" fn lisp_val_decref(val: *mut LispValLayout) {
     }
 
     unsafe {
+        if (*val).refcount == IMMORTAL_RC {
+            return;
+        }
         (*val).refcount -= 1;
         if (*val).refcount <= 0 {
             free_lisp_val(val); // let the val free it's resources
@@ -920,6 +928,66 @@ pub extern "C" fn alloc_lisp_val() -> *mut LispValLayout {
         data: 0,
         refcount: 1,
     }))
+}
+
+/// Sentinel refcount meaning **this value is not refcounted at all**.
+///
+/// Not a large count that is unlikely to run out — an actual marker, checked
+/// by `lisp_val_incref`/`lisp_val_decref`, which return without touching the
+/// value. So an immortal is never written to, cannot drift, needs no second
+/// defence, and costs one already-loaded compare on each path.
+///
+/// `-1` is unreachable for a live value: `lisp_val_decref` frees at `<= 0`,
+/// so a real count can never be observed negative.
+pub(crate) const IMMORTAL_RC: i32 = -1;
+
+/// `()` — the empty list, as ONE immortal `TAG_LIST` value with a null cons
+/// pointer.
+///
+/// No new tag on purpose: `list?`, protocol dispatch, `to_truthy` and the
+/// seq protocol all key on TAG_LIST and need no new arm. A singleton, also
+/// on purpose: every loop that runs off the end of a sequence produces one,
+/// and allocating per termination is the cost `rest` returning nil was
+/// avoiding. See partial-operations-and-optional-types.md §3.2.
+///
+/// The null `data` is what every cons walk must now check for — a TAG_LIST
+/// no longer implies a cons cell.
+fn empty_list_singleton() -> *mut LispValLayout {
+    static CELL: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CELL.get_or_init(|| {
+        Box::into_raw(Box::new(LispValLayout {
+            tag: TAG_LIST,
+            _padding: [0; 7],
+            data: 0, // no cons cell: this is what "empty" MEANS here
+            refcount: IMMORTAL_RC, // never freed, never written
+        })) as usize
+    }) as *mut LispValLayout
+}
+
+/// `()` as a value. No incref: it is `IMMORTAL_RC`, so every retain and
+/// release a caller performs on it is a no-op and the counts cannot drift.
+#[unsafe(no_mangle)]
+pub extern "C" fn runtime_empty_list() -> *mut LispValLayout {
+    empty_list_singleton()
+}
+
+/// Whether `val` is an empty list — the singleton, or any TAG_LIST that lost
+/// its cons cell. Written as a payload test rather than a pointer test so a
+/// hand-built empty list (the unit tests do this) reads the same.
+pub(crate) fn is_empty_list(val: *mut LispValLayout) -> bool {
+    !val.is_null() && unsafe { (*val).tag == TAG_LIST && (*val).data == 0 }
+}
+
+/// Whether `val` terminates a cons chain — THE definition of "no more
+/// elements", in one place.
+///
+/// Three spellings reach here and all mean the same thing: a null tail (a
+/// cell built by hand), a nil `LispVal` tail (every chain built before phase
+/// 2, and `(cons 1 nil)` today), and `()` (what the builders produce now).
+/// Equality has to accept all three or `(= (list 1) (cons 1 nil))` comes out
+/// false over a difference no program can observe any other way.
+pub(crate) fn is_list_end(val: *mut LispValLayout) -> bool {
+    val.is_null() || unsafe { (*val).tag == TAG_NIL } || is_empty_list(val)
 }
 
 #[unsafe(no_mangle)]
@@ -1142,15 +1210,18 @@ pub extern "C" fn runtime_list_concat(lists: *const *mut LispValLayout, count: u
                 break;
             }
             let cons = unsafe { (*current).data as *mut ConsCellLayout };
+            if cons.is_null() {
+                break; // `()` — an empty list contributes no elements
+            }
             let head = unsafe { (*cons).head };
             lisp_val_incref(head);
             elements.push(head);
             current = unsafe { (*cons).tail };
         }
     }
-    // Build list right-to-left
-    let mut tail = alloc_lisp_val();
-    unsafe { (*tail).tag = TAG_NIL; }
+    // Build list right-to-left. `()` terminates the chain, and IS the answer
+    // when every input was empty — `(concat)` and `'()` must be one value.
+    let mut tail = runtime_empty_list();
     for elem in elements.into_iter().rev() {
         let cons = alloc_cons_cell();
         unsafe {
@@ -1555,23 +1626,34 @@ fn alloc_bool_lisp_val(v: bool) -> *mut LispValLayout {
     lisp_val
 }
 
+/// Structural list equality, over every spelling of a cons chain.
+///
+/// The END test comes FIRST, before anything looks at tags or cells: three
+/// representations terminate a chain (null, a nil `LispVal`, `()` — see
+/// `is_list_end`) and none of them is observable to a program any other way,
+/// so `(= (list 1) (cons 1 nil))` must be true. Testing tags first is what
+/// made it false: `()` IS a TAG_LIST, so the walk re-entered and then
+/// rejected the other side's nil terminator.
 fn list_equal(a: *mut LispValLayout, b: *mut LispValLayout) -> bool {
     let mut current_a = a;
     let mut current_b = b;
 
     unsafe {
-        while !current_a.is_null() && (*current_a).tag == TAG_LIST {
-            if current_b.is_null() || (*current_b).tag != TAG_LIST {
-                return false;
+        loop {
+            let a_end = is_list_end(current_a);
+            let b_end = is_list_end(current_b);
+            if a_end || b_end {
+                // One ended: equal only if both did (same length).
+                return a_end && b_end;
             }
+            // Neither ended. A non-list here is an IMPROPER tail — `(cons 1 2)`
+            // — which compares as an ordinary value.
+            if (*current_a).tag != TAG_LIST || (*current_b).tag != TAG_LIST {
+                return lisp_val_equal(current_a, current_b);
+            }
+            // `is_list_end` already excluded null cells on both sides.
             let cons_cell_a = (*current_a).data as *mut ConsCellLayout;
             let cons_cell_b = (*current_b).data as *mut ConsCellLayout;
-            if cons_cell_a.is_null() && cons_cell_b.is_null() {
-                return true;
-            }
-            if cons_cell_a.is_null() || cons_cell_b.is_null() {
-                return false;
-            }
             if !lisp_val_equal((*cons_cell_a).head, (*cons_cell_b).head) {
                 return false;
             }
@@ -1579,9 +1661,6 @@ fn list_equal(a: *mut LispValLayout, b: *mut LispValLayout) -> bool {
             current_b = (*cons_cell_b).tail;
         }
     }
-
-    // since we iterated over whole list a, below will assure current_b is also empty
-    lisp_val_equal(current_a, current_b)
 }
 
 fn lisp_val_equal(a: *mut LispValLayout, b: *mut LispValLayout) -> bool {
@@ -1668,9 +1747,12 @@ pub extern "C" fn runtime_poly_count(coll: *mut LispValLayout) -> *mut LispValLa
             TAG_LIST => {
                 let mut count = 0i64;
                 let mut cur = coll;
-                while (*cur).tag == TAG_LIST {
-                    count += 1;
+                // A TAG_LIST with a null payload is `()` — the end of the
+                // walk, not a cell to read.
+                while !cur.is_null() && (*cur).tag == TAG_LIST {
                     let cell = (*cur).data as *mut ConsCellLayout;
+                    if cell.is_null() { break; }
+                    count += 1;
                     cur = (*cell).tail;
                 }
                 count
@@ -1775,118 +1857,136 @@ fn share_default(default: *mut LispValLayout) -> *mut LispValLayout {
     }
 }
 
-/// rest: returns remaining elements as a list, or nil if empty/single
+/// `rest`: the remaining elements — TOTAL since phase 2
+/// (partial-operations-and-optional-types.md §3.2).
+///
+/// It is the one member of the family trapping cannot fix: `(rest '())` is a
+/// bug, but `(rest '(1))` is a LEGITIMATE answer and the loop terminator.
+/// Removing its union therefore needed a value meaning "empty sequence"
+/// inside `List(T)` — which is what `()` is. Every arm that used to answer
+/// nil now answers the receiver's own empty value; each container keeps its
+/// type, so the result stays concrete, and `()` is only needed for lists.
+///
+/// Emptiness is now asked with `(seq xs)`, never by testing `rest` — every
+/// one of those guards was migrated in phase 4.
+///
+/// `coll` is borrowed: released by the RefCountOptimizer at last use.
 #[unsafe(no_mangle)]
 pub extern "C" fn runtime_poly_rest(coll: *mut LispValLayout) -> *mut LispValLayout {
-    let result = unsafe {
+    unsafe {
+        if coll.is_null() {
+            return runtime_empty_list();
+        }
         match (*coll).tag {
-            TAG_NIL => alloc_lisp_val(),
+            // (rest nil) is () — Clojure's answer, and nil-punning on a TOTAL
+            // operator, which is the kind that survives.
+            TAG_NIL => runtime_empty_list(),
             TAG_LIST => {
                 let cell = (*coll).data as *mut ConsCellLayout;
+                if cell.is_null() {
+                    return runtime_empty_list(); // (rest '()) is ()
+                }
                 let tail = (*cell).tail;
+                if tail.is_null() || (*tail).tag == TAG_NIL {
+                    // A cons chain still ends in a nil LispVal; the SEQ view
+                    // of that end is `()`. Normalizing here rather than at
+                    // every cons site keeps the cell layout untouched.
+                    return runtime_empty_list();
+                }
                 lisp_val_incref(tail);
                 tail
             }
             TAG_VECTOR => {
                 let tl_vec = &*((*coll).data as *const TlVector);
-                if tl_vec.0.len() <= 1 {
-                    // nil, NOT an empty vector: `(if coll ...)` 
-                    alloc_lisp_val()
-                } else {                    
-                    let mut rest_vec = tl_vec.0.clone();
+                let mut rest_vec = tl_vec.0.clone();
+                if !rest_vec.is_empty() {
                     rest_vec.pop_front();
-                    let rest = Box::new(TlVector(rest_vec));
-                    let lisp_val = alloc_lisp_val();
-                    (*lisp_val).tag = TAG_VECTOR;
-                    (*lisp_val).data = Box::into_raw(rest) as i64;
-                    lisp_val
                 }
+                // An EMPTY VECTOR, not nil — `[]` already exists and is
+                // already truthy, so a vector never needed a new value.
+                let rest = Box::new(TlVector(rest_vec));
+                let lisp_val = alloc_lisp_val();
+                (*lisp_val).tag = TAG_VECTOR;
+                (*lisp_val).data = Box::into_raw(rest) as i64;
+                lisp_val
             }
             TAG_MAP => {
                 let tl_map = &*((*coll).data as *const TlMap);
-                match tl_map.0.iter().next() {
-                    Some((k, _)) if tl_map.0.len() > 1 => {
-                        let mut rest = tl_map.0.clone();
-                        rest.remove(&k.clone());
-                        let boxed = Box::new(TlMap(rest));
-                        let lisp_val = alloc_lisp_val();
-                        (*lisp_val).tag = TAG_MAP;
-                        (*lisp_val).data = Box::into_raw(boxed) as i64;
-                        lisp_val
-                    }
-                    _ => alloc_lisp_val(), // nil 
+                let mut rest = tl_map.0.clone();
+                if let Some((k, _)) = rest.iter().next().map(|(k, v)| (k.clone(), v)) {
+                    rest.remove(&k);
                 }
+                let boxed = Box::new(TlMap(rest));
+                let lisp_val = alloc_lisp_val();
+                (*lisp_val).tag = TAG_MAP;
+                (*lisp_val).data = Box::into_raw(boxed) as i64;
+                lisp_val
             }
             TAG_SET => {
                 let tl_set = &*((*coll).data as *const TlSet);
-                match tl_set.0.iter().next() {
-                    Some(k) if tl_set.0.len() > 1 => {
-                        let mut rest = tl_set.0.clone();
-                        rest.remove(&k.clone());
-                        let boxed = Box::new(TlSet(rest));
-                        let lisp_val = alloc_lisp_val();
-                        (*lisp_val).tag = TAG_SET;
-                        (*lisp_val).data = Box::into_raw(boxed) as i64;
-                        lisp_val
-                    }
-                    _ => alloc_lisp_val(), // nil
+                let mut rest = tl_set.0.clone();
+                if let Some(k) = rest.iter().next().cloned() {
+                    rest.remove(&k);
                 }
+                let boxed = Box::new(TlSet(rest));
+                let lisp_val = alloc_lisp_val();
+                (*lisp_val).tag = TAG_SET;
+                (*lisp_val).data = Box::into_raw(boxed) as i64;
+                lisp_val
             }
-            _ => alloc_lisp_val(),
+            // Not a collection at all: still an empty sequence rather than a
+            // trap — `rest` is total, and a wrong receiver is `seq`'s
+            // question, not this one's.
+            _ => runtime_empty_list(),
         }
-    };
-    // coll is borrowed: released by the RefCountOptimizer at last use.
-    result
+    }
 }
 
 /// seq: convert collection to list, or nil if empty
 #[unsafe(no_mangle)]
 pub extern "C" fn runtime_poly_seq(coll: *mut LispValLayout) -> *mut LispValLayout {
-    let result = unsafe {
+    unsafe {
+        if coll.is_null() {
+            return runtime_empty_list();
+        }
         match (*coll).tag {
-            TAG_NIL => alloc_lisp_val(),
+            // (seq nil) is `()` — nil-punning on a TOTAL operator, the kind
+            // that survives, exactly like (rest nil) and (count nil).
+            TAG_NIL => runtime_empty_list(),
             TAG_LIST => {
-                // List is already a seq; return it (or nil if empty)
+                // A list IS a seq, empty or not. TOTAL: `()` comes back as
+                // `()`, never as nil — emptiness is `empty?`'s question.
                 lisp_val_incref(coll);
                 coll
             }
             TAG_VECTOR => {
                 let tl_vec = &*((*coll).data as *const TlVector);
-                if tl_vec.0.is_empty() {
-                    alloc_lisp_val()
-                } else {
-                    let elems: Vec<*mut LispValLayout> = tl_vec.0.iter()
-                        .map(|rc| rc.share_out())
-                        .collect();
-                    build_list_from_elements(&elems)
-                }
+                let elems: Vec<*mut LispValLayout> = tl_vec.0.iter()
+                    .map(|rc| rc.share_out())
+                    .collect();
+                // An empty vector yields `()`, which build_list_from_elements
+                // already answers for an empty slice.
+                build_list_from_elements(&elems)
             }
             TAG_MAP => {
                 let tl_map = &*((*coll).data as *const TlMap);
-                if tl_map.0.is_empty() {
-                    alloc_lisp_val()
-                } else {
-                    let entries: Vec<*mut LispValLayout> = tl_map.0.iter()
-                        .map(|(k, v)| map_entry_vector(k, v))
-                        .collect();
-                    build_list_from_elements(&entries)
-                }
+                let entries: Vec<*mut LispValLayout> = tl_map.0.iter()
+                    .map(|(k, v)| map_entry_vector(k, v))
+                    .collect();
+                build_list_from_elements(&entries)
             }
             TAG_SET => {
                 let tl_set = &*((*coll).data as *const TlSet);
-                if tl_set.0.is_empty() {
-                    alloc_lisp_val()
-                } else {
-                    let elems: Vec<*mut LispValLayout> = tl_set.0.iter()
-                        .map(|k| map_key_to_lisp_val(k))
-                        .collect();
-                    build_list_from_elements(&elems)
-                }
+                let elems: Vec<*mut LispValLayout> = tl_set.0.iter()
+                    .map(map_key_to_lisp_val)
+                    .collect();
+                build_list_from_elements(&elems)
             }
-            _ => alloc_lisp_val(),
+            // Not seqable: the empty seq rather than nil. `seq` is total, and
+            // a wrong receiver is a dispatch question, not this one's.
+            _ => runtime_empty_list(),
         }
-    };
-    result
+    }
 }
 
 /// The body of `get`, with a MISS as `None` (see `poly_first_opt`).
@@ -2229,37 +2329,38 @@ pub extern "C" fn runtime_poly_contains(coll: *mut LispValLayout, key: *mut Lisp
 
 /// empty?: is collection empty → returns boxed bool
 #[unsafe(no_mangle)]
-pub extern "C" fn runtime_poly_empty_q(coll: *mut LispValLayout) -> *mut LispValLayout {
+pub extern "C" fn runtime_poly_empty_q(coll: *mut LispValLayout) -> i64 {
+    // A RAW i64 (0/1), not a boxed Bool. `empty?` is the guard of every seq
+    // walk now, so a boxed answer would be an allocation per iteration; the
+    // dest is `Bool^Native` and codegen compares this against zero. Same
+    // shape as `runtime_char_int`/`runtime_nano_time`.
+    //
+    // `coll` is borrowed: released by the RefCountOptimizer at last use.
     let empty = unsafe {
-        match (*coll).tag {
-            TAG_NIL => true,
-            TAG_LIST => false, // TAG_LIST always has at least one element
-            TAG_VECTOR => {
-                let tl_vec = &*((*coll).data as *const TlVector);
-                tl_vec.0.is_empty()
+        if coll.is_null() {
+            true
+        } else {
+            match (*coll).tag {
+                TAG_NIL => true,
+                // `()` is a TAG_LIST with no cons cell.
+                TAG_LIST => is_empty_list(coll),
+                TAG_VECTOR => (&*((*coll).data as *const TlVector)).0.is_empty(),
+                TAG_MAP => (&*((*coll).data as *const TlMap)).0.is_empty(),
+                TAG_SET => (&*((*coll).data as *const TlSet)).0.is_empty(),
+                TAG_STRING => {
+                    let cstr = (*coll).data as *const i8;
+                    cstr.is_null() || *cstr == 0
+                }
+                // NOT `true`. A record is not an empty collection — that arm
+                // made `(empty? (seq [1]))` answer true for every seq cursor.
+                // `empty?` is a Seq protocol method now, so a record receiver
+                // dispatches to its own impl and never reaches this builtin.
+                TAG_RECORD => false,
+                _ => true,
             }
-            TAG_MAP => {
-                let tl_map = &*((*coll).data as *const TlMap);
-                tl_map.0.is_empty()
-            }
-            TAG_SET => {
-                let tl_set = &*((*coll).data as *const TlSet);
-                tl_set.0.is_empty()
-            }
-            TAG_STRING => {
-                let cstr = (*coll).data as *const i8;
-                *cstr == 0
-            }
-            _ => true,
         }
     };
-    // coll is borrowed: released by the RefCountOptimizer at last use.
-    let result = alloc_lisp_val();
-    unsafe {
-        (*result).tag = TAG_BOOL;
-        (*result).data = if empty { 1 } else { 0 };
-    }
-    result
+    empty as i64
 }
 
 // ============================================================================
@@ -2316,8 +2417,10 @@ fn map_entry_vector(k: &MapKey, v: &RcLispVal) -> *mut LispValLayout {
 /// Build a cons-cell list from a slice of LispVal pointers.
 /// Elements are already incref'd by the caller.
 fn build_list_from_elements(elements: &[*mut LispValLayout]) -> *mut LispValLayout {
-    let mut tail = alloc_lisp_val();
-    unsafe { (*tail).tag = TAG_NIL; }
+    // `()` both as the answer for no elements — so `(list)` and `'()` are the
+    // same value — and as the chain terminator, which costs no allocation
+    // because the singleton is immortal.
+    let mut tail = runtime_empty_list();
 
     for elem in elements.iter().rev() {
         let cons = alloc_cons_cell();
@@ -3194,6 +3297,64 @@ mod record_tests {
 mod tests {
     use super::*;
     use std::ffi::CString;
+
+    #[test]
+    fn empty_list_is_one_immortal_value() {
+        // It is a SINGLETON: every loop that runs off the end of a sequence
+        // gets this same pointer, which is the allocation `rest` returning
+        // nil used to avoid.
+        let a = runtime_empty_list();
+        let b = runtime_empty_list();
+        assert_eq!(a, b, "() must be one value, not one per call");
+        assert!(is_empty_list(a));
+        unsafe {
+            assert_eq!((*a).tag, TAG_LIST, "() is a LIST, not nil — no new tag");
+            assert_eq!((*a).data, 0, "…with no cons cell, which is what empty MEANS");
+        }
+    }
+
+    #[test]
+    fn an_immortal_is_never_written_to_and_never_freed() {
+        // The point of the IMMORTAL_RC sentinel over a large starting count:
+        // there is no program size at which this stops holding, because the
+        // refcount is not a count and is never touched. A "big enough" number
+        // would be a guess about how much churn a program can do — freeing
+        // the shared `()` on the guess being wrong, with no reproducer.
+        let e = runtime_empty_list();
+        unsafe { assert_eq!((*e).refcount, IMMORTAL_RC); }
+
+        for _ in 0..100_000 {
+            lisp_val_incref(e);
+        }
+        unsafe {
+            assert_eq!((*e).refcount, IMMORTAL_RC, "incref must not touch an immortal");
+        }
+        // Far more releases than acquires — the exact imbalance that would
+        // free a refcounted value, and the one a starting count only survives
+        // until the program is big enough.
+        for _ in 0..1_000_000 {
+            lisp_val_decref(e);
+        }
+        unsafe {
+            assert_eq!((*e).refcount, IMMORTAL_RC, "decref must not touch an immortal");
+            assert_eq!((*e).tag, TAG_LIST, "…and the value is still intact");
+            assert_eq!((*e).data, 0);
+        }
+        assert_eq!(runtime_empty_list(), e, "still the same singleton afterwards");
+    }
+
+    #[test]
+    fn ordinary_values_are_unaffected_by_the_immortal_check() {
+        // -1 is unreachable for a live value (decref frees at <= 0), so the
+        // sentinel cannot collide with a real count.
+        let v = alloc_lisp_val();
+        unsafe { assert_eq!((*v).refcount, 1); }
+        lisp_val_incref(v);
+        unsafe { assert_eq!((*v).refcount, 2); }
+        lisp_val_decref(v);
+        unsafe { assert_eq!((*v).refcount, 1); }
+        lisp_val_decref(v); // frees
+    }
 
     #[test]
     fn test_alloc_lval() {
