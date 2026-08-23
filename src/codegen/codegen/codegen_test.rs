@@ -9,6 +9,18 @@ mod codegen_test {
     /// exercise prelude functions (map/filter/reduce/range/reverse/append/concat/…)
     /// or prelude-defined macros (defn/when/unless). Loads ~15 defns per call —
     /// ~8x slower than `new_bare()`.
+    /// `(inferred-type e)` answers DATA — `{:type "Int" :rep :Native}` — so
+    /// this renders it back to the compact `"Int^Native"` spelling the
+    /// assertions read in. Reading the two keys separately (rather than
+    /// asserting on the printed map) is deliberate: map key ORDER is a
+    /// HashMap's to choose, and a test that depends on it is flaky by
+    /// construction.
+    fn itype(lisp: &mut Tantalisp<'_>, expr: &str) -> String {
+        let ty = lisp.eval(&format!("(get (inferred-type {expr}) :type)")).unwrap();
+        let rep = lisp.eval(&format!("(get (inferred-type {expr}) :rep)")).unwrap();
+        format!("{ty}^{}", rep.trim_start_matches(':'))
+    }
+
     fn new_lisp() -> Tantalisp<'static> {
         Tantalisp::new(DEBUG_MODE, false, false).expect("Tantalisp init failed")
     }
@@ -4404,7 +4416,7 @@ mod codegen_test {
     }
 
     // ============================================================================
-    // Introspection — (type x) / (typeof e)
+    // Introspection — (type x) / (inferred-type e)
     // ============================================================================
 
     #[test]
@@ -4450,7 +4462,7 @@ mod codegen_test {
     #[test]
     fn test_type_cannot_see_the_representation() {
         // Documented limitation: (type x) reads the runtime TAG, so a native
-        // Int and a boxed Int are indistinguishable. `(typeof e)` is the half
+        // Int and a boxed Int are indistinguishable. `(inferred-type e)` is the half
         // that can tell them apart.
         let mut lisp = new_bare();
         lisp.eval("(def f (fn [x@Int] (type x)))").unwrap();
@@ -4460,15 +4472,28 @@ mod codegen_test {
     }
 
     #[test]
-    fn test_typeof_reports_the_static_type_and_representation() {
+    fn test_inferred_type_reports_the_static_type_and_representation() {
+        // The answer is DATA — `{:type "Int" :rep :Native}` — so it is read
+        // with `get` rather than string-matched. That is also why these
+        // assertions do not depend on map key ORDER, which is a HashMap's to
+        // choose and would otherwise make every one of them flaky.
         let mut lisp = new_bare();
-        assert_eq!(lisp.eval("(typeof 5)").unwrap(), "Int^Native");
-        assert_eq!(lisp.eval("(typeof 1.5)").unwrap(), "Float^Native");
-        assert_eq!(lisp.eval("(typeof \"hi\")").unwrap(), "String^Boxed");
-        assert_eq!(lisp.eval("(typeof (list 1 2))").unwrap(), "List<Int>^Boxed");
-        assert_eq!(lisp.eval("(typeof [1 2])").unwrap(), "Vector<Int>^Boxed");
-        assert_eq!(lisp.eval("(typeof (if true 1 \"s\"))").unwrap(), "(Int | String)^Boxed",
-            "a phi over two branches is where a union actually shows up");
+        for (expr, ty, rep) in [
+            ("5",                 "Int",              ":Native"),
+            ("1.5",               "Float",            ":Native"),
+            ("\"hi\"",             "String",           ":Boxed"),
+            ("(list 1 2)",        "List<Int>",        ":Boxed"),
+            ("[1 2]",             "Vector<Int>",      ":Boxed"),
+            // a phi over two branches is where a union actually shows up
+            ("(if true 1 \"s\")",  "(Int | String)",   ":Boxed"),
+        ] {
+            assert_eq!(lisp.eval(&format!("(get (inferred-type {expr}) :type)")).unwrap(), ty,
+                ":type of {expr}");
+            assert_eq!(lisp.eval(&format!("(get (inferred-type {expr}) :rep)")).unwrap(), rep,
+                ":rep of {expr}");
+        }
+        // …and the rep keyword is a VALUE, comparable with `=`.
+        assert_eq!(lisp.eval("(= :Native (get (inferred-type 5) :rep))").unwrap(), "true");
     }
 
     #[test]
@@ -4503,28 +4528,28 @@ mod codegen_test {
     }
 
     #[test]
-    fn test_typeof_answers_per_specialized_clone() {
+    fn test_inferred_type_answers_per_specialized_clone() {
         // The reason it is an instruction resolved after inference rather
         // than a build-time constant fold: ONE source form, one answer per
         // clone. This is what makes it the acceptance test for a
         // monomorphization claim.
         let mut lisp = new_bare();
-        lisp.eval("(def g (fn [x] (typeof x)))").unwrap();
-        assert_eq!(lisp.eval("(g 5)").unwrap(), "Int^Native");
-        assert_eq!(lisp.eval("(g \"s\")").unwrap(), "String^Boxed");
-        assert_eq!(lisp.eval("(g 1.5)").unwrap(), "Float^Native");
+        lisp.eval("(def g (fn [x] (get (inferred-type x) :type)))").unwrap();
+        assert_eq!(lisp.eval("(g 5)").unwrap(), "Int");
+        assert_eq!(lisp.eval("(g \"s\")").unwrap(), "String");
+        assert_eq!(lisp.eval("(g 1.5)").unwrap(), "Float");
     }
 
     #[test]
-    fn test_typeof_names_records_and_sum_variants() {
+    fn test_inferred_type_names_records_and_sum_variants() {
         let mut lisp = new_bare();
         lisp.eval("(deftype Point [x@Int y@Int])").unwrap();
-        assert_eq!(lisp.eval("(typeof (Point. 1 2))").unwrap(), "Point^Boxed",
+        assert_eq!(lisp.eval("(get (inferred-type (Point. 1 2)) :type)").unwrap(), "Point",
             "the def table is reachable, so not #<record:N>");
     }
 
     #[test]
-    fn test_typeof_separates_the_lying_access_op_from_the_honest_query_op() {
+    fn test_inferred_type_separates_the_lying_access_op_from_the_honest_query_op() {
         // The pair this instrument exists to make visible
         // (partial-operations-and-optional-types.md §3.3): `nth` declares the
         // bare element type today and returns nil out of range — a confessed
@@ -4533,28 +4558,223 @@ mod codegen_test {
         // unchanged and the comment goes away.
         let mut lisp = new_bare();
         lisp.eval("(def v [1 2 3])").unwrap();
-        assert_eq!(lisp.eval("(typeof (nth v 0))").unwrap(), "Int^Boxed");
-        assert_eq!(lisp.eval("(typeof (get {:a 1} :a))").unwrap(), "(Int | Nil)^Boxed");
+        assert_eq!(lisp.eval("(get (inferred-type (nth v 0)) :type)").unwrap(), "Int");
+        assert_eq!(lisp.eval("(get (inferred-type (get {:a 1} :a)) :type)").unwrap(), "(Int | Nil)");
     }
 
     #[test]
-    fn test_typeof_survives_the_runtime_specialization_path() {
+    fn test_inferred_type_survives_the_runtime_specialization_path() {
         // A lambda handed to a HOF reaches codegen through
         // `runtime_specialize`, which runs its OWN pass pipeline — the same
         // place a Narrow used to hit its unreachable! arm (SP1 commit 1).
-        // `lower_typeof` has to be in both pipelines or this panics.
+        // `lower_inferred_type` has to be in both pipelines or this panics.
         let mut lisp = new_lisp();
-        assert_eq!(lisp.eval("(map (fn [x] (typeof x)) (list 1 2))").unwrap(),
-            "(Int^Native Int^Native)");
-        assert_eq!(lisp.eval("(map (fn [x] (typeof x)) (list \"a\"))").unwrap(),
-            "(String^Boxed)");
+        assert_eq!(lisp.eval("(map (fn [x] (get (inferred-type x) :type)) (list 1 2))").unwrap(),
+            "(Int Int)");
+        assert_eq!(lisp.eval("(map (fn [x] (get (inferred-type x) :rep)) (list 1 2))").unwrap(),
+            "(:Native :Native)");
+        assert_eq!(lisp.eval("(map (fn [x] (get (inferred-type x) :type)) (list \"a\"))").unwrap(),
+            "(String)");
     }
 
     #[test]
-    fn test_typeof_is_arity_checked() {
+    fn test_inferred_type_is_arity_checked() {
         let mut lisp = new_bare();
-        assert!(lisp.eval("(typeof)").is_err());
-        assert!(lisp.eval("(typeof 1 2)").is_err());
+        assert!(lisp.eval("(inferred-type)").is_err());
+        assert!(lisp.eval("(inferred-type 1 2)").is_err());
+    }
+
+    #[test]
+    fn test_fn_type_reports_specializations_and_call_resolution() {
+        // The instrument phase 5 exists for. It answers DATA, so every
+        // assertion below is a `get`, not a string match — and none of them
+        // depends on map key order.
+        let mut lisp = new_bare();
+        lisp.eval("(def fib (fn [n] (if (<= n 1) 1 (+ (fib (- n 1)) (fib (- n 2))))))").unwrap();
+        assert_eq!(lisp.eval("(fib 10)").unwrap(), "89");
+
+        assert_eq!(lisp.eval("(get (fn-type fib) :name)").unwrap(), ":fib");
+        assert_eq!(lisp.eval("(count (get (fn-type fib) :specializations))").unwrap(), "1",
+            "one concrete call site, one Canonical clone");
+
+        // The specialization monomorphized: Int^Native in and out.
+        lisp.eval("(def s (first (get (fn-type fib) :specializations)))").unwrap();
+        assert_eq!(lisp.eval("(get s :abi)").unwrap(), ":Canonical");
+        assert_eq!(lisp.eval("(get (first (get s :params)) :type)").unwrap(), "Int");
+        assert_eq!(lisp.eval("(get (first (get s :params)) :rep)").unwrap(), ":Native");
+        assert_eq!(lisp.eval("(get (get s :returns) :type)").unwrap(), "Int");
+        assert_eq!(lisp.eval("(get (get s :returns) :rep)").unwrap(), ":Native");
+
+        // THE assertion. Both reverted `bake_for` attempts turned fib's two
+        // self-calls from DirectCall into runtime dispatch — 2.4 ms to 413 ms
+        // — and BOTH were caught only by the benchmark suite, indirectly and
+        // late. This is that regression as a unit test.
+        assert_eq!(lisp.eval("(get (get s :self-calls) :direct)").unwrap(), "2");
+        assert_eq!(lisp.eval("(get (get s :self-calls) :indirect)").unwrap(), "0");
+        // …and the same two calls seen as call KINDS, which is the half that
+        // says WHICH SEAM codegen uses — the thing fix (b) must not change.
+        assert_eq!(lisp.eval("(get (get s :calls) :direct)").unwrap(), "2");
+        assert_eq!(lisp.eval("(get (get s :calls) :indirect)").unwrap(), "0");
+        assert_eq!(lisp.eval("(get (get s :calls) :method)").unwrap(), "0");
+
+        // The ORIGINAL is the before picture: the same two self-calls, but
+        // through LoadGlobal + an indirect Call.
+        assert_eq!(lisp.eval("(get (get (get (fn-type fib) :original) :self-calls) :indirect)")
+            .unwrap(), "2");
+    }
+
+    #[test]
+    fn test_fn_type_does_not_mistake_a_hof_call_for_a_self_call() {
+        // Regression on the report itself. Counting every `Call` as an
+        // indirect SELF-call is right for fib only by coincidence: the moment
+        // a function takes a function ARGUMENT, its calls to that argument
+        // are not self-calls. `(fn [f x] (f (f x)))` has two indirect calls
+        // and ZERO self-calls, and conflating them would make the bake_for
+        // detector fire on a HOF that never regressed — a false alarm in the
+        // one test whose job is catching a silent perf cliff.
+        //
+        // The discriminator: an indirect call is a self-call only when its
+        // callee SSA came from a `LoadGlobal` of this function's OWN name.
+        let mut lisp = new_bare();
+        lisp.eval("(def apply-twice (fn [f x] (f (f x))))").unwrap();
+        assert_eq!(lisp.eval("(apply-twice (fn [y] (* y 2)) 5)").unwrap(), "20");
+        lisp.eval("(def o (get (fn-type apply-twice) :original))").unwrap();
+        assert_eq!(lisp.eval("(get (get o :self-calls) :indirect)").unwrap(), "0",
+            "calls to the f PARAMETER are not self-calls");
+        assert_eq!(lisp.eval("(get (get o :self-calls) :direct)").unwrap(), "0");
+        assert_eq!(lisp.eval("(get (get o :calls) :indirect)").unwrap(), "2",
+            "…but they ARE two indirect calls, and :calls says so");
+    }
+
+    #[test]
+    fn test_fn_type_on_a_protocol_method_reports_the_stub_and_its_dispatch() {
+        // The protocol dispatch seam — where fix (b) does most of its work,
+        // and the reason a corpus workload cannot be only map/filter/reduce.
+        //
+        // LIMITATION, asserted rather than assumed: a protocol method NAME
+        // binds to its synthesized STUB (body: one `MethodCall`), not to any
+        // `extend-type` impl. The impls are separate functions with no global
+        // binding, so `(fn-type bump)` cannot reach them and the impl's own
+        // `Cell^Boxed -> Int^Native` boundary is NOT covered here. What IS
+        // covered is the fact that matters most for (b): the call stayed an
+        // unresolved `MethodCall`, i.e. it goes through dynamic dispatch.
+        //
+        // Reaching the impls would mean `fn-type` consulting the method table
+        // for the name — worth doing before the corpus is used as (b)'s
+        // acceptance test, since the impl side is exactly the boxing (b)
+        // moves into the IR.
+        let mut lisp = new_bare();
+        lisp.eval("(deftype Cell [n@Int])").unwrap();
+        lisp.eval("(defprotocol (Bump T) (bump [c] T))").unwrap();
+        lisp.eval("(extend-type Cell (Bump Int) (bump [c] (+ (.n c) 1)))").unwrap();
+        assert_eq!(lisp.eval("(bump (Cell. 1))").unwrap(), "2");
+
+        lisp.eval("(def o (get (fn-type bump) :original))").unwrap();
+        assert_eq!(lisp.eval("(get (get o :calls) :method)").unwrap(), "1",
+            "the stub's body IS the dispatch");
+        assert_eq!(lisp.eval("(get (get o :calls) :direct)").unwrap(), "0",
+            "not devirtualized — this is the dynamic seam");
+        assert_eq!(lisp.eval("(count (get (fn-type bump) :specializations))").unwrap(), "0",
+            "a direct call does not specialize the STUB; see the note above");
+    }
+
+    #[test]
+    fn test_fn_type_reaches_extend_type_impls_and_shows_the_dispatch_seam() {
+        // The impls are reachable by the method NAME via the method table —
+        // without this the corpus would cover the dispatch but not the impl,
+        // and the impl is where fix (b)'s boxing lives.
+        //
+        // What it makes visible is the seam itself, as a DISAGREEMENT between
+        // two separately recorded facts:
+        //
+        //   :declared-returns  Int^Boxed   <- the dispatch boundary's contract
+        //   :specializations   Int^Native  <- what the impl actually returns
+        //
+        // Codegen reconciles those inline today. Fix (b) moves that into the
+        // IR, and this assertion is what says the reconciliation still lands
+        // in the same place afterwards.
+        let mut lisp = new_bare();
+        lisp.eval("(deftype Cell [n@Int])").unwrap();
+        lisp.eval("(defprotocol (Bump T) (bump [c] T))").unwrap();
+        lisp.eval("(extend-type Cell (Bump Int) (bump [c] (+ (.n c) 1)))").unwrap();
+        assert_eq!(lisp.eval("(bump (Cell. 1))").unwrap(), "2");
+
+        assert_eq!(lisp.eval("(count (get (fn-type bump) :impls))").unwrap(), "1");
+        lisp.eval("(def i (first (get (fn-type bump) :impls)))").unwrap();
+        assert_eq!(lisp.eval("(first (get i :dispatch))").unwrap(), "Cell");
+
+        // The two halves of the seam.
+        assert_eq!(lisp.eval("(get (get i :declared-returns) :rep)").unwrap(), ":Boxed",
+            "the dispatch boundary is all-ptr by construction");
+        lisp.eval("(def is (first (get i :specializations)))").unwrap();
+        assert_eq!(lisp.eval("(get (get is :returns) :type)").unwrap(), "Int");
+        assert_eq!(lisp.eval("(get (get is :returns) :rep)").unwrap(), ":Native",
+            "…while the impl clone answers natively — codegen bridges these inline");
+        assert_eq!(lisp.eval("(get (first (get is :params)) :type)").unwrap(), "Cell");
+    }
+
+    #[test]
+    fn test_fn_type_impls_covers_intrinsic_rows_and_is_empty_for_a_plain_fn() {
+        let mut lisp = new_bare();
+        // `count` is an adopted polymorphic operator: user `Function` impls
+        // (the seq cursors) alongside one `Intrinsic` row per builtin type.
+        // Both kinds report, and the ORDER is sorted by dispatch type — the
+        // `impls` vec itself is resolution-ordered (most-specific-wins),
+        // which is a fact about dispatch, not a stable reporting order.
+        assert_eq!(lisp.eval("(first (get (first (get (fn-type count) :impls)) :dispatch))")
+            .unwrap(), "VecSeq");
+        assert_eq!(lisp.eval("(get (nth (get (fn-type count) :impls) 2) :intrinsic)")
+            .unwrap(), ":Count", "a builtin row names its operator, and has no function");
+        // A plain function has no rows, so the key is always present and a
+        // corpus assertion never branches on what kind of name it was given.
+        lisp.eval("(def plain (fn [x] x))").unwrap();
+        assert_eq!(lisp.eval("(count (get (fn-type plain) :impls))").unwrap(), "0");
+    }
+
+    #[test]
+    fn test_fn_type_original_is_the_uninferred_one() {
+        // Originals are never inferred (they are the template every clone is
+        // built from), so the `:original` row is all-`Any^Boxed` and its
+        // self-calls go through LoadGlobal + an indirect Call. Reporting it
+        // next to the specializations is what makes "did this monomorphize?"
+        // answerable rather than a guess.
+        let mut lisp = new_bare();
+        lisp.eval("(def fib (fn [n] (if (<= n 1) 1 (+ (fib (- n 1)) (fib (- n 2))))))").unwrap();
+        lisp.eval("(fib 5)").unwrap();
+        lisp.eval("(def o (get (fn-type fib) :original))").unwrap();
+        assert_eq!(lisp.eval("(get (first (get o :params)) :type)").unwrap(), "Any");
+        assert_eq!(lisp.eval("(get (first (get o :params)) :rep)").unwrap(), ":Boxed");
+        assert_eq!(lisp.eval("(get (get o :self-calls) :direct)").unwrap(), "0");
+        assert_eq!(lisp.eval("(get (get o :self-calls) :indirect)").unwrap(), "2");
+    }
+
+    #[test]
+    fn test_fn_type_sees_a_second_specialization() {
+        // Two concrete arg types, two Canonical clones — and the ORDER is
+        // stable, because `specialization_cache` is a HashMap and an
+        // unsorted report cannot be asserted on at all.
+        let mut lisp = new_bare();
+        lisp.eval("(def twice (fn [x] (+ x x)))").unwrap();
+        lisp.eval("(twice 5)").unwrap();
+        lisp.eval("(twice 1.5)").unwrap();
+        assert_eq!(lisp.eval("(count (get (fn-type twice) :specializations))").unwrap(), "2");
+        // sorted by (abi, param types) — Float before Int, deterministically
+        lisp.eval("(def ss (get (fn-type twice) :specializations))").unwrap();
+        assert_eq!(lisp.eval("(get (first (get (nth ss 0) :params)) :type)").unwrap(), "Float");
+        assert_eq!(lisp.eval("(get (first (get (nth ss 1) :params)) :type)").unwrap(), "Int");
+    }
+
+    #[test]
+    fn test_fn_type_is_function_only_and_arity_checked() {
+        // Function-only by construction: there is no specialization or call
+        // resolution to report about an expression, which is exactly why the
+        // family splits `(inferred-type e)` from `(fn-type f)`.
+        let mut lisp = new_bare();
+        assert!(lisp.eval("(fn-type)").is_err());
+        assert!(lisp.eval("(fn-type (+ 1 2))").is_err(), "not a name");
+        assert!(lisp.eval("(fn-type nope)").is_err(), "unknown name");
+        lisp.eval("(def x 5)").unwrap();
+        assert!(lisp.eval("(fn-type x)").is_err(), "a non-function global");
     }
 
     // ============================================================================
@@ -4585,11 +4805,11 @@ mod codegen_test {
         // therefore REMOVES the union `get` carries at the bare arity, and a
         // nil default derives the optional type instead of special-casing it.
         let mut lisp = new_bare();
-        assert_eq!(lisp.eval("(typeof (get {:a 1} :zz 0))").unwrap(), "Int^Boxed",
+        assert_eq!(itype(&mut lisp, "(get {:a 1} :zz 0)"), "Int^Boxed",
             "a concrete default sheds the Nil the bare `get` carries");
-        assert_eq!(lisp.eval("(typeof (get {:a 1} :zz))").unwrap(), "(Int | Nil)^Boxed",
+        assert_eq!(itype(&mut lisp, "(get {:a 1} :zz)"), "(Int | Nil)^Boxed",
             "…which the bare arity still has");
-        assert_eq!(lisp.eval("(typeof (nth [1 2] 5 99))").unwrap(), "Int^Boxed");
+        assert_eq!(itype(&mut lisp, "(nth [1 2] 5 99)"), "Int^Boxed");
         // A nil default DERIVES the optional type — `(? Char)`, spelled out.
         //
         // This read `(Char | List<Bottom>)` between phases 3a and 2, because a
@@ -4598,7 +4818,7 @@ mod codegen_test {
         // is `Type::Nil` and the union says what it means. The fix landed at
         // the SOURCE, which is why it was left alone in 3a rather than
         // papered over at the join.
-        assert_eq!(lisp.eval("(typeof (char-at \"a\" 0 nil))").unwrap(),
+        assert_eq!(itype(&mut lisp, "(char-at \"a\" 0 nil)"),
             "(Char | Nil)^Boxed");
     }
 
@@ -4716,14 +4936,14 @@ mod codegen_test {
     #[test]
     fn test_access_operators_declare_the_element_type_not_an_option() {
         // The §3.1 acceptance test, and the other half of phase 1's
-        // `test_typeof_separates_the_lying_access_op_from_the_honest_query_op`
+        // `test_inferred_type_separates_the_lying_access_op_from_the_honest_query_op`
         // — same assertion, true for a different reason now.
         let mut lisp = new_bare();
         lisp.eval("(def v [1 2 3])").unwrap();
-        assert_eq!(lisp.eval("(typeof (nth v 0))").unwrap(), "Int^Boxed");
-        assert_eq!(lisp.eval("(typeof (char-at \"a\" 0))").unwrap(), "Char^Boxed",
+        assert_eq!(itype(&mut lisp, "(nth v 0)"), "Int^Boxed");
+        assert_eq!(itype(&mut lisp, "(char-at \"a\" 0)"), "Char^Boxed",
             "was (? Char) — the one type the library confessed to in a comment");
-        assert_eq!(lisp.eval("(typeof (get {:a 1} :a))").unwrap(), "(Int | Nil)^Boxed",
+        assert_eq!(itype(&mut lisp, "(get {:a 1} :a)"), "(Int | Nil)^Boxed",
             "…while the query operator keeps its union");
     }
 
@@ -4733,7 +4953,7 @@ mod codegen_test {
         // for `runtime_specialize_and_call` boxed by LLVM VALUE KIND, and a
         // native Char is an i64 exactly like a native Int — so `(map f "ab")`
         // handed its lambda a TAG_INT 97, which then keyed specialization on
-        // the wrong type. Found with `(typeof c)` inside the lambda.
+        // the wrong type. Found with `(inferred-type c)` inside the lambda.
         let mut lisp = new_lisp();
         assert_eq!(lisp.eval("(map (fn [c] c) \"ab\")").unwrap(), "(\\a \\b)");
         assert_eq!(lisp.eval("(map (fn [c] (type c)) \"ab\")").unwrap(), "(:Char :Char)");

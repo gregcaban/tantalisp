@@ -1122,7 +1122,7 @@ pub enum Operator {
         Println,
         // `(type x)` — the runtime TAG of a value as a keyword (`:Int`,
         // `:Point`). The dynamic half of the introspection pair; the static
-        // half is the `typeof` special form, which needs the inferred type
+        // half is the `inferred-type` special form, which needs the inferred type
         // and so cannot be an operator.
         TypeName,
         // Monotonic clock in nanoseconds (benchmarking/timing)

@@ -4,6 +4,21 @@ use crate::ir::compilation_state::CompilationState;
 use super::ir_types::{BlockId, Constant, FunctionId, Operator, Rep, SsaId, SymbolId, Type, TypeId, TypedValue};
 
 
+
+/// Which half of `(inferred-type e)`'s answer a placeholder stands for.
+/// The form answers a map — `{:type "Int" :rep :Native}` — so the two leaves
+/// are deferred separately and the map around them is built at lower time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InferredField {
+    /// The inferred `Type`, rendered as a String (`"List<Int>"`). A String,
+    /// not a keyword: static types are structured and a keyword cannot carry
+    /// `List<Int>` or `(Int | Nil)`.
+    Type,
+    /// The `Rep`, as the keyword `:Native` or `:Boxed` — a closed two-value
+    /// set, so a keyword is exactly right and is comparable with `=`.
+    Rep,
+}
+
 #[derive(Debug, Clone)]
 pub enum Instruction {
     // LOAD constant value 
@@ -201,18 +216,27 @@ pub enum Instruction {
         protocol: TypeId,
         value: SsaId
     },
-    // `(typeof e)` — the STATIC counterpart of the `type` operator: the
-    // inferred type and representation of `value`, as a String. Carries no
-    // meaningful type at build time (inference has not run yet); a late
-    // TypeApplicator pass reads `value`'s finalized `(Type, Rep)` and
-    // replaces the whole instruction with a `Const`, so it never reaches
-    // codegen — the same shape as `TypeAssert`. BORROWS its value.
+    // One LEAF of `(inferred-type e)`'s answer — the inferred type of `value`
+    // as a String, or its representation as a keyword. Carries no meaningful
+    // value at build time (inference has not run yet); a late TypeApplicator
+    // pass reads `value`'s finalized `(Type, Rep)` and replaces the whole
+    // instruction with a `Const`, so it never reaches codegen — the same
+    // shape as `TypeAssert`. BORROWS its value.
     //
     // Deliberately not folded at build time: the answer differs per
     // specialized clone, which is exactly what makes it an instrument.
-    TypeOf {
+    //
+    // WHY a leaf rather than the whole answer: `(inferred-type e)` answers
+    // DATA — `{:type "Int" :rep :Native}` — so that it is usable with `get`
+    // rather than only printable, matching `(type x)`'s keyword and
+    // `(fn-type f)`'s map. The map itself is built by the BUILDER, which
+    // keeps this rewrite 1:1: replacing one instruction with a `Const` needs
+    // no splicing into the block, and no freshly minted SSAs for a pass that
+    // runs after `apply_types` has finished assigning them.
+    InferredType {
         dest: TypedValue,
-        value: SsaId
+        value: SsaId,
+        field: InferredField,
     },
     // The scrutinee's nominal type id as a native Int — `match`'s test key
     // (§11.2). Codegen calls `runtime_record_type_id`, which answers u32::MAX
@@ -260,7 +284,7 @@ impl Instruction {
                     | Instruction::ArrayGet { dest, .. }
                     | Instruction::ArrayLen { dest, .. }
                     | Instruction::Satisfies { dest, .. }
-                    | Instruction::TypeOf { dest, .. }
+                    | Instruction::InferredType { dest, .. }
                     | Instruction::RecordTypeId { dest, .. }
                     | Instruction::MatchFail { dest, .. }
                     | Instruction::Coerce { dest, ..  } => Some(dest),
@@ -296,7 +320,7 @@ impl Instruction {
             | Instruction::ArrayGet { dest, .. }
             | Instruction::ArrayLen { dest, .. }
             | Instruction::Satisfies { dest, .. }
-            | Instruction::TypeOf { dest, .. }
+            | Instruction::InferredType { dest, .. }
             | Instruction::RecordTypeId { dest, .. }
             | Instruction::MatchFail { dest, .. }
             | Instruction::Coerce { dest, ..  } => Some(dest),
@@ -591,10 +615,11 @@ impl Instruction {
                     protocol: *protocol,
                     value: remap_ssa(value),
                 },
-            Instruction::TypeOf { dest, value } =>
-                Instruction::TypeOf {
+            Instruction::InferredType { dest, value, field } =>
+                Instruction::InferredType {
                     dest: remap_tv(dest),
                     value: remap_ssa(value),
+                    field: *field,
                 },
             Instruction::RecordTypeId { dest, value } =>
                 Instruction::RecordTypeId {
@@ -649,7 +674,7 @@ impl Instruction {
             Instruction::ArraySet { arr, idx, value } => vec![*arr, *idx, *value],
             Instruction::ArrayLen { arr, .. } => vec![*arr],
             Instruction::Satisfies { value, .. } => vec![*value],
-            Instruction::TypeOf { value, .. } => vec![*value],
+            Instruction::InferredType { value, .. } => vec![*value],
             Instruction::RecordTypeId { value, .. } => vec![*value],
             Instruction::MatchFail { value, .. } => vec![*value],
         }
@@ -1026,8 +1051,10 @@ impl fmt::Display for Instruction {
                 write!(f, "  {} = arraylen {}", dest, arr),
             Instruction::Satisfies { dest, protocol, value } =>
                 write!(f, "  {} = satisfies? #{} {}", dest, protocol.0, value),
-            Instruction::TypeOf { dest, value } =>
-                write!(f, "  {} = typeof {}", dest, value),
+            Instruction::InferredType { dest, value, field } =>
+                write!(f, "  {} = inferred-type/{} {}", dest,
+                    match field { InferredField::Type => "type", InferredField::Rep => "rep" },
+                    value),
             Instruction::RecordTypeId { dest, value } =>
                 write!(f, "  {} = recordtypeid {}", dest, value),
             Instruction::MatchFail { dest, value } =>
