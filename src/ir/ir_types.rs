@@ -1599,7 +1599,7 @@ impl Operator {
         use Operator::*;
         match self {
             // -> *mut LispValLayout
-            Count | First | Rest | Seq | EmptyQ | Get | Nth | Conj | ContainsQ
+            Count | First | Rest | Seq | Get | Nth | Conj | ContainsQ
             | ListHead | RecordGetDyn | CharAt | TypeName => Rep::Boxed,
             // everything else: rep follows the type
             _ => Rep::canonical(ty),

@@ -1255,6 +1255,48 @@ mod codegen_test {
     }
 
     #[test]
+    fn test_empty_q_answers_in_a_native_bool_rep() {
+        // `empty?` is the guard of EVERY seq walk, so a boxed answer is one
+        // allocation per iteration. `runtime_poly_empty_q` returns a raw i64
+        // for that reason and always said so; `Operator::dest_rep` said
+        // `Boxed` anyway and the emission arm boxed the compare result back
+        // up. Four statements about one boundary, agreeing in pairs and
+        // contradicting across — the exact shape one-abi-source-of-truth.md
+        // exists to remove, and it survived the commit named after it.
+        //
+        // This test pins the REP, not just the answer, because the answer was
+        // right under both settings. Instance 5 reverted the native rep on a
+        // report that it corrupted dynamic dispatch; the §6 experiment ran
+        // every reading of that change at this commit AND at f714426, and
+        // none reproduces — see §6.1 for the configurations tried.
+        let mut lisp = new_bare();
+        assert_eq!(itype(&mut lisp, "(empty? [])"), "Bool^Native");
+        assert_eq!(itype(&mut lisp, "(empty? (seq [1]))"), "Bool^Native",
+            "the dispatched receiver answers in the same rep as the builtin one");
+    }
+
+    #[test]
+    fn test_a_native_empty_q_dest_is_reboxed_where_a_ptr_is_required() {
+        // The other half of the native rep: every position that needs a
+        // LispVal ptr has to box the i1 back. These are the seams that would
+        // silently take a raw i1 as a pointer if the rep were not read —
+        // collection element, ptr-ABI return, first-class value, and a phi
+        // against a native Int and against a boxed value.
+        let mut lisp = new_lisp(); // map/not need the prelude
+        assert_eq!(lisp.eval("(list (empty? []) (empty? [1]))").unwrap(), "(true false)");
+        lisp.eval("(def f (fn [c] (empty? c)))").unwrap();
+        assert_eq!(lisp.eval("(f [])").unwrap(), "true");
+        assert_eq!(lisp.eval("(map empty? (list [] [1] (list)))").unwrap(), "(true false true)");
+        lisp.eval("(def g (fn [c] (if (empty? c) 0 1)))").unwrap();
+        assert_eq!(lisp.eval("(list (g []) (g [1]))").unwrap(), "(0 1)",
+            "phi against a native Int");
+        lisp.eval("(def h (fn [c] (if (empty? c) :e (first c))))").unwrap();
+        assert_eq!(lisp.eval("(list (h []) (h [7]))").unwrap(), "(:e 7)",
+            "phi against a boxed value");
+        assert_eq!(lisp.eval("(not (empty? [1]))").unwrap(), "true");
+    }
+
+    #[test]
     fn test_poly_seq_vector() {
         assert_result("(seq [10 20 30])", "(10 20 30)");
     }
