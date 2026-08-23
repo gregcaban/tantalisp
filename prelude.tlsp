@@ -33,6 +33,7 @@
 (defmacro unless [test & body]
   `(if ~test nil (do ~@body)))
 
+
 ;; ===========================================================================
 ;; S0 — the base sequence walk
 ;; ===========================================================================
@@ -41,27 +42,27 @@
 ;; lists, vectors, strings, maps, sets and any user type with a Seqable impl.
 
 (defn map-helper [f s]
-  (if (seq s)
-    (cons (f (first s)) (map-helper f (rest s)))
-    '()))
+  (if (empty? s)
+    '()
+    (cons (f (first s)) (map-helper f (rest s)))))
 
 (defn map [f coll]
   (map-helper f (seq coll)))
 
 (defn filter-helper [pred s]
-  (if (seq s)
+  (if (empty? s)
+    '()
     (if (pred (first s))
       (cons (first s) (filter-helper pred (rest s)))
-      (filter-helper pred (rest s)))
-    '()))
+      (filter-helper pred (rest s)))))
 
 (defn filter [pred coll]
   (filter-helper pred (seq coll)))
 
 (defn reduce-helper [f acc s]
-  (if (seq s)
-    (reduce-helper f (f acc (first s)) (rest s))
-    acc))
+  (if (empty? s)
+    acc
+    (reduce-helper f (f acc (first s)) (rest s))))
 
 ;; SP3: reduce IS reduce-internal — the collection drives the loop.
 ;; Types without a registered impl land on the Top-type (extend-type Any)
@@ -77,9 +78,9 @@
   (reduce + 0 coll))
 
 (defn reverse-helper [s acc]
-  (if (seq s)
-    (reverse-helper (rest s) (cons (first s) acc))
-    acc))
+  (if (empty? s)
+    acc
+    (reverse-helper (rest s) (cons (first s) acc))))
 
 (defn reverse [coll]
   (reverse-helper (seq coll) '()))
@@ -88,9 +89,9 @@
 ;; list tail). append therefore materializes ys through the same helper —
 ;; since the (seq vector) flip a seq is not necessarily a list.
 (defn append-helper [s tail]
-  (if (seq s)
-    (cons (first s) (append-helper (rest s) tail))
-    tail))
+  (if (empty? s)
+    tail
+    (cons (first s) (append-helper (rest s) tail))))
 
 (defn append [xs ys]
   (append-helper (seq xs) (append-helper (seq ys) '())))
@@ -101,9 +102,9 @@
 (defn take-helper [n s]
   (if (<= n 0)
     '()
-    (if (seq s)
-      (cons (first s) (take-helper (- n 1) (rest s)))
-      '())))
+    (if (empty? s)
+      '()
+      (cons (first s) (take-helper (- n 1) (rest s))))))
 
 (defn take [n@Int coll]
   (take-helper n (seq coll)))
@@ -111,29 +112,29 @@
 (defn drop-helper [n s]
   (if (<= n 0)
     s
-    (if (seq s)
-      (drop-helper (- n 1) (rest s))
-      '())))
+    (if (empty? s)
+      '()
+      (drop-helper (- n 1) (rest s)))))
 
 (defn drop [n@Int coll]
   (drop-helper n (seq coll)))
 
 (defn any-helper [pred s]
-  (if (seq s)
+  (if (empty? s)
+    false
     (if (pred (first s))
       true
-      (any-helper pred (rest s)))
-    false))
+      (any-helper pred (rest s)))))
 
 (defn any [pred coll]
   (any-helper pred (seq coll)))
 
 (defn all-helper [pred s]
-  (if (seq s)
+  (if (empty? s)
+    true
     (if (pred (first s))
       (all-helper pred (rest s))
-      false)
-    true))
+      false)))
 
 (defn all [pred coll]
   (all-helper pred (seq coll)))
@@ -160,27 +161,27 @@
 ;; truthy form (or the first falsey one), `or` the first truthy one. Each form
 ;; binds to a gensym so it is evaluated exactly once.
 (defmacro and [& forms]
-  (if (seq forms)
-    (if (seq (rest forms))
-      `(let [v# ~(first forms)] (if v# (and ~@(rest forms)) v#))
-      (first forms))
-    true))
+  (if (empty? forms)
+    true
+    (if (empty? (rest forms))
+      (first forms)
+      `(let [v# ~(first forms)] (if v# (and ~@(rest forms)) v#)))))
 
 (defmacro or [& forms]
-  (if (seq forms)
-    (if (seq (rest forms))
-      `(let [v# ~(first forms)] (if v# v# (or ~@(rest forms))))
-      (first forms))
-    nil))
+  (if (empty? forms)
+    nil
+    (if (empty? (rest forms))
+      (first forms)
+      `(let [v# ~(first forms)] (if v# v# (or ~@(rest forms)))))))
 
 ;; `:else` is not special — it is simply a truthy keyword, exactly as in
 ;; Clojure. A clause list that runs out yields nil.
 (defmacro cond [& clauses]
-  (if (seq clauses)
+  (if (empty? clauses)
+    nil
     `(if ~(first clauses)
        ~(first (rest clauses))
-       (cond ~@(rest (rest clauses))))
-    nil))
+       (cond ~@(rest (rest clauses))))))
 
 (defmacro if-not [test then else]
   `(if ~test ~else ~then))
@@ -227,59 +228,59 @@
     (list form x)))
 
 (defmacro -> [x & forms]
-  (if (seq forms)
-    `(-> ~(thread-first-step x (first forms)) ~@(rest forms))
-    x))
+  (if (empty? forms)
+    x
+    `(-> ~(thread-first-step x (first forms)) ~@(rest forms))))
 
 (defmacro ->> [x & forms]
-  (if (seq forms)
-    `(->> ~(thread-last-step x (first forms)) ~@(rest forms))
-    x))
+  (if (empty? forms)
+    x
+    `(->> ~(thread-last-step x (first forms)) ~@(rest forms))))
 
 (defmacro some-> [x & forms]
-  (if (seq forms)
+  (if (empty? forms)
+    x
     `(let [v# ~x]
        (if (nil? v#)
          nil
-         (some-> ~(thread-first-step 'v# (first forms)) ~@(rest forms))))
-    x))
+         (some-> ~(thread-first-step 'v# (first forms)) ~@(rest forms))))))
 
 (defmacro some->> [x & forms]
-  (if (seq forms)
+  (if (empty? forms)
+    x
     `(let [v# ~x]
        (if (nil? v#)
          nil
-         (some->> ~(thread-last-step 'v# (first forms)) ~@(rest forms))))
-    x))
+         (some->> ~(thread-last-step 'v# (first forms)) ~@(rest forms))))))
 
 (defmacro as-> [expr name & forms]
-  (if (seq forms)
-    `(let [~name ~expr] (as-> ~(first forms) ~name ~@(rest forms)))
-    expr))
+  (if (empty? forms)
+    expr
+    `(let [~name ~expr] (as-> ~(first forms) ~name ~@(rest forms)))))
 
 (defmacro cond-> [x & clauses]
-  (if (seq clauses)
+  (if (empty? clauses)
+    x
     `(let [v# ~x]
        (cond-> (if ~(first clauses)
                  ~(thread-first-step 'v# (first (rest clauses)))
                  v#)
-               ~@(rest (rest clauses))))
-    x))
+               ~@(rest (rest clauses))))))
 
 (defmacro cond->> [x & clauses]
-  (if (seq clauses)
+  (if (empty? clauses)
+    x
     `(let [v# ~x]
        (cond->> (if ~(first clauses)
                   ~(thread-last-step 'v# (first (rest clauses)))
                   v#)
-                ~@(rest (rest clauses))))
-    x))
+                ~@(rest (rest clauses))))))
 
 ;; Thread-first and discard — portable despite its interop reputation.
 (defn doto-forms [sym forms]
-  (if (seq forms)
-    (cons (thread-first-step sym (first forms)) (doto-forms sym (rest forms)))
-    '()))
+  (if (empty? forms)
+    '()
+    (cons (thread-first-step sym (first forms)) (doto-forms sym (rest forms)))))
 
 (defmacro doto [x & forms]
   `(let [v# ~x] (do ~@(doto-forms 'v# forms) v#)))
@@ -291,26 +292,26 @@
 ;; constants are NOT evaluated, matching Clojure.
 
 (defn case-clauses [sym clauses]
-  (if (seq clauses)
-    (if (seq (rest clauses))
+  (if (empty? clauses)
+    '()
+    (if (empty? (rest clauses))
+      (list :else (first clauses))
+      ;; an odd form at the tail is the default expression
       (cons (list '= sym (list 'quote (first clauses)))
             (cons (first (rest clauses))
-                  (case-clauses sym (rest (rest clauses)))))
-      ;; an odd form at the tail is the default expression
-      (list :else (first clauses)))
-    '()))
+                  (case-clauses sym (rest (rest clauses))))))))
 
 (defmacro case [e & clauses]
   `(let [v# ~e] (cond ~@(case-clauses 'v# clauses))))
 
 (defn condp-clauses [pred sym clauses]
-  (if (seq clauses)
-    (if (seq (rest clauses))
+  (if (empty? clauses)
+    '()
+    (if (empty? (rest clauses))
+      (list :else (first clauses))
       (cons (list pred (first clauses) sym)
             (cons (first (rest clauses))
-                  (condp-clauses pred sym (rest (rest clauses)))))
-      (list :else (first clauses)))
-    '()))
+                  (condp-clauses pred sym (rest (rest clauses))))))))
 
 ;; No :>> result-binding form (core-stdlib.md §5.1).
 (defmacro condp [pred expr & clauses]
@@ -321,9 +322,9 @@
 (defmacro comment [& body] nil)
 
 (defn declare-forms [names]
-  (if (seq names)
-    (cons (list 'def (first names) nil) (declare-forms (rest names)))
-    '()))
+  (if (empty? names)
+    '()
+    (cons (list 'def (first names) nil) (declare-forms (rest names)))))
 
 (defmacro declare [& names]
   (cons 'do (declare-forms names)))
@@ -433,10 +434,12 @@
 (defn partial3 [f a b c] (fn [x] (f a b c x)))
 
 ;; Up to three pre-bound args; the fully general form needs `apply`.
+;; `empty?`, not `nil?`: an empty `& more` binds `()` since phase 2, not nil,
+;; so a nil test never fires and the walk fell through to `(first '())`.
 (defn partial [f a & more]
-  (cond (nil? more)        (partial1 f a)
-        (nil? (rest more))  (partial2 f a (first more))
-        :else               (partial3 f a (first more) (first (rest more)))))
+  (cond (empty? more)        (partial1 f a)
+        (empty? (rest more)) (partial2 f a (first more))
+        :else                (partial3 f a (first more) (first (rest more)))))
 
 (defn fnil [f default] (fn [x] (if (nil? x) (f default) (f x))))
 
@@ -458,7 +461,13 @@
 ;; `first` itself traps on an empty seq now (§3.1); the whole point of the
 ;; escape hatch is that a function whose contract really is "nil when absent"
 ;; opts in, at its own definition, where a reader can see it.
-(defn next   [coll] (seq (rest coll)))
+;; `next` is the OPT-IN optional variant of `rest`, exactly as `(first xs d)`
+;; is the opt-in optional variant of `first`. It is the one function whose
+;; contract really is "nil when there is nothing left", so it is the one place
+;; the union is bought deliberately — `(? (Seq T))`, at its own call sites
+;; only. `(seq (rest coll))` no longer expresses it: both are total now, so
+;; that would just be `rest`.
+(defn next   [coll] (let [r (rest coll)] (if (empty? r) nil r)))
 (defn second [coll] (first (rest coll) nil))
 (defn ffirst [coll] (first (first coll nil) nil))
 (defn fnext  [coll] (first (rest coll) nil))
@@ -466,16 +475,16 @@
 (defn nnext  [coll] (rest (rest coll)))
 
 (defn last-helper [s]
-  (if (seq (rest s)) (last-helper (rest s)) (first s)))
+  (if (empty? (rest s)) (first s) (last-helper (rest s))))
 
 (defn last [coll]
-  (let [s (seq coll)] (if s (last-helper s) nil)))
+  (let [s (seq coll)] (if (empty? s) nil (last-helper s))))
 
 (defn butlast-helper [s]
-  (if (seq (rest s)) (cons (first s) (butlast-helper (rest s))) '()))
+  (if (empty? (rest s)) '() (cons (first s) (butlast-helper (rest s)))))
 
 (defn butlast [coll]
-  (let [s (seq coll)] (if s (butlast-helper s) '())))
+  (let [s (seq coll)] (if (empty? s) '() (butlast-helper s))))
 
 ;; ---- Building an empty collection of the same kind ----
 ;;
@@ -491,7 +500,7 @@
         (string? coll) ""
         :else          '()))
 
-(defn not-empty [coll] (if (seq coll) coll nil))
+(defn not-empty [coll] (if (empty? coll) nil coll))
 
 ;; A direct recursive walk rather than `(reduce conj to from)`, for two
 ;; independent reasons: only BINARY ARITHMETIC primops are eta-expanded when
@@ -500,7 +509,7 @@
 ;; accumulator handed across an INDIRECT (closure) call boundary is
 ;; over-released — see the accumulator-through-a-reducing-fn bug in CLAUDE.md.
 (defn into-helper [to s]
-  (if (seq s) (into-helper (conj to (first s)) (rest s)) to))
+  (if (empty? s) to (into-helper (conj to (first s)) (rest s))))
 
 (defn into [to from] (into-helper to (seq from)))
 
@@ -519,9 +528,9 @@
 (defn filterv [pred coll] (into [] (filter pred coll)))
 
 (defn map-indexed-helper [f i s]
-  (if (seq s)
-    (cons (f i (first s)) (map-indexed-helper f (+ i 1) (rest s)))
-    '()))
+  (if (empty? s)
+    '()
+    (cons (f i (first s)) (map-indexed-helper f (+ i 1) (rest s)))))
 
 (defn map-indexed [f coll] (map-indexed-helper f 0 (seq coll)))
 
@@ -530,25 +539,25 @@
 (defn keep-indexed [f coll] (remove (fn [x] (nil? x)) (map-indexed f coll)))
 
 (defn mapcat-helper [f s]
-  (if (seq s) (append (f (first s)) (mapcat-helper f (rest s))) '()))
+  (if (empty? s) '() (append (f (first s)) (mapcat-helper f (rest s)))))
 
 (defn mapcat [f coll] (mapcat-helper f (seq coll)))
 
 ;; ---- Slicing ----
 
 (defn take-while-helper [pred s]
-  (if (seq s)
+  (if (empty? s)
+    '()
     (if (pred (first s))
       (cons (first s) (take-while-helper pred (rest s)))
-      '())
-    '()))
+      '())))
 
 (defn take-while [pred coll] (take-while-helper pred (seq coll)))
 
 (defn drop-while-helper [pred s]
-  (if (seq s)
-    (if (pred (first s)) (drop-while-helper pred (rest s)) s)
-    '()))
+  (if (empty? s)
+    '()
+    (if (pred (first s)) (drop-while-helper pred (rest s)) s)))
 
 (defn drop-while [pred coll] (drop-while-helper pred (seq coll)))
 
@@ -556,11 +565,11 @@
 (defn drop-last [n@Int coll] (take (- (count coll) n) coll))
 
 (defn take-nth-helper [n@Int i@Int s]
-  (if (seq s)
+  (if (empty? s)
+    '()
     (if (= (mod i n) 0)
       (cons (first s) (take-nth-helper n (+ i 1) (rest s)))
-      (take-nth-helper n (+ i 1) (rest s)))
-    '()))
+      (take-nth-helper n (+ i 1) (rest s)))))
 
 (defn take-nth [n@Int coll] (take-nth-helper n 0 (seq coll)))
 
@@ -573,55 +582,63 @@
 ;; ---- Partitioning ----
 
 (defn partition-step [n@Int step@Int s]
-  (if (seq s)
+  (if (empty? s)
+    '()
     (let [chunk (take n s)]
       (if (= (count chunk) n)
         (cons chunk (partition-step n step (drop step s)))
-        '()))
-    '()))
+        '()))))
 
 (defn partition-all-step [n@Int step@Int s]
-  (if (seq s)
-    (cons (take n s) (partition-all-step n step (drop step s)))
-    '()))
+  (if (empty? s)
+    '()
+    (cons (take n s) (partition-all-step n step (drop step s)))))
 
-;; Clojure's two arities: (partition n coll) and (partition n step coll).
+;; Clojure's two arities: (partition n coll) and (partition n step coll), as
+;; one variadic fn. The collection is `(last more)` in BOTH arities, and the
+;; step is chosen by an `if` EXPRESSION rather than by branching the whole
+;; call.
+;;
+;; That shape is deliberate. Branching the call compiles both arms, and for a
+;; 2-arity call `more` packs homogeneously (`List<Vector<Int>>`), so
+;; `(first more)` is a CONCRETE `Vector<Int>` in the arm that call never
+;; takes — which `step@Int` turns into a compile-time type error. Choosing
+;; the step as an expression makes its type the JOIN of both arms, which is
+;; not concrete, so the call goes dynamic instead of failing to compile.
+;; Real multi-arity dispatch is the actual fix; see the variadic-arity-branch
+;; row in CLAUDE.md.
 (defn partition [n@Int & more]
-  (if (seq (rest more))
-    (partition-step n (first more) (seq (first (rest more))))
-    (partition-step n n (seq (first more)))))
+  (partition-step n (if (empty? (rest more)) n (first more)) (seq (last more))))
 
 (defn partition-all [n@Int & more]
-  (if (seq (rest more))
-    (partition-all-step n (first more) (seq (first (rest more))))
-    (partition-all-step n n (seq (first more)))))
+  (partition-all-step n (if (empty? (rest more)) n (first more)) (seq (last more))))
 
 (defn partition-by-helper [f s]
-  (if (seq s)
+  (if (empty? s)
+    '()
     (let [k     (f (first s))
           run   (take-while (fn [x] (= (f x) k)) s)
           left  (drop (count run) s)]
-      (cons run (partition-by-helper f left)))
-    '()))
+      (cons run (partition-by-helper f left)))))
 
 (defn partition-by [f coll] (partition-by-helper f (seq coll)))
 
 ;; ---- Interleaving ----
 
 (defn interpose-helper [sep s]
-  (if (seq (rest s))
-    (cons (first s) (cons sep (interpose-helper sep (rest s))))
-    (list (first s))))
+  (if (empty? (rest s))
+    (list (first s))
+    (cons (first s) (cons sep (interpose-helper sep (rest s))))))
 
 (defn interpose [sep coll]
-  (let [s (seq coll)] (if s (interpose-helper sep s) '())))
+  (let [s (seq coll)] (if (empty? s) '() (interpose-helper sep s))))
 
 (defn interleave-helper [a b]
-  (if (seq a)
-    (if (seq b)
-      (cons (first a) (cons (first b) (interleave-helper (rest a) (rest b))))
-      '())
-    '()))
+  (if (empty? a)
+    '()
+    (if (empty? b)
+      '()
+      (cons (first a) (cons (first b) (interleave-helper (rest a) (rest b)))))))
 
 (defn interleave [xs ys] (interleave-helper (seq xs) (seq ys)))
 
@@ -639,56 +656,56 @@
 (defn member? [x s] (any (fn [y] (= y x)) s))
 
 (defn distinct-helper [s seen]
-  (if (seq s)
+  (if (empty? s)
+    '()
     (if (member? (first s) seen)
       (distinct-helper (rest s) seen)
-      (cons (first s) (distinct-helper (rest s) (cons (first s) seen))))
-    '()))
+      (cons (first s) (distinct-helper (rest s) (cons (first s) seen))))))
 
 (defn distinct [coll] (distinct-helper (seq coll) '()))
 
 (defn distinct? [coll] (= (count (distinct coll)) (count coll)))
 
 (defn dedupe-helper [s prev]
-  (if (seq s)
+  (if (empty? s)
+    '()
     (if (= (first s) prev)
       (dedupe-helper (rest s) prev)
-      (cons (first s) (dedupe-helper (rest s) (first s))))
-    '()))
+      (cons (first s) (dedupe-helper (rest s) (first s))))))
 
 (defn dedupe [coll]
   (let [s (seq coll)]
-    (if (seq s) (cons (first s) (dedupe-helper (rest s) (first s))) '())))
+    (if (empty? s) '() (cons (first s) (dedupe-helper (rest s) (first s))))))
 
 ;; ---- Flattening ----
 
 (defn flatten-helper [s]
-  (if (seq s)
+  (if (empty? s)
+    '()
     (if (coll? (first s))
       (append (flatten-helper (seq (first s))) (flatten-helper (rest s)))
-      (cons (first s) (flatten-helper (rest s))))
-    '()))
+      (cons (first s) (flatten-helper (rest s))))))
 
 (defn flatten [coll] (flatten-helper (seq coll)))
 
 ;; ---- Grouping ----
 
 (defn frequencies-helper [s acc]
-  (if (seq s)
+  (if (empty? s)
+    acc
     (let [k (first s)
           n (get acc k)]
-      (frequencies-helper (rest s) (assoc acc k (if n (+ n 1) 1))))
-    acc))
+      (frequencies-helper (rest s) (assoc acc k (if n (+ n 1) 1))))))
 
 (defn frequencies [coll] (frequencies-helper (seq coll) {}))
 
 (defn group-by-helper [f s acc]
-  (if (seq s)
+  (if (empty? s)
+    acc
     (let [k    (f (first s))
           cur  (get acc k)]
       (group-by-helper f (rest s)
-                       (assoc acc k (append (if cur cur '()) (list (first s))))))
-    acc))
+                       (assoc acc k (append (if cur cur '()) (list (first s))))))))
 
 (defn group-by [f coll] (group-by-helper f (seq coll) {}))
 
@@ -699,13 +716,13 @@
 ;; lands, sorting strings comes along for free with no change here.
 
 (defn merge-sorted [lt? a b]
-  (if (seq a)
-    (if (seq b)
+  (if (empty? a)
+    b
+    (if (empty? b)
+      a
       (if (lt? (first b) (first a))
         (cons (first b) (merge-sorted lt? a (rest b)))
-        (cons (first a) (merge-sorted lt? (rest a) b)))
-      a)
-    b))
+        (cons (first a) (merge-sorted lt? (rest a) b))))))
 
 ;; msort works on LISTS ONLY and is handed its length, so the recursion is
 ;; type-stable and never re-counts. Sorting the seq directly (Vector →
@@ -733,10 +750,10 @@
 ;; semantics. `any` (Tantalisp's older spelling) returns a Bool.
 
 (defn some-helper [pred s]
-  (if (seq s)
+  (if (empty? s)
+    nil
     (let [r (pred (first s))]
-      (if r r (some-helper pred (rest s))))
-    nil))
+      (if r r (some-helper pred (rest s))))))
 
 (defn some [pred coll] (some-helper pred (seq coll)))
 
@@ -763,9 +780,9 @@
 
 (defn cycle-helper [n@Int s orig]
   (if (> n 0)
-    (if (seq s)
-      (cons (first s) (cycle-helper (- n 1) (rest s) orig))
-      (cons (first orig) (cycle-helper (- n 1) (rest orig) orig)))
+    (if (empty? s)
+      (cons (first orig) (cycle-helper (- n 1) (rest orig) orig))
+      (cons (first s) (cycle-helper (- n 1) (rest s) orig)))
     '()))
 
 ;; `append` materializes to a LIST first. Handing one let-bound VecSeq to two
@@ -773,7 +790,7 @@
 ;; LispVal with unknown tag N") — see the aliased-argument bug row in
 ;; CLAUDE.md; a list is immune because cons cells are not records.
 (defn cycle [n@Int coll]
-  (let [s (append coll '())] (if (seq s) (cycle-helper n s s) '())))
+  (let [s (append coll '())] (if (empty? s) '() (cycle-helper n s s))))
 
 ;; range with Clojure's 2- and 3-arity forms. The 1-arity `range` above is
 ;; left non-variadic on purpose — it is on the benchmark hot path.
@@ -792,10 +809,10 @@
 ;; ---- Folds and traversal ----
 
 (defn reductions-helper [f acc s]
-  (if (seq s)
+  (if (empty? s)
+    '()
     (let [nxt (f acc (first s))]
-      (cons nxt (reductions-helper f nxt (rest s))))
-    '()))
+      (cons nxt (reductions-helper f nxt (rest s))))))
 
 (defn reductions [f init coll] (cons init (reductions-helper f init (seq coll))))
 
@@ -822,14 +839,14 @@
 ;; be a vector (so its seq is a VecSeq, which is not a valid cons tail).
 (defn list* [& args]
   (let [s (seq args)]
-    (if s (append (butlast s) (last s)) '())))
+    (if (empty? s) '() (append (butlast s) (last s)))))
 
 (defn zipmap-helper [ks vs acc]
-  (if (seq ks)
-    (if (seq vs)
-      (zipmap-helper (rest ks) (rest vs) (assoc acc (first ks) (first vs)))
-      acc)
-    acc))
+  (if (empty? ks)
+    acc
+    (if (empty? vs)
+      acc
+      (zipmap-helper (rest ks) (rest vs) (assoc acc (first ks) (first vs))))))
 
 (defn zipmap [ks vs] (zipmap-helper (seq ks) (seq vs) {}))
 
@@ -853,24 +870,24 @@
 ;; over-releases it (same bug family as above). Semantics are unchanged —
 ;; Clojure's get-in also yields nil once the path leaves the structure.
 (defn get-in-helper [m s]
-  (if (seq s)
+  (if (empty? s)
+    m
     (let [v (get m (first s))]
-      (if (nil? v) nil (get-in-helper v (rest s))))
-    m))
+      (if (nil? v) nil (get-in-helper v (rest s))))))
 
 (defn get-in [m ks] (get-in-helper m (seq ks)))
 
 (defn assoc-in [m ks v]
-  (if (seq (rest ks))
-    (assoc m (first ks) (assoc-in (get m (first ks)) (rest ks) v))
-    (assoc m (first ks) v)))
+  (if (empty? (rest ks))
+    (assoc m (first ks) v)
+    (assoc m (first ks) (assoc-in (get m (first ks)) (rest ks) v))))
 
 (defn update [m k f] (assoc m k (f (get m k))))
 
 (defn update-in [m ks f]
-  (if (seq (rest ks))
-    (assoc m (first ks) (update-in (get m (first ks)) (rest ks) f))
-    (update m (first ks) f)))
+  (if (empty? (rest ks))
+    (update m (first ks) f)
+    (assoc m (first ks) (update-in (get m (first ks)) (rest ks) f))))
 
 ;; These four want to be `reduce`s over a map accumulator and cannot be: a
 ;; Map handed across an INDIRECT call boundary and then `assoc`ed double-frees
@@ -880,37 +897,37 @@
 ;; above already did).
 
 (defn update-keys-helper [m f ks acc]
-  (if (seq ks)
-    (update-keys-helper m f (rest ks) (assoc acc (f (first ks)) (get m (first ks))))
-    acc))
+  (if (empty? ks)
+    acc
+    (update-keys-helper m f (rest ks) (assoc acc (f (first ks)) (get m (first ks))))))
 
 (defn update-keys [m f] (update-keys-helper m f (seq (keys m)) {}))
 
 (defn update-vals-helper [m f ks acc]
-  (if (seq ks)
-    (update-vals-helper m f (rest ks) (assoc acc (first ks) (f (get m (first ks)))))
-    acc))
+  (if (empty? ks)
+    acc
+    (update-vals-helper m f (rest ks) (assoc acc (first ks) (f (get m (first ks)))))))
 
 (defn update-vals [m f] (update-vals-helper m f (seq (keys m)) {}))
 
 (defn select-keys-helper [m ks acc]
-  (if (seq ks)
+  (if (empty? ks)
+    acc
     (select-keys-helper m (rest ks)
                         (if (contains? m (first ks))
                           (assoc acc (first ks) (get m (first ks)))
-                          acc))
-    acc))
+                          acc))))
 
 (defn select-keys [m ks] (select-keys-helper m (seq ks) {}))
 
 (defn merge-with-helper [f b ks acc]
-  (if (seq ks)
+  (if (empty? ks)
+    acc
     (merge-with-helper f b (rest ks)
                        (assoc acc (first ks)
                               (if (contains? acc (first ks))
                                 (f (get acc (first ks)) (get b (first ks)))
-                                (get b (first ks)))))
-    acc))
+                                (get b (first ks)))))))
 
 (defn merge-with [f a b] (merge-with-helper f b (seq (keys b)) a))
 
@@ -933,19 +950,19 @@
 ;; ===========================================================================
 
 (defn ns-require-forms [specs]
-  (if (seq specs)
+  (if (empty? specs)
+    '()
     (cons (list 'require (list 'quote (first specs)))
-          (ns-require-forms (rest specs)))
-    '()))
+          (ns-require-forms (rest specs)))))
 
 (defn ns-expand-clauses [clauses]
-  (if (seq clauses)
+  (if (empty? clauses)
+    '()
     (append
       (if (= (first (first clauses)) :require)
         (ns-require-forms (rest (first clauses)))
         (list (first clauses)))
-      (ns-expand-clauses (rest clauses)))
-    '()))
+      (ns-expand-clauses (rest clauses)))))
 
 (defmacro ns [ns-name & clauses]
   (cons 'do

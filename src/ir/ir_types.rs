@@ -513,9 +513,10 @@ impl Type {
             Type::List(ty) => Type::list(ty.join(other)),
             Type::Vector(ty) => Type::vector(ty.join(other)),
             Type::Set(ty) => Type::set(ty.join(other)),
-            // Consing/conjing onto nil builds a fresh list of exactly that
-            // element — nil IS the empty list, and this is the recursion base
-            // case every list-builder loop bottoms out on.
+            // Consing/conjing onto nil still builds a fresh one-element list
+            // — `(conj nil x)` is `(x)`, the nil-punning that survives phase 2
+            // because it is on a TOTAL operator. The TYPES are disjoint now;
+            // this operation's ANSWER is unchanged.
             Type::Nil => Type::list(other.clone()),
             // "Not known YET" is not "not knowable". A Bottom container is a
             // recursive call whose return type has not been derived yet (the
@@ -574,22 +575,25 @@ impl Type {
             (_, Any) => true, // everything is a subtype of Any, it's the Top type like Object in Java
             (Bottom, _) => true, // Bottom is a subtype of every type
             (Int | Float, Numeric) => true, // Numeric is super type of numeric types
-            // Empty list IS nil in this runtime ('() lowers to box_nil, cons
-            // cells end in TAG_NIL), so nil inhabits every list type — like a
-            // null reference. This is what lets a TAG_NIL runtime-dispatch key
-            // (param typed Nil) flow into list-op dispatch rows, and nil-punning
-            // recursion bases keep typing.
-            (Nil, List(_)) => true,
+            // NOT `(Nil, List(_)) => true` any more. Phase 2 gave the empty
+            // list its own value (`()`, a TAG_LIST with no cons cell), so nil
+            // no longer inhabits list types and a `List`-typed value is
+            // ALWAYS truthy — which is what `to_truthy`'s static arm and the
+            // statically-true-condition warning both rest on.
+            //
+            // What paid for the old identification was `(seq xs)` being able
+            // to claim `List(T)` while returning nil; it now says
+            // `(? (Seq T))` honestly, and the `if` that consumes it discharges
+            // the Nil by occurrence narrowing.
             // A variant record is a subtype of its owning sum — the whole
             // point of denormalizing `sum` into the value (decision 1): this
             // arm is context-free, and it is what makes most-specific-wins
             // dispatch order `Record(v) < SumT(s) < Any` fall out of the
             // method table with no changes there.
             (Record { sum: Some(s), .. }, SumT(target)) => s == target,
-            // ...and conversely a List whose ELEMENT type is uninhabited can
-            // only ever be the empty list, i.e. nil — which is how a `nil`/`'()`
-            // literal (typed `List(Bottom)`) satisfies a `(? T)` annotation.
-            (List(elem), Nil) => **elem == Bottom,
+            // `List(Bottom)` is the type of `'()` — the EMPTY LIST, which is
+            // no longer nil either. A `nil` literal is now `Type::Nil`, and
+            // that is what satisfies a `(? T)` annotation.
             // Collections are covariant in their parameters - sound because they
             // are immutable (nobody can store a String into your List<Int>).
             (List(a), List(b)) | (Vector(a), Vector(b)) | (Set(a), Set(b)) =>
@@ -652,11 +656,10 @@ impl Type {
             (ty1, ty2) if ty1 == ty2 => ty1.clone(),
             (Numeric, Int | Float) => Numeric,
             (Int|Float, Numeric) => Numeric,
-            // nil ∈ every list type (empty list IS nil), so the LUB of Nil and
-            // a list is just the list — classic nil-punning: "a possibly-nil
-            // list" is not a distinct type. Nil unions with non-list types
-            // through the concrete-concrete arm below.
-            (Nil, List(t)) | (List(t), Nil) => List(t.clone()),
+            // "A possibly-nil list" IS a distinct type now — `(? List(T))`,
+            // which is exactly what `(seq xs)` returns. It falls through to
+            // the concrete-concrete arm and becomes a real Union, like every
+            // other nilable type.
             // Sibling variants of one sum join TO THE SUM, not to a Union —
             // the closed-nominal-union rule (§11.1). This is what lets the phi
             // after `(if c (Circle. r) (Rect. w h))` keep a type `match` can
@@ -752,10 +755,9 @@ impl Type {
                 if !matches!(ty, Union(_) | Protocol(..)) => ty.clone(),
             // Same concrete type - consistent
             (ty1, ty2) if ty1 == ty2 => ty1.clone(),
-            // A value that is both a list and nil is exactly nil (the empty
-            // list) — satisfiable, not a contradiction. Lets @Nil narrow a
-            // list, and a nil literal meet a `(? T)` union member.
-            (Nil, List(_)) | (List(_), Nil) => Nil,
+            // A value cannot be both a list and nil since phase 2 — they are
+            // disjoint, so this falls through to Bottom like any other
+            // impossible pair.
             // A value that is both "some variant of sum s" and "specifically
             // variant v of s" is exactly v — how a `match` arm narrows a
             // SumT-typed scrutinee to the matched variant. Different sums
@@ -883,20 +885,19 @@ impl Type {
         match self {
             Type::Nil => Some(Type::Nil),
             Type::Bool => Some(Type::Bool),
-            Type::List(_) => Some(Type::Nil),
+            // A List has NO falsy inhabitant since phase 2: `()` is truthy,
+            // and nil is not a list. The else branch of `(if some-list …)` is
+            // unreachable — which is what the statically-true warning reports.
             Type::Any => Some(Type::Any),
             _ => None,
         }
     }
 
-    /// nil under either of its two spellings: `Type::Nil`, or `List(Bottom)`
-    /// (the type of nil/`'()` LITERALS — see the P5 lattice notes).
+    /// nil — and only nil. `List(Bottom)` used to count as a second spelling
+    /// while `'()` and nil were the same value; phase 2 separated them, so an
+    /// empty list is a list and truthy narrowing must NOT discharge it.
     fn is_nil_shaped(&self) -> bool {
-        match self {
-            Type::Nil => true,
-            Type::List(elem) => **elem == Type::Bottom,
-            _ => false,
-        }
+        matches!(self, Type::Nil)
     }
 }
 
@@ -1538,8 +1539,15 @@ impl Operator {
                 arg(0).filter(|t| t.elem().is_some() || t.map_key().is_some()
                     || matches!(t, Type::Bottom))
                     .cloned().unwrap_or(Type::Any),
-            // SEQ — always a cons list by definition ("collection → list or nil").
-            Seq => arg(0).and_then(Type::seq_elem).map(Type::list).unwrap_or(Type::Any),
+            // SEQ — TOTAL, so a plain `List(T)`. It answers the empty seq on
+            // an empty collection, never nil, and `empty?` is the question.
+            //
+            // This being CONCRETE is the whole point: a seq is what every
+            // walk's entry point hands its helper, and a non-concrete
+            // argument stops the callee monomorphizing — one `(? T)` here
+            // boxes every element the walk touches.
+            Seq => arg(0).and_then(Type::seq_elem).map(Type::list)
+                .unwrap_or(Type::Any),
 
             // PRESERVE — removal cannot introduce a new element type.
             MapDissoc => arg(0).filter(|t| matches!(t, Type::Map(..)))
@@ -1695,7 +1703,13 @@ pub enum Constant {
     Symbol(String),
     Keyword(String),
     Unit, 
-    Nil
+    Nil,
+    /// `()` — the empty list, DISTINCT from nil since phase 2
+    /// (partial-operations-and-optional-types.md §3.2). Lowers to the
+    /// immortal `runtime_empty_list` singleton rather than `box_nil`, which
+    /// reverses the early call recorded in CLAUDE.md ("quoted empty list:
+    /// `'()` was creating a list containing nil instead of nil itself").
+    EmptyList
 }
 
 impl Constant {
@@ -1705,7 +1719,13 @@ impl Constant {
             Constant::Bool(_) => Type::Bool,
             Constant::String(_) => Type::String,
             Constant::Unit => Type::Any, 
-            Constant::Nil => Type::list(Type::Bottom), 
+            // The nil LITERAL is nil — it stopped being `List(Bottom)` when
+            // phase 2 gave `'()` its own constant. This is what makes
+            // `(first xs nil)` derive `(? T)` rather than `(T | List<Bottom>)`.
+            Constant::Nil => Type::Nil, 
+            // An uninhabitable list — which is exactly what `()` is, and the
+            // same type a nil literal carries while the two are identified.
+            Constant::EmptyList => Type::list(Type::Bottom),
             Constant::Symbol(_) => Type::Any,
             Constant::Keyword(_) => Type::Any,
             Constant::Float(_) => Type::Float,
@@ -1837,10 +1857,13 @@ use super::*;
         let p = Type::Protocol(TypeId(0), vec![Type::Int]);
         let nilable_seq = Type::Union(vec![Type::Nil, p.clone()]);
         assert_eq!(nilable_seq.narrow_truthy(), p);
-        // A nil LITERAL member (List(Bottom)) is nil-shaped too.
-        let literal_nil = Type::list(Type::Bottom);
-        let u = Type::Union(vec![Type::Int, literal_nil]);
-        assert_eq!(u.narrow_truthy(), Type::Int);
+        // `List(Bottom)` is NOT nil-shaped since phase 2 — it is the type of
+        // `'()`, which is a list and is truthy, so truthy-narrowing must keep
+        // it. Before phase 2 it was a second spelling of nil and was
+        // discharged here.
+        let empty_list = Type::list(Type::Bottom);
+        let u = Type::Union(vec![Type::Int, empty_list.clone()]);
+        assert_eq!(u.narrow_truthy(), Type::Union(vec![Type::Int, empty_list]));
         // Bool stays: false is falsy but true is not.
         let u = Type::Union(vec![Type::Bool, Type::Nil]);
         assert_eq!(u.narrow_truthy(), Type::Bool);
@@ -1852,14 +1875,18 @@ use super::*;
         assert_eq!(Type::list(Type::Int).narrow_truthy(), Type::list(Type::Int));
         // Unreachable-branch shapes keep their type — never fabricate Bottom.
         assert_eq!(Type::Nil.narrow_truthy(), Type::Nil);
-        let all_nil = Type::Union(vec![Type::Nil, Type::list(Type::Bottom)]);
-        assert_eq!(all_nil.narrow_truthy(), all_nil);
+        // `Nil | List(Bottom)` is nil-or-the-empty-list; only the Nil is
+        // discharged, and the empty list survives because it is truthy.
+        let u = Type::Union(vec![Type::Nil, Type::list(Type::Bottom)]);
+        assert_eq!(u.narrow_truthy(), Type::list(Type::Bottom));
     }
 
     #[test]
     fn narrow_falsy_knows_the_value_is_nil_or_false() {
-        // A falsy list IS the empty list = nil (P5 identification).
-        assert_eq!(Type::list(Type::Int).narrow_falsy(), Type::Nil);
+        // A list has NO falsy inhabitant since phase 2 — `()` is truthy and
+        // nil is not a list — so the falsy branch is unreachable and the type
+        // is kept as-is, the same rule Int and records already followed.
+        assert_eq!(Type::list(Type::Int).narrow_falsy(), Type::list(Type::Int));
         assert_eq!(Type::Nil.narrow_falsy(), Type::Nil);
         assert_eq!(Type::Bool.narrow_falsy(), Type::Bool);
         // Union keeps only falsy-capable parts.
@@ -2547,24 +2574,39 @@ use super::*;
     }
 
     #[test]
-    fn test_empty_list_is_nil_the_lattice_identification() {
+    fn nil_and_the_empty_list_are_disjoint() {
         use Type::*;
-        // nil inhabits every list type (a cons chain ends in TAG_NIL; '() IS
-        // box_nil), like a null reference…
-        assert!(Nil.is_subtype_of(&Type::list(Int)));
-        // …so "possibly-nil list" is not a distinct type: the union collapses.
-        assert_eq!(Type::list(Int), Nil.join(&Type::list(Int)));
-        // A List(Bottom) — the type of a nil/'() LITERAL — can only be empty,
-        // i.e. nil; that is how a literal satisfies a `(? T)` annotation.
-        assert!(Type::list(Bottom).is_subtype_of(&Nil));
-        assert!(!Type::list(Int).is_subtype_of(&Nil), "a possibly-inhabited list is not nil");
-        assert!(Type::list(Bottom).is_subtype_of(&Union(vec![Int, Nil])));
-        // Meeting a list claim with a nil claim is satisfiable — exactly nil.
-        assert_eq!(Nil, Type::list(Int).meet(&Nil));
-        assert!(!Type::list(Int).contradicts(&Nil));
-        // The identification stops at lists: an empty vector is NOT nil.
+        // WAS `test_empty_list_is_nil_the_lattice_identification`, and it
+        // pinned the opposite: nil inhabited every list type, so `Nil` was a
+        // subtype of `List(T)`, their join collapsed to the list, and their
+        // meet was nil. That identification existed because `'()` LOWERED to
+        // `box_nil` — the two really were one runtime value.
+        //
+        // Phase 2 gave the empty list its own value (`()`, a TAG_LIST with no
+        // cons cell — see `runtime::empty_list_singleton`), so they are now
+        // disjoint types, exactly like nil and vector always were. That is
+        // what lets a `List`-typed value be statically TRUTHY, which is what
+        // `to_truthy`'s constant arm and the statically-true-condition
+        // warning both rest on.
+        assert!(!Nil.is_subtype_of(&Type::list(Int)), "nil is not a list");
+        assert!(!Type::list(Bottom).is_subtype_of(&Nil), "'() is not nil");
+
+        // "Possibly-nil list" IS a distinct type now — it is what `(seq xs)`
+        // returns, and it cannot collapse.
+        assert_eq!(Union(vec![Nil, Type::list(Int)]), Nil.join(&Type::list(Int)));
+
+        // A value cannot be both, so the meet is empty.
+        assert_eq!(Bottom, Type::list(Int).meet(&Nil));
+
+        // …which is precisely how nil and vector have always behaved. The
+        // rule is now uniform across containers rather than special-cased for
+        // lists.
         assert!(!Nil.is_subtype_of(&Type::vector(Int)));
         assert_eq!(Bottom, Type::vector(Int).meet(&Nil));
+
+        // `List(Bottom)` is the type of `'()`: an uninhabitable list, so a
+        // subtype of every list, and NOT nil.
+        assert!(Type::list(Bottom).is_subtype_of(&Type::list(Int)));
     }
 
     #[test]
@@ -2594,8 +2636,10 @@ use super::*;
         assert_eq!(Type::map(String, Int), Rest.result_type(&[Type::map(String, Int)]));
         assert_eq!(Any, Rest.result_type(&[Int]));
 
-        // `seq` is the explicit conversion to a list, so the seq view is still
-        // reachable — a Map's is a list of ENTRIES.
+        // `seq` is the explicit conversion to a steppable seq — a Map's is a
+        // list of ENTRIES — and it is TOTAL, so its result is CONCRETE. That
+        // is the whole point: a seq is what every walk hands its helper, and
+        // a non-concrete argument stops the callee monomorphizing.
         assert_eq!(Type::list(Int), Seq.result_type(&[Type::vector(Int)]));
         assert_eq!(Type::list(Type::vector(Union(vec![Int, String]))),
             Seq.result_type(&[Type::map(String, Int)]));

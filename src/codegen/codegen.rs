@@ -208,6 +208,7 @@ pub(crate) struct RuntimeFns<'ctx> {
     runtime_char_at_fn: FunctionValue<'ctx>,
     runtime_char_int_fn: FunctionValue<'ctx>,
     runtime_type_keyword_fn: FunctionValue<'ctx>,
+    runtime_empty_list_fn: FunctionValue<'ctx>,
     // Defaulted arities (§3.1's escape hatch): same walk, a miss yields the
     // trailing argument instead of a fresh nil.
     runtime_poly_nth_default_fn: FunctionValue<'ctx>,
@@ -457,6 +458,9 @@ impl<'ctx> RuntimeFns<'ctx> {
             ctx.i64_type().fn_type(&[ptr_type.into()], false), None);
         // (type x) -> boxed Keyword
         let runtime_type_keyword_fn = module.add_function("runtime_type_keyword", poly_1_fn_type, None);
+        // () — the immortal empty-list singleton (phase 2)
+        let runtime_empty_list_fn = module.add_function("runtime_empty_list",
+            ptr_type.fn_type(&[], false), None);
         let runtime_poly_nth_default_fn =
             module.add_function("runtime_poly_nth_default", poly_3_fn_type, None);
         let runtime_poly_get_default_fn =
@@ -469,7 +473,11 @@ impl<'ctx> RuntimeFns<'ctx> {
         let runtime_poly_conj_fn = module.add_function("runtime_poly_conj", poly_2_fn_type, None);
         let runtime_poly_assoc_fn = module.add_function("runtime_poly_assoc", poly_3_fn_type, None);
         let runtime_poly_contains_fn = module.add_function("runtime_poly_contains", poly_2_fn_type, None);
-        let runtime_poly_empty_q_fn = module.add_function("runtime_poly_empty_q", poly_1_fn_type, None);
+        // (empty? c) -> raw i64 0/1, NOT a boxed Bool: it is the guard of every
+        // seq walk, so the dest is Bool^Native and a box would be an
+        // allocation per iteration.
+        let runtime_poly_empty_q_fn = module.add_function("runtime_poly_empty_q",
+            ctx.i64_type().fn_type(&[ptr_type.into()], false), None);
 
         RuntimeFns {
             runtime_array_new_fn,
@@ -536,6 +544,7 @@ impl<'ctx> RuntimeFns<'ctx> {
             runtime_char_at_fn,
             runtime_char_int_fn,
             runtime_type_keyword_fn,
+            runtime_empty_list_fn,
             runtime_poly_nth_default_fn,
             runtime_poly_get_default_fn,
             runtime_char_at_default_fn,
@@ -1200,6 +1209,7 @@ impl<'ctx> CodeGen<'ctx> {
             sym!(runtime_char_at, runtime::runtime_char_at),
             sym!(runtime_char_int, runtime::runtime_char_int),
             sym!(runtime_type_keyword),
+            sym!(runtime_empty_list, runtime::runtime_empty_list),
             sym!(runtime_poly_nth_default),
             sym!(runtime_poly_get_default),
             sym!(runtime_char_at_default, runtime::runtime_char_at_default),
@@ -3234,14 +3244,27 @@ the function batch was discarded and the session continues", f.name);
                     .try_as_basic_value().basic()
                     .ok_or(anyhow!("{name} returned void"))?)
             }
-            Operator::Count | Operator::First | Operator::Rest | Operator::Seq | Operator::EmptyQ => {
+            Operator::EmptyQ => {
+                if args.len() != 1 { bail!("empty? expects 1 argument"); }
+                let coll = self.ensure_boxed(&args[0])?;
+                let raw = self.builder
+                    .build_call(self.rt.runtime_poly_empty_q_fn, &[coll.into()], "empty_q")?
+                    .try_as_basic_value().basic()
+                    .ok_or(anyhow!("runtime_poly_empty_q returned void"))?;
+                let bit = self.builder.build_int_compare(
+                    IntPredicate::NE,
+                    raw.into_int_value(),
+                    self.ctx.i64_type().const_zero(),
+                    "empty_q_bit")?;
+                Ok(self.box_bool(bit)?.into())
+            }
+            Operator::Count | Operator::First | Operator::Rest | Operator::Seq => {
                 let coll = self.ensure_boxed(&args[0])?;
                 let func = match op {
                     Operator::Count => self.rt.runtime_poly_count_fn,
                     Operator::First => self.rt.runtime_poly_first_fn,
                     Operator::Rest => self.rt.runtime_poly_rest_fn,
                     Operator::Seq => self.rt.runtime_poly_seq_fn,
-                    Operator::EmptyQ => self.rt.runtime_poly_empty_q_fn,
                     _ => unreachable!(),
                 };
                 let name = match op {
@@ -3249,7 +3272,6 @@ the function batch was discarded and the session continues", f.name);
                     Operator::First => "first",
                     Operator::Rest => "rest",
                     Operator::Seq => "seq",
-                    Operator::EmptyQ => "empty_q",
                     _ => unreachable!(),
                 };
                 Ok(self.builder.build_call(func, &[coll.into()], name)?
@@ -3310,6 +3332,10 @@ the function batch was discarded and the session continues", f.name);
             Constant::String(str) =>  self.box_string(str).map(|r| r.into()),
             Constant::Unit => self.box_nil().map(|p| p.into()), // Could use a null pointer, but really hate the idea and unsure we really have unit types
             Constant::Nil => self.box_nil().map(|p| p.into()),
+            Constant::EmptyList => Ok(self.builder
+                .build_call(self.rt.runtime_empty_list_fn, &[], "empty_list")?
+                .try_as_basic_value().basic()
+                .ok_or(anyhow!("runtime_empty_list returned void"))?),
             Constant::Symbol(str) => self.box_symbol(str).map(|r| r.into()),
             Constant::Keyword(str) => self.box_keyword(str).map(|r| r.into()),
         }
@@ -3580,10 +3606,19 @@ the function batch was discarded and the session continues", f.name);
     }
 
      fn box_list(&mut self, exprs: &[PointerValue<'ctx>]) -> Result<PointerValue<'ctx>> {
-        // Build list from right to left so tails can be LispVals
-        // (1 2 3) = cons(1, cons(2, cons(3, nil)))
-
-        let mut tail = self.box_nil()?;  // Start with nil LispVal
+        // Build list from right to left so tails can be LispVals:
+        // (1 2 3) = cons(1, cons(2, cons(3, ()))).
+        //
+        // `()` rather than nil, for both roles — it is the answer for `(list)`,
+        // which must be the same VALUE as `'()`, and it is the chain
+        // terminator, which costs no allocation because the singleton is
+        // immortal. Chains built before phase 2 end in a nil LispVal and still
+        // compare equal: `is_list_end` is the one definition of the end.
+        let mut tail = self.builder
+            .build_call(self.rt.runtime_empty_list_fn, &[], "empty_list")?
+            .try_as_basic_value().basic()
+            .ok_or(anyhow!("runtime_empty_list returned void"))?
+            .into_pointer_value();
 
         // Iterate backwards through elements
         for e in exprs.iter().rev() {
@@ -4234,7 +4269,12 @@ pub fn lisp_val_to_sexpr(lisp_val_ptr: *mut LispValLayout) -> Result<SExpr> {
             }
             Ok(SExpr::List(items))
         }
-        TAG_NIL => Ok(SExpr::List(vec![])),
+        // The `nil` SYMBOL, not an empty list. `SExpr` has no nil variant, and
+        // an empty list used to BE nil so this round-tripped harmlessly —
+        // phase 2 separated them, and a macro returning nil (`(cond)`, `(or)`,
+        // `comment`) was silently yielding `()` instead. `nil` is a special
+        // form, so it lowers straight back to `Constant::Nil`.
+        TAG_NIL => Ok(SExpr::symbol("nil")),
         TAG_LAMBDA => Ok(SExpr::symbol("#<lambda>")),
         // Records have no syntax; mirror the lambda posture (an opaque symbol)
         // rather than erroring, so a macro that merely passes one through

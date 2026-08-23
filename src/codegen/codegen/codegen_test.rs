@@ -398,7 +398,11 @@ mod codegen_test {
 
     #[test]
     fn test_truthy_nil_is_falsy() {
-        assert_result("(if '() 1 2)", "2");
+        // nil is falsy; `'()` is NOT nil since phase 2 — it is the empty
+        // LIST, and a list is truthy (§3.2). `(seq '())` is how you ask.
+        assert_result("(if nil 1 2)", "2");
+        assert_result("(if '() 1 2)", "1");
+        assert_result("(if (empty? '()) 2 1)", "2");
     }
 
     #[test]
@@ -590,7 +594,11 @@ mod codegen_test {
 
     #[test]
     fn test_quoted_empty_list() {
-        assert_result("'()", "nil");
+        // Phase 2 reversed the early `'()`-is-nil call: `'()` is the empty
+        // LIST now, distinct from nil and truthy.
+        assert_result("'()", "()");
+        assert_result("(= '() nil)", "false");
+        assert_result("(list? '())", "true");
     }
 
     #[test]
@@ -876,7 +884,10 @@ mod codegen_test {
 
     #[test]
     fn test_primop_concat_empty() {
-        assert_eq!(new_lisp().eval("(concat '())").unwrap(), "nil");
+        // `()`, not nil — and the same VALUE as `'()`, which is what
+        // `is_list_end` and the builders now guarantee.
+        assert_eq!(new_lisp().eval("(concat '())").unwrap(), "()");
+        assert_eq!(new_lisp().eval("(= (concat '()) '())").unwrap(), "true");
     }
 
     #[test]
@@ -1135,11 +1146,14 @@ mod codegen_test {
         // is an RRB tree, so skip(1) is O(log n) with structural sharing and
         // costs strictly less than materializing n-1 cons cells.
         assert_result("(rest [10 20 30])", "[20 30]");
-        // ...down to the last element, where it returns nil rather than an
-        // empty vector: `(if coll ...)` is the loop guard in reduce/map/filter
-        // and only nil/:false are falsy, so `[]` here would never terminate.
-        assert_result("(rest [10])", "nil");
-        assert_result("(rest [])", "nil");
+        // ...down to the last element, where it now returns the EMPTY vector
+        // rather than nil (§3.2). That reasoning — "`[]` here would never
+        // terminate, because only nil/:false are falsy" — is exactly what
+        // phase 2 addressed: the loop guard moved to `(seq coll)`, which
+        // answers nil on empty, so `rest` no longer has to lie to terminate.
+        assert_result("(rest [10])", "[]");
+        assert_result("(empty? (rest [10]))", "true");
+        assert_result("(rest [])", "[]"); // total: even an empty receiver
         // `seq` remains the explicit conversion to a list.
         assert_result("(seq [10 20 30])", "(10 20 30)");
     }
@@ -1235,27 +1249,53 @@ mod codegen_test {
 
     #[test]
     fn test_poly_seq_empty() {
-        assert_result("(seq [])", "nil");
+        // Total: the empty seq, not nil. `empty?` is how you ask.
+        assert_result("(seq [])", "()");
+        assert_result("(empty? (seq []))", "true");
     }
 
     // =====================================================================
     // Collection truthiness / iteration edge cases
     // =====================================================================
 
+    // These three walked a collection with `(if c … (rest c))` and terminated
+    // because `rest` answered nil on exhaustion. Phase 2 made `rest` TOTAL —
+    // it answers the receiver's own empty value, and `{}`/`[]`/`#{}` are all
+    // truthy — so the guard has to test the SEQ, not the collection
+    // (partial-operations-and-optional-types.md §3.2). Written the old way
+    // they now spin forever, which is why `to_truthy` folds a collection
+    // condition to a constant AND warns about it: this is the exact shape a
+    // missed phase-4 site takes, and it is what the warning is for.
+
     #[test]
     fn test_map_truthy_terminates() {
-        // Regression: Type::Map in to_truthy was constant true, causing infinite recursion
-        assert_result("(def walk (fn [c] (if c (walk (rest c)) 0))) (walk {1 10 2 20})", "0");
+        assert_result("(def walk (fn [c] (if (empty? c) 0 (walk (rest c))))) (walk {1 10 2 20})", "0");
     }
 
     #[test]
     fn test_vector_truthy_terminates() {
-        assert_result("(def walk (fn [c] (if c (walk (rest c)) 0))) (walk [1 2 3])", "0");
+        assert_result("(def walk (fn [c] (if (empty? c) 0 (walk (rest c))))) (walk [1 2 3])", "0");
     }
 
     #[test]
     fn test_set_truthy_terminates() {
-        assert_result("(def walk (fn [c] (if c (walk (rest c)) 0))) (walk #{1 2})", "0");
+        assert_result("(def walk (fn [c] (if (empty? c) 0 (walk (rest c))))) (walk #{1 2})", "0");
+    }
+
+    #[test]
+    fn test_a_collection_condition_is_statically_true() {
+        // The other half: a bare collection in condition position has no
+        // falsy value since phase 2, so the else branch is unreachable and
+        // `to_truthy` says so with a constant (and a warning on stderr).
+        let mut lisp = new_bare();
+        assert_eq!(lisp.eval("(if [1 2] \"t\" \"f\")").unwrap(), "t");
+        assert_eq!(lisp.eval("(if [] \"t\" \"f\")").unwrap(), "t", "an EMPTY vector too");
+        assert_eq!(lisp.eval("(if {} \"t\" \"f\")").unwrap(), "t");
+        assert_eq!(lisp.eval("(if '() \"t\" \"f\")").unwrap(), "t", "…and the empty list");
+        // `seq` is how you ask the question the old idiom meant to ask.
+        assert_eq!(lisp.eval("(if (empty? []) \"f\" \"t\")").unwrap(), "f");
+        assert_eq!(lisp.eval("(if (empty? '()) \"f\" \"t\")").unwrap(), "f");
+        assert_eq!(lisp.eval("(if (empty? [1]) \"f\" \"t\")").unwrap(), "t");
     }
 
     // =====================================================================
@@ -1512,7 +1552,9 @@ mod codegen_test {
 
     #[test]
     fn test_rest_empty_vector() {
-        assert_result("(rest [])", "nil");
+        // Container-preserving AND total (§6): an empty vector, not nil.
+        assert_result("(rest [])", "[]");
+        assert_result("(empty? (rest []))", "true");
     }
 
     #[test]
@@ -1568,14 +1610,16 @@ mod codegen_test {
 
     #[test]
     fn test_poly_rest_map() {
-        // rest on single-element map returns nil (empty)
-        assert_result("(rest {1 2})", "nil");
+        // `rest` is TOTAL since phase 2 — it answers the receiver's own
+        // EMPTY value, never nil. `{}` is truthy; `(seq {})` is how you ask.
+        assert_result("(rest {1 2})", "{}");
+        assert_result("(empty? (rest {1 2}))", "true");
     }
 
     #[test]
     fn test_poly_rest_set() {
-        // rest on single-element set returns nil (empty)
-        assert_result("(rest #{42})", "nil");
+        assert_result("(rest #{42})", "#{}");
+        assert_result("(empty? (rest #{42}))", "true");
     }
 
     #[test]
@@ -1845,7 +1889,7 @@ mod codegen_test {
     #[test]
     fn test_annot_element_type_reaches_a_specialized_clone() {
         let mut lisp = new_bare();
-        lisp.eval("(def sum-ints (fn [xs@[Int]] (if (seq xs) (+ (first xs) (sum-ints (rest xs))) 0)))")
+        lisp.eval("(def sum-ints (fn [xs@[Int]] (if (empty? xs) 0 (+ (first xs) (sum-ints (rest xs))))))")
             .unwrap();
         assert_eq!(lisp.eval("(sum-ints [1 2 3])").unwrap(), "6");
 
@@ -2165,8 +2209,11 @@ mod codegen_test {
         assert_result("(keyword? (car '(:k)))", "true");
         assert_result("(string? (car (list \"s\")))", "true");
         assert_result("(list? '(1 2))", "true");
-        assert_result("(list? '())", "false"); // empty list is nil
-        assert_result("(nil? '())", "true");
+        // Phase 2 separated them: `'()` is a LIST and is not nil.
+        assert_result("(list? '())", "true");
+        assert_result("(nil? '())", "false");
+        assert_result("(nil? nil)", "true");
+        assert_result("(list? nil)", "false");
         assert_result("(fn? (fn [x] x))", "true");
     }
 
@@ -2282,7 +2329,9 @@ mod codegen_test {
         lisp.eval("(deftype Tree [value@Int kids@(list Tree)])").unwrap();
         lisp.eval("(def leaf (Tree 1 (list)))").unwrap();
         assert_eq!(lisp.eval("(Tree 2 (list leaf))").unwrap(),
-            "#Tree{:value 2 :kids (#Tree{:value 1 :kids nil})}");
+            // `(list)` is `()` since phase 2 — the empty list is a value now,
+            // and it is the SAME value as `'()`.
+            "#Tree{:value 2 :kids (#Tree{:value 1 :kids ()})}");
     }
 
     #[test]
@@ -2837,9 +2886,13 @@ mod codegen_test {
         // through its Show impl as the remaining elements)…
         assert_eq!(lisp.eval("(rest (VecSeq [1 2] 0))").unwrap(), "(2)");
         assert_eq!(lisp.eval("(.idx (rest (VecSeq [1 2] 0)))").unwrap(), "1");
-        // …and NIL-PUNS on exhaustion (the SP2 flip: same de-facto law as a
-        // list's tail and Range3 — what terminates (if s …) walks).
-        assert_eq!(lisp.eval("(rest (VecSeq [1] 0))").unwrap(), "nil");
+        // …and is TOTAL on exhaustion since phase 2: the cursor advances past
+        // the end, which IS the empty seq. It shows as `()` and keeps its
+        // container type — `(seq …)` is what reports the end now, which is
+        // what terminates the prelude's `(if (seq s) …)` walks.
+        assert_eq!(lisp.eval("(rest (VecSeq [1] 0))").unwrap(), "()");
+        assert_eq!(lisp.eval("(type (rest (VecSeq [1] 0)))").unwrap(), ":VecSeq");
+        assert_eq!(lisp.eval("(empty? (rest (VecSeq [1] 0)))").unwrap(), "true");
         // Exhaustion: `first` TRAPS (its impl is now just `nth`, whose bounds
         // check WAS the old nil arm), count 0.
         assert!(lisp.eval("(first (VecSeq [1] 1))").is_err());
@@ -2864,7 +2917,7 @@ mod codegen_test {
         // Guarded with `(seq s)`, not `(first s)`: emptiness is a property of
         // the COLLECTION (§3.1), and testing the element only worked while
         // `first` answered nil on an empty seq. This is the phase-4 idiom.
-        lisp.eval("(def vsum (fn [s] (if (seq s) (+ (first s) (vsum (rest s))) 0)))").unwrap();
+        lisp.eval("(def vsum (fn [s] (if (empty? s) 0 (+ (first s) (vsum (rest s))))))").unwrap();
         assert_eq!(lisp.eval("(vsum (VecSeq [1 2 3] 0))").unwrap(), "6");
         // Dynamic dispatch by record type_id through a HOF, mixed with lists.
         assert_eq!(lisp.eval("(map first (list (VecSeq [7 8] 0) (list 9)))").unwrap(), "(7 9)");
@@ -2896,8 +2949,8 @@ mod codegen_test {
         // A record implementing only Seqable+Seq reduces through the
         // Top-type seq-walk — no Reducible impl of its own.
         lisp.eval("(deftype R3 [n@Int limit@Int])").unwrap();
-        lisp.eval("(extend-type R3 (Seqable Int) (seq [r] (if (< (.n r) (.limit r)) r nil)))").unwrap();
-        lisp.eval("(extend-type R3 (Seq Int) (first [r] (.n r)) (rest [r] (if (< (+ (.n r) 3) (.limit r)) (R3. (+ (.n r) 3) (.limit r)) nil)))").unwrap();
+        lisp.eval("(extend-type R3 (Seqable Int) (seq [r] r))").unwrap();
+        lisp.eval("(extend-type R3 (Seq Int) (first [r] (.n r)) (rest [r] (R3. (+ (.n r) 3) (.limit r))) (empty? [r] (>= (.n r) (.limit r))))").unwrap();
         assert_eq!(lisp.eval("(reduce + 0 (R3. 0 10))").unwrap(), "18");
         assert_eq!(lisp.eval("(sum (R3. 0 10))").unwrap(), "18");
 
@@ -3150,7 +3203,7 @@ mod codegen_test {
         // nil-punning means a (Seq T) may be nil. `(if s …)` in a bounded
         // body must therefore emit the runtime test, not a static answer.
         let mut lisp = new_bare();
-        lisp.eval("(def f (fn [s@(Seq Int)] (if s (first s) 0)))").unwrap();
+        lisp.eval("(def f (fn [s@(Seq Int)] (if (empty? s) 0 (first s))))").unwrap();
         assert_eq!(lisp.eval("(f (list 3))").unwrap(), "3");
         assert_eq!(lisp.eval("(f nil)").unwrap(), "0");
     }
@@ -3291,7 +3344,10 @@ mod codegen_test {
         // The same shape through a collection op — `(first xs)` is honest
         // `Int^boxed`, the literal is native. This one is plain idiomatic
         // Lisp, which is how long-lived the bug was.
-        lisp.eval("(def h (fn [xs] (if xs (first xs) 0)))").unwrap();
+        // `(if (seq xs) …)`: a bare `xs` is statically true since phase 2, and
+        // `(first xs)` on an empty one traps since 3b — so the guard has to
+        // test the seq for BOTH halves of the shape to still be exercised.
+        lisp.eval("(def h (fn [xs] (if (empty? xs) 0 (first xs))))").unwrap();
         assert_eq!(lisp.eval("(h (list 3))").unwrap(), "3");
         assert_eq!(lisp.eval("(h nil)").unwrap(), "0");
     }
@@ -3329,12 +3385,17 @@ mod codegen_test {
     fn test_string_is_its_own_seq() {
         let mut lisp = new_bare();
         assert_eq!(lisp.eval(r#"(seq "abc")"#).unwrap(), "abc", "identity, no allocation");
-        assert_eq!(lisp.eval(r#"(seq "")"#).unwrap(), "nil");
+        // Total: an empty string is its own (empty) seq.
+        assert_eq!(lisp.eval(r#"(seq "")"#).unwrap(), "");
+        assert_eq!(lisp.eval(r#"(empty? "")"#).unwrap(), "true");
         assert_eq!(lisp.eval(r#"(first "abc")"#).unwrap(), r"\a");
         // rest hands off to the StrSeq cursor, shown as remaining chars.
         assert_eq!(lisp.eval(r#"(rest "abc")"#).unwrap(), r"(\b \c)");
         assert_eq!(lisp.eval(r#"(first (rest (rest "abc")))"#).unwrap(), r"\c");
-        assert_eq!(lisp.eval(r#"(rest (rest (rest "abc")))"#).unwrap(), "nil", "nil-puns at the end");
+        // Total: an exhausted StrSeq, which shows as `()`; `empty?` reports it
+        // (`seq` is total too, so it answers the seq itself, not nil).
+        assert_eq!(lisp.eval(r#"(rest (rest (rest "abc")))"#).unwrap(), "()");
+        assert_eq!(lisp.eval(r#"(empty? (rest (rest (rest "abc"))))"#).unwrap(), "true");
         // Multibyte stepping: count walks chars from the cursor.
         assert_eq!(lisp.eval(r#"(count (rest "héllo"))"#).unwrap(), "4");
         assert_eq!(lisp.eval(r#"(str (rest "abc"))"#).unwrap(), r"(\b \c)");
@@ -3360,8 +3421,13 @@ mod codegen_test {
         let entries = lisp.eval("(seq {:a 1 :b 2})").unwrap();
         assert!(entries == "([:a 1] [:b 2])" || entries == "([:b 2] [:a 1])", "got: {entries}");
         assert_eq!(lisp.eval("(first (seq {:a 1}))").unwrap(), "[:a 1]");
-        assert_eq!(lisp.eval("(seq {})").unwrap(), "nil");
-        assert_eq!(lisp.eval("(seq #{})").unwrap(), "nil");
+        // `seq` is TOTAL: an empty collection yields the EMPTY seq, not nil,
+        // and `empty?` is the question. That is what keeps its result type
+        // concrete (`List<T>`, not `(? …)`), which is what lets a walk's
+        // helper monomorphize.
+        assert_eq!(lisp.eval("(seq {})").unwrap(), "()");
+        assert_eq!(lisp.eval("(seq #{})").unwrap(), "()");
+        assert_eq!(lisp.eval("(empty? (seq {}))").unwrap(), "true");
         // Entries are real 2-vectors: nth into them through a HOF; sum is
         // order-independent by construction.
         assert_eq!(lisp.eval("(sum (map (fn [e] (nth e 1)) {:a 1 :b 2}))").unwrap(), "3");
@@ -3513,13 +3579,17 @@ mod codegen_test {
         let mut lisp = new_bare();
         lisp.eval("(def f (fn [x & xs] (cons x xs)))").unwrap();
         assert_eq!(lisp.eval("(f 1 2 3)").unwrap(), "(1 2 3)");
-        assert_eq!(lisp.eval("(f 1)").unwrap(), "(1)", "empty rest binds nil; cons onto nil");
+        assert_eq!(lisp.eval("(f 1)").unwrap(), "(1)", "empty rest binds (); cons onto ()");
         lisp.eval("(def h (fn [a b & r] (count r)))").unwrap();
-        assert_eq!(lisp.eval("(h 1 2)").unwrap(), "0", "count nil = 0");
+        assert_eq!(lisp.eval("(h 1 2)").unwrap(), "0", "count () = 0");
         assert_eq!(lisp.eval("(h 1 2 3 4 5)").unwrap(), "3");
         // Rest-only.
         lisp.eval("(def g (fn [& xs] xs))").unwrap();
-        assert_eq!(lisp.eval("(g)").unwrap(), "nil");
+        // `()` since phase 2, not nil: the rest param is declared `List<Any>`
+        // and nil is no longer a list, so binding nil is a TYPE ERROR now.
+        // Everything that reads it answers the same — (count ()) is 0,
+        // (cons x ()) is (x), (seq ()) is nil.
+        assert_eq!(lisp.eval("(g)").unwrap(), "()");
         assert_eq!(lisp.eval("(g 7 8)").unwrap(), "(7 8)");
     }
 
@@ -3568,8 +3638,12 @@ mod codegen_test {
         // nil-punning (if s …) recursion resolve through the method table.
         let mut lisp = new_lisp();
         lisp.eval("(deftype Range3 [n@Int limit@Int])").unwrap();
-        lisp.eval("(extend-type Range3 (Seqable Int) (seq [r] (if (< (.n r) (.limit r)) r nil)))").unwrap();
-        lisp.eval("(extend-type Range3 (Seq Int) (first [r] (.n r)) (rest [r] (if (< (+ (.n r) 3) (.limit r)) (Range3 (+ (.n r) 3) (.limit r)) nil)))").unwrap();
+        // A user seq type on the TOTAL protocol: `seq` and `rest` always
+        // answer a seq, `empty?` is the question, `first` is the access. This
+        // is the shape any user type must now take, so it doubles as the
+        // documentation of the contract.
+        lisp.eval("(extend-type Range3 (Seqable Int) (seq [r] r))").unwrap();
+        lisp.eval("(extend-type Range3 (Seq Int) (first [r] (.n r)) (rest [r] (Range3. (+ (.n r) 3) (.limit r))) (empty? [r] (>= (.n r) (.limit r))))").unwrap();
         assert_eq!(lisp.eval("(map (fn [x] (* x 10)) (Range3 0 10))").unwrap(), "(0 30 60 90)");
         assert_eq!(lisp.eval("(filter (fn [x] (> x 2)) (Range3 0 10))").unwrap(), "(3 6 9)");
         assert_eq!(lisp.eval("(reduce + 0 (Range3 0 10))").unwrap(), "18");
@@ -3587,7 +3661,7 @@ mod codegen_test {
         // the intrinsic rows and were rewritten to PrimOps — and (c) a
         // native Int return (the unboxed loop).
         let mut lisp = new_bare();
-        lisp.eval("(def sum-ints (fn [xs] (if xs (+ (first xs) (sum-ints (rest xs))) 0)))").unwrap();
+        lisp.eval("(def sum-ints (fn [xs] (if (empty? xs) 0 (+ (first xs) (sum-ints (rest xs))))))").unwrap();
         assert_eq!(lisp.eval("(sum-ints (list 1 2 3))").unwrap(), "6");
 
         let Backend::Jit { cs, .. } = &lisp.backend else { panic!("JIT expected") };
@@ -3612,9 +3686,13 @@ mod codegen_test {
         let mut lisp = new_bare();
         assert_eq!(lisp.eval("(seq [1 2 3])").unwrap(), "(1 2 3)");
         assert_eq!(lisp.eval("(.idx (seq [1 2 3]))").unwrap(), "0", "a VecSeq record, not a list");
-        assert_eq!(lisp.eval("(seq [])").unwrap(), "nil");
-        // Stepping: rest through the seq nil-puns at the end.
-        assert_eq!(lisp.eval("(rest (seq [7]))").unwrap(), "nil");
+        // `seq` is TOTAL: an empty vector yields an EMPTY VecSeq cursor, shown
+        // as `()`, not nil. `empty?` is the question.
+        assert_eq!(lisp.eval("(seq [])").unwrap(), "()");
+        assert_eq!(lisp.eval("(empty? (seq []))").unwrap(), "true");
+        // Stepping: `rest` is TOTAL too — an exhausted VecSeq, shown as `()`.
+        assert_eq!(lisp.eval("(rest (seq [7]))").unwrap(), "()");
+        assert_eq!(lisp.eval("(empty? (rest (seq [7])))").unwrap(), "true");
         assert_eq!(lisp.eval("(first (rest (seq [7 8])))").unwrap(), "8");
         // Display forms inside a shown seq match list display.
         assert_eq!(lisp.eval(r#"(seq [[1] "a" :k])"#).unwrap(), "([1] a :k)");
@@ -4481,13 +4559,16 @@ mod codegen_test {
         assert_eq!(lisp.eval("(typeof (get {:a 1} :zz))").unwrap(), "(Int | Nil)^Boxed",
             "…which the bare arity still has");
         assert_eq!(lisp.eval("(typeof (nth [1 2] 5 99))").unwrap(), "Int^Boxed");
-        // A nil default DERIVES the optional type. It spells the nil member
-        // `List<Bottom>` rather than `Nil` because that is how a nil LITERAL
-        // is typed today (the '()-is-nil identification phase 2 unwinds);
-        // `narrow_truthy` discharges both alike, so it is a spelling, not a
-        // behaviour. Update this string when phase 2 lands, do not delete it.
+        // A nil default DERIVES the optional type — `(? Char)`, spelled out.
+        //
+        // This read `(Char | List<Bottom>)` between phases 3a and 2, because a
+        // nil LITERAL was typed `List(Bottom)` under the '()-is-nil
+        // identification. Phase 2 gave `'()` its own value, so `Constant::Nil`
+        // is `Type::Nil` and the union says what it means. The fix landed at
+        // the SOURCE, which is why it was left alone in 3a rather than
+        // papered over at the join.
         assert_eq!(lisp.eval("(typeof (char-at \"a\" 0 nil))").unwrap(),
-            "(Char | List<Bottom>)^Boxed");
+            "(Char | Nil)^Boxed");
     }
 
     #[test]
@@ -4594,7 +4675,11 @@ mod codegen_test {
         let mut lisp = new_bare();
         assert_eq!(lisp.eval("(get {:a 1} :zz)").unwrap(), "nil");
         assert_eq!(lisp.eval("(get [1 2] 9)").unwrap(), "nil");
-        assert_eq!(lisp.eval("(seq [])").unwrap(), "nil");
+        // `seq` USED to be listed here as a query answering nil. It is total
+        // now — the emptiness question moved to `empty?`, which answers a
+        // Bool rather than encoding the answer in a widened return type.
+        assert_eq!(lisp.eval("(seq [])").unwrap(), "()");
+        assert_eq!(lisp.eval("(empty? [])").unwrap(), "true");
     }
 
     #[test]

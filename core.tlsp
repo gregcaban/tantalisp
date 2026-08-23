@@ -15,29 +15,46 @@
 
 ;; ---- The core two ----
 
-;; Law: on a seq s obtained from (seq x): first is its head element; rest is
-;; the seq of remaining elements, NIL on exhaustion (nil-punning — the
-;; de-facto law every impl follows: a list's rest is its tail which is nil
-;; at the end, Range3 and VecSeq return nil explicitly). The prelude's
-;; steppers lean on it: (if s … (rest s)). A future rest/next split may
-;; restore a never-nil rest; until then nil-punning IS the contract.
-;; Law: (cons (first s) (rest s)) ≡ s  (element-wise, when rest is not nil)
+;; THE SEQ PROTOCOL IS TOTAL. Every operation answers a value of its declared
+;; type; none of them encodes "nothing left" by widening its RETURN TYPE.
+;; Emptiness is a QUESTION you ask — `(empty? s)` — not something you discover
+;; by testing what an operation handed back.
 ;;
-;; `first` is an ACCESS: it declares T and TRAPS on an empty seq
-;; (partial-operations-and-optional-types.md §3.1). It was `(? T)` "only
-;; because elements may BE nil" — but that ambiguity came from demanding
-;; TOTALITY from first, not from first. Emptiness is a property of the
-;; collection, and (seq xs) is how you ask. Want a default instead of a trap?
-;; (first xs d), which is T ⊔ typeof(d) — so (first xs nil) gives you the old
-;; (? T) back, explicitly, at the one call site that wanted it.
+;;   (first s)   T           ACCESS — traps on an empty seq
+;;   (rest  s)   (Seq T)     total — the empty seq, never nil
+;;   (empty? s)  Bool        the question
+;;
+;; Law: (cons (first s) (rest s)) ≡ s, element-wise, when s is not empty.
+;;
+;; WHY, because this was arrived at the long way round. Optionality in a
+;; return type is a Union, a Union is not concrete, and a non-concrete
+;; ARGUMENT stops the callee monomorphizing — so a single `(? T)` at a walk's
+;; entry boxes every element the walk touches. Measured: `(map f (list 1 2))`
+;; handing its lambda `Int^Boxed` instead of `Int^Native`. Pushing the
+;; optionality into a VALUE (the empty seq) and asking with a Bool predicate
+;; keeps every type in the walk concrete.
+;;
+;; `first` traps rather than answering nil for the same reason one level down
+;; (§3.1): its `(? T)` was never about first, it came from demanding TOTALITY
+;; from an access. `(first xs d)` is the opt-in optional variant.
+;;
+;; DIVERGENCE FROM CLOJURE, deliberate: Clojure's `(seq [])` is nil and
+;; `(if (empty? xs) …)` is the idiomatic emptiness test. Ours cannot be — only
+;; nil and false are falsy here too, so a total `seq` is always truthy.
+;; Ported Clojure code using that idiom SPINS rather than terminating. The
+;; tantalisp idiom is `(if (empty? s) …)`.
 (defprotocol (Seq T)
-  (first [s] T)
-  (rest  [s] (? (Seq T))))
+  (first  [s] T)
+  (rest   [s] (Seq T))
+  (empty? [s] Bool))
 
-;; Entry point + nil-punning site: nil ⇔ empty, else a non-empty (Seq T).
-;; Law: (seq x) is nil iff x has no elements.
+;; Entry point: the cheap conversion to a STEPPABLE cursor — a Vector becomes
+;; a VecSeq so stepping is O(1) instead of copying, a String becomes a StrSeq
+;; over byte offsets. TOTAL: an empty collection yields an empty seq, not nil,
+;; so the result type is concrete and a helper called with it monomorphizes.
+;; Law: (empty? (seq x)) iff x has no elements.
 (defprotocol (Seqable T)
-  (seq [coll] (? (Seq T))))
+  (seq [coll] (Seq T)))
 
 ;; ---- Capabilities (opt-in fast paths) ----
 
@@ -142,14 +159,25 @@
   ;; The bounds test WAS the nil arm; `nth` now makes exactly that check and
   ;; traps on it, so the impl is the access it always meant to be.
   (first [s] (nth (.v s) (.idx s)))
-  (rest  [s] (if (< (+ (.idx s) 1) (count (.v s)))
-               (VecSeq. (.v s) (+ (.idx s) 1))
-               nil)))
+  ;; Always advance. A cursor past the end IS the empty seq — container
+  ;; preserving (§6), total, and one allocation either way. `(seq …)` below
+  ;; is what reports the exhaustion.
+  (rest  [s] (VecSeq. (.v s) (+ (.idx s) 1)))
+  ;; The cursor is exhausted when it has run off the end. This IS the
+  ;; emptiness question the whole protocol is built around.
+  ;;
+  ;; `>=` rather than `(not (< …))`: `not` lives in prelude.tlsp, which loads
+  ;; AFTER this file, so using it here is an undefined variable in every
+  ;; core-only context (`Tantalisp::new_without_prelude` loads core but not
+  ;; the prelude — most of the unit suite runs that way).
+  (empty? [s] (>= (.idx s) (count (.v s)))))
 
 ;; seq of a seq is the seq itself (or nil once exhausted) — what lets the
 ;; prelude's (seq coll) entry points accept an already-obtained seq.
 (extend-type VecSeq (Seqable Any)
-  (seq [s] (if (< (.idx s) (count (.v s))) s nil)))
+  ;; seq of a seq is the seq itself — total, so an exhausted cursor comes
+  ;; back as-is rather than as nil.
+  (seq [s] s))
 
 (extend-type VecSeq (Counted Any)
   (count [s] (if (< (.idx s) (count (.v s)))
@@ -172,7 +200,7 @@
 ;; Replaces the builtin Intrinsic Vector row on `seq` (silent upgrade —
 ;; same-dispatch Function row wins). O(1) instead of an O(n) list copy.
 (extend-type Vector (Seqable Any)
-  (seq [v] (if (< 0 (count v)) (VecSeq. v 0) nil)))
+  (seq [v] (VecSeq. v 0)))
 
 ;; ---- Strings as seqs (SP2): Char elements, byte-offset stepping ----
 ;;
@@ -195,16 +223,19 @@
 ;; here?, which is the QUERY, and spells it (char-at s i nil).
 (extend-type StrSeq (Seq Char)
   (first [ss] (char-at (.s ss) (.idx ss)))
+  ;; Always advance by one char's width; a cursor past the end is the empty
+  ;; seq, and `(seq ss)` reports it.
   (rest  [ss] (let [c (char-at (.s ss) (.idx ss) nil)]
                 (if c
-                  (let [j (+ (.idx ss) (char-width c))]
-                    (if (char-at (.s ss) j nil) (StrSeq. (.s ss) j) nil))
-                  nil))))
+                  (StrSeq. (.s ss) (+ (.idx ss) (char-width c)))
+                  (StrSeq. (.s ss) (.idx ss)))))
+  ;; A cursor is exhausted when no char decodes at its byte offset — which is
+  ;; char-at's QUERY arity. The union it derives is created and consumed
+  ;; right here, and a Bool leaves.
+  (empty? [ss] (nil? (char-at (.s ss) (.idx ss) nil))))
 
-;; String emptiness IS char-at's miss — so this is the QUERY arity, and the
-;; reason the defaulted form had to exist before the traps did.
 (extend-type StrSeq (Seqable Char)
-  (seq [ss] (if (char-at (.s ss) (.idx ss) nil) ss nil)))
+  (seq [ss] ss))
 
 ;; Counted deviation from the O(1) law: a char count is a walk — but
 ;; deftype's auto-Counted default (field count = 2) would be silently
@@ -235,15 +266,17 @@
 
 ;; The flip: String replaces its builtin Intrinsic rows for seq/first/rest.
 (extend-type String (Seqable Char)
-  (seq [s] (if (char-at s 0 nil) s nil)))
+  ;; A string is its own seq — total, so an empty string comes back as itself
+  ;; and `(empty? "")` is what reports it.
+  (seq [s] s))
 
 (extend-type String (Seq Char)
   (first [s] (char-at s 0))
   (rest  [s] (let [c (char-at s 0 nil)]
                (if c
-                 (let [j (char-width c)]
-                   (if (char-at s j nil) (StrSeq. s j) nil))
-                 nil))))
+                 (StrSeq. s (char-width c))
+                 (StrSeq. s 0))))
+  (empty? [s] (nil? (char-at s 0 nil))))
 
 ;; ---- Reducible impls (SP3): internal iteration, THE perf backbone ----
 ;;
@@ -255,9 +288,9 @@
 ;; Type => impl entry at the Top type — every specific impl beats it.
 
 (def reduce-seq-walk (fn [f acc s]
-  (if (seq s)
-    (reduce-seq-walk f (f acc (first s)) (rest s))
-    acc)))
+  (if (empty? s)
+    acc
+    (reduce-seq-walk f (f acc (first s)) (rest s)))))
 
 (extend-type Any (Reducible Any)
   (reduce-internal [c f init] (reduce-seq-walk f init (seq c))))

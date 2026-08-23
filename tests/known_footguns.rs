@@ -42,10 +42,10 @@ fn aliased_record_argument_is_not_double_freed() {
     assert_survives(
         "(defn cyc [n@Int s orig] \
            (if (> n 0) \
-             (if s (cons (first s) (cyc (- n 1) (rest s) orig)) \
-                   (cons (first orig) (cyc (- n 1) (rest orig) orig))) \
+             (if (empty? s) (cons (first orig) (cyc (- n 1) (rest orig) orig)) \
+                   (cons (first s) (cyc (- n 1) (rest s) orig))) \
              '())) \
-         (defn cycx [n@Int coll] (let [s (seq coll)] (if s (cyc n s s) '()))) \
+         (defn cycx [n@Int coll] (let [s (seq coll)] (if (empty? s) '() (cyc n s s)))) \
          (println (cycx 4 [1 2]))",
         "(1 2 1 2)",
         "aliased record arg: each param is released once, so a value bound to \
@@ -113,13 +113,13 @@ fn a_boolean_search_walk_specializes() {
     // the `distinct` walk that found it originally.
     assert_survives(
         "(defn mem [x s] \
-           (if s (if (= (first s) x) true (mem x (rest s))) false)) \
+           (if (empty? s) false (if (= (first s) x) true (mem x (rest s))))) \
          (defn dh [s seen] \
-           (if s \
+           (if (empty? s) \
+             '() \
              (if (mem (first s) seen) \
                (dh (rest s) seen) \
-               (cons (first s) (dh (rest s) (cons (first s) seen)))) \
-             '())) \
+               (cons (first s) (dh (rest s) (cons (first s) seen)))))) \
          (println (dh (seq [1 2 1 3]) '()))",
         "(1 2 3)",
         "the (if s (if p true (recur)) false) shape fails to runtime-specialize: \

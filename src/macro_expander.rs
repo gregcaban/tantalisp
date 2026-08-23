@@ -929,8 +929,11 @@ mod macro_expander_tests {
             "(defmacro comment [& body] nil)",
             "(comment (launch-missiles) (delete-everything))"
         );
-        // nil evaluates to empty list (our nil representation)
-        assert_eq!(result, SExpr::empty());
+        // The `nil` SYMBOL, not an empty list. They were the same thing until
+        // phase 2 gave `'()` its own value; a macro returning nil now has to
+        // round-trip AS nil, or `(comment …)`/`(cond)`/`(or)` silently expand
+        // to `()` — which is truthy.
+        assert_eq!(result, SExpr::symbol("nil"));
     }
 
     #[test]
@@ -939,7 +942,7 @@ mod macro_expander_tests {
             "(defmacro comment [& body] nil)",
             "(comment)"
         );
-        assert_eq!(result, SExpr::empty());
+        assert_eq!(result, SExpr::symbol("nil"));
     }
 
     // ----- if-not -----

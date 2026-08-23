@@ -151,8 +151,10 @@ mod type_reader_tests {
         // Degenerate forms normalize instead of minting unions…
         assert_eq!(Type::Any, ty("(? Any)"));
         assert_eq!(Type::Nil, ty("(? Nil)"));
-        // …and a nilable LIST is just the list (empty list IS nil).
-        assert_eq!(Type::list(Type::Int), ty("(? (Int))"));
+        // …and a nilable LIST is a real union since phase 2: nil is no longer
+        // a subtype of every list, so `(? (Int))` cannot collapse.
+        assert_eq!(Type::Union(vec![Type::Nil, Type::list(Type::Int)]),
+                   ty("(? (Int))"));
     }
 
     #[test]
