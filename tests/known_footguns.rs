@@ -183,3 +183,42 @@ fn assoc_on_a_record_respects_the_field_type() {
     assert!(!out.contains("#P{:x str}"),
         "a type-changing assoc must not silently produce an ill-typed record: {out}");
 }
+
+/// A type predicate does not NARROW, so an unreachable branch is still
+/// compiled against the specialized type — `(keys x)` with a statically `Int`
+/// receiver emits `runtime_map_keys(i64)` and fails LLVM verification.
+///
+/// The trigger is the REP, not the type: a boxed operand passes a ptr and
+/// type-checks, and the dead branch never runs. The prelude's `pprint` works
+/// around it with `pp-boxed` (`(first (list x) nil)` — a union, whose rep is
+/// boxed and which `meet` cannot erase), because an annotation cannot widen:
+/// `(@ x Any)` meets to `Int` and is elided.
+///
+/// Two things fix this properly — annotations carrying representation intent,
+/// or the map/set operators boxing their receiver by the recorded rep
+/// (`one-abi-source-of-truth.md` fix (b)). When either lands, `pp-boxed`
+/// should be deletable and this test should pass with it removed.
+#[test]
+#[ignore = "known bug: an unreachable branch is compiled against the specialized type"]
+fn a_dead_collection_branch_does_not_break_a_scalar_specialization() {
+    assert_survives(
+        "(defn pp [x] (if (map? x) (count (keys x)) (str x))) (println (pp 5))",
+        "5",
+        "a type predicate does not narrow, so `(keys x)` in the UNREACHABLE branch \
+         is compiled with an Int receiver: runtime_map_keys(i64) fails verification");
+}
+
+/// The widening half of the annotation asymmetry, on its own.
+///
+/// `(@ x Int)` on an `Any` value inserts a checked unbox and works. `(@ x Any)`
+/// on an `Int` should force the boxed representation and does nothing:
+/// `TypeAssert` infers `current.meet(expected)`, `meet` with the top type is
+/// the identity, and the coercion is then `Elide`.
+#[test]
+#[ignore = "known bug: an annotation cannot widen — (@ x Any) is elided"]
+fn an_annotation_can_widen_the_representation() {
+    assert_survives(
+        "(println (get (inferred-type (@ 5 Any)) :rep))",
+        ":Boxed",
+        "(@ x Any) should force the boxed rep; it is dropped, so this says :Native");
+}

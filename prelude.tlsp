@@ -968,3 +968,86 @@
   (cons 'do
     (cons (list 'in-ns ns-name)
       (ns-expand-clauses clauses))))
+
+;; ===========================================================================
+;; Pretty printing
+;; ===========================================================================
+;;
+;; `println` renders a nested value on ONE line, which is unreadable past two
+;; levels — and the introspection forms answer exactly such values now
+;; (`(fn-type f)` is a map of maps of vectors of maps). `pprint` breaks a
+;; collection across lines only when it actually contains another collection,
+;; so leaf maps like `{:type "Int" :rep :Native}` stay on one line where the
+;; break would be pure noise.
+;;
+;; KNOWN LIMITATION: map keys print in whatever order the map yields, which
+;; for a hash map is arbitrary and can differ between runs. Sorting them needs
+;; an ordering on keywords and strings, and `<` is Int-only today
+;; (`(sort-by str ks)` silently returns its input rather than erroring — the
+;; comparison traps inside `sort-with`). So do NOT assert on pprint output in
+;; a test; assert on the DATA with `get`, which is why the introspection forms
+;; answer data in the first place.
+
+(defn pp-spaces [n] (if (<= n 0) "" (str "  " (pp-spaces (- n 1)))))
+
+(defn pp-coll? [x] (or (map? x) (vector? x) (list? x) (set? x)))
+
+;; Strings print QUOTED here, unlike the ordinary printer. `(inferred-type 5)`
+;; is `{:type "Int" :rep :Native}` — a String and the keyword-ish bare word
+;; `Int` are different answers, and unquoted output cannot tell you which one
+;; you got.
+(defn pp-atom [x] (if (string? x) (str "\"" x "\"") (str x)))
+
+;; `(reduce str "" …)` does NOT work: `str` as a VALUE needs an eta wrapper
+;; and those cover binary arithmetic only, so it fails with "only
+;; Type::Function allowed in call position, found: Nil". The lambda is the
+;; standing workaround for every non-arithmetic primop passed as a value.
+(defn pp-join [sep parts] (reduce (fn [a b] (str a b)) "" (interpose sep parts)))
+
+;; `parts` are already-rendered pieces; `inner` is what decides the layout.
+;; Kept separate from `pp-str` so the recursion stays one-directional — a
+;; mutually recursive pair would be a forward reference at the first `defn`.
+(defn pp-body [parts inner open close depth]
+  (if (any (fn [v] (pp-coll? v)) inner)
+    (str open "\n" (pp-spaces (+ depth 1))
+         (pp-join (str "\n" (pp-spaces (+ depth 1))) parts)
+         "\n" (pp-spaces depth) close)
+    (str open (pp-join " " parts) close)))
+
+(defn pp-str [x depth]
+  (cond
+    (map? x)    (pp-body (map (fn [k] (str (pp-atom k) " " (pp-str (get x k) (+ depth 1))))
+                              (keys x))
+                         (vals x) "{" "}" depth)
+    (vector? x) (pp-body (map (fn [e] (pp-str e (+ depth 1))) x) x "[" "]" depth)
+    (set? x)    (pp-body (map (fn [e] (pp-str e (+ depth 1))) x) x "#{" "}" depth)
+    (list? x)   (pp-body (map (fn [e] (pp-str e (+ depth 1))) x) x "(" ")" depth)
+    :else       (pp-atom x)))
+
+;; `pprint` must hand `pp-str` a BOXED value, and the roundabout way it does
+;; that is load-bearing — the direct spellings do not work.
+;;
+;; A type predicate does not NARROW, so a call with a statically scalar
+;; argument specializes `pp-str` with `x@Int` and then compiles its
+;; UNREACHABLE `(keys x)` branch against an Int receiver:
+;; `runtime_map_keys(i64 %1)`, an LLVM verification failure. The trigger is
+;; the REP, not the type — a boxed operand passes a ptr and type-checks, and
+;; the branch is never reached anyway.
+;;
+;; So the value needs widening to a boxed rep, and NONE of the obvious ways
+;; work, all for one reason: `(@ x Any)`, `[x@Any]` on `pprint`, and `[x@Any]`
+;; on `pp-str` all end at `TypeAssert`'s inference arm, which returns
+;; `current.meet(expected)` — and `meet` with `Any` (the top type) is the
+;; IDENTITY. The assert's dest stays `Int`, so `lower_type_asserts` computes
+;; `coerce(Int^Native -> Int^Native)` = Elide and drops it. Annotations narrow
+;; (`(@ x Int)` on an `Any` really does unbox) but cannot widen, so there is
+;; no way to SAY "box this".
+;;
+;; A union has a boxed rep and cannot be met away, hence the defaulted arity:
+;; `(first (list x) nil)` is `T ⊔ Nil`, identity at runtime, one cons cell.
+;; Replace this the day an annotation can carry rep intent, or the day the
+;; map/set operators box their receiver by the recorded rep — which is
+;; one-abi-source-of-truth.md fix (b), and this is a motivating case for it.
+(defn pp-boxed [x] (first (list x) nil))
+
+(defn pprint [x] (println (pp-str (pp-boxed x) 0)))
