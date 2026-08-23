@@ -1661,9 +1661,7 @@ the function batch was discarded and the session continues", f.name);
                     self.ctx.i32_type().const_int(arg_count as u64, false),
                     "method_args_array")?;
                 for (i, a) in args.iter().enumerate() {
-                    let (TypeRep { ty, rep }, val) = self.lookup_ssa_id_with_type(a)?;
-                    let (ty, rep, val) = (ty.clone(), *rep, *val);
-                    let boxed = self.box_value(val, &ty, rep, BoxOwnership::Borrowed)?;
+                    let boxed = self.ir_boxed_arg(a, "MethodCall", i)?;
                     let slot = unsafe {
                         self.builder.build_gep(self.ptr_type, args_array, &[
                             self.ctx.i32_type().const_int(i as u64, false)
@@ -2327,21 +2325,15 @@ the function batch was discarded and the session continues", f.name);
                 )?;
 
                 for (i, a) in args.iter().enumerate() {
-                    // Box from the SSA's DECLARED (Type, Rep), never from the
-                    // LLVM value kind: native Char and native Int are both
-                    // i64, so sniffing boxes a Char as TAG_INT — `(map f "ab")`
-                    // handed its lambda a boxed 97, which then keyed
-                    // `runtime_specialize_and_call` on TAG_INT and specialized
-                    // the lambda for the wrong type. Latent since Char existed;
-                    // reachable once `char-at` shed its `(? Char)` (§3.1) and a
-                    // native Char could reach a HOF. Same rule
-                    // `emit_type_pred` already spells out.
-                    //
-                    // NOT `ensure_boxed`: this array borrows its pointer args
-                    // (no retain), and that is the existing contract here.
-                    let (tr, val) = self.lookup_ssa_id_with_type(a)?;
-                    let (ty, rep, val) = (tr.ty.clone(), tr.rep, *val);
-                    let boxed = self.box_value(val, &ty, rep, BoxOwnership::Borrowed)?;
+                    // The boxing that used to happen HERE is now an
+                    // `Instruction::Box` the IR carries. It mattered that it
+                    // was rep-driven and not value-kind-driven — native Char
+                    // and native Int are both `i64`, so sniffing the LLVM
+                    // value boxed a Char as TAG_INT, and `(map f "ab")` handed
+                    // its lambda a boxed 97 which keyed
+                    // `runtime_specialize_and_call` on the wrong tag. That
+                    // rule now lives in `coerce()`, one resolver for everyone.
+                    let boxed = self.ir_boxed_arg(a, "indirect call", i)?;
                     let slot = unsafe {
                         self.builder.build_gep(self.ptr_type, args_array, &[
                             self.ctx.i32_type().const_int(i as u64, false)
@@ -3344,6 +3336,27 @@ the function batch was discarded and the session continues", f.name);
     /// runtime helpers these feed borrow their arguments.
     /// Borrow `ssa` as a boxed ptr. The RefCountOptimizer already owns the
     /// SSA's lifetime, so this must NOT retain — see [`BoxOwnership`].
+    /// Read an operand that the IR has ALREADY made boxed, and refuse to box
+    /// it here if it has not.
+    ///
+    /// The all-ptr seams — dynamic dispatch and the trampoline — used to box
+    /// each argument inline, which meant codegen was inventing a `LispVal` the
+    /// `RefCountOptimizer` could never see (it is an IR pass keyed on
+    /// `SsaId`). `normalize_operand_reps` now inserts a real `Instruction::Box`
+    /// for any native argument, so by the time emission runs every one of them
+    /// is a pointer. Erroring rather than silently boxing is the point: a
+    /// native value reaching here means the IR pass did not run for this
+    /// function, and that is a miscompile to surface, not to paper over.
+    fn ir_boxed_arg(&mut self, ssa: &SsaId, seam: &str, i: usize) -> Result<PointerValue<'ctx>> {
+        let (TypeRep { ty, rep }, val) = self.lookup_ssa_id_with_type(ssa)?;
+        if *rep != Rep::Boxed {
+            bail!("{seam} arg {i} ({ssa}) is {ty}^{rep:?}, but this seam's ABI is \
+                   all-pointer — `TypeApplicator::normalize_operand_reps` should have \
+                   inserted a Box (one-abi-source-of-truth.md fix (b) A1/A2)");
+        }
+        Ok(val.into_pointer_value())
+    }
+
     fn boxed_operand(&mut self, ssa: &SsaId) -> Result<PointerValue<'ctx>> {
         let (TypeRep { ty, rep }, val) = self.lookup_ssa_id_with_type(ssa)?;
         let (ty, rep, val) = (ty.clone(), *rep, *val);

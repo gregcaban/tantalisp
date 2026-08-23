@@ -411,9 +411,16 @@ impl TypeApplicator {
     /// next REPL line's `LoadGlobal` reads, so widening it to `Any` here would
     /// silently de-specialize every later use.
     pub fn normalize_operand_reps(cs: &mut CompilationState, f: &mut Function) -> Result<()> {
+        /// Which operand slot of an instruction a fixup rewires.
+        enum Slot {
+            StoreGlobalVal,
+            CallArg(usize),
+            MethodArg(usize),
+        }
         struct Fixup {
             block_idx: usize,
             instr_idx: usize,
+            slot: Slot,
             coercion: Instruction,
             new_val: SsaId,
         }
@@ -421,53 +428,98 @@ impl TypeApplicator {
 
         for (block_idx, bb) in f.blocks.iter().enumerate() {
             for (instr_idx, instr) in bb.instructions.iter().enumerate() {
-                // Extend HERE as other boxed-operand sites move off codegen's
-                // inline boxing (`MakeVector`/`MakeMap`/`MakeSet` next, then
-                // the `runtime_specialize_and_call` arg array).
-                let Instruction::StoreGlobal { val_id, .. } = instr else { continue };
+                // Extend HERE as the remaining boxed-operand sites move off
+                // codegen's inline boxing (`MakeVector`/`MakeMap`/`MakeSet`,
+                // `MakeRecord`, and the map/set primop receivers).
+                let required: Vec<(Slot, SsaId)> = match instr {
+                    Instruction::StoreGlobal { val_id, .. } =>
+                        vec![(Slot::StoreGlobalVal, *val_id)],
+                    // A1/A2 — the two seams whose ABI is all-ptr BY
+                    // CONSTRUCTION, the operand-side mirror of
+                    // `normalize_seam_results`. Dynamic dispatch and the
+                    // trampoline exist precisely because the callee was not
+                    // statically resolvable, so every argument crosses as a
+                    // `*mut LispValLayout` whatever the callee turns out to
+                    // be. `normalize_call_args` cannot cover these: it needs a
+                    // callee's declared param reps, and here there is no
+                    // callee to ask.
+                    Instruction::MethodCall { args, .. } => args.iter().enumerate()
+                        .map(|(i, a)| (Slot::MethodArg(i), *a)).collect(),
+                    Instruction::Call { args, .. } => args.iter().enumerate()
+                        .map(|(i, a)| (Slot::CallArg(i), *a)).collect(),
+                    _ => continue,
+                };
 
-                let Some(info) = cs.lookup_ssa_info(val_id) else { continue };
-                let from = TypeRep { ty: info.ty.clone(), rep: info.rep };
-                let to = TypeRep::boxed(info.ty.clone());
+                for (slot, val_id) in required {
+                    let Some(info) = cs.lookup_ssa_info(&val_id) else { continue };
+                    let from = TypeRep { ty: info.ty.clone(), rep: info.rep };
+                    let to = TypeRep::boxed(info.ty.clone());
 
-                // Consult the one resolver, so this cannot drift from the
-                // decision `coerce()` makes anywhere else.
-                match coerce(&from, &to).with_context(|| format!(
-                    "normalize_operand_reps: {val_id} into a StoreGlobal, which \
-                     requires a boxed operand"))?
-                {
-                    CoerceAction::Elide => continue,
-                    CoerceAction::Box => {
-                        let boxed_id = SsaId(cs.next_ssa_id);
-                        cs.next_ssa_id += 1;
-                        cs.set_ssa_type_and_rep(boxed_id, to.clone());
-                        fixups.push(Fixup {
-                            block_idx,
-                            instr_idx,
-                            coercion: Instruction::Box {
-                                dest: TypedValue::boxed(boxed_id, to.ty.clone()),
-                                value: *val_id,
-                            },
-                            new_val: boxed_id,
-                        });
+                    // Consult the one resolver, so this cannot drift from the
+                    // decision `coerce()` makes anywhere else.
+                    match coerce(&from, &to).with_context(|| format!(
+                        "normalize_operand_reps: {val_id} into an instruction \
+                         that requires a boxed operand"))?
+                    {
+                        CoerceAction::Elide => continue,
+                        CoerceAction::Box => {
+                            let boxed_id = SsaId(cs.next_ssa_id);
+                            cs.next_ssa_id += 1;
+                            cs.set_ssa_type_and_rep(boxed_id, to.clone());
+                            fixups.push(Fixup {
+                                block_idx,
+                                instr_idx,
+                                slot,
+                                coercion: Instruction::Box {
+                                    dest: TypedValue::boxed(boxed_id, to.ty.clone()),
+                                    value: val_id,
+                                },
+                                new_val: boxed_id,
+                            });
+                        }
+                        // Boxed is the TOP of the rep lattice for any type: a
+                        // value can always be boxed, so nothing else can be
+                        // required to get there.
+                        other => bail!(
+                            "normalize_operand_reps: {from} -> {to} wanted {other:?}, \
+                             but boxing is the only way into a boxed operand"),
                     }
-                    // Boxed is the TOP of the rep lattice for any type: a
-                    // value can always be boxed, so nothing else can be
-                    // required to get there.
-                    other => bail!(
-                        "normalize_operand_reps: {from} -> {to} wanted {other:?}, \
-                         but boxing is the only way into a boxed operand"),
                 }
             }
         }
 
-        // Reverse order keeps the earlier indices valid while inserting.
-        for fx in fixups.into_iter().rev() {
-            match &mut f.blocks[fx.block_idx].instructions[fx.instr_idx] {
-                Instruction::StoreGlobal { val_id, .. } => *val_id = fx.new_val,
-                _ => unreachable!("fixup index no longer points at its StoreGlobal"),
+        // Apply per INSTRUCTION, in reverse. Grouping matters: one instruction
+        // can have several operands fixed (a 3-arg MethodCall), and inserting
+        // a coercion at `instr_idx` shifts the instruction itself down — so
+        // every slot has to be rewired BEFORE the first insert, or the second
+        // fixup would patch the coercion it just inserted.
+        let mut end = fixups.len();
+        while end > 0 {
+            let (bi, ii) = (fixups[end - 1].block_idx, fixups[end - 1].instr_idx);
+            let mut start = end;
+            while start > 0
+                && fixups[start - 1].block_idx == bi
+                && fixups[start - 1].instr_idx == ii
+            {
+                start -= 1;
             }
-            f.blocks[fx.block_idx].instructions.insert(fx.instr_idx, fx.coercion);
+
+            for fx in &fixups[start..end] {
+                match (&mut f.blocks[bi].instructions[ii], &fx.slot) {
+                    (Instruction::StoreGlobal { val_id, .. }, Slot::StoreGlobalVal) =>
+                        *val_id = fx.new_val,
+                    (Instruction::Call { args, .. }, Slot::CallArg(k)) =>
+                        args[*k] = fx.new_val,
+                    (Instruction::MethodCall { args, .. }, Slot::MethodArg(k)) =>
+                        args[*k] = fx.new_val,
+                    (other, _) => unreachable!(
+                        "operand fixup no longer points at its instruction: {other}"),
+                }
+            }
+            for fx in fixups[start..end].iter().rev() {
+                f.blocks[bi].instructions.insert(ii, fx.coercion.clone());
+            }
+            end = start;
         }
 
         Ok(())
