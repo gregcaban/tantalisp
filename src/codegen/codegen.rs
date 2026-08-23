@@ -894,6 +894,11 @@ impl<'ctx> CodeGen<'ctx> {
             // every `(if s …)` body a HOF pulls through here) surviving into
             // codegen hits its unreachable! arm. apply_all order.
             TypeApplicator::lower_type_asserts(cs, &mut clone_fn)?;
+            // apply_all order: LAST of the applicator passes, so it sees final
+            // reps. Must run BEFORE RefCountOptimizer — the whole reason this
+            // boxing lives in the IR is so the refcount pass can see it and
+            // place the release (one-abi-source-of-truth.md §4.2).
+            TypeApplicator::normalize_operand_reps(cs, &mut clone_fn)?;
             RefCountOptimizer::run(&mut clone_fn)?;
             cs.functions.insert(*id, clone_fn);
         }

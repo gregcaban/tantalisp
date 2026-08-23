@@ -252,6 +252,92 @@ impl TypeApplicator {
 
     }
 
+    /// Fix (b), first slice: make the IR satisfy the representation each
+    /// instruction REQUIRES of its operands, so codegen only emits what the
+    /// IR says.
+    ///
+    /// `normalize_call_args` already does this for the three CALL seams. This
+    /// is the other half of `one-abi-source-of-truth.md` §4.1: an instruction
+    /// can require a boxed operand without being a call, and `StoreGlobal` is
+    /// the live instance — `(def r (f 1))` where `f` returns `Rep::Native`
+    /// hands `runtime_set_var` a raw `i64` and fails LLVM verification. Both
+    /// ends are individually correct; nothing reconciled them.
+    ///
+    /// **Why here and not in codegen.** `runtime_set_var` increfs its argument
+    /// (it BORROWS), so a box invented inside `emit_store_global` would sit at
+    /// refcount 1 + 1 with nothing to release it: `RefCountOptimizer` is an IR
+    /// pass keyed on `SsaId` and cannot see a value codegen made up. An
+    /// `Instruction::Box` gets its release from the pass whose job that is.
+    /// Refcount correctness is the argument for doing this in the IR — not
+    /// tidiness.
+    ///
+    /// The Box dest keeps the operand's TYPE and changes only its rep
+    /// (`Int^Boxed`, not `Any`). A `def`'d global's recorded type is what the
+    /// next REPL line's `LoadGlobal` reads, so widening it to `Any` here would
+    /// silently de-specialize every later use.
+    pub fn normalize_operand_reps(cs: &mut CompilationState, f: &mut Function) -> Result<()> {
+        struct Fixup {
+            block_idx: usize,
+            instr_idx: usize,
+            coercion: Instruction,
+            new_val: SsaId,
+        }
+        let mut fixups: Vec<Fixup> = Vec::new();
+
+        for (block_idx, bb) in f.blocks.iter().enumerate() {
+            for (instr_idx, instr) in bb.instructions.iter().enumerate() {
+                // Extend HERE as other boxed-operand sites move off codegen's
+                // inline boxing (`MakeVector`/`MakeMap`/`MakeSet` next, then
+                // the `runtime_specialize_and_call` arg array).
+                let Instruction::StoreGlobal { val_id, .. } = instr else { continue };
+
+                let Some(info) = cs.lookup_ssa_info(val_id) else { continue };
+                let from = TypeRep { ty: info.ty.clone(), rep: info.rep };
+                let to = TypeRep::boxed(info.ty.clone());
+
+                // Consult the one resolver, so this cannot drift from the
+                // decision `coerce()` makes anywhere else.
+                match coerce(&from, &to).with_context(|| format!(
+                    "normalize_operand_reps: {val_id} into a StoreGlobal, which \
+                     requires a boxed operand"))?
+                {
+                    CoerceAction::Elide => continue,
+                    CoerceAction::Box => {
+                        let boxed_id = SsaId(cs.next_ssa_id);
+                        cs.next_ssa_id += 1;
+                        cs.set_ssa_type_and_rep(boxed_id, to.clone());
+                        fixups.push(Fixup {
+                            block_idx,
+                            instr_idx,
+                            coercion: Instruction::Box {
+                                dest: TypedValue::boxed(boxed_id, to.ty.clone()),
+                                value: *val_id,
+                            },
+                            new_val: boxed_id,
+                        });
+                    }
+                    // Boxed is the TOP of the rep lattice for any type: a
+                    // value can always be boxed, so nothing else can be
+                    // required to get there.
+                    other => bail!(
+                        "normalize_operand_reps: {from} -> {to} wanted {other:?}, \
+                         but boxing is the only way into a boxed operand"),
+                }
+            }
+        }
+
+        // Reverse order keeps the earlier indices valid while inserting.
+        for fx in fixups.into_iter().rev() {
+            match &mut f.blocks[fx.block_idx].instructions[fx.instr_idx] {
+                Instruction::StoreGlobal { val_id, .. } => *val_id = fx.new_val,
+                _ => unreachable!("fixup index no longer points at its StoreGlobal"),
+            }
+            f.blocks[fx.block_idx].instructions.insert(fx.instr_idx, fx.coercion);
+        }
+
+        Ok(())
+    }
+
     /// Insert Box/Unbox instructions before DirectCall/Call sites where arg SSA types
     /// don't match the callee's param types.
     ///
@@ -905,6 +991,13 @@ impl TypeApplicator {
                 Self::insert_numeric_coercions(ns, nss, &mut function);
                 Self::normalize_call_args(ns, &mut function)?;
                 Self::lower_type_asserts(ns, &mut function)?;
+                // LAST, so it sees final reps — including any Box/Unbox
+                // `lower_type_asserts` just introduced. MUST also be in
+                // `CodeGen::runtime_specialize`'s hand-maintained copy of this
+                // list; a pass missing from that one is a silent miscompile
+                // confined to runtime-minted clones (it has bitten twice —
+                // `Narrow` in SP1 c1, `lower_inferred_type` in phase 1).
+                Self::normalize_operand_reps(ns, &mut function)?;
                 ns.functions.insert(func_id, function);
             } else {
                 // Snapshot pristine blocks on originals before any mutation.
