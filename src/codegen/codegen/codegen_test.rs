@@ -4756,6 +4756,37 @@ mod codegen_test {
     }
 
     #[test]
+    fn test_def_of_a_native_call_result_boxes_at_the_store() {
+        // `one-abi-source-of-truth.md` fix (b), first slice. A `DirectCall`
+        // whose result is `Rep::Native` used to be handed straight to
+        // `runtime_set_var` as an `i64`: "Call parameter type does not match
+        // function signature". Both ends were individually correct — the
+        // callee really does return `Int^Native`, `runtime_set_var` really
+        // does take a ptr — and nothing reconciled them.
+        //
+        // The reconciliation is an `Instruction::Box` inserted by
+        // `normalize_operand_reps`, NOT an inline box in `emit_store_global`.
+        // That is not a style preference: `runtime_set_var` increfs its
+        // argument (it borrows), so a box codegen invented would sit at
+        // refcount 1 + 1 with nothing to release it — `RefCountOptimizer` is
+        // an IR pass keyed on `SsaId` and cannot see a value codegen made up.
+        // In the IR it gets its retain/release from the pass whose job that is.
+        let mut lisp = new_bare();
+        lisp.eval("(def f (fn [x@Int] (+ x 1)))").unwrap();
+        assert_eq!(lisp.eval("(def r (f 1))").unwrap(), "2");
+        assert_eq!(lisp.eval("r").unwrap(), "2");
+        // …and the stored value is still usable as an Int afterwards, which is
+        // why the Box keeps the operand's TYPE and changes only its rep
+        // (`Int^Boxed`, not `Any` — a global's recorded type is what the next
+        // line's LoadGlobal reads).
+        assert_eq!(lisp.eval("(+ r 10)").unwrap(), "12");
+        // Float too — the same seam, a different native rep.
+        lisp.eval("(def g (fn [x@Float] (* x 2.0)))").unwrap();
+        assert_eq!(lisp.eval("(def rf (g 1.5))").unwrap(), "3.0");
+        assert_eq!(lisp.eval("(+ rf 1.0)").unwrap(), "4.0");
+    }
+
+    #[test]
     fn test_pprint_breaks_only_where_a_collection_nests() {
         // `println` puts a nested value on ONE line, which is unreadable past
         // two levels — and `(fn-type f)` answers exactly that. `pprint` breaks
