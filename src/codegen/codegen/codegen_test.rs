@@ -4810,27 +4810,33 @@ mod codegen_test {
     }
 
     #[test]
-    fn test_pprint_accepts_a_scalar_via_pp_boxed() {
-        // `pprint` hands `pp-str` a BOXED value on purpose. Without it a
-        // statically scalar argument specializes `pp-str` with `x@Int` and
-        // its UNREACHABLE `(keys x)` branch is compiled against an Int
-        // receiver — `runtime_map_keys(i64)`, an LLVM verification failure.
+    fn test_pprint_formats_a_scalar_with_no_boxing_workaround() {
+        // `pprint` used to route its argument through `pp-boxed`
+        // (`(first (list x) nil)` — a union, whose rep is boxed and which
+        // `meet` cannot erase). Without it, a statically scalar argument
+        // specialized `pp-str` with `x@Int` and its UNREACHABLE `(keys x)`
+        // branch was compiled against an Int receiver: `runtime_map_keys(i64)`,
+        // an LLVM verification failure.
         //
-        // The workaround has to be a UNION, because an annotation cannot
-        // widen: `(@ x Any)` infers `meet(Int, Any)` = `Int` and is then
-        // elided as `coerce(Int^Native -> Int^Native)`. A union's rep is
-        // boxed and `meet` cannot erase it. Both halves are pinned as
-        // `#[ignore]`d repros in `tests/known_footguns.rs`; when either is
-        // fixed, `pp-boxed` should become deletable.
+        // `one-abi-source-of-truth.md` fix (b) removed the need: the map/set
+        // operators declare their receiver boxed (`Operator::boxed_arg_slots`)
+        // instead of passing whatever `lookup_ssa_id` returns, so the dead
+        // branch compiles and would merely trap if reached. `pp-boxed` is
+        // deleted; this test is what stops it coming back.
+        //
+        // The other half of the old note — an annotation cannot WIDEN, so
+        // `(@ x Any)` is elided — is a separate bug and is still open, pinned
+        // by `an_annotation_can_widen_the_representation`.
         let mut lisp = new_lisp();
-        assert_eq!(lisp.eval("(get (inferred-type (pp-boxed 5)) :rep)").unwrap(), ":Boxed",
-            "pp-boxed exists to change the REP, which is what the failure keys on");
-        assert_eq!(lisp.eval("(pp-boxed 5)").unwrap(), "5", "…and is identity at runtime");
-        // the cases that did not compile before it
-        assert_eq!(lisp.eval("(pp-str (pp-boxed 5) 0)").unwrap(), "5");
-        assert_eq!(lisp.eval("(pp-str (pp-boxed \"hi\") 0)").unwrap(), "\"hi\"");
+        assert_eq!(lisp.eval("(pp-str 5 0)").unwrap(), "5",
+            "a bare scalar reaches pp-str with no union wrapper");
+        assert_eq!(lisp.eval("(pp-str \"hi\" 0)").unwrap(), "\"hi\"");
+        // the shape that actually failed to compile: a dead collection branch
+        // specialized on a scalar
+        assert_eq!(lisp.eval("(do (defn pp2 [x] (if (map? x) (count (keys x)) (str x))) (pp2 5))")
+            .unwrap(), "5");
         // …and a collection still formats through the same path
-        assert_eq!(lisp.eval("(pp-str (pp-boxed [[1]]) 0)").unwrap(), "[\n  [1]\n]");
+        assert_eq!(lisp.eval("(pp-str [[1]] 0)").unwrap(), "[\n  [1]\n]");
     }
 
     #[test]
