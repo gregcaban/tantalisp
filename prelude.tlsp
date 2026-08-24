@@ -1048,6 +1048,5 @@
 ;; Replace this the day an annotation can carry rep intent, or the day the
 ;; map/set operators box their receiver by the recorded rep — which is
 ;; one-abi-source-of-truth.md fix (b), and this is a motivating case for it.
-(defn pp-boxed [x] (first (list x) nil))
 
-(defn pprint [x] (println (pp-str (pp-boxed x) 0)))
+(defn pprint [x] (println (pp-str x 0)))

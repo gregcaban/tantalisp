@@ -1239,6 +1239,35 @@ impl Operator {
     /// Returns the types required for each argument by this operator.
     /// Used by backward type inference to refine parameters from Any
     /// when their usage context reveals the required type.
+    /// Operand slots this operator requires as a BOXED `*mut LispValLayout`,
+    /// because its emission hands them straight to a runtime helper.
+    ///
+    /// **Not derived from `required_arg_types`, deliberately.** That table says
+    /// what TYPE a slot needs, and "the required type's canonical rep is Boxed"
+    /// looks like the same question but is not: `Eq`/`Ne` require `Any` and
+    /// would be swept in, destroying the statically-Int fast compare path. The
+    /// two tables answer different questions and the overlap is a coincidence.
+    ///
+    /// **Only the slots that box NOWHERE today are listed.** `ListCons`,
+    /// `CharAt` and `RecordGetDyn` also hand a pointer to a runtime helper, but
+    /// they already box it correctly inline, so moving them here would ADD
+    /// `Box` instructions and change refcount traffic on working paths — its
+    /// own measured step (one-abi-source-of-truth.md §4.2b). The map/set
+    /// receivers below read their operand with a bare `lookup_ssa_id` and pass
+    /// whatever they find, which is the mechanism behind the
+    /// dead-collection-branch footgun: a native receiver in an UNREACHABLE
+    /// branch still emits `runtime_map_keys(i64)` and fails LLVM verification.
+    /// Boxing by the recorded rep makes that branch compile and merely trap if
+    /// it is ever reached — which `receiver_tag_ok` already does gracefully.
+    pub(crate) fn boxed_arg_slots(&self) -> &'static [usize] {
+        use Operator::*;
+        match self {
+            MapKeys | MapVals | MapDissoc | SetRemove => &[0],
+            MapMerge | SetUnion | SetIntersection | SetDifference => &[0, 1],
+            _ => &[],
+        }
+    }
+
     pub(crate) fn required_arg_types(&self) -> Vec<Type> {
         use Operator::*;
         match self {

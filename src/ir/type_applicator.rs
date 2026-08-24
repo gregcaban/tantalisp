@@ -416,6 +416,8 @@ impl TypeApplicator {
             StoreGlobalVal,
             CallArg(usize),
             MethodArg(usize),
+            PrimOpArg(usize),
+            RecordArg(usize),
         }
         struct Fixup {
             block_idx: usize,
@@ -447,6 +449,13 @@ impl TypeApplicator {
                         .map(|(i, a)| (Slot::MethodArg(i), *a)).collect(),
                     Instruction::Call { args, .. } => args.iter().enumerate()
                         .map(|(i, a)| (Slot::CallArg(i), *a)).collect(),
+                    // The map/set receivers, which hand their operand straight
+                    // to a runtime helper — see `Operator::boxed_arg_slots` for
+                    // why this is its own table and not read off
+                    // `required_arg_types`.
+                    Instruction::PrimOp { op, args, .. } => op.boxed_arg_slots().iter()
+                        .filter_map(|&i| args.get(i).map(|a| (Slot::PrimOpArg(i), *a)))
+                        .collect(),
                     _ => continue,
                 };
 
@@ -511,6 +520,10 @@ impl TypeApplicator {
                     (Instruction::Call { args, .. }, Slot::CallArg(k)) =>
                         args[*k] = fx.new_val,
                     (Instruction::MethodCall { args, .. }, Slot::MethodArg(k)) =>
+                        args[*k] = fx.new_val,
+                    (Instruction::PrimOp { args, .. }, Slot::PrimOpArg(k)) =>
+                        args[*k] = fx.new_val,
+                    (Instruction::MakeRecord { args, .. }, Slot::RecordArg(k)) =>
                         args[*k] = fx.new_val,
                     (other, _) => unreachable!(
                         "operand fixup no longer points at its instruction: {other}"),
@@ -1278,6 +1291,7 @@ impl TypeApplicator {
 #[cfg(test)]
 mod lower_type_asserts_tests {
     use super::*;
+    use super::super::ir_types::TypeId;
     use super::super::instructions::{BasicBlock, Instruction, Terminator};
 
     fn tv(id: u32, ty: Type) -> TypedValue {

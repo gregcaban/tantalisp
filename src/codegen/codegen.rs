@@ -1694,7 +1694,11 @@ the function batch was discarded and the session continues", f.name);
             Instruction::MakeRecord { dest, type_id, args } => {
                 // The MakeVector arg-array recipe: alloca an array of boxed
                 // pointers, hand it to the runtime constructor. Args are
-                // borrowed — runtime_record_new acquires its own field refs.
+                // BORROWED — runtime_record_new acquires its own field refs —
+                // which is why the boxing cannot happen here: a codegen box
+                // would be rc 1 + 1 with one owner and leak. The IR carries an
+                // `Instruction::Box` instead, so RefCountOptimizer places the
+                // release (one-abi-source-of-truth.md fix (b)).
                 let count = args.len();
                 let tid_val = self.ctx.i32_type().const_int(type_id.0 as u64, false);
                 let count_val = self.ctx.i32_type().const_int(count as u64, false);
@@ -3083,27 +3087,27 @@ the function batch was discarded and the session continues", f.name);
             },
             Operator::MapDissoc => {
                 if args.len() != 2 { bail!("MapDissoc expects 2 args (map, key)"); }
-                let map_val = *self.lookup_ssa_id(&args[0])?;
+                let map_val = self.ir_boxed_arg(&args[0], "dissoc", 0)?;
                 let key_ptr = self.boxed_operand(&args[1])?;
                 Ok(self.builder.build_call(self.rt.runtime_map_dissoc_fn, &[map_val.into(), key_ptr.into()], "map_dissoc")?
                     .try_as_basic_value().basic().ok_or(anyhow!("map_dissoc void"))?)
             },
             Operator::MapKeys => {
                 if args.len() != 1 { bail!("MapKeys expects 1 arg (map)"); }
-                let map_val = *self.lookup_ssa_id(&args[0])?;
+                let map_val = self.ir_boxed_arg(&args[0], "keys", 0)?;
                 Ok(self.builder.build_call(self.rt.runtime_map_keys_fn, &[map_val.into()], "map_keys")?
                     .try_as_basic_value().basic().ok_or(anyhow!("map_keys void"))?)
             },
             Operator::MapVals => {
                 if args.len() != 1 { bail!("MapVals expects 1 arg (map)"); }
-                let map_val = *self.lookup_ssa_id(&args[0])?;
+                let map_val = self.ir_boxed_arg(&args[0], "vals", 0)?;
                 Ok(self.builder.build_call(self.rt.runtime_map_vals_fn, &[map_val.into()], "map_vals")?
                     .try_as_basic_value().basic().ok_or(anyhow!("map_vals void"))?)
             },
             Operator::MapMerge => {
                 if args.len() != 2 { bail!("MapMerge expects 2 args (map1, map2)"); }
-                let m1 = *self.lookup_ssa_id(&args[0])?;
-                let m2 = *self.lookup_ssa_id(&args[1])?;
+                let m1 = self.ir_boxed_arg(&args[0], "merge", 0)?;
+                let m2 = self.ir_boxed_arg(&args[1], "merge", 1)?;
                 Ok(self.builder.build_call(self.rt.runtime_map_merge_fn, &[m1.into(), m2.into()], "map_merge")?
                     .try_as_basic_value().basic().ok_or(anyhow!("map_merge void"))?)
             },
@@ -3122,29 +3126,29 @@ the function batch was discarded and the session continues", f.name);
             },
             Operator::SetRemove => {
                 if args.len() != 2 { bail!("SetRemove expects 2 args (set, elem)"); }
-                let set_val = *self.lookup_ssa_id(&args[0])?;
+                let set_val = self.ir_boxed_arg(&args[0], "disj", 0)?;
                 let elem_ptr = self.boxed_operand(&args[1])?;
                 Ok(self.builder.build_call(self.rt.runtime_set_remove_fn, &[set_val.into(), elem_ptr.into()], "set_remove")?
                     .try_as_basic_value().basic().ok_or(anyhow!("set_remove void"))?)
             },
             Operator::SetUnion => {
                 if args.len() != 2 { bail!("SetUnion expects 2 args"); }
-                let s1 = *self.lookup_ssa_id(&args[0])?;
-                let s2 = *self.lookup_ssa_id(&args[1])?;
+                let s1 = self.ir_boxed_arg(&args[0], "union", 0)?;
+                let s2 = self.ir_boxed_arg(&args[1], "union", 1)?;
                 Ok(self.builder.build_call(self.rt.runtime_set_union_fn, &[s1.into(), s2.into()], "set_union")?
                     .try_as_basic_value().basic().ok_or(anyhow!("set_union void"))?)
             },
             Operator::SetIntersection => {
                 if args.len() != 2 { bail!("SetIntersection expects 2 args"); }
-                let s1 = *self.lookup_ssa_id(&args[0])?;
-                let s2 = *self.lookup_ssa_id(&args[1])?;
+                let s1 = self.ir_boxed_arg(&args[0], "intersection", 0)?;
+                let s2 = self.ir_boxed_arg(&args[1], "intersection", 1)?;
                 Ok(self.builder.build_call(self.rt.runtime_set_intersection_fn, &[s1.into(), s2.into()], "set_intersection")?
                     .try_as_basic_value().basic().ok_or(anyhow!("set_intersection void"))?)
             },
             Operator::SetDifference => {
                 if args.len() != 2 { bail!("SetDifference expects 2 args"); }
-                let s1 = *self.lookup_ssa_id(&args[0])?;
-                let s2 = *self.lookup_ssa_id(&args[1])?;
+                let s1 = self.ir_boxed_arg(&args[0], "difference", 0)?;
+                let s2 = self.ir_boxed_arg(&args[1], "difference", 1)?;
                 Ok(self.builder.build_call(self.rt.runtime_set_difference_fn, &[s1.into(), s2.into()], "set_difference")?
                     .try_as_basic_value().basic().ok_or(anyhow!("set_difference void"))?)
             },
@@ -3350,9 +3354,9 @@ the function batch was discarded and the session continues", f.name);
     fn ir_boxed_arg(&mut self, ssa: &SsaId, seam: &str, i: usize) -> Result<PointerValue<'ctx>> {
         let (TypeRep { ty, rep }, val) = self.lookup_ssa_id_with_type(ssa)?;
         if *rep != Rep::Boxed {
-            bail!("{seam} arg {i} ({ssa}) is {ty}^{rep:?}, but this seam's ABI is \
-                   all-pointer — `TypeApplicator::normalize_operand_reps` should have \
-                   inserted a Box (one-abi-source-of-truth.md fix (b) A1/A2)");
+            bail!("{seam} operand {i} ({ssa}) is {ty}^{rep:?}, but this site requires a \
+                   boxed *mut LispValLayout — `TypeApplicator::normalize_operand_reps` \
+                   should have inserted a Box (one-abi-source-of-truth.md fix (b))");
         }
         Ok(val.into_pointer_value())
     }

@@ -191,22 +191,23 @@ fn assoc_on_a_record_respects_the_field_type() {
         "a type-changing assoc must not silently produce an ill-typed record: {out}");
 }
 
-/// A type predicate does not NARROW, so an unreachable branch is still
+/// A type predicate does not NARROW, so an unreachable branch used to be
 /// compiled against the specialized type — `(keys x)` with a statically `Int`
-/// receiver emits `runtime_map_keys(i64)` and fails LLVM verification.
+/// receiver emitted `runtime_map_keys(i64)` and failed LLVM verification.
 ///
-/// The trigger is the REP, not the type: a boxed operand passes a ptr and
-/// type-checks, and the dead branch never runs. The prelude's `pprint` works
-/// around it with `pp-boxed` (`(first (list x) nil)` — a union, whose rep is
-/// boxed and which `meet` cannot erase), because an annotation cannot widen:
-/// `(@ x Any)` meets to `Int` and is elided.
+/// **FIXED by `one-abi-source-of-truth.md` fix (b)** — the trigger was always
+/// the REP, not the type. The map/set operators read their receiver with a
+/// bare `lookup_ssa_id` and handed whatever they found to a runtime helper;
+/// they now declare it boxed (`Operator::boxed_arg_slots`), so a native
+/// receiver is boxed by the recorded rep, the branch compiles, and it merely
+/// traps if it is ever reached — which `receiver_tag_ok` already does
+/// gracefully. Kept here, un-`#[ignore]`d, as the regression guard.
 ///
-/// Two things fix this properly — annotations carrying representation intent,
-/// or the map/set operators boxing their receiver by the recorded rep
-/// (`one-abi-source-of-truth.md` fix (b)). When either lands, `pp-boxed`
-/// should be deletable and this test should pass with it removed.
+/// `pp-boxed` — the prelude's `(first (list x) nil)` union workaround — was
+/// deleted with this, as this test's earlier note predicted. The OTHER half of
+/// that note, `an_annotation_can_widen_the_representation`, is a separate bug
+/// and remains open.
 #[test]
-#[ignore = "known bug: an unreachable branch is compiled against the specialized type"]
 fn a_dead_collection_branch_does_not_break_a_scalar_specialization() {
     assert_survives(
         "(defn pp [x] (if (map? x) (count (keys x)) (str x))) (println (pp 5))",
@@ -228,4 +229,43 @@ fn an_annotation_can_widen_the_representation() {
         "(println (get (inferred-type (@ 5 Any)) :rep))",
         ":Boxed",
         "(@ x Any) should force the boxed rep; it is dropped, so this says :Native");
+}
+
+/// A record's field boxes are over-released — masked today by a leak that
+/// leaves a spare reference behind.
+///
+/// `MakeRecord` BORROWS its fields (`runtime_record_new` increfs each one), so
+/// the box codegen mints inline for a NATIVE field sits at rc 1 + 1 with a
+/// single owner. That is a real leak: maxRSS 92.8 MB at 200_000 records built,
+/// 132.1 MB at 800_000, linear and unbounded. Its siblings do NOT have it —
+/// `MakeVector`/`MakeMap`/`MakeSet`/`MakeList`/`MakeClosure` are all in
+/// `Instruction::consumes`, so the constructor takes ownership.
+///
+/// **Moving that boxing into the IR (one-abi-source-of-truth.md fix (b)) makes
+/// RSS flat AND corrupts the heap** — attempted 2026-08-24 and reverted. The
+/// discriminating observation is in this test: binding the field and returning
+/// it is FINE, and only the arithmetic breaks, because the bare bind stays
+/// boxed while `(* r r)` unboxes and reads the LispVal's data field out of
+/// freed memory. So the extra reference the leak leaves behind is masking an
+/// over-release somewhere in the record field-read path.
+///
+/// The leak therefore cannot be fixed at `MakeRecord`: the double-decref has
+/// to be found first. When it is, add the IR `Box` for `MakeRecord`'s args to
+/// `TypeApplicator::normalize_operand_reps` and this test should pass with the
+/// RSS staying flat.
+///
+/// NOTE this test passes TODAY — the leak masks the bug. It is `#[ignore]`d
+/// because it is a placeholder for the real assertion (flat RSS) that cannot
+/// be written until the over-release is fixed.
+#[test]
+#[ignore = "known bug: MakeRecord leaks one box per native field; fixing it exposes an over-release"]
+fn a_record_field_box_is_not_over_released() {
+    assert_survives(
+        "(defsum Shape (Circle [r@Int]) (Rect [w@Int h@Int])) \
+         (def area (fn [s] (match s (Circle [r] (* r r)) (Rect [w h] (* w h))))) \
+         (println (area (Circle 3)))",
+        "9",
+        "with MakeRecord's field boxing moved into the IR this reads freed memory \
+         and answers 2043; the bare bind `(Circle [r] r)` stays correct because it \
+         never unboxes");
 }
