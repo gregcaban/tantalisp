@@ -1708,9 +1708,7 @@ the function batch was discarded and the session continues", f.name);
                     let arr_type = self.ptr_type.array_type(count as u32);
                     let alloca = self.builder.build_alloca(arr_type, "record_fields")?;
                     for (i, arg_ssa) in args.iter().enumerate() {
-                        let (TypeRep { ty, rep }, val) = self.lookup_ssa_id_with_type(arg_ssa)?;
-                        let (ty, rep, val) = (ty.clone(), *rep, *val);
-                        let field_ptr = self.box_value(val, &ty, rep, BoxOwnership::Borrowed)?;
+                        let field_ptr = self.ir_boxed_arg(arg_ssa, "MakeRecord", i)?;
                         let gep = unsafe {
                             self.builder.build_gep(arr_type, alloca, &[
                                 self.ctx.i64_type().const_zero(),

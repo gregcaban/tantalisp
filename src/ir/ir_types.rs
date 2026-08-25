@@ -575,9 +575,25 @@ impl Type {
                     | Type::Nil // nil boxes are alloc_lisp_val'd like any other
                     | Type::Record { .. }
                     | Type::SumT(_) // a sum value is a record heap value
+                    // A boxed Map/Set is an ordinary refcounted LispVal like
+                    // its Vector sibling. They sat in the `false` arm below
+                    // for years — carried forward mechanically, never a
+                    // decision — which made every MAP-typed SSA invisible to
+                    // the RefCountOptimizer while the same VALUE flowing
+                    // through an Any-typed SSA got full retain/release
+                    // traffic. The imbalance was the §9.2(e)/(f) footgun
+                    // pair: a specialized clone's borrowed Map param flowed
+                    // into its return phi WITHOUT the ownership-transfer
+                    // retain (skipped: "needs no rc"), the caller's Any-typed
+                    // dest released it, and the accumulator was freed while
+                    // still referenced.
+                    | Type::Map(..) | Type::Set(..)
+                    // A Protocol-typed SSA holds SOME concrete heap value —
+                    // same argument (reachable since Phase B c3 gives bounded
+                    // generic clones real Protocol-typed SSAs).
+                    | Type::Protocol(..)
                     | Type::Array(_) => true, // the handle is RC'd; elements never are
-                Type::Map(..) | Type::Set(..) | Type::Bottom | Type::Numeric
-                | Type::Protocol(..) | Type::Var(_) => false,
+                Type::Bottom | Type::Numeric | Type::Var(_) => false,
             }
         }
     }
