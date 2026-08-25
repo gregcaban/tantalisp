@@ -176,7 +176,10 @@ impl LLJit {
 
     /// Attach a search generator for a loaded dylib (FFI: native-load).
     pub fn add_library_generator(&mut self, path: &str) -> Result<()> {
-        todo!();
+        // The FFI work implements this (proposals/ffi-implementation.md);
+        // until then it must be an error a caller can handle, not a
+        // `todo!()` process abort.
+        Err(anyhow!("native library loading is not implemented yet (FFI): cannot load {path}"))
     }
 }
 
