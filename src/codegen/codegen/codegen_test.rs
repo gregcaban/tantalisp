@@ -2296,7 +2296,12 @@ mod codegen_test {
         assert_eq!(lisp.eval("(symbol? (quote a))").unwrap(), "true");
         assert_eq!(lisp.eval("(number? 3)").unwrap(), "true");
         assert_eq!(lisp.eval("(list? (list 1))").unwrap(), "true");
-        assert_eq!(lisp.eval("(nil? (list))").unwrap(), "true");
+        // Phase 2 parity: the empty list is a LIST, not nil — the old
+        // expectation here (`(nil? (list))` → true) pinned the interpreter
+        // DISAGREEING with the JIT, which has answered false since `f714426`.
+        assert_eq!(lisp.eval("(nil? (list))").unwrap(), "false");
+        assert_eq!(lisp.eval("(list? (list))").unwrap(), "true");
+        assert_eq!(lisp.eval("(nil? nil)").unwrap(), "true");
     }
 
     #[test]
