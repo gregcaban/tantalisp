@@ -639,6 +639,11 @@ pub struct CodeGen<'ctx> {
     emitted_functions: HashSet<FunctionId>,
     pending_phis: Vec<(PhiValue<'ctx>, Vec<(SsaId, BlockId)>)>,
     function_interner: FunctionSpecializationInterner,
+
+    // Compile-time diagnostics (the statically-true-condition lint, and
+    // whatever phase 5b adds next). Printed to stderr as they are raised;
+    // collected here so callers and tests can read them programmatically.
+    warnings: Vec<String>,
 }
 
 /// Binary arithmetic op over two same-typed operands. `$get` is the operand
@@ -1134,8 +1139,22 @@ impl<'ctx> CodeGen<'ctx> {
             functions: HashMap::new(),
             emitted_functions: HashSet::new(),
             function_interner: FunctionSpecializationInterner::new(),
-            pending_phis: Vec::new()
+            pending_phis: Vec::new(),
+            warnings: Vec::new(),
         }
+    }
+
+    /// Raise a compile-time warning: printed to stderr immediately, kept in
+    /// `warnings` so callers ([`crate::Tantalisp::take_warnings`]) and tests
+    /// can read it. Diagnostics must be observable, not just printable.
+    fn warn(&mut self, msg: String) {
+        eprintln!("warning: {msg}");
+        self.warnings.push(msg);
+    }
+
+    /// Drain the warnings raised since the last call.
+    pub fn take_warnings(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.warnings)
     }
 
     /// Middle-end IR pass pipeline, run per batch module before the JIT
@@ -3706,14 +3725,28 @@ the function batch was discarded and the session continues", f.name);
             Type::Bool if rep == Rep::Native => Ok(pred_val.into_int_value()),
             // Statically falsy: nil is the one always-false value.
             Type::Nil => Ok(self.ctx.bool_type().const_int(0, false)),
+            // A statically-known COLLECTION is truthy too since phase 2 —
+            // `{}`/`[]`/`#{}`/`()` have no falsy value — but unlike the
+            // scalar fold above this one gets a WARNING: a bare collection
+            // in condition position is the exact shape a missed phase-4
+            // nil-punning site takes (`(if c … (rest c))` now spins forever),
+            // and the author almost certainly meant the emptiness question.
+            // The else branch is unreachable; the fold makes that honest.
+            Type::List(..) | Type::Vector(..) | Type::Map(..) | Type::Set(..) => {
+                let msg = format!(
+                    "condition of type {ty} is always truthy — a collection is \
+                     never nil/false. If this asks whether it has elements, use \
+                     `(seq …)` or `(not (empty? …))`.");
+                self.warn(msg);
+                Ok(self.ctx.bool_type().const_int(1, false))
+            }
             // Everything boxed with a possibly-falsy runtime value (nil, false):
             // …a protocol-BOUNDED value included. The bound says which methods
             // resolve, never which tag arrived, and nil-punning means a
             // `(Seq T)` may well be nil — so the test is the runtime one.
             // (Reachable since Phase B c3 gives a bounded generic clone real
             // Protocol-typed SSAs; `(if s …)` in such a body lands here.)
-            Type::Bool | Type::List(..) | Type::Vector(..) | Type::Map(..) | Type::Set(..)
-            | Type::Any | Type::Union(..) | Type::Protocol(..) =>
+            Type::Bool | Type::Any | Type::Union(..) | Type::Protocol(..) =>
                 self.lisp_val_to_truthy(pred_val.into_pointer_value()),
             Type::Bottom | Type::Numeric | Type::Var(_) => unreachable!(),
         }
