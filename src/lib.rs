@@ -255,6 +255,16 @@ impl<'l> Tantalisp<'l> {
         Ok(results.into_iter().last().unwrap_or_else(|| ":ok".to_string()))
     }
 
+    /// Drain the compile-time warnings raised since the last call (the
+    /// statically-true-condition lint and friends). JIT-only — the
+    /// interpreter has no compile step to warn from.
+    pub fn take_warnings(&mut self) -> Vec<String> {
+        match &mut self.backend {
+            Backend::Jit { codegen, .. } => codegen.take_warnings(),
+            Backend::Interpreted(_) => Vec::new(),
+        }
+    }
+
     fn load_prelude(&mut self) -> Result<()> {
         use std::fs;
         use std::path::Path;

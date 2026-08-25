@@ -1340,16 +1340,25 @@ mod codegen_test {
     fn test_a_collection_condition_is_statically_true() {
         // The other half: a bare collection in condition position has no
         // falsy value since phase 2, so the else branch is unreachable and
-        // `to_truthy` says so with a constant (and a warning on stderr).
+        // `to_truthy` folds the condition to constant true — WITH a warning,
+        // because this is the exact shape a missed nil-punning migration
+        // takes and the author almost certainly meant `(seq …)`.
         let mut lisp = new_bare();
         assert_eq!(lisp.eval("(if [1 2] \"t\" \"f\")").unwrap(), "t");
+        let warns = lisp.take_warnings();
+        assert!(warns.iter().any(|w| w.contains("always truthy") && w.contains("Vector")),
+            "the fold must WARN — a silent fold hides the migration hazard: {warns:?}");
         assert_eq!(lisp.eval("(if [] \"t\" \"f\")").unwrap(), "t", "an EMPTY vector too");
         assert_eq!(lisp.eval("(if {} \"t\" \"f\")").unwrap(), "t");
         assert_eq!(lisp.eval("(if '() \"t\" \"f\")").unwrap(), "t", "…and the empty list");
-        // `seq` is how you ask the question the old idiom meant to ask.
+        // `seq` is how you ask the question the old idiom meant to ask —
+        // and the honest spellings warn about nothing.
+        lisp.take_warnings();
         assert_eq!(lisp.eval("(if (empty? []) \"f\" \"t\")").unwrap(), "f");
         assert_eq!(lisp.eval("(if (empty? '()) \"f\" \"t\")").unwrap(), "f");
         assert_eq!(lisp.eval("(if (empty? [1]) \"f\" \"t\")").unwrap(), "t");
+        assert_eq!(lisp.take_warnings(), Vec::<String>::new(),
+            "asking the emptiness question properly is not warn-worthy");
     }
 
     // =====================================================================
