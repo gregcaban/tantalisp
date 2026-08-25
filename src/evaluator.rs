@@ -79,34 +79,53 @@ fn builtin_list(args: &[SExpr]) -> Result<SExpr> {
     Ok(SExpr::List(args.to_vec()))
 }
 
+/// The interpreter's nil VALUE is the self-evaluating `nil` symbol — the same
+/// spelling the JIT's macro boundary uses (`lisp_val_to_sexpr` maps TAG_NIL
+/// to the symbol, and lowering maps the symbol back to `Constant::Nil`).
+/// Phase 2 separated nil from the empty list, and `SExpr` has no nil
+/// variant, so the symbol is the shared honest representation. Quoting is
+/// consistent too: `'nil` IS nil, exactly as in Clojure.
+fn nil_value() -> SExpr {
+    SExpr::symbol(NIL)
+}
+fn is_nil_value(v: &SExpr) -> bool {
+    matches!(v, SExpr::Symbol(ns, s) if ns.is_empty() && s == NIL)
+}
+
 /// Variadic list concatenation — the quasiquote desugar target (`(concat
 /// (list 'def) (list name) …)`), so every macro body needs it at expansion
 /// time. Before this existed, `concat` resolved through the NAMESPACES-side
 /// symbol id (interned by operator seeding) and indexed the interpreter's
 /// own globals vec — a different id space — silently landing on `cons`.
+/// nil contributes nothing, matching Clojure's `(concat nil '(1))` → `(1)`.
 fn builtin_concat(args: &[SExpr]) -> Result<SExpr> {
     let mut out = Vec::new();
     for a in args {
         match a {
             SExpr::List(xs) | SExpr::Vector(xs) => out.extend(xs.iter().cloned()),
+            v if is_nil_value(v) => {}
             other => bail!("concat requires list arguments, found {}", other),
         }
     }
     Ok(SExpr::List(out))
 }
 
-/// The seq entry point, statically: lists are their own seq (empty = nil),
-/// vectors and strings materialize. Enough for the prelude's map/filter/
-/// take/drop/reverse/append family; the PROTOCOL seq (core.tlsp's VecSeq/
-/// StrSeq/Range3 world) stays JIT-only — core.tlsp doesn't load here.
+/// The seq entry point, statically: a non-empty list is its own seq, an
+/// EMPTY collection (or nil) answers nil — the total-Seq contract the JIT's
+/// phase 2 settled. Vectors and strings materialize. Enough for the
+/// prelude's map/filter/take/drop/reverse/append family; the PROTOCOL seq
+/// (core.tlsp's VecSeq/StrSeq/Range3 world) stays JIT-only — core.tlsp
+/// doesn't load here.
 fn builtin_seq(args: &[SExpr]) -> Result<SExpr> {
     let [coll] = args else { bail!("seq requires exactly 1 argument") };
-    match coll {
-        SExpr::List(_) => Ok(coll.clone()),
-        SExpr::Vector(xs) => Ok(SExpr::List(xs.clone())),
-        SExpr::String(s) => Ok(SExpr::List(s.chars().map(SExpr::Char).collect())),
+    let elems: Vec<SExpr> = match coll {
+        v if is_nil_value(v) => vec![],
+        SExpr::List(xs) => xs.clone(),
+        SExpr::Vector(xs) => xs.clone(),
+        SExpr::String(s) => s.chars().map(SExpr::Char).collect(),
         other => bail!("seq: cannot seq {}", other),
-    }
+    };
+    if elems.is_empty() { Ok(nil_value()) } else { Ok(SExpr::List(elems)) }
 }
 
 /// `(empty? coll)` — the emptiness QUESTION the total seq protocol is built
@@ -120,8 +139,7 @@ fn builtin_empty_q(args: &[SExpr]) -> Result<SExpr> {
         SExpr::List(xs) | SExpr::Vector(xs) | SExpr::Set(xs) => xs.is_empty(),
         SExpr::Map(pairs) => pairs.is_empty(),
         SExpr::String(s) => s.is_empty(),
-        // The interpreter has no distinct nil variant — nil is the empty
-        // list here — so `SExpr::List([])` above already covers it.
+        // nil counts as empty (the arm below catches the nil symbol).
         // Not a collection: no elements to speak of, same answer the JIT's
         // builtin gives for an unrecognised receiver.
         _ => true,
@@ -139,6 +157,8 @@ fn builtin_cons(args: &[SExpr]) -> Result<SExpr> {
             new_list.extend(tail.iter().cloned());
             Ok(SExpr::List(new_list))
         }
+        // A nil tail ends the list — `(cons 1 nil)` is `(1)`, as in the JIT.
+        v if is_nil_value(v) => Ok(SExpr::List(vec![args[0].clone()])),
         _ => bail!("cons: second argument must be a list, got: {:?}", args[1]),
     }
 }
@@ -178,12 +198,13 @@ fn builtin_print(args: &[SExpr]) -> Result<SExpr> {
         print!("{}", arg);
     }
     println!();
-    Ok(SExpr::Int(0)) // Return dummy value
+    Ok(nil_value())
 }
 
-// Type predicates. Mirrors the JIT's tag semantics: the empty list is nil
-// (nil? true, list? false), non-empty List is a list. fn? recognizes
-// BuiltinFn — the interpreter's only first-class function value today.
+// Type predicates. Mirrors the JIT's phase-2 semantics: nil and the empty
+// list are DISTINCT values — `()` is a (truthy) list, only nil is nil.
+// fn? recognizes BuiltinFn — the interpreter's only first-class function
+// value today.
 fn type_pred(args: &[SExpr], name: &str, f: fn(&SExpr) -> bool) -> Result<SExpr> {
     match args {
         [v] => Ok(SExpr::Bool(f(v))),
@@ -193,8 +214,8 @@ fn type_pred(args: &[SExpr], name: &str, f: fn(&SExpr) -> bool) -> Result<SExpr>
 fn builtin_is_symbol(a: &[SExpr]) -> Result<SExpr> { type_pred(a, "symbol?", |v| matches!(v, SExpr::Symbol(_, _))) }
 fn builtin_is_keyword(a: &[SExpr]) -> Result<SExpr> { type_pred(a, "keyword?", |v| matches!(v, SExpr::Keyword(_, _))) }
 fn builtin_is_string(a: &[SExpr]) -> Result<SExpr> { type_pred(a, "string?", |v| matches!(v, SExpr::String(_))) }
-fn builtin_is_list(a: &[SExpr]) -> Result<SExpr> { type_pred(a, "list?", |v| matches!(v, SExpr::List(xs) if !xs.is_empty())) }
-fn builtin_is_nil(a: &[SExpr]) -> Result<SExpr> { type_pred(a, "nil?", |v| matches!(v, SExpr::List(xs) if xs.is_empty())) }
+fn builtin_is_list(a: &[SExpr]) -> Result<SExpr> { type_pred(a, "list?", |v| matches!(v, SExpr::List(_))) }
+fn builtin_is_nil(a: &[SExpr]) -> Result<SExpr> { type_pred(a, "nil?", is_nil_value) }
 fn builtin_is_number(a: &[SExpr]) -> Result<SExpr> { type_pred(a, "number?", |v| matches!(v, SExpr::Int(_) | SExpr::Float(_))) }
 fn builtin_is_int(a: &[SExpr]) -> Result<SExpr> { type_pred(a, "int?", |v| matches!(v, SExpr::Int(_))) }
 fn builtin_is_float(a: &[SExpr]) -> Result<SExpr> { type_pred(a, "float?", |v| matches!(v, SExpr::Float(_))) }
@@ -211,7 +232,7 @@ fn builtin_str(args: &[SExpr]) -> Result<SExpr> {
     let mut out = String::new();
     for a in args {
         match a {
-            SExpr::List(xs) if xs.is_empty() => {}
+            v if is_nil_value(v) => {}
             SExpr::Char(c) => out.push(*c),
             SExpr::String(s) => out.push_str(s),
             other => out.push_str(&other.to_string()),
@@ -231,7 +252,7 @@ fn builtin_char_at(args: &[SExpr]) -> Result<SExpr> {
             } else {
                 std::str::from_utf8(&bytes[*i as usize..]).ok().and_then(|r| r.chars().next())
             };
-            Ok(c.map(SExpr::Char).unwrap_or(SExpr::List(vec![])))
+            Ok(c.map(SExpr::Char).unwrap_or_else(nil_value))
         }
         _ => bail!("char-at expects (char-at string int)"),
     }
@@ -450,7 +471,7 @@ impl Interpreter {
     /// Public entry point — evaluate a sequence of forms, returning the last.
     pub fn eval(&mut self, ns: &mut Namespaces, exprs: Vec<SExpr>) -> Result<SExpr> {
         let mut locals = Locals::new();
-        let mut last = Ok(SExpr::List(vec![]));
+        let mut last = Ok(nil_value());
         for e in exprs {
             last = self.eval_expr(ns, &mut locals, e);
         }
@@ -485,7 +506,9 @@ impl Interpreter {
             SExpr::BuiltinFn(name, func) => Ok(SExpr::BuiltinFn(name, func)),
             SExpr::List(sexprs) => {
                 if sexprs.is_empty() {
-                    bail!("Cannot evaluate empty list ()");
+                    // `()` is a value since phase 2 — a truthy empty list,
+                    // distinct from nil, same as the JIT's Constant::EmptyList.
+                    return Ok(SExpr::List(sexprs));
                 }
                 self.eval_list(ns, locals, sexprs)
             }
@@ -496,11 +519,11 @@ impl Interpreter {
     /// refs to other namespaces never shadow locally), then via Namespaces →
     /// SymbolId → globals slot.
     fn lookup_symbol(&mut self, ns: &mut Namespaces, locals: &Locals, sym_ns: &str, name: &str) -> Result<SExpr> {
-        // Bare `nil` is the empty-list value, exactly as the JIT's `is_nil`
-        // special case — nothing ever defs a global `nil`, and `when`/
-        // `unless` expansions evaluate it as a real branch value.
+        // Bare `nil` is the nil value (self-evaluating symbol) — nothing
+        // ever defs a global `nil`, and `when`/`unless` expansions evaluate
+        // it as a real branch value.
         if name == NIL && (sym_ns.is_empty() || ns.is_current(sym_ns)) {
-            return Ok(SExpr::List(vec![]));
+            return Ok(nil_value());
         }
         if ns.is_current(sym_ns) {
             if let Some(v) = locals.get(name) {
@@ -559,7 +582,7 @@ impl Interpreter {
             [SExpr::Symbol(_, s), SExpr::Symbol(_, ns_name)] if s == IN_NS => {
                 ns.create_namespace(ns_name);
                 ns.set_current(ns_name);
-                Ok(SExpr::List(vec![]))
+                Ok(nil_value())
             }
             // (let [a 1 b (+ a 1)] body…) — sequential binds in a child scope;
             // multi-expression body returns the last value, like the JIT's
@@ -580,7 +603,7 @@ impl Interpreter {
                     let v = self.eval_expr(ns, &mut scope, val.clone())?;
                     scope.insert(name.to_string(), v);
                 }
-                let mut result = SExpr::List(vec![]);
+                let mut result = nil_value();
                 for e in body {
                     result = self.eval_expr(ns, &mut scope, e.clone())?;
                 }
@@ -588,7 +611,7 @@ impl Interpreter {
             }
             // (do e1 e2 …) — evaluate in order, return the last (nil when empty).
             [SExpr::Symbol(_, s), rest @ ..] if s == DO => {
-                let mut result = SExpr::List(vec![]);
+                let mut result = nil_value();
                 for e in rest {
                     result = self.eval_expr(ns, locals, e.clone())?;
                 }
@@ -710,13 +733,13 @@ fn binding_name(target: &SExpr) -> Option<&str> {
     }
 }
 
-//TODO - this needs some actual design and thinking
+/// Truthiness, matching the JIT's `to_truthy`: nil and `false` are falsy,
+/// EVERYTHING else is truthy — including `0` and the empty list, which
+/// phase 2 made a real (truthy) value distinct from nil.
 fn is_expr_true(pred_value: SExpr) -> bool {
     match pred_value {
         SExpr::Bool(b) => b,
-        SExpr::List(vs) if vs.len() == 0 => false,
-        SExpr::Int(0) => false,
-        _ => true,
+        v => !is_nil_value(&v),
     }
 }
 
@@ -760,15 +783,33 @@ mod evaluator_tests {
     #[test]
     fn eval_do_returns_last_and_nil_when_empty() {
         assert_eq!(eval_display("(do 1 2 3)"), "3");
-        assert_eq!(eval_str("(do)").unwrap(), SExpr::List(vec![]));
+        assert_eq!(eval_str("(do)").unwrap(), nil_value());
     }
 
     #[test]
-    fn eval_bare_nil_is_the_empty_list() {
-        assert_eq!(eval_str("nil").unwrap(), SExpr::List(vec![]));
+    fn eval_bare_nil_is_nil_not_the_empty_list() {
+        assert_eq!(eval_str("nil").unwrap(), nil_value());
         // ...and behaves as the falsy branch value `when`-style expansions
         // produce: (if false 1 nil).
-        assert_eq!(eval_str("(if false 1 nil)").unwrap(), SExpr::List(vec![]));
+        assert_eq!(eval_str("(if false 1 nil)").unwrap(), nil_value());
+        // Phase 2: nil and () are DIFFERENT values with different truthiness.
+        assert_eq!(eval_str("'()").unwrap(), SExpr::List(vec![]));
+        assert_eq!(eval_str("(if '() 1 2)").unwrap(), SExpr::Int(1));
+        assert_eq!(eval_str("(if nil 1 2)").unwrap(), SExpr::Int(2));
+    }
+
+    #[test]
+    fn eval_nil_and_empty_list_predicates_follow_the_split() {
+        assert_eq!(eval_str("(nil? nil)").unwrap(), SExpr::Bool(true));
+        assert_eq!(eval_str("(nil? '())").unwrap(), SExpr::Bool(false));
+        assert_eq!(eval_str("(list? '())").unwrap(), SExpr::Bool(true));
+        assert_eq!(eval_str("(list? nil)").unwrap(), SExpr::Bool(false));
+        // seq is the emptiness QUESTION: nil for an empty collection.
+        assert_eq!(eval_str("(seq '())").unwrap(), nil_value());
+        assert_eq!(eval_str("(seq nil)").unwrap(), nil_value());
+        assert_eq!(eval_str("(cons 1 nil)").unwrap(), SExpr::List(vec![SExpr::Int(1)]));
+        // 0 is truthy — only nil and false are falsy.
+        assert_eq!(eval_str("(if 0 1 2)").unwrap(), SExpr::Int(1));
     }
 
     #[test]
@@ -941,10 +982,10 @@ mod evaluator_tests {
     }
 
     #[test]
-    fn eval_empty_list_call() {
-        let result = eval_str("()");
-        assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("empty list"));
+    fn eval_empty_list_is_a_value_not_a_call() {
+        // Phase 2: bare `()` is the empty-list value, same as the JIT's
+        // Constant::EmptyList — it used to be an "empty list call" error.
+        assert_eq!(eval_str("()").unwrap(), SExpr::List(vec![]));
     }
 
     #[test]
