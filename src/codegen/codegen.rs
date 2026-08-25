@@ -155,11 +155,8 @@ pub(crate) struct RuntimeFns<'ctx> {
     alloc_string_fn: FunctionValue<'ctx>,
     retain_fn: FunctionValue<'ctx>,
     release_fn: FunctionValue<'ctx>,
-    print_refcount_fn: FunctionValue<'ctx>,
     runtime_get_var_fn: FunctionValue<'ctx>,
     runtime_set_var_fn: FunctionValue<'ctx>,
-    runtime_register_function_fn: FunctionValue<'ctx>,
-    runtime_lookup_function_fn: FunctionValue<'ctx>,
     runtime_specialize_and_call_fn: FunctionValue<'ctx>,
     value_not_a_function_error_handler_fn: FunctionValue<'ctx>,
     type_assert_error_handler_fn: FunctionValue<'ctx>,
@@ -177,27 +174,16 @@ pub(crate) struct RuntimeFns<'ctx> {
     runtime_list_concat_fn: FunctionValue<'ctx>,
     runtime_str_fn: FunctionValue<'ctx>,
     runtime_vector_new_fn: FunctionValue<'ctx>,
-    runtime_vector_get_fn: FunctionValue<'ctx>,
-    runtime_vector_set_fn: FunctionValue<'ctx>,
-    runtime_vector_len_fn: FunctionValue<'ctx>,
-    runtime_vector_push_fn: FunctionValue<'ctx>,
     runtime_map_new_fn: FunctionValue<'ctx>,
-    runtime_map_get_fn: FunctionValue<'ctx>,
-    runtime_map_assoc_fn: FunctionValue<'ctx>,
     runtime_map_dissoc_fn: FunctionValue<'ctx>,
-    runtime_map_contains_fn: FunctionValue<'ctx>,
-    runtime_map_len_fn: FunctionValue<'ctx>,
     runtime_map_keys_fn: FunctionValue<'ctx>,
     runtime_map_vals_fn: FunctionValue<'ctx>,
     runtime_map_merge_fn: FunctionValue<'ctx>,
     runtime_set_new_fn: FunctionValue<'ctx>,
-    runtime_set_contains_fn: FunctionValue<'ctx>,
-    runtime_set_add_fn: FunctionValue<'ctx>,
     runtime_set_remove_fn: FunctionValue<'ctx>,
     runtime_set_union_fn: FunctionValue<'ctx>,
     runtime_set_intersection_fn: FunctionValue<'ctx>,
     runtime_set_difference_fn: FunctionValue<'ctx>,
-    runtime_set_len_fn: FunctionValue<'ctx>,
     // Polymorphic collection operations
     runtime_poly_count_fn: FunctionValue<'ctx>,
     runtime_poly_first_fn: FunctionValue<'ctx>,
@@ -308,10 +294,6 @@ impl<'ctx> RuntimeFns<'ctx> {
         let decref_type = ctx.void_type().fn_type(&[ptr_type.into()], false);
         let decref_fn = module.add_function("lisp_val_decref", decref_type, None);
 
-        let print_refcount_type = ctx.void_type().fn_type(&[ptr_type.into()], false);
-        let print_refcount_fn =
-            module.add_function("lisp_val_print_refcount", print_refcount_type, None);
-
         //declare fn: ptr runtime_get_var(ptr env, u64 symbol_id)
         let get_var_type = ptr_type.fn_type(&[ptr_type.into(), ctx.i64_type().into()], false);
 
@@ -326,23 +308,6 @@ impl<'ctx> RuntimeFns<'ctx> {
         // declare fn: runtime_equals(ptr lisp_val, ptr lisp_val)
         let runtime_equals_fn_type = ptr_type.fn_type(&[ptr_type.into(), ptr_type.into()], false);
         let runtime_equals_fn = module.add_function("runtime_equals", runtime_equals_fn_type, None);
-
-        //pub extern "C" fn runtime_register_fn(table_ptr: *mut std::ffi::c_void, function_id: u32, fn_ptr: *const u8)
-        let runtime_register_function_type = ctx.void_type().fn_type(&[
-            ptr_type.into(), //function_table_ptr
-            ctx.i32_type().into(), // function_id
-            ptr_type.into() // function_ptr
-        ], false);
-        let runtime_register_function_fn = module.add_function(
-            "runtime_register_fn", runtime_register_function_type, None);
-
-        //pub extern "C" fn runtime_lookup_fn(table_ptr: *mut std::ffi::c_void, function_id: u32) -> *const u8
-        let runtime_lookup_function_type = ptr_type.fn_type(&[
-            ptr_type.into(), //function_table_ptr
-            ctx.i32_type().into() // function_id
-        ], false);
-        let runtime_lookup_function_fn = module.add_function(
-            "runtime_lookup_fn", runtime_lookup_function_type, None);
 
         // runtime_specialize_and_call(dispatch_cache, fn_table, compiler_handle, closure_ptr,
         //                             function_id, args_ptr, arg_count) -> ptr
@@ -394,30 +359,11 @@ impl<'ctx> RuntimeFns<'ctx> {
         let runtime_vector_new_fn = module.add_function("runtime_vector_new",
             ptr_type.fn_type(&[ptr_type.into(), ctx.i64_type().into()], false), None);
         // Vector: runtime_vector_get(vec_ptr, index) -> ptr
-        let runtime_vector_get_fn = module.add_function("runtime_vector_get",
-            ptr_type.fn_type(&[ptr_type.into(), ctx.i64_type().into()], false), None);
-        // Vector: runtime_vector_set(vec_ptr, index, val) -> ptr
-        let runtime_vector_set_fn = module.add_function("runtime_vector_set",
-            ptr_type.fn_type(&[ptr_type.into(), ctx.i64_type().into(), ptr_type.into()], false), None);
-        // Vector: runtime_vector_len(vec_ptr) -> i64
-        let runtime_vector_len_fn = module.add_function("runtime_vector_len",
-            ctx.i64_type().fn_type(&[ptr_type.into()], false), None);
-        // Vector: runtime_vector_push(vec_ptr, val) -> ptr
-        let runtime_vector_push_fn = module.add_function("runtime_vector_push",
-            ptr_type.fn_type(&[ptr_type.into(), ptr_type.into()], false), None);
         // Map: runtime_map_new(keys_ptr, vals_ptr, count) -> ptr
         let runtime_map_new_fn = module.add_function("runtime_map_new",
             ptr_type.fn_type(&[ptr_type.into(), ptr_type.into(), ctx.i64_type().into()], false), None);
-        let runtime_map_get_fn = module.add_function("runtime_map_get",
-            ptr_type.fn_type(&[ptr_type.into(), ptr_type.into()], false), None);
-        let runtime_map_assoc_fn = module.add_function("runtime_map_assoc",
-            ptr_type.fn_type(&[ptr_type.into(), ptr_type.into(), ptr_type.into()], false), None);
         let runtime_map_dissoc_fn = module.add_function("runtime_map_dissoc",
             ptr_type.fn_type(&[ptr_type.into(), ptr_type.into()], false), None);
-        let runtime_map_contains_fn = module.add_function("runtime_map_contains",
-            ptr_type.fn_type(&[ptr_type.into(), ptr_type.into()], false), None);
-        let runtime_map_len_fn = module.add_function("runtime_map_len",
-            ctx.i64_type().fn_type(&[ptr_type.into()], false), None);
         let runtime_map_keys_fn = module.add_function("runtime_map_keys",
             ptr_type.fn_type(&[ptr_type.into()], false), None);
         let runtime_map_vals_fn = module.add_function("runtime_map_vals",
@@ -427,10 +373,6 @@ impl<'ctx> RuntimeFns<'ctx> {
         // Set FFI
         let runtime_set_new_fn = module.add_function("runtime_set_new",
             ptr_type.fn_type(&[ptr_type.into(), ctx.i64_type().into()], false), None);
-        let runtime_set_contains_fn = module.add_function("runtime_set_contains",
-            ptr_type.fn_type(&[ptr_type.into(), ptr_type.into()], false), None);
-        let runtime_set_add_fn = module.add_function("runtime_set_add",
-            ptr_type.fn_type(&[ptr_type.into(), ptr_type.into()], false), None);
         let runtime_set_remove_fn = module.add_function("runtime_set_remove",
             ptr_type.fn_type(&[ptr_type.into(), ptr_type.into()], false), None);
         let runtime_set_union_fn = module.add_function("runtime_set_union",
@@ -439,8 +381,6 @@ impl<'ctx> RuntimeFns<'ctx> {
             ptr_type.fn_type(&[ptr_type.into(), ptr_type.into()], false), None);
         let runtime_set_difference_fn = module.add_function("runtime_set_difference",
             ptr_type.fn_type(&[ptr_type.into(), ptr_type.into()], false), None);
-        let runtime_set_len_fn = module.add_function("runtime_set_len",
-            ctx.i64_type().fn_type(&[ptr_type.into()], false), None);
 
         // Polymorphic collection operations — all take/return ptr
         let poly_1_fn_type = ptr_type.fn_type(&[ptr_type.into()], false);
@@ -498,12 +438,9 @@ impl<'ctx> RuntimeFns<'ctx> {
             alloc_string_fn,
             retain_fn: incref_fn,
             release_fn: decref_fn,
-            print_refcount_fn,
             memcpy_fn: memcpy,
             runtime_get_var_fn,
             runtime_set_var_fn,
-            runtime_register_function_fn,
-            runtime_lookup_function_fn,
             runtime_specialize_and_call_fn,
             value_not_a_function_error_handler_fn,
             type_assert_error_handler_fn,
@@ -514,27 +451,16 @@ impl<'ctx> RuntimeFns<'ctx> {
             runtime_list_concat_fn,
             runtime_str_fn,
             runtime_vector_new_fn,
-            runtime_vector_get_fn,
-            runtime_vector_set_fn,
-            runtime_vector_len_fn,
-            runtime_vector_push_fn,
             runtime_map_new_fn,
-            runtime_map_get_fn,
-            runtime_map_assoc_fn,
             runtime_map_dissoc_fn,
-            runtime_map_contains_fn,
-            runtime_map_len_fn,
             runtime_map_keys_fn,
             runtime_map_vals_fn,
             runtime_map_merge_fn,
             runtime_set_new_fn,
-            runtime_set_contains_fn,
-            runtime_set_add_fn,
             runtime_set_remove_fn,
             runtime_set_union_fn,
             runtime_set_intersection_fn,
             runtime_set_difference_fn,
-            runtime_set_len_fn,
             runtime_poly_count_fn,
             runtime_poly_first_fn,
             runtime_poly_rest_fn,
@@ -3284,28 +3210,6 @@ the function batch was discarded and the session continues", f.name);
         }
     }
 
-    fn emit_string_value(&mut self, str: &str) -> Result<PointerValue<'ctx>>{
-        //allocate space for the string itself (null-terminated )
-        let str_len = str.len() + 1; //+1 for null
-        let str_size = self.ctx.i64_type().const_int(str_len as u64, false);
-
-        let str_ptr = self.alloc_string(str_size)?;
-
-        // Create a global constant for the source string, as it will come from literal values in source code (list "a" )
-        // This creates a read-only string in the data section
-        let src_str = self.builder.build_global_string_ptr(str, "str_literal")?;
-
-        //Copy the string data using memcpy
-        //memcpy(dest, src, size)
-        self.builder.build_call(self.rt.memcpy_fn, 
-            &[
-            str_ptr.into(),
-            src_str.as_pointer_value().into(),
-            str_size.into() 
-        ], "memcpy_call")?;
-
-        Ok(str_ptr)
-    }
 
 
     fn emit_retain(&mut self, id: &SsaId) -> Result<()> {
@@ -3426,27 +3330,6 @@ the function batch was discarded and the session continues", f.name);
         Ok(new_lisp_val_ptr)
     }
 
-
-    fn emit_string(&mut self, value: &str) -> Result<PointerValue<'ctx>> {
-        let str_len = value.len() + 1; //+1 for null
-        let str_size = self.ctx.i64_type().const_int(str_len as u64, false);
-
-        let str_ptr = self.alloc_string(str_size)?;
-
-        // Create a global constant for the source string, as it will come from literal values in source code (list "a" )
-        // This creates a read-only string in the data section
-        let src_str = self.builder.build_global_string_ptr(value, "str_literal")?;
-
-        //Copy the string data using memcpy
-        //memcpy(dest, src, size)
-        self.builder.build_call(self.rt.memcpy_fn, 
-            &[
-            str_ptr.into(),
-            src_str.as_pointer_value().into(),
-            str_size.into() 
-        ], "memcpy_call")?;
-        Ok(src_str.as_pointer_value())
-    }
 
     fn box_string(&mut self, value: &str) -> Result<PointerValue<'ctx>> {
         let new_lisp_val_ptr = self.alloc_lisp_val()?;
