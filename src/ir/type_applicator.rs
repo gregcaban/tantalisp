@@ -456,6 +456,18 @@ impl TypeApplicator {
                     Instruction::PrimOp { op, args, .. } => op.boxed_arg_slots().iter()
                         .filter_map(|&i| args.get(i).map(|a| (Slot::PrimOpArg(i), *a)))
                         .collect(),
+                    // A record field slot is a `*mut LispValLayout`, and
+                    // `runtime_record_new` BORROWS the array (it increfs each
+                    // field itself) — so a box invented inside codegen was
+                    // rc 1 + 1 with a single owner: the measured
+                    // one-box-per-native-field leak (92.8 MB at 200k
+                    // records). The IR Box gets its release from
+                    // RefCountOptimizer. Blocked until 2026-08-25 because the
+                    // release it enabled EXPOSED the duplicate-operand double
+                    // release (`(* r r)` = `Mul(%r, %r)` → two Releases at
+                    // one last use), fixed in `insert_ref_count_instr`.
+                    Instruction::MakeRecord { args, .. } => args.iter().enumerate()
+                        .map(|(i, a)| (Slot::RecordArg(i), *a)).collect(),
                     _ => continue,
                 };
 
@@ -1291,7 +1303,6 @@ impl TypeApplicator {
 #[cfg(test)]
 mod lower_type_asserts_tests {
     use super::*;
-    use super::super::ir_types::TypeId;
     use super::super::instructions::{BasicBlock, Instruction, Terminator};
 
     fn tv(id: u32, ty: Type) -> TypedValue {

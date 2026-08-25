@@ -221,12 +221,22 @@ impl RefCountOptimizer {
                     }
                 }
 
+                // DEDUPLICATED uses: `uses()` preserves argument slots, so a
+                // value passed in TWO slots of one call appears twice, and
+                // this loop used to push its last-use Release twice — one
+                // release per SLOT instead of per VALUE. That was the §9.2(d)
+                // footgun: `(cyc n s s)` freed the seq once per parameter
+                // ("Attempted to free LispVal with unknown tag N").
+                let mut released_here: HashSet<SsaId> = HashSet::new();
                 for used in i.uses() {
                     if consumed.contains(&used) {
                         continue;
                     }
                     // Never release borrowed values (params + captures)
                     if borrowed_ids.contains(&used) {
+                        continue;
+                    }
+                    if !released_here.insert(used) {
                         continue;
                     }
                     if let Some((ty, rep)) = self.type_map.get(&used) {

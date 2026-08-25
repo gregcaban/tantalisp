@@ -1,18 +1,23 @@
 //! Minimal repros for the memory-corruption bugs found while writing the core
 //! library (`proposals/core-stdlib.md` §9.2).
 //!
-//! **These tests assert the CORRECT behaviour and therefore FAIL today.** They
-//! are `#[ignore]`d so the suite stays green, and exist for two reasons:
+//! **2026-08-25 (branch close-out): the refcount cluster is CLOSED.** The
+//! "ONE borrowed-vs-owned investigation" hunch was nearly right — it was TWO
+//! mechanical bugs in `RefCountOptimizer`/`needs_rc`, not an ownership-model
+//! flaw: (1) the release loop counted uses per SLOT, so a value passed twice
+//! to one instruction (aliased args, `(* r r)`) was released twice; (2)
+//! `Type::needs_rc` said boxed `Map`/`Set` need no RC, making Map-typed SSAs
+//! invisible to the pass while the same values got full RC traffic wherever
+//! they were `Any`-typed. Fixing (1) also unblocked the MakeRecord field-box
+//! leak fix that (1) had corrupted. The formerly-`#[ignore]`d tests now run
+//! un-ignored as regression guards — do not weaken their assertions.
 //!
-//! 1. Per `proposals/optional-types-open-problem.md` §0 — a known defect
-//!    recorded only in a prose doc is a trap the next reader inherits. A
-//!    runnable repro is the cheapest way to make one visible.
-//! 2. All four look like ONE borrowed-vs-owned investigation. Whoever takes it
-//!    on wants a test set, not four paragraphs to re-derive. This is it:
+//! Still `#[ignore]`d, still open (neither is a refcount bug):
+//! `an_annotation_can_widen_the_representation` (design problem —
+//! `proposals/annotation-widening-open-problem.md`) and
+//! `assoc_on_a_record_respects_the_field_type` (missing validation).
 //!
 //!        cargo test --test known_footguns -- --ignored --test-threads=1
-//!
-//! When a fix lands, drop the `#[ignore]` — do not weaken the assertion.
 //!
 //! Subprocess harness on purpose: these corrupt the heap, and the panic comes
 //! back across the `extern "C"` boundary as a non-unwinding abort that
@@ -32,12 +37,15 @@ fn assert_survives(src: &str, expected: &str, bug: &str) {
 }
 
 /// §9.2(d) — one `let`-bound record handed to TWO parameters of a recursive
-/// function is released once per parameter.
+/// function was released once per parameter.
 ///
-/// A list is immune (cons cells are not records), which is why the prelude's
-/// `cycle` materializes to a list before stepping.
+/// **FIXED 2026-08-25 (branch close-out)** — `Instruction::uses()` preserves
+/// argument SLOTS, so a value passed twice appeared twice, and
+/// `RefCountOptimizer::insert_ref_count_instr`'s release loop pushed its
+/// last-use Release once per occurrence. The loop now dedups per VALUE.
+/// The prelude's `cycle` no longer needs its materialize-to-list workaround
+/// (kept for now; it is merely a preference).
 #[test]
-#[ignore = "known bug: aliased record argument double-frees"]
 fn aliased_record_argument_is_not_double_freed() {
     assert_survives(
         "(defn cyc [n@Int s orig] \
@@ -53,14 +61,22 @@ fn aliased_record_argument_is_not_double_freed() {
     );
 }
 
-/// §9.2(e) — a heap-collection accumulator that becomes `nil` is
-/// over-released. A scalar accumulator is unaffected, and the same shape in a
-/// DIRECT recursive call also fails, so this is not purely a closure-boundary
-/// issue.
+/// §9.2(e) — a heap-collection accumulator replaced through a seq-walking
+/// recursion was over-released. The `nil` in the original report was a red
+/// herring: replacing the accumulator with a FRESH MAP crashed identically,
+/// and so did the direct (closure-free) form.
 ///
-/// The prelude's `get-in` short-circuits on nil to avoid it.
+/// **FIXED 2026-08-25 (branch close-out)** — `Type::needs_rc` said a boxed
+/// `Map`/`Set` needs NO refcounting (an arm carried forward mechanically for
+/// years; `Vector` sat in the `true` list all along). Every Map-typed SSA was
+/// invisible to the RefCountOptimizer while the same VALUE flowing through an
+/// `Any`-typed SSA got full retain/release traffic: a specialized clone's
+/// borrowed `Map` param flowed into its return phi WITHOUT the
+/// ownership-transfer retain, the caller's `Any`-typed dest released it, and
+/// the accumulator was freed while still referenced. Map/Set (and Protocol)
+/// now refcount like Vector. The prelude's `get-in` nil short-circuit is no
+/// longer load-bearing.
 #[test]
-#[ignore = "known bug: heap accumulator becoming nil is over-released"]
 fn accumulator_may_become_nil() {
     assert_survives(
         "(println (reduce (fn [acc x] nil) {:a 1} [:x]))",
@@ -71,11 +87,12 @@ fn accumulator_may_become_nil() {
 }
 
 /// §9.2(f) — `assoc` on a collection reached through an INDIRECT call
-/// double-frees. Called directly in a recursive helper it is fine, which is
-/// why `frequencies`/`group-by` work while the `reduce`-based
-/// `update-vals`/`select-keys`/`merge-with`/`into` had to be rewritten.
+/// double-freed. Same root as (e) above — the receiver map crossed between
+/// `Map`-typed SSAs (no RC) and `Any`-typed SSAs (full RC) and the imbalance
+/// was an over-release. **FIXED 2026-08-25** by the same `needs_rc` change.
+/// The `reduce`-based `update-vals`/`select-keys`/`merge-with`/`into`
+/// rewrites can be reverted to their natural forms when next touched.
 #[test]
-#[ignore = "known bug: assoc through a reducing fn double-frees"]
 fn assoc_through_an_indirect_call_is_safe() {
     assert_survives(
         "(println (reduce (fn [acc k] (assoc acc k 1)) {} (list :a)))",
@@ -231,34 +248,26 @@ fn an_annotation_can_widen_the_representation() {
         "(@ x Any) should force the boxed rep; it is dropped, so this says :Native");
 }
 
-/// A record's field boxes are over-released — masked today by a leak that
-/// leaves a spare reference behind.
+/// A record's field boxes were over-released — masked by a leak that left a
+/// spare reference behind. **BOTH halves FIXED 2026-08-25 (branch close-out).**
 ///
-/// `MakeRecord` BORROWS its fields (`runtime_record_new` increfs each one), so
-/// the box codegen mints inline for a NATIVE field sits at rc 1 + 1 with a
-/// single owner. That is a real leak: maxRSS 92.8 MB at 200_000 records built,
-/// 132.1 MB at 800_000, linear and unbounded. Its siblings do NOT have it —
-/// `MakeVector`/`MakeMap`/`MakeSet`/`MakeList`/`MakeClosure` are all in
-/// `Instruction::consumes`, so the constructor takes ownership.
+/// The leak: `MakeRecord` BORROWS its fields (`runtime_record_new` increfs
+/// each one), so the box codegen minted inline for a NATIVE field sat at
+/// rc 1 + 1 with a single owner — one leaked box per native field, linear and
+/// unbounded (was 92.8 MB at 200k records, 132.1 MB at 800k). Fixed the way
+/// `one-abi-source-of-truth.md` fix (b) prescribed: `normalize_operand_reps`
+/// now inserts an `Instruction::Box` for `MakeRecord`'s args, so
+/// `RefCountOptimizer` places the release. Re-measured: maxRSS 81.0 MB at
+/// 200k vs 80.2 MB at 800k — flat.
 ///
-/// **Moving that boxing into the IR (one-abi-source-of-truth.md fix (b)) makes
-/// RSS flat AND corrupts the heap** — attempted 2026-08-24 and reverted. The
-/// discriminating observation is in this test: binding the field and returning
-/// it is FINE, and only the arithmetic breaks, because the bare bind stays
-/// boxed while `(* r r)` unboxes and reads the LispVal's data field out of
-/// freed memory. So the extra reference the leak leaves behind is masking an
-/// over-release somewhere in the record field-read path.
-///
-/// The leak therefore cannot be fixed at `MakeRecord`: the double-decref has
-/// to be found first. When it is, add the IR `Box` for `MakeRecord`'s args to
-/// `TypeApplicator::normalize_operand_reps` and this test should pass with the
-/// RSS staying flat.
-///
-/// NOTE this test passes TODAY — the leak masks the bug. It is `#[ignore]`d
-/// because it is a placeholder for the real assertion (flat RSS) that cannot
-/// be written until the over-release is fixed.
+/// The over-release the 2026-08-24 attempt exposed (this exact repro answered
+/// 2043 from freed memory) was the duplicate-operand release bug: `(* r r)`
+/// is `Mul(%r, %r)`, `uses()` listed `%r` twice, and the release loop pushed
+/// TWO Releases at one last use. The bare bind `(Circle [r] r)` was fine
+/// because it uses `%r` once. Fixed by the per-VALUE dedup in
+/// `insert_ref_count_instr` — the same fix as the aliased-argument test
+/// above, which is why the two bugs always were one investigation.
 #[test]
-#[ignore = "known bug: MakeRecord leaks one box per native field; fixing it exposes an over-release"]
 fn a_record_field_box_is_not_over_released() {
     assert_survives(
         "(defsum Shape (Circle [r@Int]) (Rect [w@Int h@Int])) \
