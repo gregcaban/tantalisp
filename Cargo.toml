@@ -14,6 +14,11 @@ inkwell = {version = "0.10.0", features = ["llvm18-1"] }
 rustyline = "14.0"
 imbl = "4"
 
+[profile.test]
+# Measured 2026-08-25: one full-prelude test 11.2s -> see close-out handoff.
+# opt-level alone; debug-assertions and overflow-checks stay ON (inherited).
+opt-level = 1
+
 [profile.dev]
 opt-level = 0
 debug = 2

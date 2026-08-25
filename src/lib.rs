@@ -28,6 +28,32 @@ use crate::ir::ir_builder::IrLoweringContext;
 use crate::ir::namespaces::{DEFAULT_NAMESPACE_NAME, Namespaces};
 use crate::{macro_expander::MacroExpander, parser::SExpr};
 
+/// The prelude subset [`Tantalisp::new_minimal_prelude`] loads: the measured
+/// transitive closure of every prelude name the lib test suite's
+/// full-prelude tests use (scanned 2026-08-25 — 21 literal names across ~80
+/// tests, closed over prelude-internal references). ~30 definitions instead
+/// of ~230; the two `pprint` tests need `pp-str`'s deep closure and stay on
+/// `new()`. If a test grows a new prelude dependency it fails with an
+/// "Undefined variable" naming it — add the name (and its helpers) here.
+pub const MINIMAL_PRELUDE: &[&str] = &[
+    // S0 — the base seq walk
+    "defn",
+    "map-helper", "map",
+    "filter-helper", "filter",
+    "reduce", "length", "sum",
+    "reverse-helper", "reverse",
+    "append-helper", "append",
+    "take-helper", "take",
+    "drop-helper", "drop",
+    "any-helper", "any",
+    "all-helper", "all",
+    "range-helper", "range",
+    // the later one-liners tests reach for
+    "not", "inc", "dec",
+    "second", "ffirst", "fnext",
+    "last-helper", "last",
+];
+
 pub struct Tantalisp<'l> {
     debug_mode: bool,
     print_ir: bool,
@@ -66,6 +92,20 @@ impl<'l> Tantalisp<'l> {
     pub fn new(debug_mode: bool, interpreted_mode: bool, print_ir: bool) -> Result<Self> {
         let mut lisp = Self::new_without_prelude(debug_mode, interpreted_mode, print_ir)?;
         lisp.load_prelude()?;
+        Ok(lisp)
+    }
+
+    /// Construct with only [`MINIMAL_PRELUDE`] — the subset of `prelude.tlsp`
+    /// the lib test suite actually uses. FOR TESTS: the full prelude compile
+    /// dominates the suite's wall clock (~7s per construction even at
+    /// `opt-level = 1`; ~80 tests construct one), and the measured transitive
+    /// closure of what those tests call is ~30 definitions. Same file, same
+    /// load path, same semantics — just fewer forms compiled. Normal users
+    /// should use `new()`; the real fix (a prelude object cache) is
+    /// `proposals/stdlib-object-cache.md`.
+    pub fn new_minimal_prelude(debug_mode: bool, interpreted_mode: bool, print_ir: bool) -> Result<Self> {
+        let mut lisp = Self::new_without_prelude(debug_mode, interpreted_mode, print_ir)?;
+        lisp.load_prelude_filtered(Some(MINIMAL_PRELUDE))?;
         Ok(lisp)
     }
 
@@ -266,6 +306,16 @@ impl<'l> Tantalisp<'l> {
     }
 
     fn load_prelude(&mut self) -> Result<()> {
+        self.load_prelude_filtered(None)
+    }
+
+    /// Load `prelude.tlsp`, optionally keeping only the definitions named in
+    /// `keep` (plus every non-definition form, i.e. the `(in-ns core)`
+    /// header). One source of truth: the subset is FILTERED out of the real
+    /// prelude at load time, never copied into a second file that could
+    /// drift. An allowlisted name that no longer exists in the file is a loud
+    /// error, not a silent shrink.
+    fn load_prelude_filtered(&mut self, keep: Option<&[&str]>) -> Result<()> {
         use std::fs;
         use std::path::Path;
 
@@ -280,7 +330,10 @@ impl<'l> Tantalisp<'l> {
                 // Same reason as load_core: the pre-pass would lower the
                 // prelude a second time, and --print-ir is for the user's IR.
                 let saved_print_ir = std::mem::replace(&mut self.print_ir, false);
-                let result = self.eval_source(&prelude_source);
+                let result = match keep {
+                    None => self.eval_source(&prelude_source).map(|_| ()),
+                    Some(names) => self.eval_selected_forms(&prelude_source, names),
+                };
                 self.print_ir = saved_print_ir;
                 self.namespaces.set_current(&saved);
                 result?;
@@ -291,6 +344,42 @@ impl<'l> Tantalisp<'l> {
 
         println!("Note: prelude.tlsp not found, starting without standard library");
         Ok(())
+    }
+
+    /// Evaluate only the top-level forms of `source` that either define a name
+    /// in `names` or define nothing at all (`in-ns`). Errors if any requested
+    /// name was never seen — the allowlist and the file must not drift apart.
+    fn eval_selected_forms(&mut self, source: &str, names: &[&str]) -> Result<()> {
+        let tokens = tokenize(source)?;
+        let ast = parse(&tokens[..], &self.namespaces)?;
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for form in ast {
+            match Self::defined_name(&form) {
+                Some(name) => {
+                    if let Some(&kept) = names.iter().find(|n| **n == name) {
+                        seen.insert(kept);
+                        self.eval_form(form)?;
+                    }
+                }
+                None => { self.eval_form(form)?; }
+            }
+        }
+        let missing: Vec<&str> = names.iter().copied().filter(|n| !seen.contains(n)).collect();
+        if !missing.is_empty() {
+            bail!("minimal prelude allowlist names not found in prelude.tlsp: {}",
+                missing.join(", "));
+        }
+        Ok(())
+    }
+
+    /// The name a top-level `def`/`defn`/`defmacro` form defines, if any.
+    fn defined_name(form: &SExpr) -> Option<&str> {
+        let SExpr::List(items) = form else { return None };
+        match &items[..] {
+            [SExpr::Symbol(_, head), SExpr::Symbol(_, name), ..]
+                if head == "def" || head == "defn" || head == "defmacro" => Some(name),
+            _ => None,
+        }
     }
     
     fn load_ns_source(name: &str) -> Result<String> {

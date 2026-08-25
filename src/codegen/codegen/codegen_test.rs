@@ -21,7 +21,18 @@ mod codegen_test {
         format!("{ty}^{}", rep.trim_start_matches(':'))
     }
 
+    /// Prelude-backed instance for tests — loads `MINIMAL_PRELUDE`, the
+    /// measured closure of what these tests use, because the FULL prelude
+    /// compile (~7s) dominated the suite's wall clock ~80 times over. A test
+    /// that grows a new prelude dependency fails with "Undefined variable" —
+    /// add the name to `MINIMAL_PRELUDE` in lib.rs. A test that genuinely
+    /// needs the whole prelude (the pprint pair) uses `new_full_lisp()`.
     fn new_lisp() -> Tantalisp<'static> {
+        Tantalisp::new_minimal_prelude(DEBUG_MODE, false, false).expect("Tantalisp init failed")
+    }
+
+    /// The FULL prelude — slow; only for tests exercising deep-prelude names.
+    fn new_full_lisp() -> Tantalisp<'static> {
         Tantalisp::new(DEBUG_MODE, false, false).expect("Tantalisp init failed")
     }
 
@@ -4807,7 +4818,7 @@ mod codegen_test {
         // a collection across lines ONLY when it contains another collection,
         // so a leaf like `{:type "Int" :rep :Native}` stays inline where the
         // break would be pure noise.
-        let mut lisp = new_lisp();
+        let mut lisp = new_full_lisp(); // pp-str lives past the minimal subset
         // leaf collections: inline, no newline at all
         assert_eq!(lisp.eval("(pp-str [1 2 3] 0)").unwrap(), "[1 2 3]");
         assert_eq!(lisp.eval("(pp-str (list 1 2) 0)").unwrap(), "(1 2)");
@@ -4841,7 +4852,7 @@ mod codegen_test {
         // The other half of the old note — an annotation cannot WIDEN, so
         // `(@ x Any)` is elided — is a separate bug and is still open, pinned
         // by `an_annotation_can_widen_the_representation`.
-        let mut lisp = new_lisp();
+        let mut lisp = new_full_lisp(); // pp-str lives past the minimal subset
         assert_eq!(lisp.eval("(pp-str 5 0)").unwrap(), "5",
             "a bare scalar reaches pp-str with no union wrapper");
         assert_eq!(lisp.eval("(pp-str \"hi\" 0)").unwrap(), "\"hi\"");
