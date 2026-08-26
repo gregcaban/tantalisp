@@ -4,6 +4,7 @@ mod evaluator;
 pub mod ir;
 pub mod codegen;
 pub mod macro_expander;
+pub mod ffi;
 
 use std::{fs, path::Path};
 
