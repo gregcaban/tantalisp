@@ -5144,4 +5144,104 @@ mod codegen_test {
         f.blocks.iter().flat_map(|bb| bb.instructions.iter()).any(|i| matches!(i,
             Instruction::DirectCall { func, .. } if *func == f.id))
     }
+
+    // ---------------------------------------------------------------------
+    // FFI step 3 — `defnative` declares; nothing calls yet
+    // (proposals/ffi-implementation.md). Every test ends by evaluating an
+    // ordinary form: a declaration error must never brick the session.
+    // `strlen` is used throughout because it resolves through the global
+    // symbol object on every unix without a `:lib`.
+    // ---------------------------------------------------------------------
+
+    #[test]
+    fn defnative_declares_a_native_and_returns_nil() {
+        let mut lisp = new_bare();
+        assert_eq!(lisp.eval("(defnative strlen [s@CStr] Int)").unwrap(), "nil");
+        assert_eq!(lisp.eval("(+ 1 2)").unwrap(), "3");
+    }
+
+    #[test]
+    fn defnative_of_a_missing_symbol_errors_at_the_declaration_and_the_session_survives() {
+        // The JITDylib resolves lazily, so without the eager dlsym a typo
+        // would compile, link, and fail at first materialization with a
+        // message about the CALLER. The error must name the symbol.
+        let mut lisp = new_bare();
+        let err = lisp.eval("(defnative nope_xyz_123 [s@CStr] Int)").unwrap_err().to_string();
+        assert!(err.contains("nope_xyz_123"), "{err}");
+        assert_eq!(lisp.eval("(+ 1 2)").unwrap(), "3");
+        // and a corrected declaration is accepted afterwards
+        assert_eq!(lisp.eval("(defnative strlen [s@CStr] Int)").unwrap(), "nil");
+    }
+
+    #[test]
+    fn defnative_twice_in_one_namespace_is_an_error() {
+        let mut lisp = new_bare();
+        lisp.eval("(defnative strlen [s@CStr] Int)").unwrap();
+        let err = lisp.eval("(defnative strlen [s@CStr] Int)").unwrap_err().to_string();
+        assert!(err.contains("strlen"), "{err}");
+        assert!(err.contains("already"), "{err}");
+        assert_eq!(lisp.eval("(+ 1 2)").unwrap(), "3");
+    }
+
+    #[test]
+    fn defnative_of_one_c_symbol_from_two_namespaces_is_fine() {
+        // Two Lisp bindings, one C symbol, one address. The JIT-side
+        // definition must be idempotent (`LLJit::ensure_absolute_symbol`);
+        // a raw re-define would hit the dylib's duplicate-symbol error on the
+        // second namespace's line — or on the NEXT line, if the definition
+        // is deferred, which is worse.
+        let mut lisp = new_bare();
+        lisp.eval("(defnative strlen [s@CStr] Int)").unwrap();
+        lisp.eval("(in-ns other)").unwrap();
+        assert_eq!(lisp.eval("(defnative strlen [s@CStr] Int)").unwrap(), "nil");
+        assert_eq!(lisp.eval("(+ 1 2)").unwrap(), "3");
+    }
+
+    #[test]
+    fn defnative_rejects_an_unannotated_param() {
+        let mut lisp = new_bare();
+        let err = lisp.eval("(defnative strlen [s] Int)").unwrap_err().to_string();
+        assert!(err.contains("s@CType"), "{err}");
+        assert_eq!(lisp.eval("(+ 1 2)").unwrap(), "3");
+    }
+
+    #[test]
+    fn defnative_malformed_forms_are_usage_errors_not_value_position_errors() {
+        // Before the catch-all arm these fell through to `emit_call`, which
+        // reported "Special form: 'defnative' cannot be used as value" —
+        // true, and useless.
+        let mut lisp = new_bare();
+        for form in [
+            "(defnative strlen)",
+            "(defnative strlen [s@CStr])",
+            "(defnative strlen [s@CStr] Int :lib)",
+            r#"(defnative strlen [s@CStr] Int :lbi "m")"#,
+            r#"(defnative "strlen" [s@CStr] Int)"#,
+        ] {
+            let err = lisp.eval(form).unwrap_err().to_string();
+            assert!(err.contains("defnative: expected"), "{form} → {err}");
+            assert!(!err.contains("cannot be used as value"), "{form} → {err}");
+        }
+        assert_eq!(lisp.eval("(+ 1 2)").unwrap(), "3");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn defnative_with_a_missing_lib_reports_the_dlopen_reason() {
+        let mut lisp = new_bare();
+        let err = lisp.eval(r#"(defnative strlen [s@CStr] Int :lib "definitely_not_a_real_library")"#)
+            .unwrap_err().to_string();
+        assert!(err.contains("definitely_not_a_real_library"), "{err}");
+        assert!(err.contains("dlopen failed"), "{err}");
+        assert_eq!(lisp.eval("(+ 1 2)").unwrap(), "3");
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn defnative_with_an_explicit_lib_resolves() {
+        let mut lisp = new_bare();
+        assert_eq!(
+            lisp.eval(r#"(defnative strlen [s@CStr] Int :lib "/usr/lib/libSystem.B.dylib")"#).unwrap(),
+            "nil");
+    }
 }

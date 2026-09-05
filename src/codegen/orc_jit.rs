@@ -2,13 +2,15 @@ use std::ffi::CString;
 use std::os::raw::c_void;
 use std::sync::Mutex;
 
-use anyhow::{Result, anyhow};
+use anyhow::{Result, anyhow, bail};
+use imbl::HashMap;
 use inkwell::{OptimizationLevel, llvm_sys::{core::{LLVMSetDataLayout, LLVMSetTarget}, error::{LLVMDisposeErrorMessage, LLVMErrorRef, LLVMGetErrorMessage}, orc2::{LLVMJITEvaluatedSymbol, LLVMJITSymbolFlags, LLVMJITSymbolGenericFlags::{LLVMJITSymbolGenericFlagsCallable, LLVMJITSymbolGenericFlagsExported}, LLVMOrcAbsoluteSymbols, LLVMOrcCSymbolMapPair, LLVMOrcCreateNewThreadSafeContext, LLVMOrcCreateNewThreadSafeModule, LLVMOrcDisposeMaterializationUnit, LLVMOrcDisposeThreadSafeContext, LLVMOrcExecutionSessionSetErrorReporter, LLVMOrcExecutorAddress, LLVMOrcJITDylibDefine, LLVMOrcJITTargetMachineBuilderCreateFromTargetMachine, LLVMOrcThreadSafeContextGetContext, LLVMOrcThreadSafeContextRef, lljit::{LLVMOrcCreateLLJIT, LLVMOrcCreateLLJITBuilder, LLVMOrcDisposeLLJIT, LLVMOrcLLJITAddLLVMIRModule, LLVMOrcLLJITBuilderRef, LLVMOrcLLJITBuilderSetJITTargetMachineBuilder, LLVMOrcLLJITGetDataLayoutStr, LLVMOrcLLJITGetExecutionSession, LLVMOrcLLJITGetMainJITDylib, LLVMOrcLLJITGetTripleString, LLVMOrcLLJITLookup, LLVMOrcLLJITMangleAndIntern, LLVMOrcLLJITRef}}, prelude::LLVMContextRef}, module::Module, targets::{CodeModel, InitializationConfig, RelocMode, Target, TargetMachine}};
 pub struct LLJit {
     jit: LLVMOrcLLJITRef,
     tsc: LLVMOrcThreadSafeContextRef,
     /// collects errors from each operation via LLVMOrcExecutionSessionSetErrorReporter
     session_errors: Box<Mutex<Vec<String>>>,
+    absolute_symbols: HashMap<String, u64>
 }
 
 /// ES error-reporter callback. Receives OWNERSHIP of `err` and must consume it.
@@ -69,7 +71,7 @@ impl LLJit {
             );
         }
 
-        Ok(LLJit { jit, tsc, session_errors })
+        Ok(LLJit { jit, tsc, session_errors, absolute_symbols: HashMap::new() })
     }
 
     /// Consume an operation's error, attaching any root-cause diagnostics the
@@ -128,6 +130,15 @@ impl LLJit {
         }
     }
 
+    /// Idempotent version of define_absolute_symbol which throws on multiple attempts
+    pub fn ensure_absolute_symbol(&mut self, name: &str, addr: u64) -> Result<()> {
+        match self.absolute_symbols.get(name) {
+            Some(&current) if current == addr => Ok(()),
+            Some(&current) => bail!("native symbol '{name}' is already defined at {current:#x}, cannot redefine at {addr:#x}"),
+            None => { self.define_absolute_symbol(name, addr) }
+        }
+    }
+
     /// Define an absolute symbol (FFI: defnative's cached dlsym address).
     pub fn define_absolute_symbol(&mut self, name: &str, addr: u64) -> Result<()> {
         self.define_absolute_symbols(&[(name, addr)])
@@ -170,6 +181,9 @@ impl LLJit {
                 LLVMOrcDisposeMaterializationUnit(mu);
             }
             self.check(err)?;
+        }
+        for (sym, addr) in symbols {
+            self.absolute_symbols.insert(sym.to_string(), *addr);
         }
         Ok(())       
     }

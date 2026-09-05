@@ -7,6 +7,7 @@ pub(crate) const DEF: &str = "def";
 pub(crate) const LET: &str = "let";
 pub(crate) const DO: &str = "do";
 pub(crate) const DEFMACRO: &str = "defmacro";
+pub(crate) const DEFNATIVE: &str = "defnative";
 pub(crate) const IN_NS: &str = "in-ns";
 pub(crate) const NIL: &str = "nil";
 pub(crate) const AT_OP: &str = "@";
@@ -40,7 +41,7 @@ pub(crate) const ARRAY: &str = "array";
 pub(crate) const AGET: &str = "aget";
 pub(crate) const ASET: &str = "aset!";
 pub(crate) const ALENGTH: &str = "alength";
-pub(crate) const SPECIAL_FORMS: &[&str] = &[IF, FN, DEF, LET, DO, DEFMACRO, IN_NS, NIL, QUOTE, AT_OP, DEFTYPE, DEFSUM, MATCH, DEFPROTOCOL, EXTEND_TYPE, NEW, SATISFIES, INFERRED_TYPE, FN_TYPE, MAKE_ARRAY, ARRAY, AGET, ASET, ALENGTH];
+pub(crate) const SPECIAL_FORMS: &[&str] = &[IF, FN, DEF, LET, DO, DEFMACRO, IN_NS, NIL, QUOTE, AT_OP, DEFTYPE, DEFSUM, MATCH, DEFPROTOCOL, EXTEND_TYPE, NEW, SATISFIES, INFERRED_TYPE, FN_TYPE, MAKE_ARRAY, ARRAY, AGET, ASET, ALENGTH, DEFNATIVE];
 pub(crate) fn is_special_form(s: &str) -> bool {SPECIAL_FORMS.contains(&s)}
 pub(crate) fn is_quote(e: &SExpr) -> bool { matches!(e, SExpr::Symbol(_, q) if q == QUOTE)}
 pub(crate) fn is_if(e: &SExpr) -> bool { matches!(e, SExpr::Symbol(_, n) if n == IF)}
@@ -48,6 +49,7 @@ pub(crate) fn is_fn(e: &SExpr) -> bool { matches!(e, SExpr::Symbol(_, n) if n ==
 pub(crate) fn is_def(e: &SExpr) -> bool { matches!(e, SExpr::Symbol(_, n) if n == DEF)}
 pub(crate) fn is_let(e: &SExpr) -> bool { matches!(e, SExpr::Symbol(_, n) if n == LET)}
 pub(crate) fn is_do(e: &SExpr) -> bool { matches!(e, SExpr::Symbol(_, n) if n == DO)}
+pub(crate) fn is_defnative(e: &SExpr) -> bool { matches!(e, SExpr::Symbol(_, n) if n == DEFNATIVE)}
 pub(crate) fn is_defmacro(e: &SExpr) -> bool { matches!(e, SExpr::Symbol(_, n) if n == DEFMACRO)}
 pub(crate) fn is_in_ns(e: &SExpr) -> bool { matches!(e, SExpr::Symbol(_, n) if n == IN_NS)}
 pub(crate) fn is_at_op(e: &SExpr) -> bool { matches!(e, SExpr::Symbol(_, at) if at == AT_OP)}

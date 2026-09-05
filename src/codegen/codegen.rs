@@ -1190,16 +1190,19 @@ impl<'ctx> CodeGen<'ctx> {
         ]
     }
 
-    fn emit_ns(&mut self, jit: &mut LLJit, ns: &mut CompilationState) -> Result<String> {
+    fn emit_ns(&mut self, jit: &mut LLJit, cs: &mut CompilationState) -> Result<String> {
+        for (_, nat_fn) in &cs.native_functions {
+            jit.ensure_absolute_symbol(&nat_fn.name, nat_fn.addr)?;
+        }
         // Incremental compilation: only compile functions not already emitted
-        let new_functions: Vec<FunctionId> = ns.functions.keys()
+        let new_functions: Vec<FunctionId> = cs.functions.keys()
             .filter(|fid| !self.emitted_functions.contains(fid))
             .cloned()
             .collect();
 
         if self.debug {
             eprintln!("Pass 1: Registering {} new functions ({} total in namespace)",
-                new_functions.len(), ns.functions.len());
+                new_functions.len(), cs.functions.len());
         }
 
         // Register variadic ORIGINALS in the runtime vararg table so
@@ -1208,8 +1211,8 @@ impl<'ctx> CodeGen<'ctx> {
         // originals stay un-emitted, so they reappear in new_functions on
         // every line.
         for fid in &new_functions {
-            let f = &ns.functions[fid];
-            if f.variadic && !ns.clone_origins.contains_key(fid) {
+            let f = &cs.functions[fid];
+            if f.variadic && !cs.clone_origins.contains_key(fid) {
                 unsafe {
                     (*self.dispatch_cache).register_vararg(
                         fid.0, f.params.len().saturating_sub(1) as u32);
@@ -1221,14 +1224,14 @@ impl<'ctx> CodeGen<'ctx> {
         // skipped — they're IR templates only).
         let batch: Vec<FunctionId> = new_functions.iter()
             .filter(|fid| {
-                let f = &ns.functions[fid];
-                f.is_entry_point() || ns.clone_origins.contains_key(fid)
+                let f = &cs.functions[fid];
+                f.is_entry_point() || cs.clone_origins.contains_key(fid)
             })
             .cloned()
             .collect();
-        self.emit_function_batch(jit, ns, &batch)?;
+        self.emit_function_batch(jit, cs, &batch)?;
 
-        let entry_fn = ns
+        let entry_fn = cs
             .get_entry_fn()
             .ok_or(anyhow!("Ns without entry_fn set"))?;
 

@@ -1,8 +1,9 @@
 use std::collections::{HashMap, HashSet};
 
 use anyhow::{anyhow, bail, Result};
+use crate::ffi::ffi_types::{read_cparam, read_ctype, read_param_ctype};
 use crate::ir::compilation_state::CompilationState;
-use crate::ir::special_forms::{is_aget, is_alength, is_array, is_aset, is_at_op, is_def, is_defmacro, is_defprotocol, is_defsum, is_deftype, is_do, is_extend_type, is_fn, is_if, is_in_ns, is_let, is_make_array, is_match, is_new, is_nil, is_prim_op, is_quote, is_satisfies, is_special_form, is_inferred_type, is_fn_type};
+use crate::ir::special_forms::{is_aget, is_alength, is_array, is_aset, is_at_op, is_def, is_defmacro, is_defnative, is_defprotocol, is_defsum, is_deftype, is_do, is_extend_type, is_fn, is_fn_type, is_if, is_in_ns, is_inferred_type, is_let, is_make_array, is_match, is_new, is_nil, is_prim_op, is_quote, is_satisfies, is_special_form};
 use crate::ir::type_applicator::{coerce, CoerceAction};
 use crate::ir::type_reader::read_type_in_scope;
 use crate::ir::ir_types::{Rep, TypeId, TypeRep};
@@ -415,6 +416,16 @@ impl<'n> IrLoweringContext<'n> {
             [e, ..] if is_alength(e) => bail!("alength: expected (alength array)"),
             [e, SExpr::Vector(bindings), body@..]
                 if is_let(e) => self.emit_let(bindings, body),
+            [e, SExpr::Symbol(_, fn_name), SExpr::Vector(params), return_type, SExpr::Keyword(_, lib_kw ), SExpr::String(lib_name)]
+                if is_defnative(e) && lib_kw == "lib" => self.emit_defnative(fn_name, params, return_type, Some(lib_name)),
+            [e, SExpr::Symbol(_, fn_name), SExpr::Vector(params), return_type] if is_defnative(e)
+                 => self.emit_defnative(fn_name, params, return_type, None),
+            // Anything else spelled `defnative` is a usage error here, not a
+            // fall-through to `emit_call` (which would report the special
+            // form "cannot be used as value" — true, but not the problem).
+            [e, ..] if is_defnative(e) =>
+                bail!("defnative: expected (defnative name [param@CType …] CType) or (defnative name [param@CType …] CType :lib \"lib\"), found {}",
+                    SExpr::List(items.to_vec())),
             [e, exprs @ ..] if is_do(e) => self.lower_block(exprs),
             _ => self.emit_call(items)
          }
@@ -481,6 +492,17 @@ impl<'n> IrLoweringContext<'n> {
             }
             _ => Err(anyhow!("Invalid binding form, only symbol or (@ symbol Type) are supported, found: {}", e))
         }
+    }
+
+    fn emit_defnative(&mut self, fn_name: &str, params: &[SExpr], return_type: &SExpr, lib_name: Option<&str>) -> Result<SsaId> {
+        let sym_id = self.namespaces.resolve_or_intern("", fn_name)
+            .ok_or_else(|| anyhow!("failed to resolve_or_intern SymbolId for: {fn_name}"))?;
+        let param_ctypes = params.iter().map(read_cparam).collect::<Result<Vec<_>>>()?;
+        let return_ctype = read_ctype(return_type)?;
+
+        self.compilation_state.add_native_function(sym_id, fn_name, param_ctypes, return_ctype, lib_name)?;
+
+        self.emit_nil()
     }
     
     fn emit_let(&mut self, bindings: &[SExpr], body: &[SExpr]) -> Result<SsaId> {
