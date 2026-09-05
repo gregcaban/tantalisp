@@ -66,7 +66,8 @@ impl NativeLibs {
                 .ok_or_else(||  
                     anyhow!("This platform has no global symbol object, please provide :lib given for symbol: '{sym}'."))?
         };
-        let sym_addr: Symbol<*mut c_void> = unsafe { lib.get(sym)? };
+        let sym_addr: Symbol<*mut c_void> = unsafe { lib.get(sym) }
+            .map_err(|e| anyhow!("symbol '{sym}' not found: {}", dl_error_detail(&e)))?;
         let sym_addr = unsafe { 
             sym_addr.try_as_raw_ptr()
                 .ok_or_else(|| 

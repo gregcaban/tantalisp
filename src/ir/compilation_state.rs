@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
-use crate::ir::{instructions::{BasicBlock, Function, GlobalBinding, Instruction, SsaInfo}, ir_types::{BlockId, FunctionId, Rep, SpecAbi, SsaId, SymbolId, Type, TypeRep, TypedValue}};
-
+use crate::{ffi::{ffi_types::CType, native_libs::NativeLibs}, ir::{instructions::{BasicBlock, Function, GlobalBinding, Instruction, SsaInfo}, ir_types::{BlockId, FunctionId, Rep, SpecAbi, SsaId, SymbolId, Type, TypeRep, TypedValue}}};
+use anyhow::{Result, bail};
 
 pub struct CompilationState {
     pub functions: HashMap<FunctionId, Function>,
@@ -38,9 +38,32 @@ pub struct CompilationState {
     /// treats emitted names as permanent and rejects redefinition.
     pub eval_counter: u64,
 
-    pub entry_fn_id: Option<FunctionId>
+    pub entry_fn_id: Option<FunctionId>,
+
+    pub native_libs: NativeLibs,
+    pub native_functions: HashMap<SymbolId, NativeFunction>,
+    pub pending_native_symbols: Vec<(String, u64)>,
 }
 
+pub struct NativeFunction {
+    pub name: String,
+    pub lib: Option<String>, // :lib spec, RTLD_DEFAULT if None
+    pub params: Vec<(String, CType)>, 
+    pub return_type: CType,
+    pub addr: u64
+}
+
+impl NativeFunction {
+    pub fn new(name: &str, lib: Option<&str>, params: Vec<(String, CType)>, return_type: CType, addr: u64) -> Self {
+        Self {
+            name: name.to_string(),
+            lib: lib.map(|l| l.to_string()),
+            params,
+            return_type,
+            addr
+        }
+    }
+}
 
 impl CompilationState {
 
@@ -58,6 +81,9 @@ impl CompilationState {
             next_ssa_id: 0,
             eval_counter: 0,
             entry_fn_id: None,
+            native_libs: NativeLibs::new(),
+            native_functions: HashMap::new(),
+            pending_native_symbols: Vec::new()
         }
     }
 
@@ -84,6 +110,24 @@ impl CompilationState {
         self.globals.insert(sym_id, GlobalBinding { 
             name: name.to_string(), 
             ty: ty.clone(), function_id: Some(fn_id) });
+    }
+
+    pub(crate) fn add_native_function(&mut self, 
+            sym_id: SymbolId,
+            name: &str, 
+            param_ctypes: Vec<(String, CType)>, 
+            return_ctype: CType, 
+            lib: Option<&str>) -> Result<()> {
+        if self.native_functions.contains_key(&sym_id) { bail!("Native function {name} already defined")}
+
+        let native_sym_addr = self.native_libs.symbol(lib, name)?;
+
+        let sig = NativeFunction::new(name, lib, param_ctypes, return_ctype, native_sym_addr);
+        self.native_functions.insert(sym_id, sig);
+        self.pending_native_symbols.push((name.to_string(), native_sym_addr));
+
+        Ok(())
+
     }
 
     pub(crate) fn add_ssa_info(&mut self, id: SsaId, ty: Type, function_id: Option<FunctionId>) {
