@@ -656,6 +656,15 @@ impl<'n> IrLoweringContext<'n> {
 
         let sym_id = self.resolve_symbol(ns, sym)?;
 
+        // A native referenced as a value gets the same eta treatment, and
+        // first: `resolve_callee` puts natives ahead of method entries in call
+        // position, so the two orders have to agree.
+        if self.compilation_state.native_functions.contains_key(&sym_id) {
+            let arity = self.compilation_state.native_functions[&sym_id].params.len();
+            let fn_id = native_wrapper(&mut self.compilation_state, sym_id)?;
+            return self.emit_primop_wrapper_closure(&fn_id, arity);
+        }
+
         // Eta-expand binary primops referenced as values: `(reduce + 0 xs)` is
         // conceptually `(reduce (fn [a b] (+ a b)) 0 xs)`. The wrapper gets a real
         // FunctionId so monomorphization threads it through HOF params and DirectCalls
@@ -677,17 +686,17 @@ impl<'n> IrLoweringContext<'n> {
             .map(|(id, me)| (id, me.eta, me.fallback, me.intrinsic_only()));
         match method_hit {
             Some((_, Some(fn_id), _, Some(_))) => {
-                return self.emit_primop_wrapper_closure(&fn_id);
+                return self.emit_primop_wrapper_closure(&fn_id, 2);
             }
             Some((id, None, _, Some(op))) if is_binary_primop(op) => {
                 let fn_id = intrinsic_wrapper(&mut self.compilation_state, &op, 2);
                 if let Some(entry) = self.namespaces.method_entry_mut(id) {
                     entry.eta = Some(fn_id);
                 }
-                return self.emit_primop_wrapper_closure(&fn_id);
+                return self.emit_primop_wrapper_closure(&fn_id, 2);
             }
             Some((_, _, Some(fn_id), _)) => {
-                return self.emit_primop_wrapper_closure(&fn_id);
+                return self.emit_primop_wrapper_closure(&fn_id, 2);
             }
             // Non-binary primops have no wrapper yet; fall through to the
             // global load — for a declared protocol method that is the
@@ -751,9 +760,9 @@ impl<'n> IrLoweringContext<'n> {
     /// Emit a MakeClosure that wraps a binary primop. Lazily constructs (and
     /// caches) the wrapper function. Result SSA carries a proper Function type
     /// plus fn_id, so monomorphization can thread it through HOF params.
-    fn emit_primop_wrapper_closure(&mut self, fn_id: &FunctionId) -> Result<SsaId> {
+    fn emit_primop_wrapper_closure(&mut self, fn_id: &FunctionId, arity: usize) -> Result<SsaId> {
         let func_ty = Type::Function {
-            params: vec![Type::Any, Type::Any],
+            params: vec![Type::Any; arity],
             return_type: Box::new(Type::Any),
         };
         let dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, func_ty.clone());
@@ -2609,6 +2618,65 @@ pub(crate) fn intrinsic_wrapper(cs: &mut CompilationState, op: &Operator, arity:
     cs.closure_targets.insert(fid);
     cs.intrinsic_wrappers.insert((*op, arity as u8), fid);
     fid
+}
+
+/// Get-or-create the all-Any wrapper that makes a native callable as a VALUE
+/// (`(map strlen xs)`). Same shape as [`intrinsic_wrapper`]: the params are
+/// `Any` so the arg conversions go through the `Any` boundary `to_c` already
+/// implements, and the native result is boxed for the uniform ptr ABI.
+pub(crate) fn native_wrapper(cs: &mut CompilationState, sym_id: SymbolId) -> Result<FunctionId> {
+    if let Some(fid) = cs.native_wrappers.get(&sym_id) {
+        return Ok(*fid);
+    }
+    let nat = cs.native_functions.get(&sym_id)
+        .ok_or_else(|| anyhow!("Cannot find native_function for symbol_id: {sym_id}"))?;
+    let name = format!("native_{}", nat.name);
+    let arity = nat.params.len();
+    let return_rep = nat.return_type.type_rep();
+
+    let fn_id = FunctionId(cs.next_function_id);
+    cs.next_function_id += 1;
+
+    let params: Vec<TypedValue> = (0..arity).map(|_| {
+        let id = SsaId(cs.next_ssa_id); cs.next_ssa_id += 1;
+        TypedValue::new(id, Type::Any)
+    }).collect();
+    let param_ids: Vec<SsaId> = params.iter().map(|p| p.id).collect();
+
+    let call_dest_id = SsaId(cs.next_ssa_id); cs.next_ssa_id += 1;
+    let call_dest = TypedValue::with_rep(call_dest_id, return_rep.clone());
+    let mut instructions = vec![
+        Instruction::NativeCall { dest: call_dest, func: sym_id, args: param_ids },
+    ];
+
+    let return_val = if return_rep.rep == Rep::Native {
+        let box_id = SsaId(cs.next_ssa_id); cs.next_ssa_id += 1;
+        let box_dest = TypedValue::new(box_id, return_rep.ty.clone());
+        instructions.push(Instruction::Box { dest: box_dest, value: call_dest_id });
+        box_id
+    } else {
+        call_dest_id
+    };
+
+    cs.add_function(Function {
+        id: fn_id,
+        name,
+        params,
+        return_type: Type::Any,
+        blocks: vec![BasicBlock {
+            id: BlockId(0),
+            instructions,
+            terminator: Terminator::Return { value: return_val },
+            predecessors: Vec::new(),
+        }],
+        entry_block: BlockId(0),
+        entry_point: false,
+        lowered_ir: None,
+        variadic: false,
+    });
+    cs.closure_targets.insert(fn_id);
+    cs.native_wrappers.insert(sym_id, fn_id);
+    Ok(fn_id)
 }
 
 fn create_primop_wrapper(namespace: &mut CompilationState, op: &Operator, arity: usize) -> FunctionId {
