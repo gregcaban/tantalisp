@@ -42,27 +42,7 @@ pub struct CompilationState {
 
     pub native_libs: NativeLibs,
     pub native_functions: HashMap<SymbolId, NativeFunction>,
-    pub pending_native_symbols: Vec<(String, u64)>,
-}
-
-pub struct NativeFunction {
-    pub name: String,
-    pub lib: Option<String>, // :lib spec, RTLD_DEFAULT if None
-    pub params: Vec<(String, CType)>, 
-    pub return_type: CType,
-    pub addr: u64
-}
-
-impl NativeFunction {
-    pub fn new(name: &str, lib: Option<&str>, params: Vec<(String, CType)>, return_type: CType, addr: u64) -> Self {
-        Self {
-            name: name.to_string(),
-            lib: lib.map(|l| l.to_string()),
-            params,
-            return_type,
-            addr
-        }
-    }
+    pub warnings: Vec<String>,
 }
 
 impl CompilationState {
@@ -83,8 +63,13 @@ impl CompilationState {
             entry_fn_id: None,
             native_libs: NativeLibs::new(),
             native_functions: HashMap::new(),
-            pending_native_symbols: Vec::new()
+            warnings: Vec::new(),
         }
+    }
+
+    pub(crate) fn warn(&mut self, msg: String) {
+        eprintln!("warning: {msg}");
+        self.warnings.push(msg);
     }
 
     pub(crate) fn add_function(&mut self, f: Function) -> FunctionId {
@@ -124,8 +109,6 @@ impl CompilationState {
 
         let sig = NativeFunction::new(name, lib, param_ctypes, return_ctype, native_sym_addr);
         self.native_functions.insert(sym_id, sig);
-        self.pending_native_symbols.push((name.to_string(), native_sym_addr));
-
         Ok(())
 
     }
@@ -404,4 +387,26 @@ impl SpecKey {
     }
 }
 
+pub struct NativeFunction {
+    pub name: String,
+    pub lib: Option<String>, // :lib spec, RTLD_DEFAULT if None
+    pub params: Vec<(String, CType)>, 
+    pub return_type: CType,
+    pub addr: u64
+}
 
+impl NativeFunction {
+    pub fn new(name: &str, lib: Option<&str>, params: Vec<(String, CType)>, return_type: CType, addr: u64) -> Self {
+        Self {
+            name: name.to_string(),
+            lib: lib.map(|l| l.to_string()),
+            params,
+            return_type,
+            addr
+        }
+    }
+
+    pub fn native_symbol(&self) -> String {
+        format!("tl.native.{}", self.name)
+    }
+}

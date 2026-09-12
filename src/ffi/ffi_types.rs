@@ -1,6 +1,6 @@
 use anyhow::{Result, bail};
 
-use crate::{ir::{ir_types::TypeId, special_forms::{is_at_op, is_fn}}, parser::SExpr};
+use crate::{ir::{ir_types::{Type, TypeId, TypeRep}, special_forms::{is_at_op, is_fn}}, parser::SExpr};
 
 /// C types for FFI boundaries only. Never appears in IR types or inference —
 /// `defnative` projects a `CType` signature into `TypeRep`s at declaration
@@ -47,6 +47,32 @@ impl CType {
             "String" => CType::CStr,
             _ => return None,
         })
+    }
+
+    pub fn type_rep(&self) -> TypeRep {
+        TypeRep::of(self.into())
+    }
+}
+
+
+impl From<&CType> for Type {
+    fn from(value: &CType) -> Self {
+        match value {
+            CType::Void => Type::Nil,
+            CType::Bool => Type::Bool,
+            CType::CStr => Type::String,
+            CType::I8 | CType::I16 | CType::I32 | 
+            CType::I64 | CType::U8 | CType::U16 | 
+            CType::U32 | CType::U64 | CType::USize => Type::Int, 
+            CType::F32 | CType::F64 => Type::Float,
+            CType::Struct(type_id) => Type::Record {tid: *type_id, sum: None },
+            CType::Array(ctype, _) => Type::Array(Box::new(Type::from(ctype.as_ref()))),
+            CType::FnPtr { args, return_type } => Type::Function {
+                params: args.iter().map(Type::from).collect(),
+                return_type: Box::new(Type::from(return_type.as_ref())),
+            },
+            _ => Type::Any,           
+        }
     }
 }
 

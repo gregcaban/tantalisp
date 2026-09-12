@@ -6,7 +6,7 @@ use std::{
 use crate::{
     Backend, Tantalisp, codegen::{orc_jit::LLJit, runtime::{
         self, DispatchCache, JitCompilerHandle, TAG_FLOAT, TAG_KEYWORD, TAG_LIST, TAG_RECORD, TAG_SYMBOL, alloc_closure, alloc_cons_cell, alloc_lisp_val, alloc_string, lisp_val_decref, lisp_val_incref, lisp_val_print_refcount, runtime_equals, runtime_get_var, runtime_list_concat, runtime_lookup_fn, runtime_map_assoc, runtime_map_contains, runtime_map_dissoc, runtime_map_get, runtime_map_keys, runtime_map_len, runtime_map_merge, runtime_map_new, runtime_map_vals, runtime_nano_time, runtime_poly_assoc, runtime_poly_conj, runtime_poly_contains, runtime_poly_count, runtime_poly_empty_q, runtime_poly_first, runtime_poly_get, runtime_poly_get_default, runtime_poly_nth, runtime_poly_nth_default, runtime_poly_rest, runtime_poly_seq, runtime_println, runtime_register_fn, runtime_require, runtime_set_add, runtime_set_contains, runtime_set_difference, runtime_set_intersection, runtime_set_len, runtime_set_new, runtime_set_remove, runtime_set_union, runtime_set_var, runtime_specialize_and_call, runtime_str, runtime_type_keyword, runtime_vector_get, runtime_vector_len, runtime_vector_new, runtime_vector_push, runtime_vector_set, type_assert_error_handler, value_not_a_function_error_handler
-    }}, ir::{
+    }}, ffi::ffi_types::CType, ir::{
         abstract_interpreter::AbstractInterpreter, compilation_state::{CompilationState, SpecKey}, instructions::{self, Function, Instruction, Terminator}, ir_types::{BlockId, Constant, FunctionId, FunctionSpecializationInterner, Operator, Rep, SpecAbi, SpecializationKey, SsaId, SymbolId, Type, TypeId as IrTypeId, TypeRep, TypedValue}, lower_to_ir, ref_count_optimizer::RefCountOptimizer, type_applicator::{CoerceAction, TypeApplicator, coerce}
     }, parser::SExpr
 };
@@ -750,7 +750,7 @@ impl<'ctx> CodeGen<'ctx> {
         }
     }
 
-    fn runtime_specialize_inner(&mut self,jit: &mut LLJit,  cs: &mut CompilationState, nss: &Namespaces, function_id: u32, arg_tags: &[u8]) -> Result<usize> {
+    fn runtime_specialize_inner(&mut self, jit: &mut LLJit,  cs: &mut CompilationState, nss: &Namespaces, function_id: u32, arg_tags: &[u8]) -> Result<usize> {
         // Tag-typed specialization: the runtime tags become the clone's param
         // types, with the AllBoxed ABI (every param (T, Boxed), boxed return)
         // required by the universal indirect call site.
@@ -1192,7 +1192,7 @@ impl<'ctx> CodeGen<'ctx> {
 
     fn emit_ns(&mut self, jit: &mut LLJit, cs: &mut CompilationState) -> Result<String> {
         for (_, nat_fn) in &cs.native_functions {
-            jit.ensure_absolute_symbol(&nat_fn.name, nat_fn.addr)?;
+            jit.ensure_absolute_symbol(&nat_fn.native_symbol(), nat_fn.addr)?;
         }
         // Incremental compilation: only compile functions not already emitted
         let new_functions: Vec<FunctionId> = cs.functions.keys()
@@ -1498,6 +1498,7 @@ the function batch was discarded and the session continues", f.name);
             Instruction::StoreGlobal { dest, sym_id, val_id, expected_type } => self.emit_store_global(dest, sym_id, val_id, expected_type),
     
             Instruction::DirectCall { dest, func, args } => self.emit_direct_call(ns, dest, *func, args),
+            Instruction::NativeCall { dest, func, args } => self.emit_native_call(ns, dest, *func, args),
             Instruction::Call { dest, func, args, .. } => self.emit_call(bb.id, ns, dest, func, args),
             Instruction::MakeClosure { dest, func, captures } => self.emit_lambda(ns, dest, *func, captures),
             Instruction::MakeVector { dest, elements } => {
@@ -1597,11 +1598,6 @@ the function batch was discarded and the session continues", f.name);
                     (from, to) => bail!("Instruction::Coerce {from} -> {to} reached codegen with no valid emit path.")
                 }
             },
-            // A MethodCall that reached codegen is the dynamic-dispatch
-            // boundary (§9.3): static resolution rewrote the rest. Box the
-            // args into an array, call runtime_method_dispatch, and coerce
-            // the boxed result to the dest's rep (the standard runtime-helper
-            // boundary contract).
             Instruction::MethodCall { dest, method, args } => {
                 let arg_count = args.len();
                 let args_array = self.builder.build_array_alloca(
@@ -2351,6 +2347,83 @@ the function batch was discarded and the session continues", f.name);
             _ => bail!("Invalid type for SsaId: {}, only Type::Function allowed in call position, found: {}", func, lambda_type)
         }
     }
+
+    fn emit_native_call(&mut self, cs: &CompilationState, dest: &TypedValue, func: SymbolId, args: &Vec<SsaId>) -> Result<()> {
+        let nat_fn = cs.native_functions.get(&func)
+            .ok_or_else(|| anyhow!("emit_native_call: no native function declared for {func}"))?;
+        let param_types: Vec<BasicMetadataTypeEnum> = nat_fn.params
+            .iter()
+            .map(|(_, ct)| self.ctype_to_metadata_type(ct))
+            .collect::<Result<_>>()?;
+
+        let fn_type = match &nat_fn.return_type {
+            CType::Void => self.ctx.void_type().fn_type(&param_types, false),
+            ct => self.ctype_to_llvm_type(&ct)?.fn_type(&param_types, false)
+        };
+
+        let native_symbol = nat_fn.native_symbol();
+        let func_val = match self.module.get_function(&native_symbol) {
+            Some(f) => f,
+            None => self.module.add_function(&native_symbol, fn_type, None),
+        };
+
+        let arg_vals: Vec<BasicMetadataValueEnum> = nat_fn.params.iter()
+            .zip(args)
+            .map(|((_, ct), a)| {
+                let val = *self.lookup_ssa_id(a)?;
+                Ok(self.to_c(ct, val)?.into())
+            })
+            .collect::<Result<_>>()?;
+
+
+        let call_val = self.builder
+            .build_call(func_val, &arg_vals, "native_function_call")?;
+        let call_result = call_val.try_as_basic_value().basic();
+        let lisp_val = match (&nat_fn.return_type, call_result) {
+            (CType::Void, _) => self.box_nil()?.into(),
+            (CType::CStr, _) => bail!("CStr returns not implemented yet"),
+            (c, Some(v)) => self.from_c(c, v)?,
+            (c, None) => bail!("{c:?} native returned void")
+        };
+        self.bind_ssa(dest, lisp_val);
+        Ok(())
+    }
+
+    fn from_c(&mut self, ct: &CType, val: BasicValueEnum<'ctx>) -> Result<BasicValueEnum<'ctx>> {
+        let i64_type = self.ctx.i64_type();
+        Ok(match ct {
+            CType::I8 | CType::I16 | CType::I32 =>
+                self.builder.build_int_s_extend(val.into_int_value(), i64_type, "c_sext")?.into(),
+            CType::U8 | CType::U16 | CType::U32 =>
+                self.builder.build_int_z_extend(val.into_int_value(), i64_type, "c_zext")?.into(),
+            CType::Bool => self.builder.build_int_compare(
+                IntPredicate::NE, val.into_int_value(), self.ctx.i8_type().const_zero(), "c_bool")?.into(),
+            CType::F32 =>
+                self.builder.build_float_ext(val.into_float_value(), self.ctx.f64_type(), "c_fpext")?.into(),
+            CType::I64 | CType::U64 | CType::USize | CType::F64 => val,
+            other => bail!("{other:?} cannot cross a native return yet"),
+        })
+    }
+
+
+
+    fn to_c(&mut self, ct: &CType, val: BasicValueEnum<'ctx>) -> Result<BasicValueEnum<'ctx>> {
+      Ok(match ct {
+          CType::I8 | CType::U8 =>
+              self.builder.build_int_truncate(val.into_int_value(), self.ctx.i8_type(), "c_trunc")?.into(),
+          CType::I16 | CType::U16 =>
+              self.builder.build_int_truncate(val.into_int_value(), self.ctx.i16_type(), "c_trunc")?.into(),
+          CType::I32 | CType::U32 =>
+              self.builder.build_int_truncate(val.into_int_value(), self.ctx.i32_type(), "c_trunc")?.into(),
+          CType::Bool =>
+              self.builder.build_int_z_extend(val.into_int_value(), self.ctx.i8_type(), "c_bool")?.into(),
+          CType::F32 =>
+              self.builder.build_float_trunc(val.into_float_value(), self.ctx.f32_type(), "c_fptrunc")?.into(),
+          CType::CStr => self.lisp_val_data_as_ptr(val.into_pointer_value())?.into(),
+          CType::I64 | CType::U64 | CType::USize | CType::F64 => val,
+          other => bail!("{other:?} cannot cross a native argument yet"),
+      })
+  }
     
     fn emit_direct_call(&mut self, ns: &CompilationState, dest: &TypedValue, func: FunctionId, args: &Vec<SsaId>) -> Result<()> {
         let f = ns.lookup_function(func).ok_or(anyhow!("emit_direct_call: FunctionId {:?} not in namespace", func))?;
@@ -3550,10 +3623,30 @@ the function batch was discarded and the session continues", f.name);
         })
     }
 
+    fn ctype_to_llvm_type(&self, ct: &CType) -> Result<BasicTypeEnum<'ctx>> {
+        use CType::*;
+        Ok(
+            match ct {
+                I8 | U8 | Bool => BasicTypeEnum::IntType(self.ctx.i8_type()),
+                I16| U16  => BasicTypeEnum::IntType(self.ctx.i16_type()),
+                I32| U32  => BasicTypeEnum::IntType(self.ctx.i32_type()),
+                I64| U64 | USize  => BasicTypeEnum::IntType(self.ctx.i64_type()),
+                F32 => BasicTypeEnum::FloatType(self.ctx.f32_type()),
+                F64 => BasicTypeEnum::FloatType(self.ctx.f64_type()),
+                CStr | Ptr => BasicTypeEnum::PointerType(self.ptr_type),
+                Void => bail!("Void is not a value type"),
+                Struct(..) | Array(..) | FnPtr { .. } => bail!("{ct:?} has no calling convention yet"),
+            })
+    }
+
     /// The argument-position spelling of [`Self::llvm_type`]. Inkwell wants a
     /// distinct enum for parameters; the ANSWER is the same one.
     fn metadata_type(&self, tr: &TypeRep) -> Result<BasicMetadataTypeEnum<'ctx>> {
         Ok(self.llvm_type(tr)?.into())
+    }
+
+    fn ctype_to_metadata_type(&self, ct: &CType) -> Result<BasicMetadataTypeEnum<'ctx>> {
+        Ok(self.ctype_to_llvm_type(ct)?.into())
     }
     
     fn emit_terminator(&mut self, bb: &instructions::BasicBlock, needs_return_boxing: bool) -> Result<InstructionValue<'ctx>> {
