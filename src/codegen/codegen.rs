@@ -5,7 +5,7 @@ use std::{
 
 use crate::{
     Backend, Tantalisp, codegen::{orc_jit::LLJit, runtime::{
-        self, DispatchCache, JitCompilerHandle, TAG_FLOAT, TAG_KEYWORD, TAG_LIST, TAG_RECORD, TAG_SYMBOL, alloc_closure, alloc_cons_cell, alloc_lisp_val, alloc_string, lisp_val_decref, lisp_val_incref, lisp_val_print_refcount, runtime_equals, runtime_get_var, runtime_list_concat, runtime_lookup_fn, runtime_map_assoc, runtime_map_contains, runtime_map_dissoc, runtime_map_get, runtime_map_keys, runtime_map_len, runtime_map_merge, runtime_map_new, runtime_map_vals, runtime_nano_time, runtime_poly_assoc, runtime_poly_conj, runtime_poly_contains, runtime_poly_count, runtime_poly_empty_q, runtime_poly_first, runtime_poly_get, runtime_poly_get_default, runtime_poly_nth, runtime_poly_nth_default, runtime_poly_rest, runtime_poly_seq, runtime_println, runtime_register_fn, runtime_require, runtime_set_add, runtime_set_contains, runtime_set_difference, runtime_set_intersection, runtime_set_len, runtime_set_new, runtime_set_remove, runtime_set_union, runtime_set_var, runtime_specialize_and_call, runtime_str, runtime_type_keyword, runtime_vector_get, runtime_vector_len, runtime_vector_new, runtime_vector_push, runtime_vector_set, type_assert_error_handler, value_not_a_function_error_handler
+        self, DispatchCache, JitCompilerHandle, TAG_FLOAT, TAG_KEYWORD, TAG_LIST, TAG_RECORD, TAG_SYMBOL, alloc_closure, alloc_cons_cell, alloc_lisp_val, alloc_string, lisp_val_decref, lisp_val_incref, lisp_val_print_refcount, runtime_equals, runtime_get_var, runtime_list_concat, runtime_lookup_fn, runtime_map_assoc, runtime_map_contains, runtime_map_dissoc, runtime_map_get, runtime_map_keys, runtime_map_len, runtime_map_merge, runtime_map_new, runtime_map_vals, runtime_nano_time, runtime_poly_assoc, runtime_poly_conj, runtime_poly_contains, runtime_poly_count, runtime_poly_empty_q, runtime_poly_first, runtime_poly_get, runtime_poly_get_default, runtime_poly_nth, runtime_poly_nth_default, runtime_poly_rest, runtime_poly_seq, runtime_println, runtime_register_fn, runtime_require, runtime_set_add, runtime_set_contains, runtime_set_difference, runtime_set_intersection, runtime_set_len, runtime_set_new, runtime_set_remove, runtime_set_union, runtime_set_var, runtime_specialize_and_call, runtime_str, runtime_string_from_cstr, runtime_type_keyword, runtime_vector_get, runtime_vector_len, runtime_vector_new, runtime_vector_push, runtime_vector_set, type_assert_error_handler, value_not_a_function_error_handler
     }}, ffi::ffi_types::CType, ir::{
         abstract_interpreter::AbstractInterpreter, compilation_state::{CompilationState, SpecKey}, instructions::{self, Function, Instruction, Terminator}, ir_types::{BlockId, Constant, FunctionId, FunctionSpecializationInterner, Operator, Rep, SpecAbi, SpecializationKey, SsaId, SymbolId, Type, TypeId as IrTypeId, TypeRep, TypedValue}, lower_to_ir, ref_count_optimizer::RefCountOptimizer, type_applicator::{CoerceAction, TypeApplicator, coerce}
     }, parser::SExpr
@@ -173,6 +173,7 @@ pub(crate) struct RuntimeFns<'ctx> {
     // Collection runtime FFI
     runtime_list_concat_fn: FunctionValue<'ctx>,
     runtime_str_fn: FunctionValue<'ctx>,
+    runtime_string_from_cstr_fn: FunctionValue<'ctx>,
     runtime_vector_new_fn: FunctionValue<'ctx>,
     runtime_map_new_fn: FunctionValue<'ctx>,
     runtime_map_dissoc_fn: FunctionValue<'ctx>,
@@ -355,6 +356,8 @@ impl<'ctx> RuntimeFns<'ctx> {
         // Str: runtime_str(args_ptr, count) -> ptr (variadic display concat)
         let runtime_str_fn = module.add_function("runtime_str",
             ptr_type.fn_type(&[ptr_type.into(), ctx.i64_type().into()], false), None);
+        let runtime_string_from_cstr_fn = module.add_function("runtime_string_from_cstr",
+            ptr_type.fn_type(&[ptr_type.into()], false), None);
         // Vector: runtime_vector_new(elements_ptr, count) -> ptr
         let runtime_vector_new_fn = module.add_function("runtime_vector_new",
             ptr_type.fn_type(&[ptr_type.into(), ctx.i64_type().into()], false), None);
@@ -450,6 +453,7 @@ impl<'ctx> RuntimeFns<'ctx> {
             runtime_require_fn,
             runtime_list_concat_fn,
             runtime_str_fn,
+            runtime_string_from_cstr_fn,
             runtime_vector_new_fn,
             runtime_map_new_fn,
             runtime_map_dissoc_fn,
@@ -1147,6 +1151,7 @@ impl<'ctx> CodeGen<'ctx> {
             sym!(runtime_require),
             sym!(runtime_list_concat),
             sym!(runtime_str),
+            sym!(runtime_string_from_cstr),
             sym!(runtime_vector_new),
             sym!(runtime_vector_get),
             sym!(runtime_vector_set),
@@ -2381,7 +2386,10 @@ the function batch was discarded and the session continues", f.name);
         let call_result = call_val.try_as_basic_value().basic();
         let lisp_val = match (&nat_fn.return_type, call_result) {
             (CType::Void, _) => self.box_nil()?.into(),
-            (CType::CStr, _) => bail!("CStr returns not implemented yet"),
+            (CType::CStr, Some(v)) => self.builder
+                .build_call(self.rt.runtime_string_from_cstr_fn, &[v.into()], "cstr_copy")?
+                .try_as_basic_value().basic()
+                .ok_or_else(|| anyhow!("runtime_string_from_cstr returned void"))?,
             (c, Some(v)) => self.from_c(c, v)?,
             (c, None) => bail!("{c:?} native returned void")
         };

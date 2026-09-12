@@ -2478,6 +2478,19 @@ pub extern "C" fn runtime_str(args: *const *mut LispValLayout, count: u64) -> *m
     result
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn runtime_string_from_cstr(s: *const i8) -> *mut LispValLayout {
+    if s.is_null() {
+        return alloc_nil();
+    }
+    let result = alloc_lisp_val();
+    unsafe {
+        (*result).tag = TAG_STRING;
+        (*result).data = std::ffi::CStr::from_ptr(s).to_owned().into_raw() as i64;
+    }
+    result
+}
+
 /// `(char-at s i)` — the char starting at BYTE offset `i` of a UTF-8
 /// string. THE low-level primitive StrSeq steps on (byte offsets keep
 /// stepping O(1); the byte width derives from the codepoint in userland).
