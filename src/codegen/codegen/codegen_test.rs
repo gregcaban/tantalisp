@@ -5309,4 +5309,116 @@ mod codegen_test {
         lisp.eval("(extend-type String Len (strlen [s] 99))").unwrap();
         assert_eq!(lisp.eval(r#"(strlen "hi")"#).unwrap(), "99");
     }
+
+    #[test]
+    fn a_native_call_promotes_an_int_into_a_float_slot() {
+        let mut lisp = new_bare();
+        lisp.eval("(defnative cos [x@F64] F64)").unwrap();
+        assert_eq!(lisp.eval("(cos 0)").unwrap(), "1.0");
+        assert_eq!(itype(&mut lisp, "(cos 0.0)"), "Float^Native");
+    }
+
+    #[test]
+    fn a_wrapper_narrowed_by_backward_inference_still_promotes() {
+        let mut lisp = new_bare();
+        lisp.eval("(defnative cos [x@F64] F64)").unwrap();
+        lisp.eval("(def my-cos (fn [x] (cos x)))").unwrap();
+        assert_eq!(lisp.eval("(my-cos 0)").unwrap(), "1.0");
+        assert_eq!(lisp.eval("(my-cos 0.0)").unwrap(), "1.0");
+    }
+
+    #[test]
+    fn a_native_call_rejects_a_static_type_mismatch_and_the_session_survives() {
+        let mut lisp = new_bare();
+        lisp.eval("(defnative cos [x@F64] F64)").unwrap();
+        lisp.eval("(defnative labs [n@Int] Int)").unwrap();
+        let err = lisp.eval(r#"(cos "x")"#).unwrap_err().to_string();
+        assert!(err.contains("cos") && err.contains("(x)") && err.contains("String"), "{err}");
+        let err = lisp.eval("(labs 1.5)").unwrap_err().to_string();
+        assert!(err.contains("labs") && err.contains("(n)") && err.contains("Float"), "{err}");
+        assert_eq!(lisp.eval("(+ 1 2)").unwrap(), "3");
+    }
+
+    #[test]
+    fn a_native_call_checks_the_tag_of_a_dynamic_argument() {
+        let mut lisp = new_bare();
+        lisp.eval("(defnative strlen [s@CStr] Int)").unwrap();
+        lisp.eval("(defnative labs [n@Int] Int)").unwrap();
+        lisp.eval(r#"(def xs (list 42 "abc"))"#).unwrap();
+        let err = lisp.eval("(strlen (first xs))").unwrap_err().to_string();
+        assert!(err.contains("type assertion"), "{err}");
+        let err = lisp.eval("(labs (first (rest xs)))").unwrap_err().to_string();
+        assert!(err.contains("type assertion"), "{err}");
+        assert_eq!(lisp.eval("(strlen (first (rest xs)))").unwrap(), "3");
+        assert_eq!(lisp.eval("(labs (first xs))").unwrap(), "42");
+    }
+
+    #[test]
+    fn a_union_with_a_promotable_member_into_a_float_slot_is_rejected_statically() {
+        let mut lisp = new_bare();
+        lisp.eval("(defnative cos [x@F64] F64)").unwrap();
+        lisp.eval(r#"(def xs (list 0 "a"))"#).unwrap();
+        let err = lisp.eval("(cos (first xs))").unwrap_err().to_string();
+        assert!(err.contains("(Int | String)"), "{err}");
+    }
+
+    #[test]
+    fn a_native_call_converts_narrow_int_widths_at_the_boundary() {
+        let mut lisp = new_bare();
+        lisp.eval("(defnative atoi [s@CStr] I32)").unwrap();
+        lisp.eval("(defnative toupper [c@I32] I32)").unwrap();
+        assert_eq!(lisp.eval(r#"(atoi "-42")"#).unwrap(), "-42");
+        assert_eq!(lisp.eval("(toupper 97)").unwrap(), "65");
+    }
+
+    #[test]
+    fn a_native_call_converts_f32_at_the_boundary() {
+        let mut lisp = new_bare();
+        lisp.eval("(defnative fabsf [x@F32] F32)").unwrap();
+        assert_eq!(lisp.eval("(fabsf (- 0.0 2.5))").unwrap(), "2.5");
+    }
+
+    #[test]
+    fn a_native_call_unboxes_a_boxed_global_argument() {
+        let mut lisp = new_bare();
+        lisp.eval("(defnative labs [n@Int] Int)").unwrap();
+        lisp.eval("(def n (- 0 7))").unwrap();
+        assert_eq!(lisp.eval("(labs n)").unwrap(), "7");
+    }
+
+    #[test]
+    fn a_native_call_through_a_hof_specializes_at_runtime() {
+        let mut lisp = new_lisp();
+        lisp.eval("(defnative strlen [s@CStr] Int)").unwrap();
+        assert_eq!(lisp.eval(r#"(map (fn [s] (strlen s)) (list "a" "bb" "ccc"))"#).unwrap(), "(1 2 3)");
+    }
+
+    #[test]
+    fn a_void_native_returns_nil() {
+        let mut lisp = new_bare();
+        lisp.eval("(defnative puts [s@CStr] Void)").unwrap();
+        assert_eq!(lisp.eval(r#"(puts "x")"#).unwrap(), "nil");
+        assert_eq!(itype(&mut lisp, r#"(puts "x")"#), "Nil^Boxed");
+    }
+
+    #[test]
+    fn a_cstr_return_is_a_clean_error_and_the_session_survives() {
+        let mut lisp = new_bare();
+        lisp.eval("(defnative getenv [s@CStr] CStr)").unwrap();
+        let err = lisp.eval(r#"(getenv "HOME")"#).unwrap_err().to_string();
+        assert!(err.contains("CStr"), "{err}");
+        assert_eq!(lisp.eval("(+ 1 2)").unwrap(), "3");
+    }
+
+    #[test]
+    fn extend_type_overriding_a_user_impl_warns_observably() {
+        let mut lisp = new_bare();
+        lisp.eval("(defprotocol Len (len [x]))").unwrap();
+        lisp.eval("(extend-type String Len (len [s] 1))").unwrap();
+        assert!(lisp.take_warnings().is_empty());
+        lisp.eval("(extend-type String Len (len [s] 2))").unwrap();
+        let warnings = lisp.take_warnings();
+        assert!(warnings.iter().any(|w| w.contains("overriding") && w.contains("len")), "{warnings:?}");
+        assert_eq!(lisp.eval(r#"(len "abc")"#).unwrap(), "2");
+    }
 }
