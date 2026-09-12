@@ -1,9 +1,10 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use anyhow::{anyhow, bail, Result};
+use crate::ffi::ffi_types::CType;
 use crate::ir::compilation_state::{CompilationState, SpecKey};
 use crate::ir::ir_types::{Operator, SpecAbi, TypeRep};
 use crate::ir::method_table::Resolution;
-use crate::ir::namespaces::{Namespaces, CORE_NAMESPACE_NAME};
+use crate::ir::namespaces::{CORE_NAMESPACE_NAME, Namespaces, TypeDef};
 
 use super::instructions::{BasicBlock, Function, Instruction, SsaInfo, Terminator};
 use super::ir_types::{BlockId, FunctionId, Rep, SsaId, Type};
@@ -666,12 +667,25 @@ impl<'n> AbstractInterpreter<'n> {
             Instruction::RecordGet { type_id, field_index, .. } => {
                 Ok(self.nss.type_def(*type_id)
                     .and_then(|def| match def {
-                        crate::ir::namespaces::TypeDef::Record { fields, .. } =>
+                        TypeDef::Record { fields, .. } =>
                             fields.get(*field_index as usize).map(|(_, ty)| ty.clone()),
                         _ => None,
                     })
                     .unwrap_or(Type::Any))
-            }
+            },
+            Instruction::NativeCall { func, args, .. } => {
+                let nat_sig = self.cs.native_functions.get(func)
+                    .ok_or_else(|| anyhow!("infer_instruction_type cannot find NativeCall func, SymbolId: {func}"))?;
+                for (i, ((pname, ctype), arg)) in nat_sig.params.iter().zip(args).enumerate() {
+                    let arg_ty = self.cs.lookup_ssa_type(arg).cloned().unwrap_or(Type::Any);
+                    let promotes = matches!(ctype, CType::F32 | CType::F64) && arg_ty == Type::Int;
+                    if !promotes && Type::from(ctype).contradicts(&arg_ty) {
+                        bail!("TypeError: {} declares parameter {i} ({pname}) as {ctype:?}, cannot be called with {arg_ty}",
+                            nat_sig.name);
+                    }
+                }
+                Ok(nat_sig.return_type.type_rep().ty)
+            },
             Instruction::StoreGlobal { .. } => {
                 Ok(Type::Any)
             },

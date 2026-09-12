@@ -49,6 +49,11 @@ pub enum Instruction {
         /// packedness from arity is ambiguous for rest-only fns.
         packed: bool
     },
+    NativeCall { 
+        dest: TypedValue,
+        func: SymbolId, 
+        args: Vec<SsaId>
+    },
     // Make closure (create lambda) - captures environment
     MakeClosure {
         dest: TypedValue,
@@ -287,7 +292,8 @@ impl Instruction {
                     | Instruction::InferredType { dest, .. }
                     | Instruction::RecordTypeId { dest, .. }
                     | Instruction::MatchFail { dest, .. }
-                    | Instruction::Coerce { dest, ..  } => Some(dest),
+                    | Instruction::Coerce { dest, ..  }
+                    | Instruction::NativeCall { dest, ..} => Some(dest),
             Instruction::Retain { .. } | Instruction::Release { .. }
                     | Instruction::ArraySet { .. } => None
         }
@@ -323,7 +329,8 @@ impl Instruction {
             | Instruction::InferredType { dest, .. }
             | Instruction::RecordTypeId { dest, .. }
             | Instruction::MatchFail { dest, .. }
-            | Instruction::Coerce { dest, ..  } => Some(dest),
+            | Instruction::Coerce { dest, ..  } 
+            | Instruction::NativeCall { dest, .. } => Some(dest),
             Instruction::Retain { .. } | Instruction::Release { .. }
             | Instruction::ArraySet { .. } => None,
         }
@@ -467,7 +474,12 @@ impl Instruction {
                     func: *func,
                     args: args.iter().map(&remap_ssa).collect(),
                 },
-
+            Instruction::NativeCall { dest, func, args } =>
+                Instruction::NativeCall {
+                    dest: remap_tv(dest),
+                    func: *func,
+                    args: args.iter().map(&remap_ssa).collect(),
+                },
             Instruction::Call { dest, func, args, packed } =>
                 Instruction::Call {
                     packed: *packed,
@@ -641,6 +653,7 @@ impl Instruction {
             Instruction::Const { .. } => vec![],
             Instruction::PrimOp { args, .. } => args.clone(),
             Instruction::DirectCall { args, .. } => args.clone(),
+            Instruction::NativeCall { args, .. } => args.clone(),
             Instruction::Call { func, args, .. } => {
                         let mut uses = args.clone();
                         uses.push(*func);
@@ -940,6 +953,14 @@ impl fmt::Display for Instruction {
                 }
                 write!(f, ")")
             }
+            Instruction::NativeCall { dest, func, args } => {
+                write!(f, "  {} = nativecall @f{}(", dest, func.0)?;
+                for (i, arg) in args.iter().enumerate() {
+                    if i > 0 { write!(f, ", ")?; }
+                    write!(f, "{}", arg)?;
+                }
+                write!(f, ")")
+            },
             Instruction::Call { dest, func, args, .. } => {
                 write!(f, "  {} = call {}(", dest, func)?;
                 for (i, arg) in args.iter().enumerate() {

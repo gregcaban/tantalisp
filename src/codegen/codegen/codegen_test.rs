@@ -5244,4 +5244,69 @@ mod codegen_test {
             lisp.eval(r#"(defnative strlen [s@CStr] Int :lib "/usr/lib/libSystem.B.dylib")"#).unwrap(),
             "nil");
     }
+
+    #[test]
+    fn a_native_call_returns_the_c_result() {
+        let mut lisp = new_bare();
+        lisp.eval("(defnative strlen [s@CStr] Int)").unwrap();
+        lisp.eval("(defnative labs [n@Int] Int)").unwrap();
+        lisp.eval("(defnative fabs [x@Float] Float)").unwrap();
+        assert_eq!(lisp.eval(r#"(strlen "hello")"#).unwrap(), "5");
+        assert_eq!(lisp.eval("(labs (- 0 5))").unwrap(), "5");
+        assert_eq!(lisp.eval("(fabs (- 0.0 1.5))").unwrap(), "1.5");
+        assert_eq!(lisp.eval(r#"(+ (strlen "ab") (strlen "cde"))"#).unwrap(), "5");
+        lisp.eval(r#"(def n (strlen "hello"))"#).unwrap();
+        assert_eq!(lisp.eval("(+ n 1)").unwrap(), "6");
+        lisp.eval("(def f (fn [s] (strlen s)))").unwrap();
+        assert_eq!(lisp.eval(r#"(f "abc")"#).unwrap(), "3");
+    }
+
+    #[test]
+    fn a_native_call_with_the_wrong_arity_is_an_error() {
+        let mut lisp = new_bare();
+        lisp.eval("(defnative strlen [s@CStr] Int)").unwrap();
+        let err = lisp.eval(r#"(strlen "a" "b")"#).unwrap_err().to_string();
+        assert!(err.contains("strlen") && err.contains("1"), "{err}");
+        assert_eq!(lisp.eval("(+ 1 2)").unwrap(), "3");
+    }
+
+    #[test]
+    fn defnative_shadows_a_protocol_method_per_namespace() {
+        let mut lisp = new_bare();
+        lisp.eval("(in-ns a)").unwrap();
+        lisp.eval("(defprotocol Len (strlen [x]))").unwrap();
+        lisp.eval("(extend-type String Len (strlen [s] 99))").unwrap();
+        assert_eq!(lisp.eval(r#"(strlen "hi")"#).unwrap(), "99");
+        lisp.eval("(in-ns b)").unwrap();
+        lisp.eval("(defnative strlen [s@CStr] Int)").unwrap();
+        assert!(lisp.take_warnings().is_empty());
+        assert_eq!(lisp.eval(r#"(strlen "hi")"#).unwrap(), "2");
+        assert_eq!(lisp.eval(r#"(a/strlen "hi")"#).unwrap(), "99");
+        lisp.eval("(in-ns a)").unwrap();
+        assert_eq!(lisp.eval(r#"(strlen "hi")"#).unwrap(), "99");
+    }
+
+    #[test]
+    fn defnative_over_a_protocol_method_in_the_same_namespace_warns_and_wins() {
+        let mut lisp = new_bare();
+        lisp.eval("(defprotocol Len (strlen [x]))").unwrap();
+        lisp.eval("(extend-type String Len (strlen [s] 99))").unwrap();
+        lisp.eval("(defnative strlen [s@CStr] Int)").unwrap();
+        let warnings = lisp.take_warnings();
+        assert!(warnings.iter().any(|w| w.contains("strlen") && w.contains("Len")), "{warnings:?}");
+        assert_eq!(lisp.eval(r#"(strlen "hi")"#).unwrap(), "2");
+        assert_eq!(lisp.eval(r#"(satisfies? Len "hi")"#).unwrap(), "true");
+    }
+
+    #[test]
+    fn defprotocol_over_a_native_in_the_same_namespace_warns_and_wins() {
+        let mut lisp = new_bare();
+        lisp.eval("(defnative strlen [s@CStr] Int)").unwrap();
+        assert_eq!(lisp.eval(r#"(strlen "hi")"#).unwrap(), "2");
+        lisp.eval("(defprotocol Len (strlen [x]))").unwrap();
+        let warnings = lisp.take_warnings();
+        assert!(warnings.iter().any(|w| w.contains("strlen") && w.contains("native")), "{warnings:?}");
+        lisp.eval("(extend-type String Len (strlen [s] 99))").unwrap();
+        assert_eq!(lisp.eval(r#"(strlen "hi")"#).unwrap(), "99");
+    }
 }

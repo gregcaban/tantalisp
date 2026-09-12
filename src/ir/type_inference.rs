@@ -108,7 +108,7 @@ fn backward_refine(ai: &mut AbstractInterpreter) -> Result<()> {
         })
         .filter_map(|(id, f)| {
             let declared: Vec<Type> = f.params.iter().map(|p| p.ty().clone()).collect();
-            ConstraintSolver::solve_function(f, ai.nss)
+            ConstraintSolver::solve_function(f, ai.nss, ai.cs)
                 // A protocol-bounded signature needs no NARROWING to be worth
                 // analyzing — the bound is already on the param, so the solver
                 // reports "nothing changed", and yet the body can now be typed

@@ -66,6 +66,12 @@ for i in $(seq 0 $((SHARDS - 1))); do
   printf 'shard %d: %4d ok, %d failed (exit %s)\n' "$i" "$n" "$f" "$r"
 done
 
+if [ "$FAILED" != 0 ]; then
+  echo "----"
+  awk '/^---- .* stdout ----$/ {p=1} /^failures:$/ {p=0} p' "$OUT"/shard-*.log
+  echo "failed:"
+  grep -h '^test .* \.\.\. FAILED$' "$OUT"/shard-*.log | sed 's/^test \(.*\) \.\.\. FAILED$/  \1/' | sort
+fi
 echo "----"
 echo "wall clock: ${ELAPSED}s   ran: $RAN   failed: $FAILED   (of $TOTAL discovered)"
 echo "logs: $OUT"

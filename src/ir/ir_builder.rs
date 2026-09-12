@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use anyhow::{anyhow, bail, Result};
-use crate::ffi::ffi_types::{read_cparam, read_ctype, read_param_ctype};
+use crate::ffi::ffi_types::{read_cparam, read_ctype};
 use crate::ir::compilation_state::CompilationState;
 use crate::ir::special_forms::{is_aget, is_alength, is_array, is_aset, is_at_op, is_def, is_defmacro, is_defnative, is_defprotocol, is_defsum, is_deftype, is_do, is_extend_type, is_fn, is_fn_type, is_if, is_in_ns, is_inferred_type, is_let, is_make_array, is_match, is_new, is_nil, is_prim_op, is_quote, is_satisfies, is_special_form};
 use crate::ir::type_applicator::{coerce, CoerceAction};
@@ -9,7 +9,7 @@ use crate::ir::type_reader::read_type_in_scope;
 use crate::ir::ir_types::{Rep, TypeId, TypeRep};
 use crate::{ir::{instructions::Terminator, ir_types::{Constant, SsaId, SymbolId}}, parser::SExpr};
 use crate::ir::namespaces::{CORE_NAMESPACE_NAME, Namespaces, TypeDef};
-use crate::ir::method_table::{MethodEntry, MethodKind, MethodSignature};
+use crate::ir::method_table::{MethodEntry, MethodId, MethodKind, MethodSignature, Resolution};
 use super::{
     instructions::{BasicBlock, Function, InferredField, Instruction},
     ir_types::{BlockId, FunctionId, Operator, Type, TypedValue},
@@ -497,6 +497,14 @@ impl<'n> IrLoweringContext<'n> {
     fn emit_defnative(&mut self, fn_name: &str, params: &[SExpr], return_type: &SExpr, lib_name: Option<&str>) -> Result<SsaId> {
         let sym_id = self.namespaces.resolve_or_intern("", fn_name)
             .ok_or_else(|| anyhow!("failed to resolve_or_intern SymbolId for: {fn_name}"))?;
+        if let Some(me) = self.namespaces.method_entry(sym_id) {
+            let previous = match me.kind {
+                MethodKind::Protocol(tid) => format!("protocol method {}/{fn_name}",
+                    self.namespaces.type_def(tid).map(|d| d.name()).unwrap_or("?")),
+                MethodKind::Operator(_) => format!("builtin operator {fn_name}"),
+            };
+            self.compilation_state.warn(format!("defnative {fn_name} replaces {previous}"));
+        }
         let param_ctypes = params.iter().map(read_cparam).collect::<Result<Vec<_>>>()?;
         let return_ctype = read_ctype(return_type)?;
 
@@ -814,6 +822,10 @@ impl<'n> IrLoweringContext<'n> {
 
                     let mid = self.namespaces.resolve_or_intern("", mname)
                         .ok_or_else(|| anyhow!("defprotocol: current namespace missing for '{mname}'"))?;
+                    if let Some(nat) = self.compilation_state.native_functions.remove(&mid) {
+                        self.compilation_state.warn(format!(
+                            "defprotocol {name}: method {mname} replaces native function {}", nat.name));
+                    }
                     // define-or-ADOPT: declaring over a builtin operator name
                     // (core.tlsp's whole point) converts that entry in place —
                     // which is what reroutes its call sites to MethodCall.
@@ -1053,7 +1065,7 @@ impl<'n> IrLoweringContext<'n> {
                     // specific impl matched (NoMethod at every resolution
                     // site). Never a row — see the routing note above.
                     if entry.fallback.is_some() {
-                        eprintln!("WARNING: overriding existing {method_display} impl for Any");
+                        self.compilation_state.warn(format!("overriding existing {method_display} impl for Any"));
                     }
                     entry.fallback = Some(fn_id);
                 } else {
@@ -1062,7 +1074,7 @@ impl<'n> IrLoweringContext<'n> {
                         // mistake); replacing an Intrinsic row is upgrading a
                         // default (e.g. deftype's auto-Counted row) — silent.
                         if matches!(entry.impls[pos].body, crate::ir::method_table::MethodBody::Function(_)) {
-                            eprintln!("WARNING: overriding existing {method_display} impl for {ty_name}");
+                            self.compilation_state.warn(format!("overriding existing {method_display} impl for {ty_name}"));
                         }
                         entry.impls.remove(pos);
                     }
@@ -2002,6 +2014,17 @@ impl<'n> IrLoweringContext<'n> {
         Ok(result_id)
     }
 
+
+    fn lookup_method_id(&self, ns: &str, name: &str) -> Result<MethodId> {
+        match self.resolve_callee(ns, name) {
+            Some(Callee::ProtocolMethod(m_id)) => Ok(m_id),
+            _ => {
+                let ns = if ns.is_empty() { self.namespaces.current_name.as_str() } else { ns };
+                Err(anyhow!("first: {ns}/{name} is missing from the method table"))
+            }
+        }
+    }
+
     /// `(first xs d)` ≡ `(if (empty? s) d (first s))` where `s` is `(seq xs)`,
     /// built directly on SSA values so it needs no gensym and no `let`.
     ///
@@ -2023,16 +2046,16 @@ impl<'n> IrLoweringContext<'n> {
     fn emit_first_with_default(&mut self, ns: &str, coll: SsaId, default: SsaId)
         -> Result<SsaId> {
         let coll_ty = self.get_ssa_type(coll)?.ty;
-        let seq_val = self.lower_via_method_table(ns, "seq", vec![coll], &[coll_ty])?
-            .ok_or_else(|| anyhow!("first: core/seq is missing from the method table"))?;
+        let m_id = self.lookup_method_id(ns, "seq")?;
+        let seq_val = self.lower_method_call(m_id, vec![coll], &[coll_ty])?;
 
         let truthy_bb = self.builder.fresh_bloc();
         let falsy_bb = self.builder.fresh_bloc();
         let merge_bb = self.builder.fresh_bloc();
 
         let seq_ty0 = self.get_ssa_type(seq_val)?.ty;
-        let is_empty = self.lower_via_method_table(ns, "empty?", vec![seq_val], &[seq_ty0])?
-            .ok_or_else(|| anyhow!("first: core/empty? is missing from the method table"))?;
+        let m_id = self.lookup_method_id(ns, "empty?")?;
+        let is_empty = self.lower_method_call(m_id, vec![seq_val], &[seq_ty0])?;
 
         // Branches are ordered (empty → default, else → first), so the
         // TRUTHY arm is the default and the FALSY arm does the read.
@@ -2042,8 +2065,9 @@ impl<'n> IrLoweringContext<'n> {
 
         self.builder.switch_block(truthy_bb);
         let seq_ty = self.get_ssa_type(seq_val)?.ty;
-        let t_val = self.lower_via_method_table(ns, "first", vec![seq_val], &[seq_ty])?
-            .ok_or_else(|| anyhow!("first: core/first is missing from the method table"))?;
+        let m_id = self.lookup_method_id(ns, "first")?;
+        let t_val = self.lower_method_call(m_id, vec![seq_val], &[seq_ty])?;
+
         self.current_block()?.terminate(Terminator::Jump { target: merge_bb });
         let t_end_block = self.builder.current_block;
 
@@ -2307,6 +2331,74 @@ impl<'n> IrLoweringContext<'n> {
 
     }
     
+    fn emit_method_call(&mut self, ns:&str, m_id: MethodId, args: Vec<SsaId>) -> Result<SsaId> {
+        let me = self.namespaces.method_entry(m_id).expect("just resolved by caller");
+        let nary_arith = args.len() > 2 && me.intrinsic_core
+            .is_some_and(|op| matches!(op, Operator::Add | Operator::Sub | Operator::Mul | Operator::Div ));
+        let first_with_default = args.len() == 2 && me.seeded_operator() == Some(Operator::First);
+
+        if nary_arith {
+            let mut acc = args[0];
+            for next in &args[1..] {
+                let pair_types = vec![self.get_ssa_type(acc)?.ty, self.get_ssa_type(*next)?.ty];
+                acc = self.lower_method_call(m_id, vec![acc, *next], &pair_types)?;
+            }
+            return Ok(acc);
+        }
+
+        if first_with_default {
+            return self.emit_first_with_default(ns, args[0], args[1]);
+        }
+
+        let arg_types = args.iter()
+            .map(|id| self.get_ssa_type(*id).map(|tr| tr.ty))
+            .collect::<Result<Vec<Type>>>()?;
+        self.lower_method_call(m_id, args, &arg_types)
+    }
+
+    fn lower_method_call(&mut self, m_id: MethodId, args: Vec<SsaId>, arg_types: &[Type]) -> Result<SsaId> { 
+        let (op, seed_type) = {
+            let me = self.namespaces.method_entry(m_id).expect("just resolved by caller");
+            let op = me.operator().or_else(|| me.shortcut_for(arg_types));
+            let seed = match me.resolve(arg_types) {
+                Resolution::One(mi) => {
+                    let tr = mi.result_type_rep(&arg_types);
+                    TypeRep { ty: tr.ty.sanitize_abstract(), rep: tr.rep} 
+                },
+                _ => TypeRep::of(me.sig.return_type.sanitize_abstract())
+            };
+            (op, seed)
+        };
+
+        match op {
+            Some(op) => self.lower_primop(op, args, &op.result_type_rep(arg_types)),
+            None => {
+                let dest = self.builder.fresh_ssa_with_rep(&mut self.compilation_state.next_ssa_id, seed_type);
+                let dest_id = dest.id; 
+                let bb = self.current_block()?;
+                bb.emit(Instruction::MethodCall { dest, method: m_id, args });
+                Ok(dest_id)
+            }
+        }
+    }
+
+    fn emit_native_call(&mut self, sym_id: SymbolId, args: Vec<SsaId>) -> Result<SsaId> {
+        let nat_sig = self.compilation_state
+            .native_functions
+            .get(&sym_id)
+            .ok_or_else(|| anyhow!("Cannot find native_function for symbol_id: {sym_id}"))?;
+        if nat_sig.params.len() != args.len() {
+            bail!("{} takes {} argument(s), got {}", nat_sig.name, nat_sig.params.len(), args.len())
+        }
+
+        let dest = self.builder.fresh_ssa_with_rep(&mut self.compilation_state.next_ssa_id,  
+                nat_sig.return_type.type_rep());
+        let dest_id = dest.id; 
+        let bb = self.current_block()?;
+        bb.emit(Instruction::NativeCall { dest, func: sym_id, args });
+        Ok(dest_id)
+    }
+
     fn emit_call(&mut self, args: &[SExpr]) -> Result<SsaId> {
         if args.is_empty() {
             bail!("Empty list in call position");
@@ -2319,68 +2411,21 @@ impl<'n> IrLoweringContext<'n> {
                 .map(|a| self.lower_expr(a))
                 .collect::<Result<Vec<_>>>()?;
 
-        let arg_types = arg_vals.iter()
-                .map(|id| self.get_ssa_type(*id).map(|tr| tr.ty))
-                .collect::<Result<Vec<Type>>>()?;
-
-        // A symbol in call position that names a method resolves through the
-        // method table — unless a local binding shadows it. The ENTRY alone
-        // decides that the call is a primop; impl selection happens later, in
-        // inference, where argument types are actually known. The operator's
-        // own typing rule seeds the result TypeRep and inference refines it —
-        // which is why an unrefined `(fn [x] (+ x 1))`, a variadic `(list ...)`
-        // or mixed numerics must all still lower to a PrimOp here.
-        //
-        // `intrinsic_only` is the second half of that same sentence (Phase O):
-        // an entry a protocol has adopted but nobody has extended is still
-        // just the operator, so `(+ 1 2)` keeps lowering to `PrimOp(Add)` and
-        // `(+ 1 2.5)` keeps reaching the numeric-coercion pass, which only
-        // walks PrimOps. A `MethodCall` here would strand both.
-        if let SExpr::Symbol(ns, sym) = fun {
+        if let SExpr::Symbol(ns, sym ) = fun {
             if !self.env.contains_key(sym) {
-                // Clojure's n-ary arithmetic folds LEFT into the binary form
-                // the whole pipeline speaks: (+ a b c) ≡ (+ (+ a b) c).
-                // Folded here, BEFORE each table consult, so every binary
-                // step dispatches on its own pair — records with a binary
-                // Arith impl chain exactly like Ints do. Keyed on
-                // intrinsic_core (the operator identity survives extension).
-                let nary_arith = arg_vals.len() > 2 && self.namespaces
-                    .resolve_method(ns, sym)
-                    .and_then(|(_, me)| me.intrinsic_core)
-                    .is_some_and(|op| matches!(op,
-                        Operator::Add | Operator::Sub | Operator::Mul | Operator::Div));
-                if nary_arith {
-                    let mut acc = arg_vals[0];
-                    for next in &arg_vals[1..] {
-                        let pair_types = vec![
-                            self.get_ssa_type(acc)?.ty,
-                            self.get_ssa_type(*next)?.ty,
-                        ];
-                        acc = self.lower_via_method_table(ns, sym, vec![acc, *next], &pair_types)?
-                            .expect("entry existed a moment ago");
-                    }
-                    return Ok(acc);
-                }
-                // `(first xs d)` — the defaulted arity, desugared rather
-                // than dispatched. See `Operator::defaulted_arity`: `first`
-                // has real user impls, so an Intrinsic row at arity 2 would
-                // answer for receivers whose arity-1 answer is a Function.
-                // `seeded_operator`, not `intrinsic_core`: core.tlsp's
-                // `(defprotocol (Seq T) (first …))` adoption rebuilds the
-                // rows and clears `intrinsic_core`, so this call would not be
-                // recognised as `first` at all past the prelude.
-                let is_first_with_default = arg_vals.len() == 2 && self.namespaces
-                    .resolve_method(ns, sym)
-                    .and_then(|(_, me)| me.seeded_operator())
-                    .is_some_and(|op| op == Operator::First);
-                if is_first_with_default {
-                    return self.emit_first_with_default(ns, arg_vals[0], arg_vals[1]);
-                }
-                if let Some(id) = self.lower_via_method_table(ns, sym, arg_vals.clone(), &arg_types)? {
-                    return Ok(id);
+                match self.resolve_callee(ns, sym) {
+                    Some(Callee::NativeFunction(sym_id)) => return self.emit_native_call(sym_id, arg_vals),
+                    Some(Callee::ProtocolMethod(m_id)) => return self.emit_method_call(ns, m_id, arg_vals),
+                    None => {},
                 }
             }
         }
+
+        self.emit_dynamic_call(fun, arg_vals)
+
+    }
+
+    fn emit_dynamic_call(&mut self, fun: &SExpr, args: Vec<SsaId>) -> Result<SsaId> {
 
         let func_val = self.lower_expr(fun)?;
         let func_type = self.get_ssa_type(func_val)?;
@@ -2397,7 +2442,7 @@ impl<'n> IrLoweringContext<'n> {
         // AT BUILD TIME, so inference sees the packed shape (and can
         // specialize the rest-list's element type). Unknown identities pack
         // at runtime via the DispatchCache vararg table.
-        let mut arg_vals = arg_vals;
+        let mut arg_vals = args;
         // Identity: the SSA info (same-line lambdas), or the global binding —
         // a cross-line `(f …)`'s LoadGlobal dest only gains its function_id
         // during inference, but the binding has it at build time already.
@@ -2453,53 +2498,17 @@ impl<'n> IrLoweringContext<'n> {
 
         Ok(dest_id)
     }
-    
-    /// One call through the method-table funnel: PrimOp when the entry (or
-    /// the shortcut for these arg types) is still the operator, MethodCall
-    /// otherwise, `None` when the name has no entry at all. This is the body
-    /// the `emit_call` funnel and the n-ary arithmetic fold both use — the
-    /// long comment above `emit_call`'s consult explains the PrimOp bias.
-    fn lower_via_method_table(&mut self, ns: &str, sym: &str, arg_vals: Vec<SsaId>, arg_types: &[Type])
-        -> Result<Option<SsaId>> {
-        let method_op = self.namespaces.resolve_method(ns, sym)
-            .map(|(_, me)| me.operator().or_else(|| me.shortcut_for(arg_types)));
-        match method_op {
-            Some(Some(op)) => {
-                let ret = op.result_type_rep(arg_types);
-                self.lower_primop(op, arg_vals, &ret).map(Some)
-            }
-            // A protocol method call: emit MethodCall. The dest SEED uses
-            // build-time resolution when it lands on a single impl — an
-            // Intrinsic row seeds the operator's own result on the
-            // build-time arg types, exactly what the PrimOp lowering used
-            // to seed (a def'd `(first (list "s"))` must register String,
-            // not the declared `(? T)`). Real resolution still happens in
-            // inference (§8.4).
-            Some(None) => {
-                let (mid, seed) = self.namespaces.resolve_method(ns, sym)
-                    .map(|(mid, me)| {
-                        let seed = match me.resolve(arg_types) {
-                            crate::ir::method_table::Resolution::One(mi) => {
-                                let tr = mi.result_type_rep(arg_types);
-                                TypeRep { ty: tr.ty.sanitize_abstract(), rep: tr.rep }
-                            }
-                            _ => TypeRep::of(me.sig.return_type.sanitize_abstract()),
-                        };
-                        (mid, seed)
-                    })
-                    .expect("entry existed a moment ago");
-                let dest = self.builder.fresh_ssa_with_rep(
-                    &mut self.compilation_state.next_ssa_id,
-                    seed);
-                let dest_id = dest.id;
-                let bb = self.current_block()?;
-                bb.emit(Instruction::MethodCall { dest, method: mid, args: arg_vals });
-                Ok(Some(dest_id))
-            }
-            None => Ok(None),
+
+    fn resolve_callee(&self, ns: &str, sym:&str) -> Option<Callee> {
+        let ns = if ns.is_empty() { self.namespaces.current_name.as_str() } else { ns };
+        let sym_id = self.namespaces.resolve_fqs(ns, sym)?;
+        if self.compilation_state.native_functions.contains_key(&sym_id) {
+            Some(Callee::NativeFunction(sym_id))
+        } else {
+            self.namespaces.method_entry(sym_id).map(|_| Callee::ProtocolMethod(sym_id))
         }
     }
-
+    
     fn lower_primop(&mut self, prim_op: Operator, arg_vals: Vec<SsaId>, result_type: &TypeRep) -> Result<SsaId> {
 
         let dest = self.builder.fresh_ssa_with_rep(&mut self.compilation_state.next_ssa_id, result_type.clone());
@@ -2554,6 +2563,7 @@ impl<'n> IrLoweringContext<'n> {
 }
 
 
+enum Callee { NativeFunction(SymbolId), ProtocolMethod(MethodId) }
   
 
 /// Which primops get eta-expanded when referenced as first-class values.

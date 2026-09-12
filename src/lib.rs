@@ -301,7 +301,11 @@ impl<'l> Tantalisp<'l> {
     /// interpreter has no compile step to warn from.
     pub fn take_warnings(&mut self) -> Vec<String> {
         match &mut self.backend {
-            Backend::Jit { codegen, .. } => codegen.take_warnings(),
+            Backend::Jit { codegen, cs, .. } => {
+                let mut warnings = std::mem::take(&mut cs.warnings);
+                warnings.extend(codegen.take_warnings());
+                warnings
+            }
             Backend::Interpreted(_) => Vec::new(),
         }
     }

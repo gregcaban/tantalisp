@@ -567,26 +567,24 @@ impl TypeApplicator {
 
         for (block_idx, bb) in f.blocks.iter().enumerate() {
             for (instr_idx, instr) in bb.instructions.iter().enumerate() {
-                let (target_func_id, args) = match instr {
-                    Instruction::DirectCall { func, args, .. } => (*func, args),
+                let (param_types, args): (Vec<TypeRep>, &Vec<SsaId>) = match instr {
+                    Instruction::DirectCall { func, args, .. } => match cs.functions.get(func) {
+                        Some(target_fn) => (target_fn.params.iter().map(|p| p.ty.clone()).collect(), args),
+                        None => continue,
+                    },
                     Instruction::Call { func, args, .. } => {
-                        if let Some(SsaInfo { function_id: Some(f_id), .. }) =
-                            cs.lookup_ssa_info(func).cloned()
-                        {
-                            (f_id, args)
-                        } else {
-                            continue;
+                        let Some(SsaInfo { function_id: Some(f_id), .. }) = cs.lookup_ssa_info(func).cloned()
+                            else { continue };
+                        match cs.functions.get(&f_id) {
+                            Some(target_fn) => (target_fn.params.iter().map(|p| p.ty.clone()).collect(), args),
+                            None => continue,
                         }
                     }
+                    Instruction::NativeCall { func, args, .. } => match cs.native_functions.get(func) {
+                        Some(nat_fn) => (nat_fn.params.iter().map(|(_, ctype)| ctype.type_rep()).collect(), args),
+                        None => continue,
+                    },
                     _ => continue,
-                };
-
-                let param_types: Vec<TypeRep> = match cs.functions.get(&target_func_id) {
-                    Some(target_fn) => target_fn.params
-                        .iter()
-                        .map(|p| p.ty.clone())
-                        .collect(),
-                    None => continue,
                 };
 
                 let mut coercions = Vec::new();
@@ -658,9 +656,9 @@ impl TypeApplicator {
         // Apply fixups in reverse order to preserve indices
         for fixup in fixups.into_iter().rev() {
             match &mut f.blocks[fixup.block_idx].instructions[fixup.instr_idx] {
-                Instruction::DirectCall { args, .. } | Instruction::Call { args, .. } => {
-                    *args = fixup.new_args;
-                }
+                Instruction::DirectCall { args, .. }
+                | Instruction::Call { args, .. }
+                | Instruction::NativeCall { args, .. } => *args = fixup.new_args,
                 _ => unreachable!(),
             }
             let insert_pos = fixup.instr_idx;
