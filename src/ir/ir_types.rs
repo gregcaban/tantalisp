@@ -1169,6 +1169,7 @@ pub enum Operator {
         // core.tlsp derives char-width (the byte step) from the codepoint.
         CharAt,
         CharInt,
+        IntChar,
         // require ns
         Require,
         // Dynamic `.field` on an Any receiver — args are (receiver,
@@ -1233,6 +1234,7 @@ pub(crate) const PRIMOP_NAMES: &[(&str, Operator)] = &[
     ("str", Operator::Str),
     ("char-at", Operator::CharAt),
     ("char-int", Operator::CharInt),
+    ("int-char", Operator::IntChar),
     // require ns
     ("require", Operator::Require),
     // Collection constructors (list/cons already listed above)
@@ -1319,6 +1321,7 @@ impl Operator {
             Str => vec![],
             CharAt => vec![Type::String, Type::Int],
             CharInt => vec![Type::Char],
+            IntChar => vec![Type::Int],
             Require => vec![Type::Any],
             RecordGetDyn => vec![Type::Any, Type::String],
         }
@@ -1458,6 +1461,7 @@ impl Operator {
             "str" => Some(Operator::Str),
             "char-at" => Some(Operator::CharAt),
             "char-int" => Some(Operator::CharInt),
+            "int-char" => Some(Operator::IntChar),
             // require ns
             "require" => Some(Operator::Require),
             // Collection constructors (list/cons already matched above)
@@ -1653,6 +1657,7 @@ impl Operator {
                 None => Type::Char,
             },
             CharInt => Type::Int,
+            IntChar => Type::Char,
             Require => Type::Any, // returns nil
             RecordGetDyn => Type::Any, // unknown field of an unknown record
         }
