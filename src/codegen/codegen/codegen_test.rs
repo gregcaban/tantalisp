@@ -5402,12 +5402,14 @@ mod codegen_test {
     }
 
     #[test]
-    fn a_cstr_return_is_a_clean_error_and_the_session_survives() {
+    fn a_cstr_return_is_copied_and_null_is_nil() {
         let mut lisp = new_bare();
-        lisp.eval("(defnative getenv [s@CStr] CStr)").unwrap();
-        let err = lisp.eval(r#"(getenv "HOME")"#).unwrap_err().to_string();
-        assert!(err.contains("CStr"), "{err}");
-        assert_eq!(lisp.eval("(+ 1 2)").unwrap(), "3");
+        lisp.eval("(defnative strchr [s@CStr c@I32] CStr)").unwrap();
+        assert_eq!(lisp.eval(r#"(strchr "hello" 108)"#).unwrap(), "llo");
+        assert_eq!(lisp.eval(r#"(strchr "hello" 122)"#).unwrap(), "nil");
+        assert_eq!(itype(&mut lisp, r#"(strchr "hello" 108)"#), "String^Boxed");
+        lisp.eval(r#"(def tail (strchr "hello" 108))"#).unwrap();
+        assert_eq!(lisp.eval("(count tail)").unwrap(), "3");
     }
 
     #[test]
