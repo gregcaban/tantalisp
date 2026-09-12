@@ -5394,6 +5394,25 @@ mod codegen_test {
     }
 
     #[test]
+    fn a_native_in_value_position_is_eta_expanded() {
+        let mut lisp = new_lisp();
+        lisp.eval("(defnative strlen [s@CStr] Int)").unwrap();
+        assert_eq!(lisp.eval(r#"(map strlen (list "a" "bb" "ccc"))"#).unwrap(), "(1 2 3)");
+        lisp.eval("(defnative labs [n@Int] Int)").unwrap();
+        assert_eq!(lisp.eval("(reduce (fn [a b] (+ a b)) 0 (map labs (list -1 -2 3)))").unwrap(), "6");
+        lisp.eval("(defnative getenv [n@CStr] CStr)").unwrap();
+        assert_eq!(lisp.eval(r#"(count (map getenv (list "HOME")))"#).unwrap(), "1");
+    }
+
+    #[test]
+    fn an_undefined_variable_is_named_not_numbered() {
+        let mut lisp = new_bare();
+        let err = lisp.eval("(+ 1 no-such-name)").unwrap_err().to_string();
+        assert!(err.contains("no-such-name"), "{err}");
+        assert!(!err.contains("SymbolId"), "{err}");
+    }
+
+    #[test]
     fn a_void_native_returns_nil() {
         let mut lisp = new_bare();
         lisp.eval("(defnative puts [s@CStr] Void)").unwrap();

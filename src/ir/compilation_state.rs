@@ -42,6 +42,7 @@ pub struct CompilationState {
 
     pub native_libs: NativeLibs,
     pub native_functions: HashMap<SymbolId, NativeFunction>,
+    pub native_wrappers: HashMap<SymbolId, FunctionId>,
     pub warnings: Vec<String>,
 }
 
@@ -63,6 +64,7 @@ impl CompilationState {
             entry_fn_id: None,
             native_libs: NativeLibs::new(),
             native_functions: HashMap::new(),
+            native_wrappers: HashMap::new(),
             warnings: Vec::new(),
         }
     }

@@ -219,6 +219,19 @@ fn record_def_info(type_id: u32) -> Option<(String, Vec<String>)> {
     }
 }
 
+/// The `ns/name` a SymbolId interns as, if a Tantalisp is active. `None`
+/// outside an execution window, and the message falls back to the number.
+fn symbol_display_name(symbol_id: u64) -> Option<String> {
+    let ptr = ACTIVE_TANTALISP.with(|slot| slot.get());
+    if ptr.is_null() {
+        return None;
+    }
+    let tantalisp = unsafe { &*(ptr as *const Tantalisp<'_>) };
+    tantalisp.namespaces
+        .symbol_name(crate::ir::ir_types::SymbolId(symbol_id as u32))
+        .map(str::to_string)
+}
+
 // Values currently inside their own `show` call. A show impl that prints or
 // strs its own receiver (directly, or through a cycle) would re-enter this
 // hook forever; inside a value's own show, that value displays through the
@@ -475,8 +488,7 @@ pub extern "C" fn runtime_get_var(
         if let Some(val) = slots.get(symbol_id as usize) {
             let result = *val;
             if result.is_null() {
-                set_runtime_error(
-                    format!("Error: undefined variable, SymbolId: {}!", symbol_id));
+                set_runtime_error(undefined_variable_message(symbol_id));
                 // return nil (default tag)
                 return alloc_lisp_val();
             }
@@ -485,11 +497,17 @@ pub extern "C" fn runtime_get_var(
           //  eprintln!("  found: {:?}", result);
             result
         } else {
-            set_runtime_error(
-                format!("Error: undefined variable, SymbolId: {}!", symbol_id));
+            set_runtime_error(undefined_variable_message(symbol_id));
             // return nil (default tag)
             alloc_lisp_val()
         }
+    }
+}
+
+fn undefined_variable_message(symbol_id: u64) -> String {
+    match symbol_display_name(symbol_id) {
+        Some(name) => format!("Error: undefined variable: {name}!"),
+        None => format!("Error: undefined variable, SymbolId: {symbol_id}!"),
     }
 }
 
