@@ -2419,7 +2419,11 @@ the function batch was discarded and the session continues", f.name);
               self.builder.build_int_z_extend(val.into_int_value(), self.ctx.i8_type(), "c_bool")?.into(),
           CType::F32 =>
               self.builder.build_float_trunc(val.into_float_value(), self.ctx.f32_type(), "c_fptrunc")?.into(),
-          CType::CStr => self.lisp_val_data_as_ptr(val.into_pointer_value())?.into(),
+          CType::CStr => {
+              let ptr = val.into_pointer_value();
+              self.lisp_val_check_tag(ptr, TAG_STRING)?;
+              self.lisp_val_data_as_ptr(ptr)?.into()
+          }
           CType::I64 | CType::U64 | CType::USize | CType::F64 => val,
           other => bail!("{other:?} cannot cross a native argument yet"),
       })
