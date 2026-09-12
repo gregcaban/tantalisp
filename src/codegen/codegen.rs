@@ -3240,6 +3240,10 @@ the function batch was discarded and the session continues", f.name);
                 Ok(self.builder.build_call(self.rt.runtime_type_keyword_fn, &[v.into()], "type_kw")?
                     .try_as_basic_value().basic().ok_or(anyhow!("runtime_type_keyword returned void"))?)
             }
+            Operator::IntChar => {
+                if args.len() != 1 { bail!("int-char expects 1 argument"); }
+                Ok(self.get_int_operand(args[0])?.into())
+            }
             Operator::CharInt => {
                 if args.len() != 1 { bail!("char-int expects 1 argument"); }
                 let c = self.ensure_boxed(&args[0])?;

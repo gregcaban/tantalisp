@@ -5413,6 +5413,20 @@ mod codegen_test {
     }
 
     #[test]
+    fn int_char_is_the_inverse_of_char_int() {
+        let mut lisp = new_lisp();
+        assert_eq!(lisp.eval("(int-char 65)").unwrap(), r"\A");
+        assert_eq!(lisp.eval("(int-char 955)").unwrap(), r"\λ");
+        assert_eq!(lisp.eval(r#"(= (int-char 97) (char-at "a" 0))"#).unwrap(), "true");
+        assert_eq!(lisp.eval("(char-int (int-char 955))").unwrap(), "955");
+        assert_eq!(lisp.eval(r#"(map (fn [c] (int-char (+ (char-int c) 1))) "abc")"#).unwrap(), r"(\b \c \d)");
+        lisp.eval("(defnative toupper [c@I32] I32)").unwrap();
+        assert_eq!(
+            lisp.eval(r#"(reduce (fn [acc c] (str acc (int-char (toupper (char-int c))))) "" "hello")"#).unwrap(),
+            "HELLO");
+    }
+
+    #[test]
     fn extend_type_overriding_a_user_impl_warns_observably() {
         let mut lisp = new_bare();
         lisp.eval("(defprotocol Len (len [x]))").unwrap();
