@@ -2645,6 +2645,27 @@ fn text_of(v: *mut LispValLayout) -> Option<String> {
     }
 }
 
+fn lisp_int(i: i64) -> *mut LispValLayout {
+    let v = alloc_lisp_val();
+    unsafe { (*v).tag = TAG_INT; (*v).data = i; }
+    v
+}
+
+fn lisp_float(f: f64) -> *mut LispValLayout {
+    let v = alloc_lisp_val();
+    unsafe { (*v).tag = TAG_FLOAT; (*v).data = f.to_bits() as i64; }
+    v
+}
+
+fn strings_of(v: *mut LispValLayout) -> Option<Vec<String>> {
+    unsafe {
+        if v.is_null() || (*v).tag == TAG_NIL { return Some(Vec::new()); }
+        if (*v).tag != TAG_VECTOR { return None; }
+        let vec = &*((*v).data as *const TlVector);
+        vec.0.iter().map(|rc| text_of(rc.0)).collect()
+    }
+}
+
 fn lisp_text(tag: u8, s: &str) -> *mut LispValLayout {
     let v = alloc_lisp_val();
     unsafe {
@@ -2670,15 +2691,15 @@ fn lisp_map(pairs: &[(&str, *mut LispValLayout)]) -> *mut LispValLayout {
 /// macro can splice them into `defnative` unchanged. A function the loaded
 /// library does not export is `:skipped` too — `:refer :all` must never fail
 /// two hundred bindings over one.
-pub extern "C" fn runtime_native_decls(handle: *mut JitCompilerHandle, lib: *mut LispValLayout, header: *mut LispValLayout) -> *mut LispValLayout {
+pub extern "C" fn runtime_native_decls(handle: *mut JitCompilerHandle, lib: *mut LispValLayout, header: *mut LispValLayout, include_paths: *mut LispValLayout) -> *mut LispValLayout {
     let tantalisp_ptr = unsafe { (*handle).tantalisp_ptr };
     if tantalisp_ptr.is_null() {
         set_runtime_error("native-decls called without Tantalisp context".into());
         return alloc_nil();
     }
     let tantalisp = unsafe { &mut *(tantalisp_ptr as *mut Tantalisp<'_>) };
-    let (Some(lib), Some(header)) = (text_of(lib), text_of(header)) else {
-        set_runtime_error("native-decls: expected (native-decls \"lib\" \"header.h\")".into());
+    let (Some(lib), Some(header), Some(include_paths)) = (text_of(lib), text_of(header), strings_of(include_paths)) else {
+        set_runtime_error("native-decls: expected (native-decls \"lib\" \"header.h\" [\"include-dir\" …])".into());
         return alloc_nil();
     };
     let Some(libs) = tantalisp.native_libs_mut() else {
@@ -2689,7 +2710,7 @@ pub extern "C" fn runtime_native_decls(handle: *mut JitCompilerHandle, lib: *mut
         set_runtime_error(e.to_string());
         return alloc_nil();
     }
-    let decls = match crate::ffi::header_decls::header_decls(&header, &[]) {
+    let decls = match crate::ffi::header_decls::header_decls(&header, &include_paths) {
         Ok(d) => d,
         Err(e) => { set_runtime_error(e.to_string()); return alloc_nil(); }
     };
@@ -2700,6 +2721,14 @@ pub extern "C" fn runtime_native_decls(handle: *mut JitCompilerHandle, lib: *mut
     ]);
     let items: Vec<*mut LispValLayout> = decls.into_iter().map(|d| match d {
         crate::ffi::header_decls::Decl::Skipped { name, reason } => skipped(&name, &reason),
+        crate::ffi::header_decls::Decl::Constant { name, value } => lisp_map(&[
+            ("kind", lisp_text(TAG_KEYWORD, "constant")),
+            ("name", lisp_text(TAG_SYMBOL, &name)),
+            ("value", match value {
+                crate::ffi::header_decls::ConstValue::Int(i) => lisp_int(i),
+                crate::ffi::header_decls::ConstValue::Float(f) => lisp_float(f),
+            }),
+        ]),
         crate::ffi::header_decls::Decl::Function { name, params, ret } => {
             if libs.symbol(Some(&lib), &name).is_err() {
                 return skipped(&name, &format!("not exported by {lib}"));
@@ -2720,9 +2749,12 @@ pub extern "C" fn runtime_native_decls(handle: *mut JitCompilerHandle, lib: *mut
     build_list_from_elements(&items)
 }
 
-/// `(error msg)` — raise a graceful runtime error from Lisp.
+/// `(error msg)` — raise a graceful runtime error from Lisp. Execution keeps
+/// going until the form returns (the trap contract), so an error already
+/// pending is the FIRST and most specific one and must survive — a macro
+/// that keeps running on a failed `native-decls` must not paper over it.
 pub extern "C" fn runtime_error(msg: *mut LispValLayout) -> *mut LispValLayout {
-    set_runtime_error(text_of(msg).unwrap_or_else(|| lisp_val_to_display_string(msg)));
+    set_runtime_error_if_unset(text_of(msg).unwrap_or_else(|| lisp_val_to_display_string(msg)));
     alloc_nil()
 }
 
@@ -2731,10 +2763,10 @@ pub extern "C" fn runtime_spit(path: *mut LispValLayout, content: *mut LispValLa
     match (text_of(path), text_of(content)) {
         (Some(path), Some(content)) => {
             if let Err(e) = std::fs::write(&path, content) {
-                set_runtime_error(format!("spit: cannot write {path}: {e}"));
+                set_runtime_error_if_unset(format!("spit: cannot write {path}: {e}"));
             }
         }
-        _ => set_runtime_error("spit: expected (spit \"path\" \"content\")".into()),
+        _ => set_runtime_error_if_unset("spit: expected (spit \"path\" \"content\")".into()),
     }
     alloc_nil()
 }

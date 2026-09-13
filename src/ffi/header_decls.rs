@@ -12,14 +12,22 @@ use clang_sys::*;
 use super::ffi_types::CType;
 
 #[derive(Debug, Clone, PartialEq)]
+pub enum ConstValue { Int(i64), Float(f64) }
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum Decl {
     Function { name: String, params: Vec<(String, CType)>, ret: CType },
+    /// An enum member, or an object-like macro whose body is one numeric
+    /// literal (`#define SQLITE_ROW 100`). Every other macro is ignored —
+    /// not skipped-with-a-reason, because a header has hundreds of them.
+    Constant { name: String, value: ConstValue },
     Skipped { name: String, reason: String },
 }
 
 /// Every declaration in `header` (found through the compiler's own include
-/// search, plus `include_paths`), each bindable function as `Function` and
-/// everything else as `Skipped` with the reason.
+/// search, plus `include_paths`), each bindable function as `Function`,
+/// numeric constants as `Constant`, and everything else as `Skipped` with the
+/// reason.
 pub fn header_decls(header: &str, include_paths: &[String]) -> Result<Vec<Decl>> {
     load_libclang()?;
     let mut args: Vec<CString> = vec![CString::new("-x")?, CString::new("c")?];
@@ -48,7 +56,9 @@ pub fn header_decls(header: &str, include_paths: &[String]) -> Result<Vec<Decl>>
         let mut tu: CXTranslationUnit = std::ptr::null_mut();
         let rc = clang_parseTranslationUnit2(
             index, tu_name.as_ptr(), arg_ptrs.as_ptr(), arg_ptrs.len() as c_int,
-            &mut unsaved, 1, CXTranslationUnit_SkipFunctionBodies, &mut tu);
+            &mut unsaved, 1,
+            CXTranslationUnit_SkipFunctionBodies | CXTranslationUnit_DetailedPreprocessingRecord,
+            &mut tu);
         if rc != CXError_Success || tu.is_null() {
             clang_disposeIndex(index);
             bail!("libclang could not parse <{header}> (error code {rc})");
@@ -59,7 +69,7 @@ pub fn header_decls(header: &str, include_paths: &[String]) -> Result<Vec<Decl>>
             clang_disposeIndex(index);
             bail!("cannot read <{header}>:\n{}", errors.join("\n"));
         }
-        let mut ctx = Visit { header: header.to_string(), decls: Vec::new() };
+        let mut ctx = Visit { tu, header: header.to_string(), decls: Vec::new() };
         clang_visitChildren(clang_getTranslationUnitCursor(tu), visit_top_level,
             &mut ctx as *mut Visit as CXClientData);
         clang_disposeTranslationUnit(tu);
@@ -112,6 +122,7 @@ fn resource_dir() -> Option<String> {
 }
 
 struct Visit {
+    tu: CXTranslationUnit,
     header: String,
     decls: Vec<Decl>,
 }
@@ -143,23 +154,91 @@ unsafe fn cursor_file(cursor: CXCursor) -> String {
     }
 }
 
+fn in_header(ctx: &Visit, cursor: CXCursor) -> bool {
+    let file = unsafe { cursor_file(cursor) };
+    file == ctx.header || file.ends_with(&format!("/{}", ctx.header))
+}
+
 extern "C" fn visit_top_level(cursor: CXCursor, _parent: CXCursor, data: CXClientData) -> CXChildVisitResult {
     let ctx = unsafe { &mut *(data as *mut Visit) };
     unsafe {
-        if clang_getCursorKind(cursor) != CXCursor_FunctionDecl {
-            return CXChildVisit_Continue;
+        match clang_getCursorKind(cursor) {
+            CXCursor_FunctionDecl if in_header(ctx, cursor) => {
+                let name = cx_string(clang_getCursorSpelling(cursor));
+                ctx.decls.push(match function_decl(cursor, &name) {
+                    Ok(d) => d,
+                    Err(reason) => Decl::Skipped { name, reason },
+                });
+            }
+            CXCursor_EnumDecl if in_header(ctx, cursor) => {
+                clang_visitChildren(cursor, visit_enum, data);
+            }
+            CXCursor_MacroDefinition if in_header(ctx, cursor) && clang_Cursor_isMacroFunctionLike(cursor) == 0 => {
+                if let Some(d) = macro_constant(ctx.tu, cursor) {
+                    ctx.decls.push(d);
+                }
+            }
+            _ => {}
         }
-        let file = cursor_file(cursor);
-        if !(file == ctx.header || file.ends_with(&format!("/{}", ctx.header))) {
-            return CXChildVisit_Continue;
-        }
-        let name = cx_string(clang_getCursorSpelling(cursor));
-        ctx.decls.push(match function_decl(cursor, &name) {
-            Ok(d) => d,
-            Err(reason) => Decl::Skipped { name, reason },
-        });
     }
     CXChildVisit_Continue
+}
+
+extern "C" fn visit_enum(cursor: CXCursor, _parent: CXCursor, data: CXClientData) -> CXChildVisitResult {
+    let ctx = unsafe { &mut *(data as *mut Visit) };
+    unsafe {
+        if clang_getCursorKind(cursor) == CXCursor_EnumConstantDecl {
+            ctx.decls.push(Decl::Constant {
+                name: cx_string(clang_getCursorSpelling(cursor)),
+                value: ConstValue::Int(clang_getEnumConstantDeclValue(cursor) as i64),
+            });
+        }
+    }
+    CXChildVisit_Continue
+}
+
+/// `#define NAME <literal>`, with an optional sign and parentheses. Anything
+/// else (expressions, strings, casts, other macros) is not a constant we can
+/// answer, and is silently not one.
+unsafe fn macro_constant(tu: CXTranslationUnit, cursor: CXCursor) -> Option<Decl> {
+    let mut tokens: *mut CXToken = std::ptr::null_mut();
+    let mut n: c_uint = 0;
+    unsafe { clang_tokenize(tu, clang_getCursorExtent(cursor), &mut tokens, &mut n) };
+    let spellings: Vec<String> = (0..n as usize)
+        .map(|i| unsafe { cx_string(clang_getTokenSpelling(tu, *tokens.add(i))) })
+        .collect();
+    unsafe { clang_disposeTokens(tu, tokens, n) };
+    let (name, body) = spellings.split_first()?;
+    let mut body: Vec<&str> = body.iter().map(String::as_str).collect();
+    while body.len() >= 2 && body[0] == "(" && body[body.len() - 1] == ")" {
+        body = body[1..body.len() - 1].to_vec();
+    }
+    let (negate, lit) = match body.as_slice() {
+        [lit] => (false, *lit),
+        ["-", lit] => (true, *lit),
+        _ => return None,
+    };
+    let value = parse_c_literal(lit, negate)?;
+    Some(Decl::Constant { name: name.clone(), value })
+}
+
+fn parse_c_literal(lit: &str, negate: bool) -> Option<ConstValue> {
+    let s = lit.trim_end_matches(|c| matches!(c, 'u' | 'U' | 'l' | 'L'));
+    let int = if let Some(h) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        i64::from_str_radix(h, 16).ok()
+    } else if s.len() > 1 && s.starts_with('0') && s.chars().all(|c| c.is_ascii_digit()) {
+        i64::from_str_radix(&s[1..], 8).ok()
+    } else if s.chars().all(|c| c.is_ascii_digit()) {
+        s.parse().ok()
+    } else {
+        None
+    };
+    if let Some(i) = int {
+        return Some(ConstValue::Int(if negate { -i } else { i }));
+    }
+    let f = lit.trim_end_matches(|c| matches!(c, 'f' | 'F' | 'l' | 'L'));
+    let f: f64 = f.parse().ok()?;
+    Some(ConstValue::Float(if negate { -f } else { f }))
 }
 
 unsafe fn function_decl(cursor: CXCursor, name: &str) -> std::result::Result<Decl, String> {
@@ -236,6 +315,12 @@ mod header_decls_tests {
         dir.to_string_lossy().into_owned()
     }
 
+    fn get(decls: &[Decl], n: &str) -> Option<Decl> {
+        decls.iter().find(|d| match d {
+            Decl::Function { name, .. } | Decl::Skipped { name, .. } | Decl::Constant { name, .. } => name == n
+        }).cloned()
+    }
+
     #[test]
     fn the_type_table_over_a_synthetic_header() {
         let dir = write_header("tl_probe.h", r#"
@@ -254,8 +339,7 @@ mod header_decls_tests {
             const unsigned char *f_utext(const unsigned char *bytes);
         "#);
         let decls = header_decls("tl_probe.h", &[dir]).unwrap();
-        let get = |n: &str| decls.iter().find(|d| match d {
-            Decl::Function { name, .. } | Decl::Skipped { name, .. } => name == n }).cloned().unwrap();
+        let get = |n: &str| get(&decls, n).unwrap();
         assert_eq!(get("f_size"), Decl::Function { name: "f_size".into(),
             params: vec![("s".into(), CType::CStr), ("buf".into(), CType::Ptr), ("b".into(), CType::U8)],
             ret: CType::U64 });
@@ -274,8 +358,45 @@ mod header_decls_tests {
             params: vec![("cb".into(), CType::Ptr), ("arg".into(), CType::Ptr)], ret: CType::Void });
         assert_eq!(get("f_utext"), Decl::Function { name: "f_utext".into(),
             params: vec![("bytes".into(), CType::Ptr)], ret: CType::CStr });
-        // Nothing from <stddef.h> leaked in.
-        assert_eq!(decls.len(), 8, "{decls:?}");
+        assert_eq!(get("RED"), Decl::Constant { name: "RED".into(), value: ConstValue::Int(0) });
+        assert_eq!(get("GREEN"), Decl::Constant { name: "GREEN".into(), value: ConstValue::Int(1) });
+        // 8 functions + 2 enum members; nothing from <stddef.h> leaked in.
+        assert_eq!(decls.len(), 10, "{decls:?}");
+    }
+
+    #[test]
+    fn constants_from_macros_and_enums() {
+        let dir = write_header("tl_consts.h", r#"
+            #define K_INT   42
+            #define K_NEG   (-3)
+            #define K_HEX   0x10
+            #define K_OCT   010
+            #define K_UL    7UL
+            #define K_F     2.5f
+            #define K_D     -1.5
+            #define K_FN(x) (x)
+            #define K_STR   "s"
+            #define K_EXPR  (1 + 2)
+            #define K_ALIAS K_INT
+            #define K_EMPTY
+            typedef enum { E_A = 5, E_B, E_C = -2 } e_t;
+        "#);
+        let decls = header_decls("tl_consts.h", &[dir]).unwrap();
+        let c = |n: &str| match get(&decls, n) { Some(Decl::Constant { value, .. }) => Some(value), _ => None };
+        assert_eq!(c("K_INT"), Some(ConstValue::Int(42)));
+        assert_eq!(c("K_NEG"), Some(ConstValue::Int(-3)));
+        assert_eq!(c("K_HEX"), Some(ConstValue::Int(16)));
+        assert_eq!(c("K_OCT"), Some(ConstValue::Int(8)));
+        assert_eq!(c("K_UL"), Some(ConstValue::Int(7)));
+        assert_eq!(c("K_F"), Some(ConstValue::Float(2.5)));
+        assert_eq!(c("K_D"), Some(ConstValue::Float(-1.5)));
+        assert_eq!(c("E_A"), Some(ConstValue::Int(5)));
+        assert_eq!(c("E_B"), Some(ConstValue::Int(6)));
+        assert_eq!(c("E_C"), Some(ConstValue::Int(-2)));
+        for absent in ["K_FN", "K_STR", "K_EXPR", "K_ALIAS", "K_EMPTY"] {
+            assert!(get(&decls, absent).is_none(), "{absent} is not a numeric constant");
+        }
+        assert_eq!(decls.len(), 10, "{decls:?}");
     }
 
     #[test]
@@ -288,10 +409,11 @@ mod header_decls_tests {
     #[cfg(target_os = "macos")]
     fn sqlite3_h_from_the_sdk() {
         let decls = header_decls("sqlite3.h", &[]).unwrap();
-        let open = decls.iter().find(|d| matches!(d, Decl::Function { name, .. } if name == "sqlite3_open")).unwrap();
-        assert_eq!(open, &Decl::Function { name: "sqlite3_open".into(),
-            params: vec![("filename".into(), CType::CStr), ("ppDb".into(), CType::Ptr)], ret: CType::I32 });
-        assert!(decls.iter().any(|d| matches!(d, Decl::Skipped { name, reason } if name == "sqlite3_mprintf" && reason == "variadic")));
+        assert_eq!(get(&decls, "sqlite3_open"), Some(Decl::Function { name: "sqlite3_open".into(),
+            params: vec![("filename".into(), CType::CStr), ("ppDb".into(), CType::Ptr)], ret: CType::I32 }));
+        assert_eq!(get(&decls, "sqlite3_mprintf"), Some(Decl::Skipped { name: "sqlite3_mprintf".into(), reason: "variadic".into() }));
+        assert_eq!(get(&decls, "SQLITE_OK"), Some(Decl::Constant { name: "SQLITE_OK".into(), value: ConstValue::Int(0) }));
+        assert_eq!(get(&decls, "SQLITE_ROW"), Some(Decl::Constant { name: "SQLITE_ROW".into(), value: ConstValue::Int(100) }));
         assert!(decls.iter().filter(|d| matches!(d, Decl::Function { .. })).count() > 200);
     }
 }

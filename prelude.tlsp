@@ -968,7 +968,9 @@
   (if (empty? s) '() (cons (first s) (seq->list (rest s)))))
 
 (defn native-decl-form [d]
-  (list 'defnative (get d :name) (get d :params) (get d :return)))
+  (if (= (get d :kind) :constant)
+    (list 'def (get d :name) (get d :value))
+    (list 'defnative (get d :name) (get d :params) (get d :return))))
 
 (defn native-find [decls name]
   (some (fn [d] (if (= (get d :name) name) d nil)) decls))
@@ -978,7 +980,7 @@
     (do
       (map (fn [d] (println (str "import-native " lib ": skipped " (get d :name) " (" (get d :reason) ")")))
            (filter (fn [d] (= (get d :kind) :skipped)) decls))
-      (map native-decl-form (filter (fn [d] (= (get d :kind) :function)) decls)))
+      (map native-decl-form (filter (fn [d] (not (= (get d :kind) :skipped))) decls)))
     (map (fn [name]
            (let [d (native-find decls name)]
              (cond (nil? d)                    (error (str "import-native " lib ": no declaration named " name))
@@ -990,8 +992,26 @@
   (let [o      (kw-opts opts)
         header (get o :header (str lib ".h"))
         refer  (get o :refer :all)
-        decls  (native-decls lib header)]
+        decls  (native-decls lib header (get o :include-path []))]
     (cons 'do (cons (list 'native-load lib) (native-refer-forms lib decls refer)))))
+
+;; (gen-native-bindings "sqlite3" 'bindings.sqlite3 "bindings/sqlite3.tlsp")
+;; — the same expansion written as a namespace file: `(require
+;; 'bindings.sqlite3)` then loads it like any other. Skips become comments at
+;; the top so the file answers "why is X missing". Options as import-native.
+(defmacro gen-native-bindings [lib ns-name path & opts]
+  (let [o      (kw-opts opts)
+        header (get o :header (str lib ".h"))
+        refer  (get o :refer :all)
+        decls  (native-decls lib header (get o :include-path []))
+        skips  (filter (fn [d] (= (get d :kind) :skipped)) decls)
+        forms  (native-refer-forms lib decls refer)]
+    (spit path
+      (str "(in-ns " ns-name ")\n"
+           "(native-load \"" lib "\")\n"
+           (reduce (fn [acc d] (str acc ";; skipped " (get d :name) " (" (get d :reason) ")\n")) "" skips)
+           (reduce (fn [acc f] (str acc f "\n")) "" forms)))
+    path))
 
 ;; ===========================================================================
 ;; NS — the `ns` macro

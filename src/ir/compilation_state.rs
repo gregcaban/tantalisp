@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use crate::{ffi::{ffi_types::CType, native_libs::NativeLibs}, ir::{instructions::{BasicBlock, Function, GlobalBinding, Instruction, SsaInfo}, ir_types::{BlockId, FunctionId, Rep, SpecAbi, SsaId, SymbolId, Type, TypeRep, TypedValue}}};
-use anyhow::{Result, bail};
+use anyhow::Result;
 
 pub struct CompilationState {
     pub functions: HashMap<FunctionId, Function>,

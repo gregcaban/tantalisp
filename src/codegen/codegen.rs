@@ -365,7 +365,7 @@ impl<'ctx> RuntimeFns<'ctx> {
         let null_pointer_error_handler_fn = module.add_function("null_pointer_error_handler",
             ctx.void_type().fn_type(&[ptr_type.into()], false), None);
         let runtime_native_decls_fn = module.add_function("runtime_native_decls",
-            ptr_type.fn_type(&[ptr_type.into(), ptr_type.into(), ptr_type.into()], false), None);
+            ptr_type.fn_type(&[ptr_type.into(), ptr_type.into(), ptr_type.into(), ptr_type.into()], false), None);
         let runtime_error_fn = module.add_function("runtime_error",
             ptr_type.fn_type(&[ptr_type.into()], false), None);
         let runtime_spit_fn = module.add_function("runtime_spit",
@@ -3316,12 +3316,13 @@ the function batch was discarded and the session continues", f.name);
                 Ok(self.box_ptr_addr(addr)?.into())
             }
             Operator::NativeDecls => {
-                if args.len() != 2 { bail!("native-decls expects 2 arguments"); }
+                if args.len() != 3 { bail!("native-decls expects 3 arguments"); }
                 let handle = self.compiler_handle_as_ptr()?;
                 let lib = self.ensure_boxed(&args[0])?;
                 let header = self.ensure_boxed(&args[1])?;
+                let paths = self.ensure_boxed(&args[2])?;
                 Ok(self.builder.build_call(self.rt.runtime_native_decls_fn,
-                    &[handle.into(), lib.into(), header.into()], "native_decls")?
+                    &[handle.into(), lib.into(), header.into(), paths.into()], "native_decls")?
                     .try_as_basic_value().basic().ok_or(anyhow!("runtime_native_decls returned void"))?)
             }
             Operator::Error => {
@@ -3386,6 +3387,7 @@ the function batch was discarded and the session continues", f.name);
             Constant::String(str) =>  self.box_string(str).map(|r| r.into()),
             Constant::Unit => self.box_nil().map(|p| p.into()), // Could use a null pointer, but really hate the idea and unsure we really have unit types
             Constant::Nil => self.box_nil().map(|p| p.into()),
+            Constant::NullPtr => self.box_ptr_addr(self.ctx.i64_type().const_zero()).map(|p| p.into()),
             Constant::EmptyList => Ok(self.builder
                 .build_call(self.rt.runtime_empty_list_fn, &[], "empty_list")?
                 .try_as_basic_value().basic()
