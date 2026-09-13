@@ -5432,6 +5432,70 @@ mod codegen_test {
     }
 
     #[test]
+    fn passing_a_non_pointer_to_a_ptr_slot_is_a_compile_error() {
+        // `meet(Int, CPtr)` is Bottom by fallthrough — nobody wrote that arm,
+        // so this pins that the lattice gives `(free 42)` a COMPILE error.
+        let mut lisp = new_bare();
+        lisp.eval("(defnative free [p@Ptr] Void)").unwrap();
+        let err = lisp.eval("(free 42)").unwrap_err().to_string();
+        assert!(err.contains("free") && err.contains("(p)") && err.contains("Int"), "{err}");
+        let err = lisp.eval(r#"(free "x")"#).unwrap_err().to_string();
+        assert!(err.contains("String"), "{err}");
+        let err = lisp.eval("(free nil)").unwrap_err().to_string();
+        assert!(err.contains("Nil"), "{err}");
+        assert_eq!(lisp.eval("(+ 1 2)").unwrap(), "3");
+    }
+
+    #[test]
+    fn a_ptr_return_projects_to_cptr() {
+        let mut lisp = new_bare();
+        lisp.eval("(defnative malloc [n@USize] Ptr)").unwrap();
+        assert_eq!(itype(&mut lisp, "(malloc 8)"), "CPtr^Boxed");
+    }
+
+    #[test]
+    fn a_null_pointer_is_falsy_but_not_nil() {
+        let mut lisp = new_lisp();
+        lisp.eval("(defnative malloc [n@USize] Ptr)").unwrap();
+        lisp.eval("(defnative free [p@Ptr] Void)").unwrap();
+        lisp.eval("(defnative getenv [n@CStr] Ptr)").unwrap();
+        lisp.eval("(def live (malloc 8))").unwrap();
+        lisp.eval(r#"(def dead (getenv "TANTALISP_NO_SUCH_VAR"))"#).unwrap();
+        assert!(lisp.eval("live").unwrap().starts_with("#<ptr 0x"), "prints as an address");
+        assert_eq!(lisp.eval("dead").unwrap(), "#<ptr 0x0>");
+        assert_eq!(lisp.eval("(type live)").unwrap(), ":Ptr");
+        // The quartet: NULL is falsy, as in C, but it is not nil.
+        assert_eq!(lisp.eval("(if live 1 2)").unwrap(), "1");
+        assert_eq!(lisp.eval("(if dead 1 2)").unwrap(), "2");
+        assert_eq!(lisp.eval("(null? dead)").unwrap(), "true");
+        assert_eq!(lisp.eval("(null? live)").unwrap(), "false");
+        assert_eq!(lisp.eval("(nil? dead)").unwrap(), "false");
+        // Coherence: the same NULL held in an Any-typed position is falsy too.
+        lisp.eval("(def xs (list dead live))").unwrap();
+        assert_eq!(lisp.eval("(if (first xs) 1 2)").unwrap(), "2");
+        assert_eq!(lisp.eval("(if (first (rest xs)) 1 2)").unwrap(), "1");
+        assert_eq!(lisp.eval("(= live (first (rest xs)))").unwrap(), "true");
+        assert_eq!(lisp.eval("(= live dead)").unwrap(), "false");
+        // A pointer through a HOF specializes as CPtr, not Any.
+        assert_eq!(lisp.eval("(map (fn [p] (null? p)) xs)").unwrap(), "(true false)");
+        // No primop checks its operand statically (the `(keys [1 2])` row);
+        // the tag guard makes it a graceful runtime error, not a segfault.
+        let err = lisp.eval("(null? 42)").unwrap_err().to_string();
+        assert!(err.contains("type assertion"), "{err}");
+        assert_eq!(lisp.eval("(free live)").unwrap(), "nil");
+    }
+
+    #[test]
+    fn a_wrapper_param_narrows_to_cptr_by_backward_inference() {
+        let mut lisp = new_bare();
+        lisp.eval("(defnative free [p@Ptr] Void)").unwrap();
+        lisp.eval("(def release (fn [p] (free p)))").unwrap();
+        lisp.eval("(def s (first (get (fn-type release) :specializations)))").unwrap();
+        assert_eq!(lisp.eval("(get (first (get s :params)) :type)").unwrap(), "CPtr");
+        assert_eq!(lisp.eval("(get (first (get s :params)) :rep)").unwrap(), ":Boxed");
+    }
+
+    #[test]
     fn int_char_is_the_inverse_of_char_int() {
         let mut lisp = new_lisp();
         assert_eq!(lisp.eval("(int-char 65)").unwrap(), r"\A");

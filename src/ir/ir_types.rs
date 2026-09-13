@@ -173,6 +173,8 @@ pub enum Type {
     /// types goes straight to Any. Concrete when the element is — that's
     /// what lets a loop over `(Array Float)` monomorphize to f64 loads.
     Array(Box<Type>),
+
+    CPtr(Option<TypeId>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -219,7 +221,7 @@ impl Rep {
             | Type::Protocol(..) | Type::Var(_)
             // The array HANDLE is a heap LispVal like any collection —
             // only its elements are unboxed, and they turn Native on load.
-            | Type::Array(_) => Rep::Boxed,
+            | Type::Array(_) | Type::CPtr(_) => Rep::Boxed,
         }
     }
 }
@@ -592,7 +594,8 @@ impl Type {
                     // same argument (reachable since Phase B c3 gives bounded
                     // generic clones real Protocol-typed SSAs).
                     | Type::Protocol(..)
-                    | Type::Array(_) => true, // the handle is RC'd; elements never are
+                    | Type::Array(_) 
+                    | Type::CPtr(_) => true, // the handle is RC'd; elements never are
                 Type::Bottom | Type::Numeric | Type::Var(_) => false,
             }
         }
@@ -919,6 +922,7 @@ impl Type {
         match self {
             Type::Nil => Some(Type::Nil),
             Type::Bool => Some(Type::Bool),
+            Type::CPtr(_) => Some(self.clone()),
             // A List has NO falsy inhabitant since phase 2: `()` is truthy,
             // and nil is not a list. The else branch of `(if some-list …)` is
             // unreachable — which is what the statically-true warning reports.
@@ -985,6 +989,8 @@ impl fmt::Display for Type {
                 write!(f, ">")
             }
             Type::Var(name) => write!(f, "{name}"),
+            Type::CPtr(None) => write!(f, "CPtr"),
+            Type::CPtr(Some(tid)) => write!(f, "CPtr<#{}>", tid.0),
         }
     }
 }
@@ -1024,6 +1030,9 @@ impl Ord for Type {
             (SumT(a), SumT(b)) => a.cmp(b),
             (Protocol(a, a_args), Protocol(b, b_args)) => a.cmp(b).then_with(|| a_args.cmp(b_args)),
             (Var(a), Var(b)) => a.cmp(b),
+
+            //FFI
+            (CPtr(a), CPtr(b)) => a.cmp(b),
             
             // Different variants - order by discriminant
             // (Using the enum declaration order)
@@ -1059,6 +1068,9 @@ impl Ord for Type {
 
             (Array(..), _) => Ordering::Less,
             (_, Array(..)) => Ordering::Greater,
+
+            (CPtr(_), _) => Ordering::Less,
+            (_, CPtr(_)) => Ordering::Greater,
 
             (Record { .. }, _) => Ordering::Less,
             (_, Record { .. }) => Ordering::Greater,
@@ -1170,6 +1182,7 @@ pub enum Operator {
         CharAt,
         CharInt,
         IntChar,
+        IsNull,
         // require ns
         Require,
         // Dynamic `.field` on an Any receiver — args are (receiver,
@@ -1235,6 +1248,7 @@ pub(crate) const PRIMOP_NAMES: &[(&str, Operator)] = &[
     ("char-at", Operator::CharAt),
     ("char-int", Operator::CharInt),
     ("int-char", Operator::IntChar),
+    ("null?", Operator::IsNull),
     // require ns
     ("require", Operator::Require),
     // Collection constructors (list/cons already listed above)
@@ -1280,7 +1294,7 @@ impl Operator {
     pub(crate) fn boxed_arg_slots(&self) -> &'static [usize] {
         use Operator::*;
         match self {
-            MapKeys | MapVals | MapDissoc | SetRemove => &[0],
+            MapKeys | MapVals | MapDissoc | SetRemove | IsNull => &[0],
             MapMerge | SetUnion | SetIntersection | SetDifference => &[0, 1],
             _ => &[],
         }
@@ -1322,6 +1336,7 @@ impl Operator {
             CharAt => vec![Type::String, Type::Int],
             CharInt => vec![Type::Char],
             IntChar => vec![Type::Int],
+            IsNull => vec![Type::CPtr(None)],
             Require => vec![Type::Any],
             RecordGetDyn => vec![Type::Any, Type::String],
         }
@@ -1462,6 +1477,7 @@ impl Operator {
             "char-at" => Some(Operator::CharAt),
             "char-int" => Some(Operator::CharInt),
             "int-char" => Some(Operator::IntChar),
+            "null?" => Some(Operator::IsNull),
             // require ns
             "require" => Some(Operator::Require),
             // Collection constructors (list/cons already matched above)
@@ -1658,6 +1674,7 @@ impl Operator {
             },
             CharInt => Type::Int,
             IntChar => Type::Char,
+            IsNull => Type::Bool,
             Require => Type::Any, // returns nil
             RecordGetDyn => Type::Any, // unknown field of an unknown record
         }
@@ -1959,6 +1976,76 @@ use super::*;
     #[test]
     fn record_display_without_the_def_table_is_the_opaque_form() {
         assert_eq!(rec(7).to_string(), "#<record:7>");
+    }
+
+    // --- Type::CPtr lattice arms (FFI Milestone B, step 10) ---------------
+
+    fn cptr() -> Type { Type::CPtr(None) }
+    fn cptr_to(tid: u32) -> Type { Type::CPtr(Some(TypeId(tid))) }
+
+    #[test]
+    fn cptr_is_concrete_boxed_and_rc_managed() {
+        assert!(cptr().is_concrete(), "a handle must key specializations — Any would not");
+        assert_eq!(cptr().sanitize_abstract(), cptr());
+        assert_eq!(Rep::canonical(&cptr()), Rep::Boxed);
+        assert!(cptr().needs_rc(Rep::Boxed));
+        assert_eq!(cptr().cap_depth(), cptr());
+    }
+
+    #[test]
+    fn cptr_meets_only_itself() {
+        // `(free 42)` against `[p@Ptr]`: this pair is Bottom, so it is a
+        // COMPILE error — from `meet`'s fallthrough, not from a CPtr arm.
+        assert_eq!(Type::Int.meet(&cptr()), Type::Bottom);
+        assert!(Type::Int.contradicts(&cptr()));
+        assert_eq!(cptr().meet(&Type::Nil), Type::Bottom);
+        assert_eq!(Type::Any.meet(&cptr()), cptr());
+        assert_eq!(cptr().meet(&cptr()), cptr());
+        // Nominal identity by the same fallthrough: a Point* is not a
+        // sqlite3*, and today not a void* either (step 15 owns that call).
+        assert_eq!(cptr_to(1).meet(&cptr_to(2)), Type::Bottom);
+        assert_eq!(cptr().meet(&cptr_to(1)), Type::Bottom);
+        assert_eq!(cptr_to(1).meet(&cptr_to(1)), cptr_to(1));
+    }
+
+    #[test]
+    fn cptr_joins_like_any_concrete_pair() {
+        assert_eq!(cptr().join(&cptr()), cptr());
+        assert_eq!(cptr().join(&Type::Int), Type::Union(vec![Type::Int, cptr()]));
+        assert_eq!(cptr().join(&Type::Any), Type::Any);
+        assert_eq!(cptr().join(&Type::Bottom), cptr());
+        // Two distinct handles survive sort+dedup — the Ord arms' one consumer.
+        assert_eq!(cptr_to(1).join(&cptr()), Type::Union(vec![cptr(), cptr_to(1)]));
+        assert_eq!(cptr_to(1).join(&cptr_to(2)), Type::Union(vec![cptr_to(1), cptr_to(2)]));
+    }
+
+    #[test]
+    fn cptr_is_a_subtype_of_itself_and_any_only() {
+        assert!(cptr().is_subtype_of(&cptr()));
+        assert!(cptr().is_subtype_of(&Type::Any));
+        assert!(!cptr().is_subtype_of(&Type::Int));
+        assert!(!cptr_to(1).is_subtype_of(&cptr()));
+        assert!(Type::Bottom.is_subtype_of(&cptr()));
+    }
+
+    #[test]
+    fn cptr_has_a_falsy_inhabitant_but_is_not_nil() {
+        // NULL is to Ptr what false is to Bool: falsy, not nil. Both branches
+        // of `(if p …)` keep the type — there is no "non-null Ptr" to narrow to.
+        assert!(!cptr().is_nil_shaped());
+        assert_eq!(cptr().narrow_truthy(), cptr());
+        assert_eq!(cptr().narrow_falsy(), cptr());
+        assert_eq!(Type::Union(vec![Type::Nil, cptr()]).narrow_truthy(), cptr());
+        // The falsy side keeps the pointer (it may be NULL) and drops Int.
+        assert_eq!(Type::Union(vec![Type::Int, cptr()]).narrow_falsy(), cptr());
+        assert_eq!(Type::Union(vec![Type::Nil, cptr()]).narrow_falsy(),
+            Type::Union(vec![Type::Nil, cptr()]));
+    }
+
+    #[test]
+    fn cptr_display_is_the_bare_name_or_the_opaque_id() {
+        assert_eq!(cptr().to_string(), "CPtr");
+        assert_eq!(cptr_to(7).to_string(), "CPtr<#7>");
     }
 
     #[test]
