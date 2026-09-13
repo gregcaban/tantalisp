@@ -5749,13 +5749,21 @@ mod codegen_test {
         TlColor { r: 255 - c.r, g: 255 - c.g, b: 255 - c.b, a: c.a }
     }
 
-    struct Fixtures(#[allow(dead_code)] [*const (); 8]);
+    #[repr(C)] pub struct TlArr { id: i32, params: [f32; 4], flag: u8 }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn tl_test_arr_make(id: i32) -> TlArr { TlArr { id, params: [1.5, 2.5, 3.5, 4.5], flag: 7 } }
+    #[unsafe(no_mangle)]
+    pub extern "C" fn tl_test_arr_sum(a: TlArr) -> f32 { a.id as f32 + a.params.iter().sum::<f32>() + a.flag as f32 }
+
+    struct Fixtures(#[allow(dead_code)] [*const (); 10]);
     unsafe impl Sync for Fixtures {}
     #[used]
     static BY_VALUE_FIXTURES: Fixtures = Fixtures([
         tl_test_color_code as *const (), tl_test_vec2_dot as *const (), tl_test_rect_score as *const (),
         tl_test_tex_code as *const (), tl_test_vec2_make as *const (), tl_test_rect_grow as *const (),
         tl_test_tex_make as *const (), tl_test_color_invert as *const (),
+        tl_test_arr_make as *const (), tl_test_arr_sum as *const (),
     ]);
 
     fn new_by_value_lisp() -> Tantalisp<'static> {
@@ -5839,6 +5847,27 @@ mod codegen_test {
         lisp.eval("(defnativestruct Camera2D [offset@Vector2 target@Vector2 rotation@F32 zoom@F32])").unwrap();
         lisp.eval("(def f (fn [c@Camera2D] c))").unwrap();
         assert_eq!(itype(&mut lisp, "(f NULL)"), "(Ptr Camera2D)^Boxed");
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_struct_with_an_array_field_lays_out_and_crosses_by_value() {
+        let mut lisp = new_bare();
+        lisp.eval("(defnativestruct Arr [id@I32 params@(Array F32 4) flag@U8])").unwrap();
+        lisp.eval("(defnative tl_test_arr_make [id@I32] Arr)").unwrap();
+        lisp.eval("(defnative tl_test_arr_sum [a@Arr] F32)").unwrap();
+        lisp.eval("(def a (tl_test_arr_make 10))").unwrap();
+        assert_eq!(lisp.eval("(.id a)").unwrap(), "10");
+        assert_eq!(lisp.eval("(.flag a)").unwrap(), "7");
+        assert_eq!(lisp.eval("(tl_test_arr_sum a)").unwrap(), "29.0");
+        let err = lisp.eval("(.params a)").unwrap_err().to_string();
+        assert!(err.contains("params") && err.contains("array"), "{err}");
+        let err = lisp.eval("(set! (.params a) 1)").unwrap_err().to_string();
+        assert!(err.contains("params") && err.contains("array"), "{err}");
+        assert!(lisp.eval("(Arr. 1 2 3)").is_err());
+        let err = lisp.eval("(defnative free [xs@(Array F32 4)] Void)").unwrap_err().to_string();
+        assert!(err.contains("decays"), "{err}");
+        assert_eq!(lisp.eval("(+ 1 2)").unwrap(), "3");
     }
 
     #[test]
