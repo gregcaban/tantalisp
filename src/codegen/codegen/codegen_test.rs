@@ -6263,6 +6263,43 @@ mod codegen_test {
 
     #[test]
     #[cfg(target_os = "macos")]
+    fn import_native_binds_structs_by_value_functions_and_struct_constants() {
+        let dir = std::env::temp_dir().join(format!("tantalisp-structs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("tl_libc_structs.h"), concat!(
+            "typedef struct { int quot; int rem; } div_t;\n",
+            "div_t div(int numer, int denom);\n",
+            "typedef struct Color { unsigned char r, g, b, a; } Color;\n",
+            "#define CLITERAL(type) (type)\n",
+            "#define RAYWHITE CLITERAL(Color){ 245, 245, 245, 255 }\n")).unwrap();
+        let opts = format!(r#":header "tl_libc_structs.h" :include-path ["{}"] :refer [div RAYWHITE]"#, dir.display());
+        let import = format!(r#"(import-native "/usr/lib/libSystem.B.dylib" {opts})"#);
+        let mut lisp = new_import_native_lisp();
+        lisp.eval(&import).unwrap();
+        assert_eq!(lisp.eval("(.rem (div 17 5))").unwrap(), "2");
+        assert_eq!(lisp.eval("(type RAYWHITE)").unwrap(), ":Color");
+        assert_eq!(lisp.eval("(.g RAYWHITE)").unwrap(), "245");
+        lisp.eval(&import).unwrap();
+        assert_eq!(lisp.eval("(.quot (div 17 5))").unwrap(), "3");
+        let warnings = lisp.take_warnings();
+        assert!(warnings.is_empty(), "importing twice is silent: {warnings:?}");
+
+        std::fs::create_dir_all("target/gentest").unwrap();
+        lisp.eval(&format!(r#"(gen-native-bindings "/usr/lib/libSystem.B.dylib" target.gentest.libcstructs "target/gentest/libcstructs.tlsp" {opts})"#)).unwrap();
+        let text = std::fs::read_to_string("target/gentest/libcstructs.tlsp").unwrap();
+        let struct_at = text.find("(defnativestruct div_t [(@ quot I32) (@ rem I32)])").expect(&text);
+        let fn_at = text.find("(defnative div [(@ numer I32) (@ denom I32)] div_t)").expect(&text);
+        assert!(struct_at < fn_at, "{text}");
+        assert!(text.contains("(defnativestruct Color [(@ r U8) (@ g U8) (@ b U8) (@ a U8)])"), "{text}");
+        assert!(text.contains("(def RAYWHITE (new Color 245 245 245 255))"), "{text}");
+        let mut fresh = new_import_native_lisp();
+        fresh.eval("(require '[target.gentest.libcstructs :refer [div RAYWHITE]])").unwrap();
+        assert_eq!(fresh.eval("(.rem (div 7 2))").unwrap(), "1");
+        assert_eq!(fresh.eval("(.a RAYWHITE)").unwrap(), "255");
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
     fn ns_import_native_clause_binds_like_a_require() {
         let mut lisp = new_import_native_lisp();
         lisp.eval(r#"(ns app (:import-native ["sqlite3" :refer [sqlite3_libversion]]))"#).unwrap();

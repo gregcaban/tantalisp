@@ -968,12 +968,18 @@
   (if (empty? s) '() (cons (first s) (seq->list (rest s)))))
 
 (defn native-decl-form [d]
-  (if (= (get d :kind) :constant)
-    (list 'def (get d :name) (get d :value))
-    (list 'defnative (get d :name) (get d :params) (get d :return))))
+  (cond (= (get d :kind) :constant) (list 'def (get d :name) (get d :value))
+        (= (get d :kind) :struct)   (list 'defnativestruct (get d :name) (get d :fields))
+        :else                       (list 'defnative (get d :name) (get d :params) (get d :return))))
 
 (defn native-find [decls name]
   (some (fn [d] (if (= (get d :name) name) d nil)) decls))
+
+(defn native-named [lib decls name]
+  (let [d (native-find decls name)]
+    (cond (nil? d)                    (error (str "import-native " lib ": no declaration named " name))
+          (= (get d :kind) :skipped)  (error (str "import-native " lib ": " name " cannot be bound (" (get d :reason) ")"))
+          :else                       d)))
 
 (defn native-refer-forms [lib decls refer]
   (if (= refer :all)
@@ -981,12 +987,12 @@
       (map (fn [d] (println (str "import-native " lib ": skipped " (get d :name) " (" (get d :reason) ")")))
            (filter (fn [d] (= (get d :kind) :skipped)) decls))
       (map native-decl-form (filter (fn [d] (not (= (get d :kind) :skipped))) decls)))
-    (map (fn [name]
-           (let [d (native-find decls name)]
-             (cond (nil? d)                    (error (str "import-native " lib ": no declaration named " name))
-                   (= (get d :kind) :skipped)  (error (str "import-native " lib ": " name " cannot be bound (" (get d :reason) ")"))
-                   :else                       (native-decl-form d))))
-         refer)))
+    (let [named  (filter (fn [d] (not (nil? d))) (map (fn [name] (native-named lib decls name)) refer))
+          wanted (reduce (fn [acc d] (concat acc (list (get d :name)) (get d :structs))) '() named)]
+      (concat (map native-decl-form
+                   (filter (fn [d] (and (= (get d :kind) :struct) (some (fn [n] (= n (get d :name))) wanted))) decls))
+              (map native-decl-form (filter (fn [d] (not (= (get d :kind) :struct))) named))))))
+
 
 (defmacro import-native [lib & opts]
   (let [o      (kw-opts opts)

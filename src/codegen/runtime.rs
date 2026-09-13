@@ -2738,39 +2738,78 @@ pub extern "C" fn runtime_native_decls(handle: *mut JitCompilerHandle, lib: *mut
         Ok(d) => d,
         Err(e) => { set_runtime_error(e.to_string()); return alloc_nil(); }
     };
+    use crate::ffi::header_decls::{Decl, struct_deps};
     let skipped = |name: &str, reason: &str| lisp_map(&[
         ("kind", lisp_text(TAG_KEYWORD, "skipped")),
         ("name", lisp_text(TAG_SYMBOL, name)),
         ("reason", lisp_text(TAG_STRING, reason)),
     ]);
-    let items: Vec<*mut LispValLayout> = decls.into_iter().map(|d| match d {
-        crate::ffi::header_decls::Decl::Skipped { name, reason } => skipped(&name, &reason),
-        crate::ffi::header_decls::Decl::Constant { name, value } => lisp_map(&[
+    let deps: Vec<Vec<String>> = decls.iter().map(|d| struct_deps(&decls, d)).collect();
+    let items: Vec<*mut LispValLayout> = decls.into_iter().zip(deps).map(|(d, deps)| match d {
+        Decl::Skipped { name, reason } => skipped(&name, &reason),
+        Decl::Constant { name, value } => lisp_map(&[
             ("kind", lisp_text(TAG_KEYWORD, "constant")),
             ("name", lisp_text(TAG_SYMBOL, &name)),
-            ("value", match value {
-                crate::ffi::header_decls::ConstValue::Int(i) => lisp_int(i),
-                crate::ffi::header_decls::ConstValue::Float(f) => lisp_float(f),
-            }),
+            ("value", const_value(&value)),
+            ("structs", symbol_vector(&deps)),
         ]),
-        crate::ffi::header_decls::Decl::Function { name, params, ret } => {
+        Decl::Struct { name, fields } => lisp_map(&[
+            ("kind", lisp_text(TAG_KEYWORD, "struct")),
+            ("name", lisp_text(TAG_SYMBOL, &name)),
+            ("fields", bindings_vector(&fields)),
+            ("structs", symbol_vector(&deps)),
+        ]),
+        Decl::Function { name, params, ret } => {
             if libs.symbol(Some(&lib), &name).is_err() {
                 return skipped(&name, &format!("not exported by {lib}"));
             }
-            let params: Vec<_> = params.iter().map(|(pname, ctype)| build_list_from_elements(&[
-                lisp_text(TAG_SYMBOL, "@"),
-                lisp_text(TAG_SYMBOL, pname),
-                lisp_text(TAG_SYMBOL, &ctype.to_string()),
-            ])).collect();
             lisp_map(&[
                 ("kind", lisp_text(TAG_KEYWORD, "function")),
                 ("name", lisp_text(TAG_SYMBOL, &name)),
-                ("params", runtime_vector_new(params.as_ptr(), params.len() as u64)),
-                ("return", lisp_text(TAG_SYMBOL, &ret.to_string())),
+                ("params", bindings_vector(&params)),
+                ("return", decl_type(&ret)),
+                ("structs", symbol_vector(&deps)),
             ])
         }
     }).collect();
     build_list_from_elements(&items)
+}
+
+fn decl_type(t: &crate::ffi::header_decls::DeclType) -> *mut LispValLayout {
+    use crate::ffi::header_decls::DeclType;
+    match t {
+        DeclType::C(ct) => lisp_text(TAG_SYMBOL, &ct.to_string()),
+        DeclType::Struct(name) => lisp_text(TAG_SYMBOL, name),
+        DeclType::StructPtr(name) => build_list_from_elements(&[lisp_text(TAG_SYMBOL, "Ptr"), lisp_text(TAG_SYMBOL, name)]),
+        DeclType::Array(elem, n) => build_list_from_elements(&[lisp_text(TAG_SYMBOL, "Array"), decl_type(elem), lisp_int(*n as i64)]),
+    }
+}
+
+fn const_value(v: &crate::ffi::header_decls::ConstValue) -> *mut LispValLayout {
+    use crate::ffi::header_decls::ConstValue;
+    match v {
+        ConstValue::Int(i) => lisp_int(*i),
+        ConstValue::Float(f) => lisp_float(*f),
+        ConstValue::Struct { name, values } => {
+            let mut items = vec![lisp_text(TAG_SYMBOL, "new"), lisp_text(TAG_SYMBOL, name)];
+            items.extend(values.iter().map(const_value));
+            build_list_from_elements(&items)
+        }
+    }
+}
+
+fn bindings_vector(bindings: &[(String, crate::ffi::header_decls::DeclType)]) -> *mut LispValLayout {
+    let items: Vec<_> = bindings.iter().map(|(name, t)| build_list_from_elements(&[
+        lisp_text(TAG_SYMBOL, "@"),
+        lisp_text(TAG_SYMBOL, name),
+        decl_type(t),
+    ])).collect();
+    runtime_vector_new(items.as_ptr(), items.len() as u64)
+}
+
+fn symbol_vector(names: &[String]) -> *mut LispValLayout {
+    let items: Vec<_> = names.iter().map(|n| lisp_text(TAG_SYMBOL, n)).collect();
+    runtime_vector_new(items.as_ptr(), items.len() as u64)
 }
 
 /// `(error msg)` — raise a graceful runtime error from Lisp. Execution keeps

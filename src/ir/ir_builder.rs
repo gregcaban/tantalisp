@@ -1486,6 +1486,13 @@ impl<'n> IrLoweringContext<'n> {
             }
             Ok((fname, ct))
         }).collect::<Result<Vec<_>>>()?;
+        if let Some(Type::CPtr(Some(existing))) = self.namespaces.resolve_type(name) {
+            if let Some(TypeDef::CStruct { fields, .. }) = self.namespaces.type_def(existing) {
+                if *fields == field_defs {
+                    return self.emit_nil();
+                }
+            }
+        }
         let layout = struct_layout(&field_defs, self.namespaces)
             .map_err(|e| anyhow!("defnativestruct {name}: {e}"))?;
         let slots = field_defs.iter().zip(&layout.offsets).map(|((_, ct), off)| {

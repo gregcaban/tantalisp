@@ -63,7 +63,7 @@ pub const MINIMAL_PRELUDE: &[&str] = &[
 /// ~300 tests that never touch them must not pay. The import-native tests
 /// build a session with `new_with_prelude_subset` and both lists.
 pub const IMPORT_NATIVE_PRELUDE: &[&str] = &[
-    "kw-opts", "seq->list", "native-decl-form", "native-find", "native-refer-forms", "import-native",
+    "and", "kw-opts", "seq->list", "native-decl-form", "native-find", "native-named", "native-refer-forms", "import-native",
     "gen-native-bindings",
 ];
 
