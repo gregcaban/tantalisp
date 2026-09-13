@@ -909,9 +909,10 @@ pub extern "C" fn runtime_specialize_and_call(
                 f(call_args[0], call_args[1], call_args[2], call_args[3], call_args[4])
             }
             _ => {
-                set_runtime_error(
-                    format!("runtime_specialize_and_call: unsupported arg_count={}", arg_count));
-                alloc_lisp_val()
+                use libffi::middle::{Arg, Cif, CodePtr, Type};
+                let cif = Cif::new((0..total_args).map(|_| Type::pointer()), Type::pointer());
+                let ffi_args: Vec<Arg> = call_args.iter().map(Arg::new).collect();
+                cif.call::<*mut LispValLayout>(CodePtr::from_ptr(fn_ptr as *const std::ffi::c_void), &ffi_args)
             }
         };
         if !packed_rest.is_null() {

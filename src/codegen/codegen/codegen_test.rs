@@ -302,6 +302,16 @@ mod codegen_test {
         assert_result("(if (= 3 1) 1 42)", "42");
     }
 
+    #[test]
+    fn a_dynamic_call_takes_more_than_four_arguments() {
+        let mut lisp = new_bare();
+        lisp.eval("(def maybe (fn [x] (if (> x 0) x nil)))").unwrap();
+        lisp.eval("(def f5 (fn [a b c d e] (+ a b c d e)))").unwrap();
+        lisp.eval("(def f8 (fn [a b c d e g h i] (+ (f5 (maybe a) b c d e) g h i)))").unwrap();
+        assert_eq!(lisp.eval("(f5 (maybe 1) 2 3 4 5)").unwrap(), "15");
+        assert_eq!(lisp.eval("(f8 (maybe 1) 2 3 4 5 6 7 8)").unwrap(), "36");
+    }
+
     // ============================================================================
     // Global Variables (REPL persistence)
     // ============================================================================
