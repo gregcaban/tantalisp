@@ -303,6 +303,20 @@ mod codegen_test {
     }
 
     #[test]
+    fn a_literal_if_condition_lowers_only_the_live_branch() {
+        let mut lisp = new_bare();
+        assert_eq!(itype(&mut lisp, "(if :else 1 nil)"), "Int^Native");
+        assert_eq!(itype(&mut lisp, "(if nil nil 2)"), "Int^Native");
+        assert_eq!(itype(&mut lisp, "(if \"s\" 1.5 nil)"), "Float^Native");
+        assert_eq!(itype(&mut lisp, "(if false nil 0)"), "Int^Native");
+        assert_eq!(lisp.eval("(if 0 :zero-is-truthy nil)").unwrap(), ":zero-is-truthy");
+        let mut lisp = new_lisp();
+        lisp.eval("(defn pick [y by] (cond (< y by) 1 (> y by) 2 :else 3))").unwrap();
+        assert_eq!(itype(&mut lisp, "(pick 1 1)"), "Int^Native");
+        assert_eq!(lisp.eval("(pick 1 1)").unwrap(), "3");
+    }
+
+    #[test]
     fn a_dynamic_call_takes_more_than_four_arguments() {
         let mut lisp = new_bare();
         lisp.eval("(def maybe (fn [x] (if (> x 0) x nil)))").unwrap();
@@ -4569,7 +4583,7 @@ mod codegen_test {
             ("(list 1 2)",        "List<Int>",        ":Boxed"),
             ("[1 2]",             "Vector<Int>",      ":Boxed"),
             // a phi over two branches is where a union actually shows up
-            ("(if true 1 \"s\")",  "(Int | String)",   ":Boxed"),
+            ("(if (= 1 1) 1 \"s\")",  "(Int | String)",   ":Boxed"),
         ] {
             assert_eq!(lisp.eval(&format!("(get (inferred-type {expr}) :type)")).unwrap(), ty,
                 ":type of {expr}");
