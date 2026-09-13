@@ -946,6 +946,54 @@
 (defn superset? [a b] (subset? b a))
 
 ;; ===========================================================================
+;; import-native — bindings from a C header (proposals/ffi-import-native.md)
+;; ===========================================================================
+;;
+;; (import-native "sqlite3")                      ; header sqlite3.h, :refer :all
+;; (import-native "sqlite3" :refer [sqlite3_open])
+;; (import-native "raylib" :header "raylib.h" :refer :all)
+;;
+;; `native-decls` (a primitive) reads the header and answers one map per
+;; declaration; everything from there is list manipulation: each
+;; `{:kind :function :name f :params [(@ p CType) …] :return CType}` becomes
+;; `(defnative f [(@ p CType) …] CType)`. Skipped declarations carry a
+;; :reason — printed under :refer :all, an error when asked for by name.
+
+(defn kw-opts [opts]
+  (if (empty? opts)
+    {}
+    (assoc (kw-opts (rest (rest opts))) (first opts) (first (rest opts)))))
+
+(defn seq->list [s]
+  (if (empty? s) '() (cons (first s) (seq->list (rest s)))))
+
+(defn native-decl-form [d]
+  (list 'defnative (get d :name) (get d :params) (get d :return)))
+
+(defn native-find [decls name]
+  (some (fn [d] (if (= (get d :name) name) d nil)) decls))
+
+(defn native-refer-forms [lib decls refer]
+  (if (= refer :all)
+    (do
+      (map (fn [d] (println (str "import-native " lib ": skipped " (get d :name) " (" (get d :reason) ")")))
+           (filter (fn [d] (= (get d :kind) :skipped)) decls))
+      (map native-decl-form (filter (fn [d] (= (get d :kind) :function)) decls)))
+    (map (fn [name]
+           (let [d (native-find decls name)]
+             (cond (nil? d)                    (error (str "import-native " lib ": no declaration named " name))
+                   (= (get d :kind) :skipped)  (error (str "import-native " lib ": " name " cannot be bound (" (get d :reason) ")"))
+                   :else                       (native-decl-form d))))
+         refer)))
+
+(defmacro import-native [lib & opts]
+  (let [o      (kw-opts opts)
+        header (get o :header (str lib ".h"))
+        refer  (get o :refer :all)
+        decls  (native-decls lib header)]
+    (cons 'do (cons (list 'native-load lib) (native-refer-forms lib decls refer)))))
+
+;; ===========================================================================
 ;; NS — the `ns` macro
 ;; ===========================================================================
 
@@ -959,9 +1007,11 @@
   (if (empty? clauses)
     '()
     (append
-      (if (= (first (first clauses)) :require)
-        (ns-require-forms (rest (first clauses)))
-        (list (first clauses)))
+      (cond (= (first (first clauses)) :require)
+              (ns-require-forms (rest (first clauses)))
+            (= (first (first clauses)) :import-native)
+              (list (cons 'import-native (seq->list (first (rest (first clauses))))))
+            :else (list (first clauses)))
       (ns-expand-clauses (rest clauses)))))
 
 (defmacro ns [ns-name & clauses]

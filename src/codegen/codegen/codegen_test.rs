@@ -31,6 +31,13 @@ mod codegen_test {
         Tantalisp::new_minimal_prelude(DEBUG_MODE, false, false).expect("Tantalisp init failed")
     }
 
+    /// `MINIMAL_PRELUDE` plus the six `import-native` definitions — only the
+    /// import-native tests pay for those (see `IMPORT_NATIVE_PRELUDE`).
+    fn new_import_native_lisp() -> Tantalisp<'static> {
+        let keep: Vec<&str> = crate::MINIMAL_PRELUDE.iter().chain(crate::IMPORT_NATIVE_PRELUDE).copied().collect();
+        Tantalisp::new_with_prelude_subset(DEBUG_MODE, false, false, &keep).expect("Tantalisp init failed")
+    }
+
     /// The FULL prelude — slow; only for tests exercising deep-prelude names.
     fn new_full_lisp() -> Tantalisp<'static> {
         Tantalisp::new(DEBUG_MODE, false, false).expect("Tantalisp init failed")
@@ -5174,13 +5181,17 @@ mod codegen_test {
     }
 
     #[test]
-    fn defnative_twice_in_one_namespace_is_an_error() {
+    fn defnative_twice_in_one_namespace_is_idempotent_or_last_wins() {
+        // Redeclaration is a REPL fact of life (and `import-native` twice):
+        // identical is silent, a changed signature warns and wins.
         let mut lisp = new_bare();
         lisp.eval("(defnative strlen [s@CStr] Int)").unwrap();
-        let err = lisp.eval("(defnative strlen [s@CStr] Int)").unwrap_err().to_string();
-        assert!(err.contains("strlen"), "{err}");
-        assert!(err.contains("already"), "{err}");
-        assert_eq!(lisp.eval("(+ 1 2)").unwrap(), "3");
+        lisp.eval("(defnative strlen [s@CStr] Int)").unwrap();
+        assert!(lisp.take_warnings().is_empty());
+        assert_eq!(lisp.eval(r#"(strlen "abc")"#).unwrap(), "3");
+        lisp.eval("(defnative strlen [s@CStr] I32)").unwrap();
+        assert!(lisp.take_warnings().iter().any(|w| w.contains("strlen") && w.contains("signature")));
+        assert_eq!(lisp.eval(r#"(strlen "abcd")"#).unwrap(), "4");
     }
 
     #[test]
@@ -5530,17 +5541,18 @@ mod codegen_test {
     #[cfg(target_os = "macos")]
     fn native_load_makes_a_library_searchable_without_lib() {
         let mut lisp = new_bare();
-        // Control: sqlite is not in the process image, so the bare name misses…
-        // (this is the ONLY test that loads sqlite — on macOS a shared-cache
-        // dylib stays process-visible once any test has loaded it)
-        let err = lisp.eval("(defnative sqlite3_libversion [] CStr)").unwrap_err().to_string();
-        assert!(err.contains("sqlite3_libversion") && err.contains("not found"), "{err}");
+        // Control: libbz2 is not in the process image, so the bare name misses…
+        // (this is the ONLY test that loads bz2 — on macOS a shared-cache
+        // dylib stays process-visible once any test has loaded it, and the
+        // import-native tests own sqlite)
+        let err = lisp.eval("(defnative BZ2_bzlibVersion [] CStr)").unwrap_err().to_string();
+        assert!(err.contains("BZ2_bzlibVersion") && err.contains("not found"), "{err}");
         // …until the library is loaded — then no :lib is needed.
-        assert_eq!(lisp.eval(r#"(native-load "sqlite3")"#).unwrap(), "nil");
-        lisp.eval("(defnative sqlite3_libversion [] CStr)").unwrap();
-        assert!(lisp.eval("(sqlite3_libversion)").unwrap().starts_with("3."));
+        assert_eq!(lisp.eval(r#"(native-load "bz2")"#).unwrap(), "nil");
+        lisp.eval("(defnative BZ2_bzlibVersion [] CStr)").unwrap();
+        assert!(lisp.eval("(BZ2_bzlibVersion)").unwrap().starts_with("1."));
         // Loading again is idempotent, and a bogus name lists every candidate.
-        assert_eq!(lisp.eval(r#"(native-load "sqlite3")"#).unwrap(), "nil");
+        assert_eq!(lisp.eval(r#"(native-load "bz2")"#).unwrap(), "nil");
         let err = lisp.eval(r#"(native-load "no-such-lib-xyz")"#).unwrap_err().to_string();
         assert!(err.contains("libno-such-lib-xyz.dylib") && err.contains("no-such-lib-xyz:"), "{err}");
         let err = lisp.eval("(native-load)").unwrap_err().to_string();
@@ -5605,6 +5617,96 @@ mod codegen_test {
         let err = lisp.eval("(ptr-deref dead Void)").unwrap_err().to_string();
         assert!(err.contains("Void"), "{err}");
         assert_eq!(lisp.eval("(+ 1 2)").unwrap(), "3");
+    }
+
+    #[test]
+    fn error_raises_a_graceful_runtime_error() {
+        let mut lisp = new_bare();
+        let err = lisp.eval(r#"(error "boom")"#).unwrap_err().to_string();
+        assert!(err.contains("boom"), "{err}");
+        assert_eq!(lisp.eval("(+ 1 2)").unwrap(), "3");
+    }
+
+    #[test]
+    fn spit_writes_a_file() {
+        let mut lisp = new_bare();
+        let path = std::env::temp_dir().join(format!("tantalisp-spit-{}.txt", std::process::id()));
+        lisp.eval(&format!(r#"(spit "{}" "hello\nworld")"#, path.display())).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "hello\nworld");
+        let err = lisp.eval(r#"(spit "/nonexistent-dir-xyz/f" "x")"#).unwrap_err().to_string();
+        assert!(err.contains("spit"), "{err}");
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn native_decls_answers_data_for_a_header() {
+        let mut lisp = new_import_native_lisp();
+        lisp.eval(r#"(def ds (native-decls "sqlite3" "sqlite3.h"))"#).unwrap();
+        assert!(lisp.eval("(count ds)").unwrap().parse::<i64>().unwrap() > 200);
+        lisp.eval("(def o (some (fn [d] (if (= (get d :name) 'sqlite3_open) d nil)) ds))").unwrap();
+        assert_eq!(lisp.eval("(get o :kind)").unwrap(), ":function");
+        assert_eq!(lisp.eval("(get o :params)").unwrap(), "[(@ filename CStr) (@ ppDb Ptr)]");
+        assert_eq!(lisp.eval("(get o :return)").unwrap(), "I32");
+        lisp.eval("(def m (some (fn [d] (if (= (get d :name) 'sqlite3_mprintf) d nil)) ds))").unwrap();
+        assert_eq!(lisp.eval("(get m :kind)").unwrap(), ":skipped");
+        assert_eq!(lisp.eval("(get m :reason)").unwrap(), "variadic");
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn import_native_binds_the_named_functions() {
+        let mut lisp = new_import_native_lisp();
+        lisp.eval(r#"(import-native "sqlite3" :refer [sqlite3_libversion sqlite3_libversion_number])"#).unwrap();
+        assert!(lisp.eval("(sqlite3_libversion)").unwrap().starts_with("3."));
+        assert!(lisp.eval("(sqlite3_libversion_number)").unwrap().parse::<i64>().unwrap() > 3000000);
+        let err = lisp.eval("(sqlite3_threadsafe)").unwrap_err().to_string();
+        assert!(err.contains("undefined"), "not referred, so not bound: {err}");
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn import_native_twice_is_idempotent() {
+        let mut lisp = new_import_native_lisp();
+        lisp.eval(r#"(import-native "sqlite3" :refer [sqlite3_libversion])"#).unwrap();
+        lisp.eval(r#"(import-native "sqlite3" :refer [sqlite3_libversion sqlite3_threadsafe])"#).unwrap();
+        assert!(lisp.eval("(sqlite3_libversion)").unwrap().starts_with("3."));
+        assert!(lisp.take_warnings().is_empty(), "an identical redeclaration is silent");
+        // A changed signature is last-wins with a warning, as with protocols.
+        lisp.eval("(defnative sqlite3_libversion [] Ptr)").unwrap();
+        assert!(lisp.take_warnings().iter().any(|w| w.contains("sqlite3_libversion")));
+        assert!(lisp.eval("(sqlite3_libversion)").unwrap().starts_with("#<ptr"));
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn import_native_refer_all_binds_everything_bindable() {
+        let mut lisp = new_import_native_lisp();
+        lisp.eval(r#"(import-native "sqlite3")"#).unwrap();
+        assert!(lisp.eval("(sqlite3_libversion)").unwrap().starts_with("3."));
+        lisp.eval("(sqlite3_threadsafe)").unwrap();
+        let err = lisp.eval(r#"(sqlite3_mprintf "x")"#).unwrap_err().to_string();
+        assert!(err.contains("undefined"), "variadic: skipped, not bound: {err}");
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn import_native_errors_on_an_unbindable_or_unknown_name() {
+        let mut lisp = new_import_native_lisp();
+        let err = lisp.eval(r#"(import-native "sqlite3" :refer [sqlite3_mprintf])"#).unwrap_err().to_string();
+        assert!(err.contains("sqlite3_mprintf") && err.contains("variadic"), "{err}");
+        let err = lisp.eval(r#"(import-native "sqlite3" :refer [no_such_fn])"#).unwrap_err().to_string();
+        assert!(err.contains("no_such_fn"), "{err}");
+        let err = lisp.eval(r#"(import-native "no-such-lib-xyz")"#).unwrap_err().to_string();
+        assert!(err.contains("no-such-lib-xyz"), "{err}");
+        assert_eq!(lisp.eval("(+ 1 2)").unwrap(), "3");
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn ns_import_native_clause_binds_like_a_require() {
+        let mut lisp = new_import_native_lisp();
+        lisp.eval(r#"(ns app (:import-native ["sqlite3" :refer [sqlite3_libversion]]))"#).unwrap();
+        assert!(lisp.eval("(sqlite3_libversion)").unwrap().starts_with("3."));
     }
 
     #[test]

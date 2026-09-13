@@ -1184,6 +1184,11 @@ pub enum Operator {
         IntChar,
         IsNull,
         PtrAdd,
+        // The three import-native primitives (proposals/ffi-import-native.md):
+        // everything above them is prelude Lisp.
+        NativeDecls,
+        Error,
+        Spit,
         // require ns
         Require,
         // Dynamic `.field` on an Any receiver — args are (receiver,
@@ -1251,6 +1256,9 @@ pub(crate) const PRIMOP_NAMES: &[(&str, Operator)] = &[
     ("int-char", Operator::IntChar),
     ("null?", Operator::IsNull),
     ("ptr+", Operator::PtrAdd),
+    ("native-decls", Operator::NativeDecls),
+    ("error", Operator::Error),
+    ("spit", Operator::Spit),
     // require ns
     ("require", Operator::Require),
     // Collection constructors (list/cons already listed above)
@@ -1340,6 +1348,8 @@ impl Operator {
             IntChar => vec![Type::Int],
             IsNull => vec![Type::CPtr(None)],
             PtrAdd => vec![Type::CPtr(None), Type::Int],
+            NativeDecls | Spit => vec![Type::Any, Type::Any],
+            Error => vec![Type::Any],
             Require => vec![Type::Any],
             RecordGetDyn => vec![Type::Any, Type::String],
         }
@@ -1482,6 +1492,9 @@ impl Operator {
             "int-char" => Some(Operator::IntChar),
             "null?" => Some(Operator::IsNull),
             "ptr+" => Some(Operator::PtrAdd),
+            "native-decls" => Some(Operator::NativeDecls),
+            "error" => Some(Operator::Error),
+            "spit" => Some(Operator::Spit),
             // require ns
             "require" => Some(Operator::Require),
             // Collection constructors (list/cons already matched above)
@@ -1680,6 +1693,7 @@ impl Operator {
             IntChar => Type::Char,
             IsNull => Type::Bool,
             PtrAdd => Type::CPtr(None),
+            NativeDecls | Error | Spit => Type::Any,
             Require => Type::Any, // returns nil
             RecordGetDyn => Type::Any, // unknown field of an unknown record
         }
