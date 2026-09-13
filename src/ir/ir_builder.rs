@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use anyhow::{anyhow, bail, Result};
 use crate::ffi::ffi_types::{read_cparam, read_ctype};
 use crate::ir::compilation_state::CompilationState;
-use crate::ir::special_forms::{is_aget, is_alength, is_array, is_aset, is_at_op, is_def, is_defmacro, is_defnative, is_defprotocol, is_defsum, is_deftype, is_do, is_extend_type, is_fn, is_fn_type, is_if, is_in_ns, is_inferred_type, is_let, is_make_array, is_match, is_new, is_nil, is_prim_op, is_quote, is_satisfies, is_special_form};
+use crate::ir::special_forms::{is_aget, is_alength, is_array, is_aset, is_at_op, is_def, is_defmacro, is_defnative, is_defprotocol, is_defsum, is_deftype, is_do, is_extend_type, is_fn, is_fn_type, is_if, is_in_ns, is_inferred_type, is_let, is_make_array, is_match, is_native_load, is_new, is_nil, is_prim_op, is_quote, is_satisfies, is_special_form};
 use crate::ir::type_applicator::{coerce, CoerceAction};
 use crate::ir::type_reader::read_type_in_scope;
 use crate::ir::ir_types::{Rep, TypeId, TypeRep};
@@ -416,6 +416,12 @@ impl<'n> IrLoweringContext<'n> {
             [e, ..] if is_alength(e) => bail!("alength: expected (alength array)"),
             [e, SExpr::Vector(bindings), body@..]
                 if is_let(e) => self.emit_let(bindings, body),
+            [e, SExpr::String(spec)] if is_native_load(e) => {
+                self.compilation_state.native_libs.load(spec)?;
+                self.emit_nil()
+            }
+            [e, ..] if is_native_load(e) =>
+                bail!("native-load: expected (native-load \"lib\"), found {}", SExpr::List(items.to_vec())),
             [e, SExpr::Symbol(_, fn_name), SExpr::Vector(params), return_type, SExpr::Keyword(_, lib_kw ), SExpr::String(lib_name)]
                 if is_defnative(e) && lib_kw == "lib" => self.emit_defnative(fn_name, params, return_type, Some(lib_name)),
             [e, SExpr::Symbol(_, fn_name), SExpr::Vector(params), return_type] if is_defnative(e)

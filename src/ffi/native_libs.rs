@@ -1,4 +1,4 @@
-use std::{collections::HashMap, ffi::c_void};
+use std::ffi::c_void;
 use anyhow::{Result, anyhow, bail};
 use libloading::{Library, Symbol};
 use std::env::consts::{DLL_PREFIX, DLL_SUFFIX};
@@ -6,14 +6,14 @@ use std::error::Error as StdError;
 
 
 pub struct NativeLibs {
-    libs: HashMap<String, libloading::Library>,
+    libs: Vec<(String, Library)>,   // in load order — the search order for a :lib-less symbol
     global_symbol_object: Option<Library>,  // RTLD_DEFAULT handle for dlsym for searching the main executable and libs loaded with RTLD_GLOBAL
 }
 
 impl NativeLibs {
     pub fn new() -> Self {
         NativeLibs { 
-            libs: HashMap::new(), 
+            libs: Vec::new(),
             global_symbol_object: NativeLibs::global_symbol_object() }
     }
 
@@ -29,7 +29,7 @@ impl NativeLibs {
 
     pub fn open(&mut self, spec: &str) -> Result<&Library> {
         let key = self.load(spec)?;
-        Ok(&self.libs[&key])
+        Ok(&self.libs.iter().find(|(k, _)| *k == key).unwrap().1)
     }
 
     pub fn load(&mut self, spec: &str) -> Result<String> {
@@ -39,13 +39,13 @@ impl NativeLibs {
         let mut failed_attempts = vec![];
 
         for c in candidates(spec) {
-            if self.libs.contains_key(&c) {
+            if self.libs.iter().any(|(k, _)| *k == c) {
                 return Ok(c)
             }
 
-            match unsafe {Library::new(c.clone()) } {
-                Ok(lib) => { 
-                    self.libs.insert(c.clone(), lib); 
+            match Self::open_local(&c) {
+                Ok(lib) => {
+                    self.libs.push((c.clone(), lib));
                     return Ok(c);
                 },
                 Err(e) => {failed_attempts.push(format!(" {c}: {}", dl_error_detail(&e))); }
@@ -58,22 +58,46 @@ impl NativeLibs {
              failed_attempts.join("\n") )
     }
 
+    // macOS defaults dlopen to RTLD_GLOBAL (Linux to LOCAL): say LOCAL so a
+    // loaded library is reachable only through the ordered search everywhere.
+    #[cfg(unix)]
+    fn open_local(path: &str) -> Result<Library, libloading::Error> {
+        use libloading::os::unix::{Library as UnixLibrary, RTLD_LOCAL, RTLD_NOW};
+        unsafe { UnixLibrary::open(Some(path), RTLD_NOW | RTLD_LOCAL) }.map(Library::from)
+    }
+
+    #[cfg(not(unix))]
+    fn open_local(path: &str) -> Result<Library, libloading::Error> {
+        unsafe { Library::new(path) }
+    }
+
     pub fn symbol(&mut self, lib: Option<&str>, sym: &str) -> Result<u64> {
-        let lib = match lib {
-            Some(lib) => self.open(lib)?,
-            None => self.global_symbol_object
-                .as_ref()
-                .ok_or_else(||  
-                    anyhow!("This platform has no global symbol object, please provide :lib given for symbol: '{sym}'."))?
-        };
+        if let Some(lib) = lib {
+            let lib = self.open(lib)?;
+            return Self::lookup(lib, sym)
+                .map_err(|e| anyhow!("symbol '{sym}' not found: {e}"));
+        }
+        // No :lib — classpath-style: the process image first, then every
+        // loaded library in load order. Libraries stay RTLD_LOCAL, so this
+        // walk is the only way a loaded symbol becomes visible.
+        if self.global_symbol_object.is_none() && self.libs.is_empty() {
+            bail!("This platform has no global symbol object, please provide :lib given for symbol: '{sym}'.");
+        }
+        self.global_symbol_object.iter()
+            .chain(self.libs.iter().map(|(_, l)| l))
+            .find_map(|lib| Self::lookup(lib, sym).ok())
+            .ok_or_else(|| anyhow!(
+                "symbol '{sym}' not found in the process image or the {} loaded native librar{}",
+                self.libs.len(), if self.libs.len() == 1 { "y" } else { "ies" }))
+    }
+
+    fn lookup(lib: &Library, sym: &str) -> Result<u64> {
         let sym_addr: Symbol<*mut c_void> = unsafe { lib.get(sym) }
-            .map_err(|e| anyhow!("symbol '{sym}' not found: {}", dl_error_detail(&e)))?;
-        let sym_addr = unsafe { 
+            .map_err(|e| anyhow!("{}", dl_error_detail(&e)))?;
+        let sym_addr = unsafe {
             sym_addr.try_as_raw_ptr()
-                .ok_or_else(|| 
-                    anyhow!("no raw address found for symbol '{}'", sym))?
-        }; 
-       
+                .ok_or_else(|| anyhow!("no raw address found for symbol '{sym}'"))?
+        };
         Ok(sym_addr as u64)
     }
 }
@@ -117,6 +141,27 @@ mod native_libs_test {
     use libloading::Symbol;
 
     use crate::ffi::native_libs::NativeLibs;
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_loaded_library_is_searched_after_the_process_image() {
+        // libcurl: not linked into this binary and used by NO other test — on
+        // macOS a shared-cache dylib stays process-visible once ANY test has
+        // loaded it, so a "not found before load" control needs a library of
+        // its own (the session test owns sqlite).
+        let mut nl = NativeLibs::new();
+        let strlen = nl.symbol(None, "strlen").unwrap();
+        let err = nl.symbol(None, "curl_version").unwrap_err().to_string();
+        assert!(err.contains("curl_version") && err.contains("0 loaded"), "{err}");
+        nl.load("curl").unwrap();
+        // …then found with no :lib, and the same address the :lib path gives.
+        let searched = nl.symbol(None, "curl_version").unwrap();
+        assert_eq!(searched, nl.symbol(Some("curl"), "curl_version").unwrap());
+        // The process image is still searched first and still answers.
+        assert_eq!(nl.symbol(None, "strlen").unwrap(), strlen);
+        let err = nl.symbol(None, "no_such_symbol_xyz").unwrap_err().to_string();
+        assert!(err.contains("1 loaded native library"), "{err}");
+    }
 
     #[test]
     #[cfg(target_os =  "macos")]
