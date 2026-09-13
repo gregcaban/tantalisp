@@ -432,11 +432,13 @@ impl Instruction {
     /// ```
     pub fn consumes(&self) -> Vec<SsaId> {
         match self {
-            // Containers take ownership of their elements
+            // Containers take ownership of their elements — EXCEPT map keys
+            // and set elements, which the runtime copies into a `MapKey` and
+            // never adopts (a consumed key was retained by this pass and
+            // released by nobody: one leaked key box per literal).
             Instruction::MakeList {  elements, .. } => elements.clone(),
             Instruction::MakeVector { elements , ..} => elements.clone(),
-            Instruction::MakeMap { elements, .. } => elements.clone(),
-            Instruction::MakeSet { elements, .. } => elements.clone(),
+            Instruction::MakeMap { elements, .. } => elements.iter().skip(1).step_by(2).copied().collect(),
             Instruction::MakeClosure { captures, .. } => captures.clone(),
 
             // PrimOps that consume their arguments
@@ -444,9 +446,8 @@ impl Instruction {
                 // List/Vector construction takes ownership of elements
                 Operator::ListNew |
                 Operator::ListCons |
-                Operator::VectorNew |
-                Operator::MapNew |
-                Operator::SetNew => args.clone(),
+                Operator::VectorNew => args.clone(),
+                Operator::MapNew => args.iter().skip(1).step_by(2).copied().collect(),
 
                 // These operations BORROW (don't consume):
                 // - ListHead: returns a reference to the head, doesn't own the list
