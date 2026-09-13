@@ -562,6 +562,12 @@ impl<'n> IrLoweringContext<'n> {
         }
         let param_ctypes = params.iter().map(|p| read_cparam(p, self.namespaces)).collect::<Result<Vec<_>>>()?;
         let return_ctype = read_ctype(return_type, self.namespaces)?;
+        if let Some((pname, _)) = param_ctypes.iter().find(|(_, ct)| matches!(ct, CType::Array(..))) {
+            bail!("defnative {fn_name}: parameter '{pname}' is a C array, which decays to a pointer — declare it Ptr");
+        }
+        if let CType::Array(..) = return_ctype {
+            bail!("defnative {fn_name}: a C function cannot return an array");
+        }
         let cif = by_value_cif(&param_ctypes, &return_ctype, self.namespaces)
             .map_err(|e| anyhow!("defnative {fn_name}: {e}"))?;
 
@@ -1493,12 +1499,13 @@ impl<'n> IrLoweringContext<'n> {
             CType::F32 | CType::F64 => Type::Numeric,
             ct => Type::from(ct),
         }).collect();
+        let has_array_field = field_defs.iter().any(|(_, ct)| matches!(ct, CType::Array(..)));
         let tid = self.namespaces.add_type_def(TypeDef::CStruct {
             name: name.to_string(), fields: field_defs,
             offsets: layout.offsets, size: layout.size, align: layout.align });
         let struct_ty = Type::CPtr(Some(tid));
         self.namespaces.define_type(name, struct_ty.clone());
-        if slots.is_empty() {
+        if slots.is_empty() || has_array_field {
             return self.emit_nil();
         }
         let size = layout.size;
@@ -1988,6 +1995,9 @@ impl<'n> IrLoweringContext<'n> {
             bail!("no field :{field} on {name}");
         };
         let ctype = fields[i].1.clone();
+        if let CType::Array(..) = ctype {
+            bail!("field .{field} of {name} is a C array {ctype} — array field access is not supported yet");
+        }
         let (size, _) = size_align(&ctype, self.namespaces)?;
         Ok(FieldSlot { offset: offsets[i], size, ctype })
     }

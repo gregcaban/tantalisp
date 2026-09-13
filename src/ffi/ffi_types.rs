@@ -147,6 +147,12 @@ pub fn read_ctype(e: &SExpr, nss: &Namespaces) -> Result<CType> {
             },
             [op, ..] if is_fn(op) =>
                 bail!("CType: expected (fn [CType …] CType), found {e}"),
+            [SExpr::Symbol(_, a), elem, SExpr::Int(n)] if a == "Array" && *n >= 0 => match read_ctype(elem, nss)? {
+                CType::Void => bail!("CType: an array of Void has no size in {e}"),
+                elem => Ok(CType::Array(Box::new(elem), *n as usize)),
+            },
+            [SExpr::Symbol(_, a), ..] if a == "Array" =>
+                bail!("CType: expected (Array CType N) with a non-negative length, found {e}"),
             _ => bail!("CType: unexpected list form {e}"),
         },
         other => bail!("CType: expected a C type name or (fn [CType …] CType), found {other}"),
@@ -202,6 +208,14 @@ mod ffi_types_test {
 
     fn read_sym(s: &str) -> Result<CType> {
         read_ctype(&sym(s), &Namespaces::new_default())
+    }
+
+    #[test]
+    fn an_array_reads_as_its_element_type_and_length() {
+        assert_eq!(read("(Array F32 4)").unwrap(), CType::Array(Box::new(CType::F32), 4));
+        assert_eq!(read("(Array F32 4)").unwrap().to_string(), "(Array F32 4)");
+        assert!(read("(Array F32)").unwrap_err().to_string().contains("(Array CType N)"));
+        assert!(read("(Array Void 2)").unwrap_err().to_string().contains("Void"));
     }
 
     #[test]
