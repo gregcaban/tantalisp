@@ -5551,6 +5551,63 @@ mod codegen_test {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
+    fn ptr_deref_reads_an_out_parameter_back() {
+        let mut lisp = new_bare();
+        lisp.eval("(defnative malloc [n@USize] Ptr)").unwrap();
+        lisp.eval("(defnative free [p@Ptr] Void)").unwrap();
+        lisp.eval(r#"(native-load "sqlite3")"#).unwrap();
+        lisp.eval("(defnative sqlite3_open [filename@CStr ppDb@Ptr] I32)").unwrap();
+        lisp.eval("(defnative sqlite3_close [db@Ptr] I32)").unwrap();
+        lisp.eval("(def cell (malloc 8))").unwrap();
+        assert_eq!(lisp.eval(r#"(sqlite3_open ":memory:" cell)"#).unwrap(), "0");
+        lisp.eval("(def db (ptr-deref cell Ptr))").unwrap();
+        assert_eq!(lisp.eval("(null? db)").unwrap(), "false");
+        assert_eq!(itype(&mut lisp, "(ptr-deref cell Ptr)"), "CPtr^Boxed");
+        assert_eq!(lisp.eval("(sqlite3_close db)").unwrap(), "0");
+        assert_eq!(lisp.eval("(free cell)").unwrap(), "nil");
+    }
+
+    #[test]
+    fn ptr_set_and_ptr_deref_round_trip_scalars() {
+        let mut lisp = new_bare();
+        lisp.eval("(defnative malloc [n@USize] Ptr)").unwrap();
+        lisp.eval("(def buf (malloc 16))").unwrap();
+        assert_eq!(lisp.eval("(ptr-set! buf I32 (- 0 7))").unwrap(), "nil");
+        assert_eq!(lisp.eval("(ptr-deref buf I32)").unwrap(), "-7");
+        assert_eq!(itype(&mut lisp, "(ptr-deref buf I32)"), "Int^Native");
+        lisp.eval("(ptr-set! (ptr+ buf 8) F64 2.5)").unwrap();
+        assert_eq!(lisp.eval("(ptr-deref (ptr+ buf 8) F64)").unwrap(), "2.5");
+        // An Int promotes into a float slot, as it does at a native call.
+        lisp.eval("(ptr-set! (ptr+ buf 8) F64 3)").unwrap();
+        assert_eq!(lisp.eval("(= (ptr-deref (ptr+ buf 8) F64) 3.0)").unwrap(), "true");
+        // Narrow widths truncate on store and extend by signedness on load.
+        lisp.eval("(ptr-set! buf U8 200)").unwrap();
+        assert_eq!(lisp.eval("(ptr-deref buf U8)").unwrap(), "200");
+        assert_eq!(lisp.eval("(ptr-deref buf I8)").unwrap(), "-56");
+        assert_eq!(lisp.eval("(= (ptr+ buf 8) (ptr+ (ptr+ buf 4) 4))").unwrap(), "true");
+        assert_eq!(itype(&mut lisp, "(ptr+ buf 8)"), "CPtr^Boxed");
+    }
+
+    #[test]
+    fn ptr_access_traps_on_null_and_rejects_a_non_pointer_statically() {
+        let mut lisp = new_bare();
+        lisp.eval("(defnative getenv [n@CStr] Ptr)").unwrap();
+        lisp.eval(r#"(def dead (getenv "TANTALISP_NO_SUCH_VAR"))"#).unwrap();
+        let err = lisp.eval("(ptr-deref dead I32)").unwrap_err().to_string();
+        assert!(err.contains("ptr-deref") && err.contains("NULL"), "{err}");
+        let err = lisp.eval("(ptr-set! dead I32 1)").unwrap_err().to_string();
+        assert!(err.contains("ptr-set!") && err.contains("NULL"), "{err}");
+        let err = lisp.eval("(ptr-deref 42 I32)").unwrap_err().to_string();
+        assert!(err.contains("Ptr") && err.contains("Int"), "{err}");
+        let err = lisp.eval(r#"(ptr-set! dead I32 "x")"#).unwrap_err().to_string();
+        assert!(err.contains("String"), "{err}");
+        let err = lisp.eval("(ptr-deref dead Void)").unwrap_err().to_string();
+        assert!(err.contains("Void"), "{err}");
+        assert_eq!(lisp.eval("(+ 1 2)").unwrap(), "3");
+    }
+
+    #[test]
     fn a_wrapper_param_narrows_to_cptr_by_backward_inference() {
         let mut lisp = new_bare();
         lisp.eval("(defnative free [p@Ptr] Void)").unwrap();

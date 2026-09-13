@@ -1,9 +1,9 @@
 use std::collections::{HashMap, HashSet};
 
 use anyhow::{anyhow, bail, Result};
-use crate::ffi::ffi_types::{read_cparam, read_ctype};
+use crate::ffi::ffi_types::{CType, read_cparam, read_ctype};
 use crate::ir::compilation_state::CompilationState;
-use crate::ir::special_forms::{is_aget, is_alength, is_array, is_aset, is_at_op, is_def, is_defmacro, is_defnative, is_defprotocol, is_defsum, is_deftype, is_do, is_extend_type, is_fn, is_fn_type, is_if, is_in_ns, is_inferred_type, is_let, is_make_array, is_match, is_native_load, is_new, is_nil, is_prim_op, is_quote, is_satisfies, is_special_form};
+use crate::ir::special_forms::{is_aget, is_alength, is_array, is_aset, is_at_op, is_def, is_defmacro, is_defnative, is_defprotocol, is_defsum, is_deftype, is_do, is_extend_type, is_fn, is_fn_type, is_if, is_in_ns, is_inferred_type, is_let, is_make_array, is_match, is_native_load, is_new, is_nil, is_prim_op, is_ptr_deref, is_ptr_set, is_quote, is_satisfies, is_special_form};
 use crate::ir::type_applicator::{coerce, CoerceAction};
 use crate::ir::type_reader::read_type_in_scope;
 use crate::ir::ir_types::{Rep, TypeId, TypeRep};
@@ -416,6 +416,25 @@ impl<'n> IrLoweringContext<'n> {
             [e, ..] if is_alength(e) => bail!("alength: expected (alength array)"),
             [e, SExpr::Vector(bindings), body@..]
                 if is_let(e) => self.emit_let(bindings, body),
+            [e, ptr_e, ty_form] if is_ptr_deref(e) => {
+                let ptr = self.lower_expr(ptr_e)?;
+                let ctype = read_pointee_ctype("ptr-deref", ty_form)?;
+                let dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, Type::from(&ctype));
+                let dest_id = dest.id;
+                let bb = self.current_block()?;
+                bb.emit(Instruction::PtrLoad { dest, ptr, ctype });
+                Ok(dest_id)
+            }
+            [e, ..] if is_ptr_deref(e) => bail!("ptr-deref: expected (ptr-deref ptr CType)"),
+            [e, ptr_e, ty_form, val_e] if is_ptr_set(e) => {
+                let ptr = self.lower_expr(ptr_e)?;
+                let ctype = read_pointee_ctype("ptr-set!", ty_form)?;
+                let value = self.lower_expr(val_e)?;
+                let bb = self.current_block()?;
+                bb.emit(Instruction::PtrStore { ptr, ctype, value });
+                self.emit_nil()
+            }
+            [e, ..] if is_ptr_set(e) => bail!("ptr-set!: expected (ptr-set! ptr CType value)"),
             [e, SExpr::String(spec)] if is_native_load(e) => {
                 self.compilation_state.native_libs.load(spec)?;
                 self.emit_nil()
@@ -2734,4 +2753,15 @@ fn create_primop_wrapper(namespace: &mut CompilationState, op: &Operator, arity:
     };
     namespace.add_function(func);
     fn_id
+}
+
+/// The CTypes a pointer can be read or written as: every scalar, `CStr`, `Ptr`.
+/// `Void` has no size, and structs/arrays/fn pointers wait on their phases.
+fn read_pointee_ctype(op: &str, ty_form: &SExpr) -> Result<CType> {
+    let ctype = read_ctype(ty_form)?;
+    match ctype {
+        CType::Void | CType::Struct(_) | CType::Array(..) | CType::FnPtr { .. } =>
+            bail!("{op}: cannot access memory as {ctype:?}"),
+        _ => Ok(ctype),
+    }
 }

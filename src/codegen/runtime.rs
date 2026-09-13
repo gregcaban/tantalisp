@@ -2631,6 +2631,11 @@ pub extern "C" fn array_bounds_error_handler(idx: i64, len: i64) {
         "array index out of bounds: index {idx}, length {len}"));
 }
 
+pub extern "C" fn null_pointer_error_handler(op: *const std::os::raw::c_char) {
+    let op = unsafe { std::ffi::CStr::from_ptr(op) }.to_string_lossy();
+    set_runtime_error_if_unset(format!("{op}: NULL pointer"));
+}
+
 /// Box one element read from an array buffer (the generic/boxed access path
 /// and display both use this).
 unsafe fn array_elem_boxed(layout: *const ArrayLayout, i: usize) -> *mut LispValLayout {

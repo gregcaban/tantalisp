@@ -1183,6 +1183,7 @@ pub enum Operator {
         CharInt,
         IntChar,
         IsNull,
+        PtrAdd,
         // require ns
         Require,
         // Dynamic `.field` on an Any receiver — args are (receiver,
@@ -1249,6 +1250,7 @@ pub(crate) const PRIMOP_NAMES: &[(&str, Operator)] = &[
     ("char-int", Operator::CharInt),
     ("int-char", Operator::IntChar),
     ("null?", Operator::IsNull),
+    ("ptr+", Operator::PtrAdd),
     // require ns
     ("require", Operator::Require),
     // Collection constructors (list/cons already listed above)
@@ -1294,7 +1296,7 @@ impl Operator {
     pub(crate) fn boxed_arg_slots(&self) -> &'static [usize] {
         use Operator::*;
         match self {
-            MapKeys | MapVals | MapDissoc | SetRemove | IsNull => &[0],
+            MapKeys | MapVals | MapDissoc | SetRemove | IsNull | PtrAdd => &[0],
             MapMerge | SetUnion | SetIntersection | SetDifference => &[0, 1],
             _ => &[],
         }
@@ -1337,6 +1339,7 @@ impl Operator {
             CharInt => vec![Type::Char],
             IntChar => vec![Type::Int],
             IsNull => vec![Type::CPtr(None)],
+            PtrAdd => vec![Type::CPtr(None), Type::Int],
             Require => vec![Type::Any],
             RecordGetDyn => vec![Type::Any, Type::String],
         }
@@ -1478,6 +1481,7 @@ impl Operator {
             "char-int" => Some(Operator::CharInt),
             "int-char" => Some(Operator::IntChar),
             "null?" => Some(Operator::IsNull),
+            "ptr+" => Some(Operator::PtrAdd),
             // require ns
             "require" => Some(Operator::Require),
             // Collection constructors (list/cons already matched above)
@@ -1675,6 +1679,7 @@ impl Operator {
             CharInt => Type::Int,
             IntChar => Type::Char,
             IsNull => Type::Bool,
+            PtrAdd => Type::CPtr(None),
             Require => Type::Any, // returns nil
             RecordGetDyn => Type::Any, // unknown field of an unknown record
         }
