@@ -5486,6 +5486,47 @@ mod codegen_test {
     }
 
     #[test]
+    fn a_void_native_in_condition_position_is_statically_false() {
+        let mut lisp = new_bare();
+        lisp.eval("(defnative puts [s@CStr] Void)").unwrap();
+        assert_eq!(lisp.eval(r#"(if (puts "x") 1 2)"#).unwrap(), "2");
+        assert_eq!(lisp.eval(r#"(let [r (puts "x")] (if r 1 2))"#).unwrap(), "2");
+    }
+
+    #[test]
+    fn a_recursive_fn_calling_a_native_runs_end_to_end() {
+        let mut lisp = new_bare();
+        lisp.eval("(defnative fabs [x@F64] F64)").unwrap();
+        lisp.eval("(defnative labs [n@I64] I64)").unwrap();
+        lisp.eval("(def iterf (fn [x n] (if (= n 0) x (iterf (fabs x) (- n 1)))))").unwrap();
+        assert_eq!(lisp.eval("(iterf (- 0.0 1.5) 3)").unwrap(), "1.5");
+        lisp.eval("(def iteri (fn [x n] (if (= n 0) x (iteri (labs x) (- n 1)))))").unwrap();
+        assert_eq!(lisp.eval("(iteri (- 0 5) 3)").unwrap(), "5");
+        // An Any-typed arg specializes AT RUNTIME on its tag; the wrong tag
+        // fails the clone's static check, and THAT error must surface — not
+        // the generic "no function found for function_id=N".
+        lisp.eval(r#"(def xs (list "no" 9))"#).unwrap();
+        assert_eq!(lisp.eval("(iteri (first (rest xs)) 1)").unwrap(), "9");
+        let err = lisp.eval("(iteri (first xs) 1)").unwrap_err().to_string();
+        assert!(err.contains("labs") && err.contains("String"), "{err}");
+        // The same check at build time, on a concrete wrong arg.
+        let err = lisp.eval(r#"(iteri "no" 1)"#).unwrap_err().to_string();
+        assert!(err.contains("labs") && err.contains("String"), "{err}");
+        assert_eq!(lisp.eval("(iteri (- 0 7) 1)").unwrap(), "7");
+    }
+
+    #[test]
+    fn an_unannotated_param_narrows_to_the_native_slot_type() {
+        let mut lisp = new_bare();
+        lisp.eval("(defnative cos [x@F64] F64)").unwrap();
+        lisp.eval("(def deg (fn [x] (* (cos x) 57.3)))").unwrap();
+        lisp.eval("(def s (first (get (fn-type deg) :specializations)))").unwrap();
+        assert_eq!(lisp.eval("(get (first (get s :params)) :type)").unwrap(), "Float");
+        assert_eq!(lisp.eval("(get (first (get s :params)) :rep)").unwrap(), ":Native");
+        assert_eq!(lisp.eval("(deg 0.0)").unwrap(), "57.3");
+    }
+
+    #[test]
     fn a_wrapper_param_narrows_to_cptr_by_backward_inference() {
         let mut lisp = new_bare();
         lisp.eval("(defnative free [p@Ptr] Void)").unwrap();
