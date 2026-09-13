@@ -5839,6 +5839,15 @@ mod codegen_test {
     }
 
     #[test]
+    fn a_self_recursive_loop_through_a_by_value_native_does_not_grow_the_stack() {
+        let mut lisp = new_bare();
+        lisp.eval("(defnativestruct div_t [quot@I32 rem@I32])").unwrap();
+        lisp.eval("(defnative div [n@I32 d@I32] div_t)").unwrap();
+        lisp.eval("(def spin (fn [n acc] (if (> n 0) (spin (- n 1) (+ acc (.rem (div n 7)))) acc)))").unwrap();
+        assert_eq!(lisp.eval("(spin 200000 0)").unwrap(), "599997");
+    }
+
+    #[test]
     #[cfg(target_os = "macos")]
     fn a_by_value_native_checks_its_struct_and_works_as_a_value() {
         let mut lisp = new_by_value_lisp();
