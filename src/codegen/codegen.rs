@@ -5,7 +5,7 @@ use std::{
 
 use crate::{
     Backend, Tantalisp, codegen::{orc_jit::LLJit, runtime::{
-        self, DispatchCache, JitCompilerHandle, TAG_FLOAT, TAG_KEYWORD, TAG_LIST, TAG_RECORD, TAG_SYMBOL, alloc_closure, alloc_cons_cell, alloc_lisp_val, alloc_string, lisp_val_decref, lisp_val_incref, lisp_val_print_refcount, runtime_equals, runtime_get_var, runtime_list_concat, runtime_lookup_fn, runtime_map_assoc, runtime_map_contains, runtime_map_dissoc, runtime_map_get, runtime_map_keys, runtime_map_len, runtime_map_merge, runtime_map_new, runtime_map_vals, runtime_nano_time, runtime_poly_assoc, runtime_poly_conj, runtime_poly_contains, runtime_poly_count, runtime_poly_empty_q, runtime_poly_first, runtime_poly_get, runtime_poly_get_default, runtime_poly_nth, runtime_poly_nth_default, runtime_poly_rest, runtime_poly_seq, runtime_println, runtime_register_fn, runtime_require, runtime_set_add, runtime_set_contains, runtime_set_difference, runtime_set_intersection, runtime_set_len, runtime_set_new, runtime_set_remove, runtime_set_union, runtime_set_var, runtime_specialize_and_call, runtime_str, runtime_string_from_cstr, runtime_type_keyword, runtime_vector_get, runtime_vector_len, runtime_vector_new, runtime_vector_push, runtime_vector_set, type_assert_error_handler, value_not_a_function_error_handler
+        self, DispatchCache, JitCompilerHandle, TAG_FLOAT, TAG_KEYWORD, TAG_LIST, TAG_PTR, TAG_RECORD, TAG_SYMBOL, alloc_closure, alloc_cons_cell, alloc_lisp_val, alloc_string, lisp_val_decref, lisp_val_incref, lisp_val_print_refcount, runtime_equals, runtime_get_var, runtime_list_concat, runtime_lookup_fn, runtime_map_assoc, runtime_map_contains, runtime_map_dissoc, runtime_map_get, runtime_map_keys, runtime_map_len, runtime_map_merge, runtime_map_new, runtime_map_vals, runtime_nano_time, runtime_poly_assoc, runtime_poly_conj, runtime_poly_contains, runtime_poly_count, runtime_poly_empty_q, runtime_poly_first, runtime_poly_get, runtime_poly_get_default, runtime_poly_nth, runtime_poly_nth_default, runtime_poly_rest, runtime_poly_seq, runtime_println, runtime_register_fn, runtime_require, runtime_set_add, runtime_set_contains, runtime_set_difference, runtime_set_intersection, runtime_set_len, runtime_set_new, runtime_set_remove, runtime_set_union, runtime_set_var, runtime_specialize_and_call, runtime_str, runtime_string_from_cstr, runtime_type_keyword, runtime_vector_get, runtime_vector_len, runtime_vector_new, runtime_vector_push, runtime_vector_set, type_assert_error_handler, value_not_a_function_error_handler
     }}, ffi::ffi_types::CType, ir::{
         abstract_interpreter::AbstractInterpreter, compilation_state::{CompilationState, SpecKey}, instructions::{self, Function, Instruction, Terminator}, ir_types::{BlockId, Constant, FunctionId, FunctionSpecializationInterner, Operator, Rep, SpecAbi, SpecializationKey, SsaId, SymbolId, Type, TypeId as IrTypeId, TypeRep, TypedValue}, lower_to_ir, ref_count_optimizer::RefCountOptimizer, type_applicator::{CoerceAction, TypeApplicator, coerce}
     }, parser::SExpr
@@ -729,6 +729,7 @@ impl<'ctx> CodeGen<'ctx> {
             TAG_VECTOR => Ok(Type::vector_of_any()),
             TAG_MAP => Ok(Type::map_of_any()),
             TAG_SET => Ok(Type::set_of_any()),
+            TAG_PTR => Ok(Type::CPtr(None)),
             // The tag byte alone cannot name a specific Record(tid) — the id
             // lives in the payload. `Any` is correct-but-unspecialized for the
             // function-dispatch cache; the method-dispatch cache (Phase P)
@@ -2409,6 +2410,7 @@ the function batch was discarded and the session continues", f.name);
             CType::F32 =>
                 self.builder.build_float_ext(val.into_float_value(), self.ctx.f64_type(), "c_fpext")?.into(),
             CType::I64 | CType::U64 | CType::USize | CType::F64 => val,
+            CType::Ptr => self.box_ptr(val.into_pointer_value())?.into(),
             other => bail!("{other:?} cannot cross a native return yet"),
         })
     }
@@ -2430,6 +2432,11 @@ the function batch was discarded and the session continues", f.name);
           CType::CStr => {
               let ptr = val.into_pointer_value();
               self.lisp_val_check_tag(ptr, TAG_STRING)?;
+              self.lisp_val_data_as_ptr(ptr)?.into()
+          }
+          CType::Ptr => {
+              let ptr = val.into_pointer_value();
+              self.lisp_val_check_tag(ptr, TAG_PTR)?;
               self.lisp_val_data_as_ptr(ptr)?.into()
           }
           CType::I64 | CType::U64 | CType::USize | CType::F64 => val,
@@ -3244,6 +3251,14 @@ the function batch was discarded and the session continues", f.name);
                 if args.len() != 1 { bail!("int-char expects 1 argument"); }
                 Ok(self.get_int_operand(args[0])?.into())
             }
+            Operator::IsNull => {
+                if args.len() != 1 { bail!("null? expects 1 argument"); }
+                let ptr = self.lookup_ssa_id(&args[0])?.into_pointer_value();
+                self.lisp_val_check_tag(ptr, TAG_PTR)?;
+                let data = self.lisp_val_data(ptr)?;
+                Ok(self.builder.build_int_compare(
+                    IntPredicate::EQ, data, self.ctx.i64_type().const_zero(), "is_null")?.into())
+            }
             Operator::CharInt => {
                 if args.len() != 1 { bail!("char-int expects 1 argument"); }
                 let c = self.ensure_boxed(&args[0])?;
@@ -3403,6 +3418,14 @@ the function batch was discarded and the session continues", f.name);
         self.lisp_val_set_tag(new_lisp_val_ptr, TAG_INT)?;
         // value is already i64 — store directly into the i64 data field
         self.lisp_val_set_int_data(new_lisp_val_ptr, value)?;
+        Ok(new_lisp_val_ptr)
+    }
+
+    fn box_ptr(&mut self, value: PointerValue<'ctx>) -> Result<PointerValue<'ctx>> {
+        let new_lisp_val_ptr = self.alloc_lisp_val()?;
+        self.lisp_val_set_tag(new_lisp_val_ptr, TAG_PTR)?;
+        let addr = self.builder.build_ptr_to_int(value, self.ctx.i64_type(), "ptr_to_int")?;
+        self.lisp_val_set_int_data(new_lisp_val_ptr, addr)?;
         Ok(new_lisp_val_ptr)
     }
 
@@ -3735,13 +3758,16 @@ the function batch was discarded and the session continues", f.name);
                 self.warn(msg);
                 Ok(self.ctx.bool_type().const_int(1, false))
             }
-            // Everything boxed with a possibly-falsy runtime value (nil, false):
-            // …a protocol-BOUNDED value included. The bound says which methods
-            // resolve, never which tag arrived, and nil-punning means a
+            // Everything boxed with a possibly-falsy runtime value (nil, false,
+            // NULL): …a protocol-BOUNDED value included. The bound says which
+            // methods resolve, never which tag arrived, and nil-punning means a
             // `(Seq T)` may well be nil — so the test is the runtime one.
             // (Reachable since Phase B c3 gives a bounded generic clone real
             // Protocol-typed SSAs; `(if s …)` in such a body lands here.)
-            Type::Bool | Type::Any | Type::Union(..) | Type::Protocol(..) =>
+            // A CPtr is concrete like Bool and, like Bool, has a falsy
+            // inhabitant (NULL) — so it takes the runtime test, not the
+            // collection fold above: `(if p …)` is a C idiom, not a mistake.
+            Type::Bool | Type::Any | Type::Union(..) | Type::Protocol(..) | Type::CPtr(_) =>
                 self.lisp_val_to_truthy(pred_val.into_pointer_value()),
             Type::Bottom | Type::Numeric | Type::Var(_) => unreachable!(),
         }
@@ -3749,7 +3775,8 @@ the function batch was discarded and the session continues", f.name);
 
 
     /// Convert any LispVal to a boolean for use in conditionals
-    /// Falsy values: nil (tag 4) and false (tag 1 with data=0)
+    /// Falsy values: nil (tag 4), false (tag 1 with data=0), and a NULL
+    /// pointer (TAG_PTR with data=0)
     /// Truthy values: everything else (ints, non-empty strings, lists, lambdas, true)
     fn lisp_val_to_truthy(&mut self, lisp_val_ptr: PointerValue<'ctx>) -> Result<IntValue<'ctx>> {
         let tag = self.lisp_val_tag(lisp_val_ptr)?;
@@ -3770,6 +3797,14 @@ the function batch was discarded and the session continues", f.name);
             "is_bool_tag"
         )?;
 
+        // Check if tag == TAG_PTR AND data == 0
+        let is_ptr_tag = self.builder.build_int_compare(
+            IntPredicate::EQ,
+            tag,
+            self.ctx.i8_type().const_int(TAG_PTR as u64, false),
+            "is_ptr_tag"
+        )?;
+
         let data = self.lisp_val_data(lisp_val_ptr)?;
         let is_zero = self.builder.build_int_compare(
             IntPredicate::EQ,
@@ -3779,9 +3814,12 @@ the function batch was discarded and the session continues", f.name);
         )?;
 
         let is_false_bool = self.builder.build_and(is_bool, is_zero, "is_false_bool")?;
+        let is_null_ptr = self.builder.build_and(is_ptr_tag, is_zero, "is_null_ptr")?;
 
-        // Falsy if: is_nil OR is_false_bool
+        // Falsy if: is_nil OR is_false_bool OR is_null_ptr
         let is_falsy = self.builder.build_or(is_nil, is_false_bool, "is_falsy")?;
+        let is_falsy = self.builder.build_or(is_falsy, is_null_ptr, "is_falsy")?;
+
 
         // Truthy is the opposite of falsy
         let is_truthy = self.builder.build_not(is_falsy, "is_truthy")?;
@@ -4144,6 +4182,7 @@ fn lisp_val_to_string(lisp_val_ptr: *mut LispValLayout) -> Result<String> {
         // execution window), positional otherwise.
         TAG_RECORD => Ok(runtime::lisp_val_to_display_string(lisp_val_ptr)),
         runtime::TAG_ARRAY => Ok(runtime::lisp_val_to_display_string(lisp_val_ptr)),
+        TAG_PTR => Ok(runtime::lisp_val_to_display_string(lisp_val_ptr)),
         _ => bail!(
             "Returning other LispVal types not implemented yet, found: {}",
             lisp_val.tag
@@ -4235,6 +4274,7 @@ pub fn lisp_val_to_sexpr(lisp_val_ptr: *mut LispValLayout) -> Result<SExpr> {
         TAG_RECORD => Ok(SExpr::symbol(&format!(
             "#<record:{}>", runtime::runtime_record_type_id(lisp_val_ptr)))),
         runtime::TAG_ARRAY => Ok(SExpr::symbol("#<array>")),
+        TAG_PTR => Ok(SExpr::symbol("#<ptr>")),
         TAG_VECTOR => {
             let tl_vec = unsafe { &*(lisp_val.data as *const runtime::TlVector) };
             let mut items = vec![];

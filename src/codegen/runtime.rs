@@ -15,7 +15,8 @@ pub const TAG_SET: u8 = 8;
 pub const TAG_SYMBOL: u8 =  9;
 pub const TAG_KEYWORD: u8 =  10;
 pub const TAG_FLOAT: u8 = 11;
-// 12–13 reserved for FFI (Ptr/CStruct, ffi.md — not landed).
+pub const TAG_PTR: u8 = 12;
+// 13 reserved for FFI (Ptr/CStruct, ffi.md — not landed).
 /// Native array (native-arrays.md): fixed-length contiguous MUTABLE buffer
 /// of unboxed scalars — claims the slot ffi.md reserved for TAG_CARRAY
 /// because they are the same object. Payload is `*mut ArrayLayout`.
@@ -32,6 +33,7 @@ pub fn array_dispatch_tag(elem_tag: u8) -> u8 { TAG_ARRAY_DISPATCH_BASE + elem_t
 /// `function_id`. See user-defined-types §6.1.
 pub const TAG_RECORD: u8 = 15;
 pub const TAG_CHAR: u8 = 16;
+
 
 // ┌─────────────────┐
 // │ LispVal         │
@@ -1703,6 +1705,7 @@ fn lisp_val_equal(a: *mut LispValLayout, b: *mut LispValLayout) -> bool {
             // value breaks on the next write (Clojure's arrays agree).
             // Elementwise compare explicitly via (= (vec a) (vec b)).
             (TAG_ARRAY, TAG_ARRAY) => (*a).data == (*b).data,
+            (TAG_PTR, TAG_PTR) => (*a).data == (*b).data,
             (TAG_SYMBOL, TAG_SYMBOL) =>  lisp_val_data_as_string(a) == lisp_val_data_as_string(b),
             (TAG_KEYWORD, TAG_KEYWORD) =>  lisp_val_data_as_string(a) == lisp_val_data_as_string(b),
             (TAG_STRING, TAG_STRING) =>  lisp_val_data_as_string(a) == lisp_val_data_as_string(b),
@@ -2727,6 +2730,7 @@ pub(crate) fn tag_name(tag: u8) -> &'static str {
         TAG_SET => "Set",
         TAG_NIL => "Nil",
         TAG_ARRAY => "Array",
+        TAG_PTR => "Ptr",
         TAG_RECORD => "Record",
         TAG_LAMBDA => "Function",
         TAG_SYMBOL => "Symbol",
@@ -2991,6 +2995,7 @@ pub fn lisp_val_to_display_string(val: *mut LispValLayout) -> String {
                 format!("#array<{}>[{}{} : {}]",
                     tag_name((*layout).elem_tag), elems.join(" "), ellipsis, len)
             }
+            TAG_PTR => format!("#<ptr {:#x}>", (*val).data),
             TAG_RECORD => {
                 // A user Show impl wins over the default form (Show c2) —
                 // this covers every display site at once: REPL results,
@@ -3122,6 +3127,9 @@ fn free_lisp_val(val: *mut LispValLayout) {
         TAG_INT | TAG_FLOAT | TAG_CHAR | TAG_BOOL | TAG_NIL => {
             // No internal data to free
             // Note: LispVal wrapper is freed by caller (lisp_val_decref)
+        }
+        TAG_PTR => {
+            // The pointee is C's (no :owned/:free yet) — only the shell goes
         }
         _ => {
             panic!("FATAL: Attempted to free LispVal with unknown tag {}", tag);

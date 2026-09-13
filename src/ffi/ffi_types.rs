@@ -71,7 +71,7 @@ impl From<&CType> for Type {
                 params: args.iter().map(Type::from).collect(),
                 return_type: Box::new(Type::from(return_type.as_ref())),
             },
-            _ => Type::Any,           
+            CType::Ptr => Type::CPtr(None),          
         }
     }
 }
