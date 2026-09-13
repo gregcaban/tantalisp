@@ -50,7 +50,12 @@ pub const TAG_CHAR: u8 = 16;
 #[repr(C)]
 pub struct LispValLayout {
     pub(crate) tag: u8,
-    _padding: [u8; 7], // Explicit padding to align the next field to 8 bytes
+    _pad: [u8; 3],
+    /// For a TAG_PTR value: the `defnativestruct` it points at, stored as
+    /// `tid + 1` so a zeroed header reads as untyped (a void*). This is the
+    /// runtime half of `Type::CPtr(Some(tid))`, as `RecordLayout::type_id`
+    /// is of `Type::Record`. Zero for every other tag.
+    pub(crate) type_id: u32,
     pub(crate) data: i64,
     pub refcount: i32,
 }
@@ -654,6 +659,11 @@ fn method_type_key(arg: *mut LispValLayout) -> u64 {
         if tag == TAG_RECORD {
             let layout = (*arg).data as *const RecordLayout;
             (tag as u64) | (((*layout).type_id as u64) << 8)
+        } else if tag == TAG_PTR {
+            // The header's `tid + 1` encoding goes through unchanged, so a
+            // void* keys as the bare tag and `(extend-type Point …)` sees
+            // its own struct pointers.
+            (tag as u64) | (((*arg).type_id as u64) << 8)
         } else if tag == TAG_ARRAY {
             // Same two-level shape as records: the payload half is the
             // element tag (bounded — four values).
@@ -944,7 +954,8 @@ pub extern "C" fn alloc_lisp_val() -> *mut LispValLayout {
     // use our GlobalAllocator
     Box::into_raw(Box::new(LispValLayout {
         tag: TAG_NIL,
-        _padding: [0; 7],
+        _pad: [0; 3],
+        type_id: 0,
         data: 0,
         refcount: 1,
     }))
@@ -977,7 +988,8 @@ fn empty_list_singleton() -> *mut LispValLayout {
     *CELL.get_or_init(|| {
         Box::into_raw(Box::new(LispValLayout {
             tag: TAG_LIST,
-            _padding: [0; 7],
+            _pad: [0; 3],
+            type_id: 0,
             data: 0, // no cons cell: this is what "empty" MEANS here
             refcount: IMMORTAL_RC, // never freed, never written
         })) as usize
@@ -2895,11 +2907,10 @@ pub extern "C" fn runtime_type_keyword(val: *mut LispValLayout) -> *mut LispValL
     let name = if val.is_null() {
         "Nil".to_string()
     } else {
-        let tag = unsafe { (*val).tag };
-        if tag == TAG_RECORD {
-            record_type_name(val).unwrap_or_else(|| "Record".to_string())
-        } else {
-            tag_name(tag).to_string()
+        match unsafe { (*val).tag } {
+            TAG_RECORD => record_type_name(val).unwrap_or_else(|| "Record".to_string()),
+            TAG_PTR => lisp_val_type_id(val).and_then(type_def_name).unwrap_or_else(|| "Ptr".to_string()),
+            tag => tag_name(tag).to_string(),
         }
     };
     let result = alloc_lisp_val();
@@ -2915,10 +2926,6 @@ pub extern "C" fn runtime_type_keyword(val: *mut LispValLayout) -> *mut LispValL
 /// `ACTIVE_TANTALISP` hook `record_show_string` uses. `None` outside an
 /// execution window or for an unregistered `type_id`.
 fn record_type_name(val: *mut LispValLayout) -> Option<String> {
-    let ptr = ACTIVE_TANTALISP.with(|slot| slot.get());
-    if ptr.is_null() {
-        return None;
-    }
     let type_id = unsafe {
         let layout = (*val).data as *const RecordLayout;
         if layout.is_null() {
@@ -2926,10 +2933,39 @@ fn record_type_name(val: *mut LispValLayout) -> Option<String> {
         }
         (*layout).type_id
     };
+    type_def_name(crate::ir::ir_types::TypeId(type_id))
+}
+
+/// The def-table name of a `TypeId`, through `ACTIVE_TANTALISP`; `None`
+/// outside an execution window or for an unregistered id.
+fn type_def_name(tid: crate::ir::ir_types::TypeId) -> Option<String> {
+    let ptr = ACTIVE_TANTALISP.with(|slot| slot.get());
+    if ptr.is_null() {
+        return None;
+    }
     let t = unsafe { &*(ptr as *const Tantalisp) };
-    t.namespaces
-        .type_def(crate::ir::ir_types::TypeId(type_id))
-        .map(|d| d.name().to_string())
+    t.namespaces.type_def(tid).map(|d| d.name().to_string())
+}
+
+pub(crate) fn header_type_id(tid: crate::ir::ir_types::TypeId) -> u32 {
+    tid.0 + 1
+}
+
+/// The struct a TAG_PTR value was stamped with, if any (see `LispValLayout::type_id`).
+pub(crate) fn lisp_val_type_id(val: *mut LispValLayout) -> Option<crate::ir::ir_types::TypeId> {
+    unsafe { (*val).type_id.checked_sub(1).map(crate::ir::ir_types::TypeId) }
+}
+
+unsafe extern "C" {
+    fn calloc(count: usize, size: usize) -> *mut std::ffi::c_void;
+}
+
+/// Zeroed C memory for a `defnativestruct` constructor. `calloc`, not the
+/// Rust allocator, so a `(free p)` through libc matches it. Owned by nobody
+/// until `:owned` lands (ffi-implementation step 19).
+#[unsafe(no_mangle)]
+pub extern "C" fn runtime_cstruct_alloc(size: u64) -> *mut u8 {
+    unsafe { calloc(1, size.max(1) as usize) as *mut u8 }
 }
 
 /// `(array T v1 v2 …)` / `(array T coll)` — build from values, or copy from
@@ -3135,7 +3171,10 @@ pub fn lisp_val_to_display_string(val: *mut LispValLayout) -> String {
                 format!("#array<{}>[{}{} : {}]",
                     tag_name((*layout).elem_tag), elems.join(" "), ellipsis, len)
             }
-            TAG_PTR => format!("#<ptr {:#x}>", (*val).data),
+            TAG_PTR => match lisp_val_type_id(val).and_then(type_def_name) {
+                Some(name) => format!("#<{name} {:#x}>", (*val).data),
+                None => format!("#<ptr {:#x}>", (*val).data),
+            },
             TAG_RECORD => {
                 // A user Show impl wins over the default form (Show c2) —
                 // this covers every display site at once: REPL results,

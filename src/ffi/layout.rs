@@ -15,6 +15,15 @@ pub struct StructLayout {
     pub align: u64,
 }
 
+/// One field's place in C memory, as an instruction carries it: the IR is
+/// self-describing so codegen never consults the def table.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FieldSlot {
+    pub offset: u64,
+    pub size: u64,
+    pub ctype: CType,
+}
+
 pub fn struct_layout(fields: &[(String, CType)], nss: &Namespaces) -> Result<StructLayout> {
     let mut offsets = Vec::with_capacity(fields.len());
     let mut size = 0u64;
