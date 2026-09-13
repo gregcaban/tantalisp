@@ -937,6 +937,16 @@ mod codegen_test {
     }
 
     #[test]
+    fn concat_walks_vectors_and_rejects_what_it_cannot_walk() {
+        let mut lisp = new_bare();
+        assert_eq!(lisp.eval("(concat (list 1) [2 3])").unwrap(), "(1 2 3)");
+        assert_eq!(lisp.eval("(concat [1 2] (list 3) [])").unwrap(), "(1 2 3)");
+        let err = lisp.eval("(concat (list 1) \"ab\")").unwrap_err().to_string();
+        assert!(err.contains("concat") && err.contains("list or vector"), "{err}");
+        assert_eq!(lisp.eval("(+ 1 2)").unwrap(), "3");
+    }
+
+    #[test]
     fn test_primop_concat_empty() {
         // `()`, not nil — and the same VALUE as `'()`, which is what
         // `is_list_end` and the builders now guarantee.

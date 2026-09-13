@@ -1244,7 +1244,13 @@ pub extern "C" fn runtime_list_concat(lists: *const *mut LispValLayout, count: u
             if tag == TAG_NIL {
                 break;
             }
+            if tag == TAG_VECTOR {
+                let tl_vec = unsafe { &*((*current).data as *const TlVector) };
+                elements.extend(tl_vec.0.iter().map(|rc| rc.share_out()));
+                break;
+            }
             if tag != TAG_LIST {
+                set_runtime_error_if_unset(format!("concat: expected a list or vector, found {}", tag_name(tag)));
                 break;
             }
             let cons = unsafe { (*current).data as *mut ConsCellLayout };
