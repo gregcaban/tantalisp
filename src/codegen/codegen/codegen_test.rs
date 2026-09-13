@@ -5599,6 +5599,11 @@ mod codegen_test {
         assert_eq!(lisp.eval("(ptr-deref buf I8)").unwrap(), "-56");
         assert_eq!(lisp.eval("(= (ptr+ buf 8) (ptr+ (ptr+ buf 4) 4))").unwrap(), "true");
         assert_eq!(itype(&mut lisp, "(ptr+ buf 8)"), "CPtr^Boxed");
+        // A CStr store copies the bytes into C memory: the temporary Lisp
+        // string is released after the form, and the read must still work.
+        lisp.eval(r#"(ptr-set! buf CStr (str "se" "ven"))"#).unwrap();
+        lisp.eval("(def junk (str \"abc\" \"def\"))").unwrap();
+        assert_eq!(lisp.eval("(ptr-deref buf CStr)").unwrap(), "seven");
     }
 
     #[test]
@@ -5772,6 +5777,75 @@ mod codegen_test {
         lisp.eval("(defnativestruct H)").unwrap();
         let err = lisp.eval("(H.)").unwrap_err().to_string();
         assert!(err.contains("opaque"), "{err}");
+    }
+
+    #[test]
+    fn a_struct_field_read_is_a_native_load_at_its_offset() {
+        let mut lisp = new_bare();
+        lisp.eval("(defnativestruct Point [x@F64 y@F64])").unwrap();
+        lisp.eval("(def p (Point. 1.5 2.5))").unwrap();
+        assert_eq!(lisp.eval("(.x p)").unwrap(), "1.5");
+        assert_eq!(lisp.eval("(.y p)").unwrap(), "2.5");
+        assert_eq!(itype(&mut lisp, "(.x p)"), "Float^Native");
+        assert_eq!(lisp.eval("(+ (.x p) (.y p))").unwrap(), "4.0");
+        lisp.eval("(defnativestruct Mixed [c@I8 n@I64 s@CStr])").unwrap();
+        lisp.eval(r#"(def m (Mixed. -3 7 "seven"))"#).unwrap();
+        assert_eq!(lisp.eval("(.c m)").unwrap(), "-3");
+        assert_eq!(lisp.eval("(.n m)").unwrap(), "7");
+        assert_eq!(itype(&mut lisp, "(.n m)"), "Int^Native");
+        assert_eq!(lisp.eval("(.s m)").unwrap(), "seven");
+        // Field names are checked against the definition, statically.
+        let err = lisp.eval("(.z p)").unwrap_err().to_string();
+        assert!(err.contains(":z") && err.contains("Point"), "{err}");
+        // A void* has no fields: the fix is an annotation, and the error says so.
+        let err = lisp.eval("(.x NULL)").unwrap_err().to_string();
+        assert!(err.contains("void*") && err.contains("p@Point"), "{err}");
+        // A NULL struct pointer traps gracefully.
+        lisp.eval("(def fx (fn [p@Point] (.x p)))").unwrap();
+        let err = lisp.eval("(fx NULL)").unwrap_err().to_string();
+        assert!(err.contains("NULL"), "{err}");
+        assert_eq!(lisp.eval("(fx p)").unwrap(), "1.5");
+    }
+
+    #[test]
+    fn an_embedded_struct_field_is_a_pointer_into_its_parent() {
+        let mut lisp = new_bare();
+        lisp.eval("(defnativestruct V2 [x@F32 y@F32])").unwrap();
+        lisp.eval("(defnativestruct Cam [offset@V2 zoom@F32])").unwrap();
+        lisp.eval("(def c (Cam. (V2. 1 2) 3))").unwrap();
+        assert_eq!(itype(&mut lisp, "(.offset c)"), "(Ptr V2)^Boxed");
+        assert_eq!(lisp.eval("(type (.offset c))").unwrap(), ":V2");
+        assert_eq!(lisp.eval("(= (.y (.offset c)) 2.0)").unwrap(), "true");
+        assert_eq!(lisp.eval("(= (.zoom c) 3.0)").unwrap(), "true");
+        // Into the parent, not a copy: a write through it is visible in the parent.
+        lisp.eval("(ptr-set! (.offset c) F32 9)").unwrap();
+        assert_eq!(lisp.eval("(= (.x (.offset c)) 9.0)").unwrap(), "true");
+        assert_eq!(lisp.eval("(= (ptr-deref c F32) 9.0)").unwrap(), "true");
+    }
+
+    #[test]
+    fn a_field_read_on_a_pointer_stamped_with_another_struct_traps_gracefully() {
+        let mut lisp = new_bare();
+        lisp.eval("(defnativestruct Point [x@F64 y@F64])").unwrap();
+        lisp.eval("(defnativestruct Other [n@I32])").unwrap();
+        lisp.eval("(def n-of (fn [o@Other] (.n o)))").unwrap();
+        // Statically a Point* never reaches an Other param (that is a
+        // compile error). A phi over two struct pointers is a void*, which a
+        // declared Other* accepts (C's rule) — so the header decides.
+        let err = lisp.eval("(n-of (Point. 1 2))").unwrap_err().to_string();
+        assert!(err.contains("(Ptr Other)") && err.contains("(Ptr Point)"), "{err}");
+        lisp.eval("(def pick (fn [c] (if c (Point. 1 2) (Other. 5))))").unwrap();
+        assert_eq!(itype(&mut lisp, "(pick true)"), "CPtr^Boxed");
+        lisp.eval("(def relay (fn [x] (n-of x)))").unwrap();
+        assert_eq!(lisp.eval("(relay (pick false))").unwrap(), "5");
+        let err = lisp.eval("(relay (pick true))").unwrap_err().to_string();
+        assert!(err.contains("expected a Other") && err.contains("found a Point"), "{err}");
+        // An unstamped void* is the programmer's word, and passes.
+        lisp.eval("(defnative malloc [n@USize] Ptr)").unwrap();
+        lisp.eval("(def raw (malloc 8))").unwrap();
+        lisp.eval("(ptr-set! raw I32 11)").unwrap();
+        assert_eq!(lisp.eval("(relay raw)").unwrap(), "11");
+        assert_eq!(lisp.eval("(+ 1 2)").unwrap(), "3");
     }
 
     #[test]
