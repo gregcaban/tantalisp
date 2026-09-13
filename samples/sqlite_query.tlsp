@@ -1,0 +1,76 @@
+;; sqlite through the C FFI (proposals/ffi.md) as a requireable namespace:
+;;
+;;   (ns app (:require [samples.sqlite_query :refer [open-db exec query close-db]]))
+;;   (def db (open-db ":memory:"))
+;;   (exec db "CREATE TABLE t(n INT)")
+;;   (query db "SELECT * FROM t")        ; => a vector of row vectors
+;;
+;; No bindings generator yet: every C function is declared by hand, NULL is
+;; read out of a zeroed cell, and 100 is SQLITE_ROW. import-native (D1/D2)
+;; removes all three. See samples/sqlite_query_demo.tlsp.
+(in-ns samples.sqlite_query)
+
+(defnative malloc [n@USize] Ptr)
+(defnative free [p@Ptr] Void)
+(def zero (malloc 8))
+(ptr-set! zero I64 0)
+(def NULL (ptr-deref zero Ptr))
+
+(native-load "sqlite3")
+(defnative sqlite3_open [filename@CStr ppDb@Ptr] I32)
+(defnative sqlite3_close [db@Ptr] I32)
+(defnative sqlite3_exec [db@Ptr sql@CStr cb@Ptr arg@Ptr errmsg@Ptr] I32)
+(defnative sqlite3_prepare_v2 [db@Ptr sql@CStr n@I32 ppStmt@Ptr pzTail@Ptr] I32)
+(defnative sqlite3_step [stmt@Ptr] I32)
+(defnative sqlite3_finalize [stmt@Ptr] I32)
+(defnative sqlite3_column_count [stmt@Ptr] I32)
+(defnative sqlite3_column_type [stmt@Ptr col@I32] I32)
+(defnative sqlite3_column_int [stmt@Ptr col@I32] I32)
+(defnative sqlite3_column_double [stmt@Ptr col@I32] F64)
+(defnative sqlite3_column_text [stmt@Ptr col@I32] CStr)
+
+;; (open-db path) => a db handle (Ptr); ":memory:" for an in-memory database.
+(defn open-db [path]
+  (let [cell (malloc 8)]
+    (sqlite3_open path cell)
+    (let [db (ptr-deref cell Ptr)]
+      (free cell)
+      db)))
+
+;; (exec db sql) => sqlite result code, 0 on success. For statements
+;; without a result set.
+(defn exec [db sql]
+  (sqlite3_exec db sql NULL NULL NULL))
+
+;; One column of the current row, by its sqlite type:
+;; 1 INTEGER, 2 FLOAT, 3 TEXT, 5 NULL.
+(defn column-value [stmt i]
+  (let [t (sqlite3_column_type stmt i)]
+    (cond (= t 1) (sqlite3_column_int stmt i)
+          (= t 2) (sqlite3_column_double stmt i)
+          (= t 3) (sqlite3_column_text stmt i)
+          :else   nil)))
+
+(defn row-values [stmt n i acc]
+  (if (< i n)
+    (row-values stmt n (+ i 1) (conj acc (column-value stmt i)))
+    acc))
+
+(defn collect-rows [stmt n acc]
+  (if (= (sqlite3_step stmt) 100)
+    (collect-rows stmt n (conj acc (row-values stmt n 0 [])))
+    acc))
+
+;; (query db sql) => a vector of rows, each a vector of column values.
+(defn query [db sql]
+  (let [cell (malloc 8)
+        rc   (sqlite3_prepare_v2 db sql (- 0 1) cell NULL)
+        stmt (ptr-deref cell Ptr)
+        rows (if (= rc 0) (collect-rows stmt (sqlite3_column_count stmt) []) [])]
+    (sqlite3_finalize stmt)
+    (free cell)
+    rows))
+
+;; (close-db db) => sqlite result code.
+(defn close-db [db]
+  (sqlite3_close db))

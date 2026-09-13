@@ -1,0 +1,10 @@
+;;   tantalisp --file samples/sqlite_query_demo.tlsp     (from the repo root)
+(ns samples.sqlite_query_demo
+  (:require [samples.sqlite_query :refer [open-db exec query close-db]]))
+
+(def db (open-db ":memory:"))
+(exec db "CREATE TABLE t(name TEXT, n INT, w REAL); INSERT INTO t VALUES ('lisp', 6, 1.5), ('c', 7, NULL)")
+(println (query db "SELECT name, n * 7, w FROM t ORDER BY n"))   ; [[lisp 42 1.5] [c 49 nil]]
+(println (query db "SELECT count(*) FROM t"))                    ; [[2]]
+(println (query db "SELECT * FROM t WHERE n > 100"))             ; []
+(close-db db)
