@@ -2412,53 +2412,99 @@ the function batch was discarded and the session continues", f.name);
 
     fn emit_native_ffi_call(&mut self, cs: &CompilationState, dest: &TypedValue, nat_fn: &NativeFunction,
                             cif: usize, args: &[SsaId]) -> Result<()> {
-        let arg_addrs = self.entry_alloca(self.ptr_type.array_type(args.len() as u32).into(), "ffi_args")?;
-        for (i, ((_, ct), a)) in nat_fn.params.iter().zip(args).enumerate() {
-            let addr = match ct {
-                CType::Struct(tid) => self.checked_c_pointer(a, "native call", Some(*tid))?,
+        let thunk = self.ffi_thunk(cs, nat_fn, cif)?;
+        let mut call_args: Vec<BasicMetadataValueEnum> = Vec::with_capacity(args.len() + 1);
+        for ((_, ct), a) in nat_fn.params.iter().zip(args) {
+            let arg: BasicValueEnum = match ct {
+                CType::Struct(tid) => self.checked_c_pointer(a, "native call", Some(*tid))?.into(),
                 ct => {
                     let val = *self.lookup_ssa_id(a)?;
-                    let c_val = self.to_c(ct, val)?;
-                    let slot = self.entry_alloca(c_val.get_type(), "ffi_arg")?;
-                    self.builder.build_store(slot, c_val)?;
-                    slot
+                    self.to_c(ct, val)?
                 }
             };
-            let index = self.ctx.i64_type().const_int(i as u64, false);
-            let elem = unsafe { self.builder.build_gep(self.ptr_type, arg_addrs, &[index], "ffi_arg_addr")? };
-            self.builder.build_store(elem, addr)?;
+            call_args.push(arg.into());
         }
-        let cif_ptr = cs.native_cifs[cif].as_raw_ptr();
         let ret_buf = match &nat_fn.return_type {
-            CType::Void => self.ptr_type.const_null(),
             CType::Struct(_) => {
-                let size = unsafe { (*(*cif_ptr).rtype).size } as u64;
+                let size = unsafe { (*(*cs.native_cifs[cif].as_raw_ptr()).rtype).size } as u64;
                 let size = self.ctx.i64_type().const_int(size, false);
-                self.builder.build_call(self.rt.runtime_cstruct_alloc_fn, &[size.into()], "ffi_struct_ret")?
+                let buf = self.builder.build_call(self.rt.runtime_cstruct_alloc_fn, &[size.into()], "ffi_struct_ret")?
                     .try_as_basic_value().basic()
-                    .ok_or_else(|| anyhow!("runtime_cstruct_alloc returned void"))?
-                    .into_pointer_value()
+                    .ok_or_else(|| anyhow!("runtime_cstruct_alloc returned void"))?;
+                call_args.push(buf.into());
+                Some(buf)
             }
-            _ => self.entry_alloca(self.ctx.i64_type().into(), "ffi_ret")?,
+            _ => None,
         };
-        let native_symbol = nat_fn.native_symbol();
-        let func_val = match self.module.get_function(&native_symbol) {
-            Some(f) => f,
-            None => self.module.add_function(&native_symbol, self.ctx.void_type().fn_type(&[], false), None),
-        };
-        let cif_val = self.builder.build_int_to_ptr(
-            self.ctx.i64_type().const_int(cif_ptr as u64, false), self.ptr_type, "ffi_cif")?;
-        let fn_ptr = func_val.as_global_value().as_pointer_value();
-        self.builder.build_call(self.rt.ffi_call_fn,
-            &[cif_val.into(), fn_ptr.into(), ret_buf.into(), arg_addrs.into()], "")?;
+        let call = self.builder.build_call(thunk, &call_args, "ffi_thunk_call")?;
         let raw = match &nat_fn.return_type {
             CType::Void => None,
-            CType::Struct(_) => Some(ret_buf.into()),
-            ct => Some(self.builder.build_load(self.ctype_to_llvm_type(ct)?, ret_buf, "ffi_ret_load")?),
+            CType::Struct(_) => ret_buf,
+            _ => call.try_as_basic_value().basic(),
         };
         let lisp_val = self.native_result(&nat_fn.return_type, raw)?;
         self.bind_ssa(dest, lisp_val);
         Ok(())
+    }
+
+    fn ffi_thunk(&mut self, cs: &CompilationState, nat_fn: &NativeFunction, cif: usize) -> Result<FunctionValue<'ctx>> {
+        let name = format!("tl.ffi.{}.{cif}", nat_fn.name);
+        if let Some(thunk) = self.module.get_function(&name) {
+            return Ok(thunk);
+        }
+        let mut param_types: Vec<BasicMetadataTypeEnum> = nat_fn.params.iter().map(|(_, ct)| match ct {
+            CType::Struct(_) => Ok(self.ptr_type.into()),
+            ct => self.ctype_to_metadata_type(ct),
+        }).collect::<Result<_>>()?;
+        if let CType::Struct(_) = nat_fn.return_type {
+            param_types.push(self.ptr_type.into());
+        }
+        let fn_type = match &nat_fn.return_type {
+            CType::Void | CType::Struct(_) => self.ctx.void_type().fn_type(&param_types, false),
+            ct => self.ctype_to_llvm_type(ct)?.fn_type(&param_types, false),
+        };
+        let thunk = self.module.add_function(&name, fn_type, Some(inkwell::module::Linkage::Private));
+        let b = self.ctx.create_builder();
+        b.position_at_end(self.ctx.append_basic_block(thunk, "entry"));
+        let n = nat_fn.params.len();
+        let arg_addrs = b.build_alloca(self.ptr_type.array_type(n as u32), "ffi_args")?;
+        for (i, (_, ct)) in nat_fn.params.iter().enumerate() {
+            let param = thunk.get_nth_param(i as u32).ok_or_else(|| anyhow!("ffi thunk param {i}"))?;
+            let addr = match ct {
+                CType::Struct(_) => param.into_pointer_value(),
+                _ => {
+                    let slot = b.build_alloca(param.get_type(), "ffi_arg")?;
+                    b.build_store(slot, param)?;
+                    slot
+                }
+            };
+            let index = self.ctx.i64_type().const_int(i as u64, false);
+            let elem = unsafe { b.build_gep(self.ptr_type, arg_addrs, &[index], "ffi_arg_addr")? };
+            b.build_store(elem, addr)?;
+        }
+        let ret_buf = match &nat_fn.return_type {
+            CType::Void => self.ptr_type.const_null(),
+            CType::Struct(_) => thunk.get_nth_param(n as u32)
+                .ok_or_else(|| anyhow!("ffi thunk return buffer"))?.into_pointer_value(),
+            _ => b.build_alloca(self.ctx.i64_type(), "ffi_ret")?,
+        };
+        let native_symbol = nat_fn.native_symbol();
+        let target = match self.module.get_function(&native_symbol) {
+            Some(f) => f,
+            None => self.module.add_function(&native_symbol, self.ctx.void_type().fn_type(&[], false), None),
+        };
+        let cif_val = b.build_int_to_ptr(
+            self.ctx.i64_type().const_int(cs.native_cifs[cif].as_raw_ptr() as u64, false), self.ptr_type, "ffi_cif")?;
+        b.build_call(self.rt.ffi_call_fn,
+            &[cif_val.into(), target.as_global_value().as_pointer_value().into(), ret_buf.into(), arg_addrs.into()], "")?;
+        match &nat_fn.return_type {
+            CType::Void | CType::Struct(_) => b.build_return(None)?,
+            ct => {
+                let v = b.build_load(self.ctype_to_llvm_type(ct)?, ret_buf, "ffi_ret_load")?;
+                b.build_return(Some(&v))?
+            }
+        };
+        Ok(thunk)
     }
 
     fn native_result(&mut self, ct: &CType, raw: Option<BasicValueEnum<'ctx>>) -> Result<BasicValueEnum<'ctx>> {
@@ -2474,16 +2520,6 @@ the function batch was discarded and the session continues", f.name);
         })
     }
 
-    fn entry_alloca(&mut self, ty: BasicTypeEnum<'ctx>, name: &str) -> Result<PointerValue<'ctx>> {
-        let entry = self.current_function.and_then(|f| f.get_first_basic_block())
-            .ok_or_else(|| anyhow!("entry_alloca outside a function"))?;
-        let builder = self.ctx.create_builder();
-        match entry.get_first_instruction() {
-            Some(first) => builder.position_before(&first),
-            None => builder.position_at_end(entry),
-        }
-        Ok(builder.build_alloca(ty, name)?)
-    }
 
     /// The raw address inside a TAG_PTR box, after the tag check, a NULL
     /// trap, and — for a field access — the nominal guard: the header must
