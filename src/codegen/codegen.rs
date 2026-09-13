@@ -1816,8 +1816,14 @@ the function batch was discarded and the session continues", f.name);
         let count = args.len();
         let arr_type = self.ptr_type.array_type(count.max(1) as u32);
         let arr_alloca = self.builder.build_alloca(arr_type, "array_from_args")?;
+        let mut temps = Vec::new();
         for (i, arg_ssa) in args.iter().enumerate() {
-            let boxed = self.ensure_boxed(arg_ssa)?;
+            let (TypeRep { ty, rep }, val) = self.lookup_ssa_id_with_type(arg_ssa)?;
+            let (ty, rep, val) = (ty.clone(), *rep, *val);
+            let boxed = self.box_value(val, &ty, rep, BoxOwnership::Borrowed)?;
+            if rep == Rep::Native {
+                temps.push(boxed);
+            }
             let gep = unsafe {
                 self.builder.build_gep(arr_type, arr_alloca, &[
                     self.ctx.i64_type().const_zero(),
@@ -1830,6 +1836,9 @@ the function batch was discarded and the session continues", f.name);
         let arr = self.builder.build_call(self.rt.runtime_array_from_values_fn,
             &[tag_val.into(), arr_alloca.into(), count_val.into()], "array_from")?
             .try_as_basic_value().basic().ok_or(anyhow!("runtime_array_from_values returned void"))?;
+        for t in temps {
+            self.builder.build_call(self.rt.release_fn, &[t.into()], "")?;
+        }
         self.bind_ssa(dest, arr);
         Ok(())
     }
@@ -1839,10 +1848,8 @@ the function batch was discarded and the session continues", f.name);
     /// call, never a folded constant: see the instruction's comment.
     fn emit_satisfies(&mut self, dest: &TypedValue, protocol: IrTypeId, value: &SsaId) -> Result<()> {
         let pid = self.ctx.i32_type().const_int(protocol.0 as u64, false);
-        let val = self.ensure_boxed(value)?;
-        let result = self.builder.build_call(self.rt.runtime_satisfies_fn,
-            &[pid.into(), val.into()], "satisfies")?
-            .try_as_basic_value().basic().ok_or(anyhow!("runtime_satisfies returned void"))?;
+        let result = self.call_borrowing(self.rt.runtime_satisfies_fn, &[pid.into()], &[value], "satisfies")?
+            .ok_or(anyhow!("runtime_satisfies returned void"))?;
         self.bind_ssa(dest, result);
         Ok(())
     }
@@ -1897,11 +1904,8 @@ the function batch was discarded and the session continues", f.name);
             self.bind_ssa(dest, loaded);
         } else {
             // Generic escape: boxed runtime call (correct, slow).
-            let a = self.ensure_boxed(arr)?;
-            let i = self.ensure_boxed(idx)?;
-            let out = self.builder.build_call(self.rt.runtime_array_get_fn,
-                &[a.into(), i.into()], "aget_generic")?
-                .try_as_basic_value().basic().ok_or(anyhow!("runtime_array_get returned void"))?;
+            let out = self.call_borrowing(self.rt.runtime_array_get_fn, &[], &[arr, idx], "aget_generic")?
+                .ok_or(anyhow!("runtime_array_get returned void"))?;
             self.bind_ssa(dest, out);
         }
         Ok(())
@@ -1954,12 +1958,8 @@ the function batch was discarded and the session continues", f.name);
             }
         }
         // Generic escape path — also the not-statically-array case.
-        let a = self.ensure_boxed(arr)?;
-        let i = self.ensure_boxed(idx)?;
-        let v = self.ensure_boxed(value)?;
-        let out = self.builder.build_call(self.rt.runtime_array_set_fn,
-            &[a.into(), i.into(), v.into()], "aset_generic")?
-            .try_as_basic_value().basic().ok_or(anyhow!("runtime_array_set returned void"))?;
+        let out = self.call_borrowing(self.rt.runtime_array_set_fn, &[], &[arr, idx, value], "aset_generic")?
+            .ok_or(anyhow!("runtime_array_set returned void"))?;
         // The runtime returns the stored value +1; nothing binds it — release.
         self.builder.build_call(self.rt.release_fn, &[out.into()], "")?;
         Ok(())
@@ -1986,10 +1986,8 @@ the function batch was discarded and the session continues", f.name);
             let (_, len) = self.array_payload_and_len(arr_ptr)?;
             self.bind_ssa(dest, len);
         } else {
-            let a = self.ensure_boxed(arr)?;
-            let len = self.builder.build_call(self.rt.runtime_array_len_fn,
-                &[a.into()], "alength_generic")?
-                .try_as_basic_value().basic().ok_or(anyhow!("runtime_array_len returned void"))?;
+            let len = self.call_borrowing(self.rt.runtime_array_len_fn, &[], &[arr], "alength_generic")?
+                .ok_or(anyhow!("runtime_array_len returned void"))?;
             self.bind_ssa(dest, len);
         }
         Ok(())
@@ -2738,10 +2736,32 @@ the function batch was discarded and the session continues", f.name);
     /// Bool and Int are all `i64`, so a value kind cannot tell reps apart in
     /// general, and where it happens to work it is a coincidence the compiler
     /// does not check.
-    fn ensure_boxed(&mut self, ssa: &SsaId) -> Result<PointerValue<'ctx>> {
-        let (TypeRep { ty, rep }, val) = self.lookup_ssa_id_with_type(ssa)?;
-        let (ty, rep, val) = (ty.clone(), *rep, *val);
-        self.box_value(val, &ty, rep, BoxOwnership::Owned)
+    /// Call a runtime helper that BORROWS its boxed arguments — every
+    /// `runtime_poly_*`, `runtime_equals`, the array escapes, `type`, and the
+    /// import-native primitives: none of them takes ownership. A boxed operand
+    /// is passed as is (no retain); a native one gets a temporary box released
+    /// right after the call. `leading` are non-Lisp arguments (a protocol id,
+    /// the compiler handle) that go first. The predecessor, `ensure_boxed`,
+    /// handed these helpers an OWNED reference that nothing released — one
+    /// leaked ref per argument per evaluation; `(count {})` cost 2 KB a call.
+    fn call_borrowing(&mut self, func: FunctionValue<'ctx>, leading: &[BasicMetadataValueEnum<'ctx>],
+                      args: &[&SsaId], name: &str) -> Result<Option<BasicValueEnum<'ctx>>> {
+        let mut temps = Vec::new();
+        let mut vals: Vec<BasicMetadataValueEnum<'ctx>> = leading.to_vec();
+        for a in args {
+            let (TypeRep { ty, rep }, val) = self.lookup_ssa_id_with_type(a)?;
+            let (ty, rep, val) = (ty.clone(), *rep, *val);
+            let boxed = self.box_value(val, &ty, rep, BoxOwnership::Borrowed)?;
+            if rep == Rep::Native {
+                temps.push(boxed);
+            }
+            vals.push(boxed.into());
+        }
+        let result = self.builder.build_call(func, &vals, name)?.try_as_basic_value().basic();
+        for t in temps {
+            self.builder.build_call(self.rt.release_fn, &[t.into()], "")?;
+        }
+        Ok(result)
     }
 
     fn emit_box(&mut self, dest: &TypedValue, value: &SsaId) -> Result<()> {
@@ -2927,17 +2947,8 @@ the function batch was discarded and the session continues", f.name);
             }
             
         } else {
-            let a0 = self.ensure_boxed(&args[0])?;
-            let a1 = self.ensure_boxed(&args[1])?;
-
-            let result = self.builder.build_call(self.rt.runtime_equals_fn, 
-                &[
-                    a0.into(),
-                    a1.into()
-                ], "runtime_equals")?
-                .try_as_basic_value()
-                .basic()
-                .ok_or(anyhow!("runtime_equals error"))?; 
+            let result = self.call_borrowing(self.rt.runtime_equals_fn, &[], &[&args[0], &args[1]], "runtime_equals")?
+                .ok_or(anyhow!("runtime_equals error"))?;
             let boolean_result = self.unbox_bool(result.into_pointer_value())?;
             if negate {
                 let res = self.builder.build_not(boolean_result, "not")?;
@@ -3333,25 +3344,18 @@ the function batch was discarded and the session continues", f.name);
             // The defaulted arities (§3.1). Placed BEFORE the bare arms so
             // the arity, not the operator, picks the runtime entry point.
             Operator::Nth | Operator::Get | Operator::CharAt if args.len() == 3 => {
-                let a0 = self.ensure_boxed(&args[0])?;
-                let a1 = self.ensure_boxed(&args[1])?;
-                let dflt = self.ensure_boxed(&args[2])?;
                 let (func, name) = match op {
                     Operator::Nth => (self.rt.runtime_poly_nth_default_fn, "nth_default"),
                     Operator::Get => (self.rt.runtime_poly_get_default_fn, "get_default"),
                     Operator::CharAt => (self.rt.runtime_char_at_default_fn, "char_at_default"),
                     _ => unreachable!(),
                 };
-                Ok(self.builder.build_call(func, &[a0.into(), a1.into(), dflt.into()], name)?
-                    .try_as_basic_value().basic()
+                Ok(self.call_borrowing(func, &[], &[&args[0], &args[1], &args[2]], name)?
                     .ok_or(anyhow!("{name} returned void"))?)
             }
             Operator::EmptyQ => {
                 if args.len() != 1 { bail!("empty? expects 1 argument"); }
-                let coll = self.ensure_boxed(&args[0])?;
-                let raw = self.builder
-                    .build_call(self.rt.runtime_poly_empty_q_fn, &[coll.into()], "empty_q")?
-                    .try_as_basic_value().basic()
+                let raw = self.call_borrowing(self.rt.runtime_poly_empty_q_fn, &[], &[&args[0]], "empty_q")?
                     .ok_or(anyhow!("runtime_poly_empty_q returned void"))?;
                 let bit = self.builder.build_int_compare(
                     IntPredicate::NE,
@@ -3361,7 +3365,6 @@ the function batch was discarded and the session continues", f.name);
                 Ok(bit.into())
             }
             Operator::Count | Operator::First | Operator::Rest | Operator::Seq => {
-                let coll = self.ensure_boxed(&args[0])?;
                 let func = match op {
                     Operator::Count => self.rt.runtime_poly_count_fn,
                     Operator::First => self.rt.runtime_poly_first_fn,
@@ -3376,14 +3379,13 @@ the function batch was discarded and the session continues", f.name);
                     Operator::Seq => "seq",
                     _ => unreachable!(),
                 };
-                Ok(self.builder.build_call(func, &[coll.into()], name)?
-                    .try_as_basic_value().basic().ok_or(anyhow!("{} returned void", name))?)
+                Ok(self.call_borrowing(func, &[], &[&args[0]], name)?
+                    .ok_or(anyhow!("{} returned void", name))?)
             }
             Operator::TypeName => {
                 if args.len() != 1 { bail!("type expects 1 argument"); }
-                let v = self.ensure_boxed(&args[0])?;
-                Ok(self.builder.build_call(self.rt.runtime_type_keyword_fn, &[v.into()], "type_kw")?
-                    .try_as_basic_value().basic().ok_or(anyhow!("runtime_type_keyword returned void"))?)
+                Ok(self.call_borrowing(self.rt.runtime_type_keyword_fn, &[], &[&args[0]], "type_kw")?
+                    .ok_or(anyhow!("runtime_type_keyword returned void"))?)
             }
             Operator::IntChar => {
                 if args.len() != 1 { bail!("int-char expects 1 argument"); }
@@ -3409,36 +3411,27 @@ the function batch was discarded and the session continues", f.name);
             Operator::NativeDecls => {
                 if args.len() != 3 { bail!("native-decls expects 3 arguments"); }
                 let handle = self.compiler_handle_as_ptr()?;
-                let lib = self.ensure_boxed(&args[0])?;
-                let header = self.ensure_boxed(&args[1])?;
-                let paths = self.ensure_boxed(&args[2])?;
-                Ok(self.builder.build_call(self.rt.runtime_native_decls_fn,
-                    &[handle.into(), lib.into(), header.into(), paths.into()], "native_decls")?
-                    .try_as_basic_value().basic().ok_or(anyhow!("runtime_native_decls returned void"))?)
+                Ok(self.call_borrowing(self.rt.runtime_native_decls_fn, &[handle.into()],
+                        &[&args[0], &args[1], &args[2]], "native_decls")?
+                    .ok_or(anyhow!("runtime_native_decls returned void"))?)
             }
             Operator::Error => {
                 if args.len() != 1 { bail!("error expects 1 argument"); }
-                let msg = self.ensure_boxed(&args[0])?;
-                Ok(self.builder.build_call(self.rt.runtime_error_fn, &[msg.into()], "error")?
-                    .try_as_basic_value().basic().ok_or(anyhow!("runtime_error returned void"))?)
+                Ok(self.call_borrowing(self.rt.runtime_error_fn, &[], &[&args[0]], "error")?
+                    .ok_or(anyhow!("runtime_error returned void"))?)
             }
             Operator::Spit => {
                 if args.len() != 2 { bail!("spit expects 2 arguments"); }
-                let path = self.ensure_boxed(&args[0])?;
-                let content = self.ensure_boxed(&args[1])?;
-                Ok(self.builder.build_call(self.rt.runtime_spit_fn, &[path.into(), content.into()], "spit")?
-                    .try_as_basic_value().basic().ok_or(anyhow!("runtime_spit returned void"))?)
+                Ok(self.call_borrowing(self.rt.runtime_spit_fn, &[], &[&args[0], &args[1]], "spit")?
+                    .ok_or(anyhow!("runtime_spit returned void"))?)
             }
             Operator::CharInt => {
                 if args.len() != 1 { bail!("char-int expects 1 argument"); }
-                let c = self.ensure_boxed(&args[0])?;
-                Ok(self.builder.build_call(self.rt.runtime_char_int_fn, &[c.into()], "char_int")?
-                    .try_as_basic_value().basic().ok_or(anyhow!("runtime_char_int returned void"))?)
+                Ok(self.call_borrowing(self.rt.runtime_char_int_fn, &[], &[&args[0]], "char_int")?
+                    .ok_or(anyhow!("runtime_char_int returned void"))?)
             }
             Operator::Get | Operator::Nth | Operator::Conj | Operator::ContainsQ
             | Operator::CharAt => {
-                let a0 = self.ensure_boxed(&args[0])?;
-                let a1 = self.ensure_boxed(&args[1])?;
                 let func = match op {
                     Operator::Get => self.rt.runtime_poly_get_fn,
                     Operator::Nth => self.rt.runtime_poly_nth_fn,
@@ -3455,15 +3448,12 @@ the function batch was discarded and the session continues", f.name);
                     Operator::ContainsQ => "contains_q",
                     _ => unreachable!(),
                 };
-                Ok(self.builder.build_call(func, &[a0.into(), a1.into()], name)?
-                    .try_as_basic_value().basic().ok_or(anyhow!("{} returned void", name))?)
+                Ok(self.call_borrowing(func, &[], &[&args[0], &args[1]], name)?
+                    .ok_or(anyhow!("{} returned void", name))?)
             }
             Operator::Assoc => {
-                let coll = self.ensure_boxed(&args[0])?;
-                let key = self.ensure_boxed(&args[1])?;
-                let val = self.ensure_boxed(&args[2])?;
-                Ok(self.builder.build_call(self.rt.runtime_poly_assoc_fn, &[coll.into(), key.into(), val.into()], "assoc")?
-                    .try_as_basic_value().basic().ok_or(anyhow!("assoc returned void"))?)
+                Ok(self.call_borrowing(self.rt.runtime_poly_assoc_fn, &[], &[&args[0], &args[1], &args[2]], "assoc")?
+                    .ok_or(anyhow!("assoc returned void"))?)
             }
 
         }
