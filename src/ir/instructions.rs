@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use crate::ir::compilation_state::CompilationState;
 
 use super::ir_types::{BlockId, Constant, FunctionId, Operator, Rep, SsaId, SymbolId, Type, TypeId, TypedValue};
+use crate::ffi::ffi_types::CType;
 
 
 
@@ -54,6 +55,10 @@ pub enum Instruction {
         func: SymbolId, 
         args: Vec<SsaId>
     },
+    // Load a C value of `ctype` from the address held by a TAG_PTR value.
+    PtrLoad { dest: TypedValue, ptr: SsaId, ctype: CType },
+    // Store `value` as a C `ctype` at the address held by a TAG_PTR value.
+    PtrStore { ptr: SsaId, ctype: CType, value: SsaId },
     // Make closure (create lambda) - captures environment
     MakeClosure {
         dest: TypedValue,
@@ -293,9 +298,11 @@ impl Instruction {
                     | Instruction::RecordTypeId { dest, .. }
                     | Instruction::MatchFail { dest, .. }
                     | Instruction::Coerce { dest, ..  }
-                    | Instruction::NativeCall { dest, ..} => Some(dest),
+                    | Instruction::NativeCall { dest, ..}
+                    | Instruction::PtrLoad { dest, .. } => Some(dest),
             Instruction::Retain { .. } | Instruction::Release { .. }
-                    | Instruction::ArraySet { .. } => None
+                    | Instruction::ArraySet { .. }
+                    | Instruction::PtrStore { .. } => None
         }
     }
 
@@ -330,9 +337,11 @@ impl Instruction {
             | Instruction::RecordTypeId { dest, .. }
             | Instruction::MatchFail { dest, .. }
             | Instruction::Coerce { dest, ..  } 
-            | Instruction::NativeCall { dest, .. } => Some(dest),
+            | Instruction::NativeCall { dest, .. }
+            | Instruction::PtrLoad { dest, .. } => Some(dest),
             Instruction::Retain { .. } | Instruction::Release { .. }
-            | Instruction::ArraySet { .. } => None,
+            | Instruction::ArraySet { .. }
+            | Instruction::PtrStore { .. } => None,
         }
     }
 
@@ -480,6 +489,10 @@ impl Instruction {
                     func: *func,
                     args: args.iter().map(&remap_ssa).collect(),
                 },
+            Instruction::PtrLoad { dest, ptr, ctype } =>
+                Instruction::PtrLoad { dest: remap_tv(dest), ptr: remap_ssa(ptr), ctype: ctype.clone() },
+            Instruction::PtrStore { ptr, ctype, value } =>
+                Instruction::PtrStore { ptr: remap_ssa(ptr), ctype: ctype.clone(), value: remap_ssa(value) },
             Instruction::Call { dest, func, args, packed } =>
                 Instruction::Call {
                     packed: *packed,
@@ -654,6 +667,8 @@ impl Instruction {
             Instruction::PrimOp { args, .. } => args.clone(),
             Instruction::DirectCall { args, .. } => args.clone(),
             Instruction::NativeCall { args, .. } => args.clone(),
+            Instruction::PtrLoad { ptr, .. } => vec![*ptr],
+            Instruction::PtrStore { ptr, value, .. } => vec![*ptr, *value],
             Instruction::Call { func, args, .. } => {
                         let mut uses = args.clone();
                         uses.push(*func);
@@ -961,6 +976,10 @@ impl fmt::Display for Instruction {
                 }
                 write!(f, ")")
             },
+            Instruction::PtrLoad { dest, ptr, ctype } =>
+                write!(f, "  {} = ptrload {:?} {}", dest, ctype, ptr),
+            Instruction::PtrStore { ptr, ctype, value } =>
+                write!(f, "  ptrstore {:?} {} <- {}", ctype, ptr, value),
             Instruction::Call { dest, func, args, .. } => {
                 write!(f, "  {} = call {}(", dest, func)?;
                 for (i, arg) in args.iter().enumerate() {

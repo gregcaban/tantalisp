@@ -5,7 +5,7 @@ use std::{
 
 use crate::{
     Backend, Tantalisp, codegen::{orc_jit::LLJit, runtime::{
-        self, DispatchCache, JitCompilerHandle, TAG_FLOAT, TAG_KEYWORD, TAG_LIST, TAG_PTR, TAG_RECORD, TAG_SYMBOL, alloc_closure, alloc_cons_cell, alloc_lisp_val, alloc_string, lisp_val_decref, lisp_val_incref, lisp_val_print_refcount, runtime_equals, runtime_get_var, runtime_list_concat, runtime_lookup_fn, runtime_map_assoc, runtime_map_contains, runtime_map_dissoc, runtime_map_get, runtime_map_keys, runtime_map_len, runtime_map_merge, runtime_map_new, runtime_map_vals, runtime_nano_time, runtime_poly_assoc, runtime_poly_conj, runtime_poly_contains, runtime_poly_count, runtime_poly_empty_q, runtime_poly_first, runtime_poly_get, runtime_poly_get_default, runtime_poly_nth, runtime_poly_nth_default, runtime_poly_rest, runtime_poly_seq, runtime_println, runtime_register_fn, runtime_require, runtime_set_add, runtime_set_contains, runtime_set_difference, runtime_set_intersection, runtime_set_len, runtime_set_new, runtime_set_remove, runtime_set_union, runtime_set_var, runtime_specialize_and_call, runtime_str, runtime_string_from_cstr, runtime_type_keyword, runtime_vector_get, runtime_vector_len, runtime_vector_new, runtime_vector_push, runtime_vector_set, type_assert_error_handler, value_not_a_function_error_handler
+        self, DispatchCache, JitCompilerHandle, TAG_FLOAT, TAG_KEYWORD, TAG_LIST, TAG_PTR, TAG_RECORD, TAG_SYMBOL, alloc_closure, alloc_cons_cell, alloc_lisp_val, alloc_string, lisp_val_decref, lisp_val_incref, lisp_val_print_refcount, null_pointer_error_handler, runtime_equals, runtime_get_var, runtime_list_concat, runtime_lookup_fn, runtime_map_assoc, runtime_map_contains, runtime_map_dissoc, runtime_map_get, runtime_map_keys, runtime_map_len, runtime_map_merge, runtime_map_new, runtime_map_vals, runtime_nano_time, runtime_poly_assoc, runtime_poly_conj, runtime_poly_contains, runtime_poly_count, runtime_poly_empty_q, runtime_poly_first, runtime_poly_get, runtime_poly_get_default, runtime_poly_nth, runtime_poly_nth_default, runtime_poly_rest, runtime_poly_seq, runtime_println, runtime_register_fn, runtime_require, runtime_set_add, runtime_set_contains, runtime_set_difference, runtime_set_intersection, runtime_set_len, runtime_set_new, runtime_set_remove, runtime_set_union, runtime_set_var, runtime_specialize_and_call, runtime_str, runtime_string_from_cstr, runtime_type_keyword, runtime_vector_get, runtime_vector_len, runtime_vector_new, runtime_vector_push, runtime_vector_set, type_assert_error_handler, value_not_a_function_error_handler
     }}, ffi::ffi_types::CType, ir::{
         abstract_interpreter::AbstractInterpreter, compilation_state::{CompilationState, SpecKey}, instructions::{self, Function, Instruction, Terminator}, ir_types::{BlockId, Constant, FunctionId, FunctionSpecializationInterner, Operator, Rep, SpecAbi, SpecializationKey, SsaId, SymbolId, Type, TypeId as IrTypeId, TypeRep, TypedValue}, lower_to_ir, ref_count_optimizer::RefCountOptimizer, type_applicator::{CoerceAction, TypeApplicator, coerce}
     }, parser::SExpr
@@ -174,6 +174,7 @@ pub(crate) struct RuntimeFns<'ctx> {
     runtime_list_concat_fn: FunctionValue<'ctx>,
     runtime_str_fn: FunctionValue<'ctx>,
     runtime_string_from_cstr_fn: FunctionValue<'ctx>,
+    null_pointer_error_handler_fn: FunctionValue<'ctx>,
     runtime_vector_new_fn: FunctionValue<'ctx>,
     runtime_map_new_fn: FunctionValue<'ctx>,
     runtime_map_dissoc_fn: FunctionValue<'ctx>,
@@ -358,6 +359,8 @@ impl<'ctx> RuntimeFns<'ctx> {
             ptr_type.fn_type(&[ptr_type.into(), ctx.i64_type().into()], false), None);
         let runtime_string_from_cstr_fn = module.add_function("runtime_string_from_cstr",
             ptr_type.fn_type(&[ptr_type.into()], false), None);
+        let null_pointer_error_handler_fn = module.add_function("null_pointer_error_handler",
+            ctx.void_type().fn_type(&[ptr_type.into()], false), None);
         // Vector: runtime_vector_new(elements_ptr, count) -> ptr
         let runtime_vector_new_fn = module.add_function("runtime_vector_new",
             ptr_type.fn_type(&[ptr_type.into(), ctx.i64_type().into()], false), None);
@@ -454,6 +457,7 @@ impl<'ctx> RuntimeFns<'ctx> {
             runtime_list_concat_fn,
             runtime_str_fn,
             runtime_string_from_cstr_fn,
+            null_pointer_error_handler_fn,
             runtime_vector_new_fn,
             runtime_map_new_fn,
             runtime_map_dissoc_fn,
@@ -1154,6 +1158,7 @@ impl<'ctx> CodeGen<'ctx> {
             sym!(runtime_list_concat),
             sym!(runtime_str),
             sym!(runtime_string_from_cstr),
+            sym!(null_pointer_error_handler),
             sym!(runtime_vector_new),
             sym!(runtime_vector_get),
             sym!(runtime_vector_set),
@@ -1506,6 +1511,8 @@ the function batch was discarded and the session continues", f.name);
     
             Instruction::DirectCall { dest, func, args } => self.emit_direct_call(ns, dest, *func, args),
             Instruction::NativeCall { dest, func, args } => self.emit_native_call(ns, dest, *func, args),
+            Instruction::PtrLoad { dest, ptr, ctype } => self.emit_ptr_load(dest, ptr, ctype),
+            Instruction::PtrStore { ptr, ctype, value } => self.emit_ptr_store(ptr, ctype, value),
             Instruction::Call { dest, func, args, .. } => self.emit_call(bb.id, ns, dest, func, args),
             Instruction::MakeClosure { dest, func, captures } => self.emit_lambda(ns, dest, *func, captures),
             Instruction::MakeVector { dest, elements } => {
@@ -1819,30 +1826,7 @@ the function batch was discarded and the session continues", f.name);
         let ge0 = self.builder.build_int_compare(IntPredicate::SGE, idx, zero, "idx_ge_0")?;
         let lt_len = self.builder.build_int_compare(IntPredicate::SLT, idx, len, "idx_lt_len")?;
         let in_bounds = self.builder.build_and(ge0, lt_len, "idx_in_bounds")?;
-        let current_fn = self.current_function
-            .ok_or(anyhow!("check_array_bounds without current_function"))?;
-        let ok_bb = self.ctx.append_basic_block(current_fn, "bounds_ok");
-        let trap_bb = self.ctx.append_basic_block(current_fn, "bounds_trap");
-        self.builder.build_conditional_branch(in_bounds, ok_bb, trap_bb)?;
-
-        self.builder.position_at_end(trap_bb);
-        self.builder.build_call(self.rt.array_bounds_error_handler_fn,
-            &[idx.into(), len.into()], "bounds_fail")?;
-        match current_fn.get_type().get_return_type() {
-            Some(t) if t.is_pointer_type() => {
-                let nil = self.box_nil()?;
-                self.builder.build_return(Some(&nil))?;
-            }
-            Some(t) if t.is_int_type() => {
-                self.builder.build_return(Some(&self.ctx.i64_type().const_zero()))?;
-            }
-            Some(t) if t.is_float_type() => {
-                self.builder.build_return(Some(&self.ctx.f64_type().const_zero()))?;
-            }
-            _ => { self.builder.build_return(None)?; }
-        }
-        self.builder.position_at_end(ok_bb);
-        Ok(())
+        self.trap_unless(in_bounds, self.rt.array_bounds_error_handler_fn, &[idx.into(), len.into()])
     }
 
     /// Address of element `idx` in the buffer, as an i64/f64 slot pointer.
@@ -2396,6 +2380,53 @@ the function batch was discarded and the session continues", f.name);
             (c, None) => bail!("{c:?} native returned void")
         };
         self.bind_ssa(dest, lisp_val);
+        Ok(())
+    }
+
+    /// The raw address inside a TAG_PTR box, after the tag check and a NULL
+    /// trap — the shared prologue of every pointer access.
+    fn checked_c_pointer(&mut self, ptr: &SsaId, op: &str) -> Result<PointerValue<'ctx>> {
+        let boxed = self.lookup_ssa_id(ptr)?.into_pointer_value();
+        self.lisp_val_check_tag(boxed, TAG_PTR)?;
+        let addr = self.lisp_val_data_as_ptr(boxed)?;
+        let non_null = self.builder.build_is_not_null(addr, "ptr_non_null")?;
+        let op_name = self.builder.build_global_string_ptr(op, "ptr_op")?.as_pointer_value();
+        self.trap_unless(non_null, self.rt.null_pointer_error_handler_fn, &[op_name.into()])?;
+        Ok(addr)
+    }
+
+    fn emit_ptr_load(&mut self, dest: &TypedValue, ptr: &SsaId, ctype: &CType) -> Result<()> {
+        let addr = self.checked_c_pointer(ptr, "ptr-deref")?;
+        let raw = self.builder.build_load(self.ctype_to_llvm_type(ctype)?, addr, "ptr_load")?;
+        let val = match ctype {
+            CType::CStr => self.builder
+                .build_call(self.rt.runtime_string_from_cstr_fn, &[raw.into()], "cstr_copy")?
+                .try_as_basic_value().basic()
+                .ok_or_else(|| anyhow!("runtime_string_from_cstr returned void"))?,
+            c => self.from_c(c, raw)?,
+        };
+        self.bind_ssa(dest, val);
+        Ok(())
+    }
+
+    fn emit_ptr_store(&mut self, ptr: &SsaId, ctype: &CType, value: &SsaId) -> Result<()> {
+        let addr = self.checked_c_pointer(ptr, "ptr-set!")?;
+        let val: BasicValueEnum = match ctype {
+            CType::F32 | CType::F64 => {
+                let vty = self.lookup_ssa_id_with_type(value)?.0.ty.clone();
+                if vty == Type::Int {
+                    let i = self.get_int_operand(*value)?;
+                    self.builder.build_signed_int_to_float(i, self.ctx.f64_type(), "ptr_sitofp")?.into()
+                } else {
+                    self.get_float_operand(*value)?.into()
+                }
+            }
+            CType::Bool => self.to_truthy(value)?.into(),
+            CType::CStr | CType::Ptr => *self.lookup_ssa_id(value)?,
+            _ => self.get_int_operand(*value)?.into(),
+        };
+        let c_val = self.to_c(ctype, val)?;
+        self.builder.build_store(addr, c_val)?;
         Ok(())
     }
 
@@ -3260,6 +3291,15 @@ the function batch was discarded and the session continues", f.name);
                 Ok(self.builder.build_int_compare(
                     IntPredicate::EQ, data, self.ctx.i64_type().const_zero(), "is_null")?.into())
             }
+            Operator::PtrAdd => {
+                if args.len() != 2 { bail!("ptr+ expects 2 arguments"); }
+                let ptr = self.lookup_ssa_id(&args[0])?.into_pointer_value();
+                self.lisp_val_check_tag(ptr, TAG_PTR)?;
+                let base = self.lisp_val_data(ptr)?;
+                let offset = self.get_int_operand(args[1])?;
+                let addr = self.builder.build_int_add(base, offset, "ptr_add")?;
+                Ok(self.box_ptr_addr(addr)?.into())
+            }
             Operator::CharInt => {
                 if args.len() != 1 { bail!("char-int expects 1 argument"); }
                 let c = self.ensure_boxed(&args[0])?;
@@ -3423,9 +3463,13 @@ the function batch was discarded and the session continues", f.name);
     }
 
     fn box_ptr(&mut self, value: PointerValue<'ctx>) -> Result<PointerValue<'ctx>> {
+        let addr = self.builder.build_ptr_to_int(value, self.ctx.i64_type(), "ptr_to_int")?;
+        self.box_ptr_addr(addr)
+    }
+
+    fn box_ptr_addr(&mut self, addr: IntValue<'ctx>) -> Result<PointerValue<'ctx>> {
         let new_lisp_val_ptr = self.alloc_lisp_val()?;
         self.lisp_val_set_tag(new_lisp_val_ptr, TAG_PTR)?;
-        let addr = self.builder.build_ptr_to_int(value, self.ctx.i64_type(), "ptr_to_int")?;
         self.lisp_val_set_int_data(new_lisp_val_ptr, addr)?;
         Ok(new_lisp_val_ptr)
     }
@@ -3958,38 +4002,41 @@ the function batch was discarded and the session continues", f.name);
         let tag = self.lisp_val_tag(lisp_val_ptr)?;
         let expected_tag = self.ctx.i8_type().const_int(expected_tag as u64, false);
         let is_ok = self.builder.build_int_compare(IntPredicate::EQ, tag, expected_tag, "is_correct_tag")?;
+        self.trap_unless(is_ok, self.rt.type_assert_error_handler_fn, &[tag.into(), expected_tag.into()])
+    }
+
+    /// The one block-splitting trap: branch on `ok`; on the trap arm call
+    /// `handler` (which records the error, per the runtime's graceful-trap
+    /// contract), return a benign value from the current function, and
+    /// continue codegen in the ok block. Re-points the IR block map so
+    /// successor phis cite the post-split block as their predecessor.
+    fn trap_unless(&mut self, ok: IntValue<'ctx>, handler: FunctionValue<'ctx>,
+                   handler_args: &[BasicMetadataValueEnum<'ctx>]) -> Result<()> {
         let current_fn = self.current_function
-            .ok_or(anyhow!("lisp_val_check_tag called without current_function set"))?;
+            .ok_or(anyhow!("trap_unless called without current_function set"))?;
+        let ok_bb = self.ctx.append_basic_block(current_fn, "trap_ok");
+        let trap_bb = self.ctx.append_basic_block(current_fn, "trap");
+        self.builder.build_conditional_branch(ok, ok_bb, trap_bb)?;
 
-        let ok_bb = self.ctx.append_basic_block(current_fn, "tag_ok");
-        let trap_bb = self.ctx.append_basic_block(current_fn, "tag_trap");
-        self.builder.build_conditional_branch(is_ok, ok_bb, trap_bb)?;
-
-        // on failed check, record the error, then bail out of current_fn
         self.builder.position_at_end(trap_bb);
-        self.builder.build_call(self.rt.type_assert_error_handler_fn, 
-            &[tag.into(), expected_tag.into()], 
-            "type_assert_fail")?;
+        self.builder.build_call(handler, handler_args, "trap_handler")?;
         match current_fn.get_type().get_return_type() {
             Some(t) if t.is_pointer_type() => {
                 let nil = self.box_nil()?;
                 self.builder.build_return(Some(&nil))?;
             }
-            Some(t) if t.is_int_type() =>  {
+            Some(t) if t.is_int_type() => {
                 let zero = t.into_int_type().const_zero();
                 self.builder.build_return(Some(&zero))?;
             }
-            Some(t) if t.is_float_type() =>  {
+            Some(t) if t.is_float_type() => {
                 let zero = t.into_float_type().const_zero();
                 self.builder.build_return(Some(&zero))?;
             }
-            other => bail!("unexpected return type for tag-trap: {other:?}"),
+            _ => { self.builder.build_return(None)?; }
         }
 
         self.builder.position_at_end(ok_bb);
-        // The current IR block split; `ok_bb` is now its exit. Re-point the block
-        // map so successor Phis that name this IR block resolve to `ok_bb` (where
-        // the unboxed value is defined), not the original pre-split LLVM block.
         if let Some(bid) = self.current_block_id {
             self.basic_blocks.insert(bid, ok_bb);
         }

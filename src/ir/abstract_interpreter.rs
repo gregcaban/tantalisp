@@ -686,6 +686,25 @@ impl<'n> AbstractInterpreter<'n> {
                 }
                 Ok(nat_sig.return_type.type_rep().ty)
             },
+            Instruction::PtrLoad { ptr, ctype, .. } => {
+                let ptr_ty = self.cs.lookup_ssa_type(ptr).cloned().unwrap_or(Type::Any);
+                if Type::CPtr(None).contradicts(&ptr_ty) {
+                    bail!("TypeError: ptr-deref expects a Ptr, found {ptr_ty}");
+                }
+                Ok(Type::from(ctype))
+            },
+            Instruction::PtrStore { ptr, ctype, value } => {
+                let ptr_ty = self.cs.lookup_ssa_type(ptr).cloned().unwrap_or(Type::Any);
+                if Type::CPtr(None).contradicts(&ptr_ty) {
+                    bail!("TypeError: ptr-set! expects a Ptr, found {ptr_ty}");
+                }
+                let val_ty = self.cs.lookup_ssa_type(value).cloned().unwrap_or(Type::Any);
+                let promotes = matches!(ctype, CType::F32 | CType::F64) && val_ty == Type::Int;
+                if !promotes && Type::from(ctype).contradicts(&val_ty) {
+                    bail!("TypeError: ptr-set! stores a {ctype:?}, cannot store {val_ty}");
+                }
+                Ok(Type::Nil)
+            },
             Instruction::StoreGlobal { .. } => {
                 Ok(Type::Any)
             },
