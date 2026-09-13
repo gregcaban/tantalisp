@@ -985,13 +985,13 @@ mod ir_lowering_tests {
     #[test]
     fn test_nested_if_expressions() {
         // (if cond1 (if cond2 1 2) 3)
-        // (if true (if false 1 2) 3)
+        // (if (= 1 1) (if (= 1 2) 1 2) 3)
         let expr = SExpr::list_of(&[
             SExpr::symbol("if"),
-            SExpr::Bool(true),
+            SExpr::list_of(&[SExpr::symbol("="), SExpr::Int(1), SExpr::Int(1)]),
             SExpr::list_of(&[
                 SExpr::symbol("if"),
-                SExpr::Bool(false),
+                SExpr::list_of(&[SExpr::symbol("="), SExpr::Int(1), SExpr::Int(2)]),
                 SExpr::Int(1),
                 SExpr::Int(2),
             ]),
@@ -1906,7 +1906,7 @@ mod occurrence_narrowing_tests {
         // forward inference the truthy narrow discharges the nil member to
         // Int; the falsy narrow knows the value IS nil.
         let (mut cs, nss) =
-            lower_source("(let [s (if true 5 nil)] (if s (+ s 1) 0))").unwrap();
+            lower_source("(let [s (if (= 1 1) 5 nil)] (if s (+ s 1) 0))").unwrap();
         let entry = cs.entry_fn_id.expect("entry fn");
         let mut ai = AbstractInterpreter::new(&mut cs, &nss);
         ai.analyze_function(entry, &[], &[], SpecAbi::Canonical).unwrap();

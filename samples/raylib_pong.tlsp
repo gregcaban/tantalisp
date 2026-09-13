@@ -1,0 +1,98 @@
+;; Pong on raylib: Color, Vector2 and Rectangle cross every draw and
+;; collision call BY VALUE (FFI step 17b, libffi).
+;;
+;;   DYLD_FALLBACK_LIBRARY_PATH=$(brew --prefix)/lib tantalisp --file samples/raylib_pong.tlsp
+;;
+;; W / S moves the left paddle, the right paddle follows the ball, ESC quits.
+
+(native-load "raylib")
+
+(defnativestruct Color [r@U8 g@U8 b@U8 a@U8])
+(defnativestruct Vector2 [x@F32 y@F32])
+(defnativestruct Rectangle [x@F32 y@F32 width@F32 height@F32])
+
+(defnative InitWindow [width@I32 height@I32 title@CStr] Void)
+(defnative CloseWindow [] Void)
+(defnative WindowShouldClose [] Bool)
+(defnative SetTargetFPS [fps@I32] Void)
+(defnative BeginDrawing [] Void)
+(defnative EndDrawing [] Void)
+(defnative ClearBackground [color@Color] Void)
+(defnative DrawLine [x1@I32 y1@I32 x2@I32 y2@I32 color@Color] Void)
+(defnative DrawRectangleRec [rec@Rectangle color@Color] Void)
+(defnative DrawCircleV [center@Vector2 radius@F32 color@Color] Void)
+(defnative DrawText [text@CStr x@I32 y@I32 size@I32 color@Color] Void)
+(defnative MeasureText [text@CStr size@I32] I32)
+(defnative CheckCollisionRecs [a@Rectangle b@Rectangle] Bool)
+(defnative IsKeyDown [key@I32] Bool)
+
+(def KEY_W 87)
+(def KEY_S 83)
+
+(def WIDTH 800)
+(def HEIGHT 450)
+(def PADDLE_W 12)
+(def PADDLE_H 80)
+(def RADIUS 8)
+(def SPEED 6)
+
+(def BG (Color. 20 20 30 255))
+(def FG (Color. 235 235 235 255))
+(def DIM (Color. 90 90 110 255))
+
+(defn clamp [v lo hi] (if (< v lo) lo (if (> v hi) hi v)))
+
+(defn left-paddle [y] (Rectangle. 24 y PADDLE_W PADDLE_H))
+(defn right-paddle [y] (Rectangle. (- WIDTH 36) y PADDLE_W PADDLE_H))
+(defn ball-rect [x y] (Rectangle. (- x RADIUS) (- y RADIUS) (* 2 RADIUS) (* 2 RADIUS)))
+
+(defn move-player [y]
+  (clamp (- (+ y (if (IsKeyDown KEY_S) SPEED 0)) (if (IsKeyDown KEY_W) SPEED 0))
+         0 (- HEIGHT PADDLE_H)))
+
+(defn move-ai [y by]
+  (let [center (+ y (/ PADDLE_H 2))]
+    (clamp (cond (< center (- by 10)) (+ y 4)
+                 (> center (+ by 10)) (- y 4)
+                 :else y)
+           0 (- HEIGHT PADDLE_H))))
+
+(defn bounce-y [y vy]
+  (if (or (< y RADIUS) (> y (- HEIGHT RADIUS))) (- 0 vy) vy))
+
+(defn bounce-x [bx by vx ly ry]
+  (let [ball (ball-rect bx by)]
+    (if (or (and (< vx 0) (CheckCollisionRecs ball (left-paddle ly)))
+            (and (> vx 0) (CheckCollisionRecs ball (right-paddle ry))))
+      (- 0 vx)
+      vx)))
+
+(defn draw [ly ry bx by ls rs]
+  (BeginDrawing)
+  (ClearBackground BG)
+  (DrawLine (/ WIDTH 2) 0 (/ WIDTH 2) HEIGHT DIM)
+  (DrawRectangleRec (left-paddle ly) FG)
+  (DrawRectangleRec (right-paddle ry) FG)
+  (DrawCircleV (Vector2. bx by) RADIUS FG)
+  (DrawText (str ls) (- (/ WIDTH 2) 60 (MeasureText (str ls) 40)) 20 40 FG)
+  (DrawText (str rs) (+ (/ WIDTH 2) 60) 20 40 FG)
+  (EndDrawing))
+
+(defn frame [ly ry bx by vx vy ls rs]
+  (if (WindowShouldClose)
+    nil
+    (let [ly (move-player ly)
+          ry (move-ai ry by)
+          bx (+ bx vx)
+          by (+ by vy)
+          vy (bounce-y by vy)
+          vx (bounce-x bx by vx ly ry)]
+      (draw ly ry bx by ls rs)
+      (cond (< bx 0)     (frame ly ry (/ WIDTH 2) (/ HEIGHT 2) 5 3 ls (+ rs 1))
+            (> bx WIDTH) (frame ly ry (/ WIDTH 2) (/ HEIGHT 2) (- 0 5) 3 (+ ls 1) rs)
+            :else        (frame ly ry bx by vx vy ls rs)))))
+
+(InitWindow WIDTH HEIGHT "tantalisp pong")
+(SetTargetFPS 60)
+(frame 185 185 400 225 5 3 0 0)
+(CloseWindow)

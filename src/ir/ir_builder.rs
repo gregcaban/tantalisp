@@ -2125,7 +2125,19 @@ impl<'n> IrLoweringContext<'n> {
         self.lower_primop(Operator::Truthy, vec![cond], &ret)
     }
 
+    fn literal_truthiness(e: &SExpr) -> Option<bool> {
+        match e {
+            SExpr::Bool(b) => Some(*b),
+            SExpr::Int(_) | SExpr::Float(_) | SExpr::Char(_) | SExpr::String(_) | SExpr::Keyword(..) => Some(true),
+            e if is_nil(e) => Some(false),
+            _ => None,
+        }
+    }
+
     fn emit_if(&mut self, pred: &SExpr, truthy_exprs: &SExpr, falsy_exprs: &SExpr) -> Result<SsaId> {
+        if let Some(truthy) = Self::literal_truthiness(pred) {
+            return self.lower_expr(if truthy { truthy_exprs } else { falsy_exprs });
+        }
         let cond_val = self.lower_expr(pred)?;
 
         // Occurrence narrowing (SP1): a bare-symbol scrutinee bound to a LOCAL
