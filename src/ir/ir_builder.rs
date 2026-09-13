@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 use anyhow::{anyhow, bail, Result};
 use crate::ffi::ffi_types::{CType, read_cbinding, read_cparam, read_ctype};
 use crate::ffi::layout::{FieldSlot, size_align, struct_layout};
+use crate::ffi::call_interface::by_value_cif;
 use crate::ir::compilation_state::CompilationState;
 use crate::ir::special_forms::{is_aget, is_alength, is_array, is_aset, is_at_op, is_def, is_defmacro, is_defnative, is_defnativestruct, is_defprotocol, is_defsum, is_deftype, is_do, is_extend_type, is_fn, is_fn_type, is_if, is_in_ns, is_inferred_type, is_let, is_make_array, is_match, is_native_load, is_new, is_nil, is_null_ptr, is_prim_op, is_ptr_deref, is_ptr_set, is_quote, is_satisfies, is_set_bang, is_special_form};
 use crate::ir::type_applicator::{coerce, CoerceAction};
@@ -561,14 +562,10 @@ impl<'n> IrLoweringContext<'n> {
         }
         let param_ctypes = params.iter().map(|p| read_cparam(p, self.namespaces)).collect::<Result<Vec<_>>>()?;
         let return_ctype = read_ctype(return_type, self.namespaces)?;
-        if let Some(by_value) = param_ctypes.iter().map(|(_, ct)| ct).chain([&return_ctype])
-            .find_map(|ct| match ct { CType::Struct(tid) => Some(*tid), _ => None })
-        {
-            let name = self.namespaces.type_def(by_value).map(|d| d.name().to_string()).unwrap_or_default();
-            bail!("defnative {fn_name}: struct by value is not supported yet — declare (Ptr {name}) for a {name}*");
-        }
+        let cif = by_value_cif(&param_ctypes, &return_ctype, self.namespaces)
+            .map_err(|e| anyhow!("defnative {fn_name}: {e}"))?;
 
-        self.compilation_state.add_native_function(sym_id, fn_name, param_ctypes, return_ctype, lib_name)?;
+        self.compilation_state.add_native_function(sym_id, fn_name, param_ctypes, return_ctype, lib_name, cif)?;
 
         self.emit_nil()
     }

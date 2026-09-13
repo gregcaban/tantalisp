@@ -7,7 +7,7 @@ use crate::{
     Backend, Tantalisp, codegen::{orc_jit::LLJit, runtime::{
         self, DispatchCache, JitCompilerHandle, TAG_FLOAT, TAG_KEYWORD, TAG_LIST, TAG_PTR, TAG_RECORD, TAG_SYMBOL, alloc_closure, alloc_cons_cell, alloc_lisp_val, alloc_string, lisp_val_decref, lisp_val_incref, lisp_val_print_refcount, cstruct_type_error_handler, null_pointer_error_handler, runtime_cstr_dup, runtime_cstruct_alloc, runtime_equals, runtime_error, runtime_native_decls, runtime_spit, runtime_get_var, runtime_list_concat, runtime_lookup_fn, runtime_map_assoc, runtime_map_contains, runtime_map_dissoc, runtime_map_get, runtime_map_keys, runtime_map_len, runtime_map_merge, runtime_map_new, runtime_map_vals, runtime_nano_time, runtime_poly_assoc, runtime_poly_conj, runtime_poly_contains, runtime_poly_count, runtime_poly_empty_q, runtime_poly_first, runtime_poly_get, runtime_poly_get_default, runtime_poly_nth, runtime_poly_nth_default, runtime_poly_rest, runtime_poly_seq, runtime_println, runtime_register_fn, runtime_require, runtime_set_add, runtime_set_contains, runtime_set_difference, runtime_set_intersection, runtime_set_len, runtime_set_new, runtime_set_remove, runtime_set_union, runtime_set_var, runtime_specialize_and_call, runtime_str, runtime_string_from_cstr, runtime_type_keyword, runtime_vector_get, runtime_vector_len, runtime_vector_new, runtime_vector_push, runtime_vector_set, type_assert_error_handler, value_not_a_function_error_handler
     }}, ffi::{ffi_types::CType, layout::FieldSlot}, ir::{
-        abstract_interpreter::AbstractInterpreter, compilation_state::{CompilationState, SpecKey}, instructions::{self, Function, Instruction, Terminator}, ir_types::{BlockId, Constant, FunctionId, FunctionSpecializationInterner, Operator, Rep, SpecAbi, SpecializationKey, SsaId, SymbolId, Type, TypeId as IrTypeId, TypeRep, TypedValue}, lower_to_ir, ref_count_optimizer::RefCountOptimizer, type_applicator::{CoerceAction, TypeApplicator, coerce}
+        abstract_interpreter::AbstractInterpreter, compilation_state::{CompilationState, NativeFunction, SpecKey}, instructions::{self, Function, Instruction, Terminator}, ir_types::{BlockId, Constant, FunctionId, FunctionSpecializationInterner, Operator, Rep, SpecAbi, SpecializationKey, SsaId, SymbolId, Type, TypeId as IrTypeId, TypeRep, TypedValue}, lower_to_ir, ref_count_optimizer::RefCountOptimizer, type_applicator::{CoerceAction, TypeApplicator, coerce}
     }, parser::SExpr
 };
 use crate::ir::namespaces::Namespaces;
@@ -181,6 +181,7 @@ pub(crate) struct RuntimeFns<'ctx> {
     runtime_native_decls_fn: FunctionValue<'ctx>,
     runtime_error_fn: FunctionValue<'ctx>,
     runtime_spit_fn: FunctionValue<'ctx>,
+    ffi_call_fn: FunctionValue<'ctx>,
     runtime_vector_new_fn: FunctionValue<'ctx>,
     runtime_map_new_fn: FunctionValue<'ctx>,
     runtime_map_dissoc_fn: FunctionValue<'ctx>,
@@ -379,6 +380,8 @@ impl<'ctx> RuntimeFns<'ctx> {
             ptr_type.fn_type(&[ptr_type.into()], false), None);
         let runtime_spit_fn = module.add_function("runtime_spit",
             ptr_type.fn_type(&[ptr_type.into(), ptr_type.into()], false), None);
+        let ffi_call_fn = module.add_function("ffi_call",
+            ctx.void_type().fn_type(&[ptr_type.into(), ptr_type.into(), ptr_type.into(), ptr_type.into()], false), None);
         // Vector: runtime_vector_new(elements_ptr, count) -> ptr
         let runtime_vector_new_fn = module.add_function("runtime_vector_new",
             ptr_type.fn_type(&[ptr_type.into(), ctx.i64_type().into()], false), None);
@@ -482,6 +485,7 @@ impl<'ctx> RuntimeFns<'ctx> {
             runtime_native_decls_fn,
             runtime_error_fn,
             runtime_spit_fn,
+            ffi_call_fn,
             runtime_vector_new_fn,
             runtime_map_new_fn,
             runtime_map_dissoc_fn,
@@ -1197,6 +1201,7 @@ impl<'ctx> CodeGen<'ctx> {
             sym!(runtime_native_decls),
             sym!(runtime_error),
             sym!(runtime_spit),
+            sym!(ffi_call, libffi::raw::ffi_call),
             sym!(runtime_vector_new),
             sym!(runtime_vector_get),
             sym!(runtime_vector_set),
@@ -2369,6 +2374,9 @@ the function batch was discarded and the session continues", f.name);
     fn emit_native_call(&mut self, cs: &CompilationState, dest: &TypedValue, func: SymbolId, args: &Vec<SsaId>) -> Result<()> {
         let nat_fn = cs.native_functions.get(&func)
             .ok_or_else(|| anyhow!("emit_native_call: no native function declared for {func}"))?;
+        if let Some(cif) = nat_fn.cif {
+            return self.emit_native_ffi_call(cs, dest, nat_fn, cif, args);
+        }
         let param_types: Vec<BasicMetadataTypeEnum> = nat_fn.params
             .iter()
             .map(|(_, ct)| self.ctype_to_metadata_type(ct))
@@ -2397,17 +2405,84 @@ the function batch was discarded and the session continues", f.name);
         let call_val = self.builder
             .build_call(func_val, &arg_vals, "native_function_call")?;
         let call_result = call_val.try_as_basic_value().basic();
-        let lisp_val = match (&nat_fn.return_type, call_result) {
+        let lisp_val = self.native_result(&nat_fn.return_type, call_result)?;
+        self.bind_ssa(dest, lisp_val);
+        Ok(())
+    }
+
+    fn emit_native_ffi_call(&mut self, cs: &CompilationState, dest: &TypedValue, nat_fn: &NativeFunction,
+                            cif: usize, args: &[SsaId]) -> Result<()> {
+        let arg_addrs = self.entry_alloca(self.ptr_type.array_type(args.len() as u32).into(), "ffi_args")?;
+        for (i, ((_, ct), a)) in nat_fn.params.iter().zip(args).enumerate() {
+            let addr = match ct {
+                CType::Struct(tid) => self.checked_c_pointer(a, "native call", Some(*tid))?,
+                ct => {
+                    let val = *self.lookup_ssa_id(a)?;
+                    let c_val = self.to_c(ct, val)?;
+                    let slot = self.entry_alloca(c_val.get_type(), "ffi_arg")?;
+                    self.builder.build_store(slot, c_val)?;
+                    slot
+                }
+            };
+            let index = self.ctx.i64_type().const_int(i as u64, false);
+            let elem = unsafe { self.builder.build_gep(self.ptr_type, arg_addrs, &[index], "ffi_arg_addr")? };
+            self.builder.build_store(elem, addr)?;
+        }
+        let cif_ptr = cs.native_cifs[cif].as_raw_ptr();
+        let ret_buf = match &nat_fn.return_type {
+            CType::Void => self.ptr_type.const_null(),
+            CType::Struct(_) => {
+                let size = unsafe { (*(*cif_ptr).rtype).size } as u64;
+                let size = self.ctx.i64_type().const_int(size, false);
+                self.builder.build_call(self.rt.runtime_cstruct_alloc_fn, &[size.into()], "ffi_struct_ret")?
+                    .try_as_basic_value().basic()
+                    .ok_or_else(|| anyhow!("runtime_cstruct_alloc returned void"))?
+                    .into_pointer_value()
+            }
+            _ => self.entry_alloca(self.ctx.i64_type().into(), "ffi_ret")?,
+        };
+        let native_symbol = nat_fn.native_symbol();
+        let func_val = match self.module.get_function(&native_symbol) {
+            Some(f) => f,
+            None => self.module.add_function(&native_symbol, self.ctx.void_type().fn_type(&[], false), None),
+        };
+        let cif_val = self.builder.build_int_to_ptr(
+            self.ctx.i64_type().const_int(cif_ptr as u64, false), self.ptr_type, "ffi_cif")?;
+        let fn_ptr = func_val.as_global_value().as_pointer_value();
+        self.builder.build_call(self.rt.ffi_call_fn,
+            &[cif_val.into(), fn_ptr.into(), ret_buf.into(), arg_addrs.into()], "")?;
+        let raw = match &nat_fn.return_type {
+            CType::Void => None,
+            CType::Struct(_) => Some(ret_buf.into()),
+            ct => Some(self.builder.build_load(self.ctype_to_llvm_type(ct)?, ret_buf, "ffi_ret_load")?),
+        };
+        let lisp_val = self.native_result(&nat_fn.return_type, raw)?;
+        self.bind_ssa(dest, lisp_val);
+        Ok(())
+    }
+
+    fn native_result(&mut self, ct: &CType, raw: Option<BasicValueEnum<'ctx>>) -> Result<BasicValueEnum<'ctx>> {
+        Ok(match (ct, raw) {
             (CType::Void, _) => self.box_nil()?.into(),
+            (CType::Struct(tid), Some(v)) => self.box_ptr_typed(v.into_pointer_value(), Some(*tid))?.into(),
             (CType::CStr, Some(v)) => self.builder
                 .build_call(self.rt.runtime_string_from_cstr_fn, &[v.into()], "cstr_copy")?
                 .try_as_basic_value().basic()
                 .ok_or_else(|| anyhow!("runtime_string_from_cstr returned void"))?,
             (c, Some(v)) => self.from_c(c, v)?,
             (c, None) => bail!("{c:?} native returned void")
-        };
-        self.bind_ssa(dest, lisp_val);
-        Ok(())
+        })
+    }
+
+    fn entry_alloca(&mut self, ty: BasicTypeEnum<'ctx>, name: &str) -> Result<PointerValue<'ctx>> {
+        let entry = self.current_function.and_then(|f| f.get_first_basic_block())
+            .ok_or_else(|| anyhow!("entry_alloca outside a function"))?;
+        let builder = self.ctx.create_builder();
+        match entry.get_first_instruction() {
+            Some(first) => builder.position_before(&first),
+            None => builder.position_at_end(entry),
+        }
+        Ok(builder.build_alloca(ty, name)?)
     }
 
     /// The raw address inside a TAG_PTR box, after the tag check, a NULL

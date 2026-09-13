@@ -682,7 +682,13 @@ impl<'n> AbstractInterpreter<'n> {
                     let arg_ty = self.cs.lookup_ssa_type(arg).cloned().unwrap_or(Type::Any);
                     let promotes = matches!(ctype, CType::F32 | CType::F64) && arg_ty == Type::Int;
                     if !promotes && Type::from(ctype).contradicts(&arg_ty) {
-                        bail!("TypeError: {} declares parameter {i} ({pname}) as {ctype}, cannot be called with {}",
+                        let declared = match ctype {
+                            CType::Struct(tid) => self.nss.type_def(*tid).map(|d| d.name().to_string())
+                                .unwrap_or_else(|| ctype.to_string()),
+                            CType::Ptr(Some(_)) => self.nss.display_type(&Type::from(ctype)),
+                            _ => ctype.to_string(),
+                        };
+                        bail!("TypeError: {} declares parameter {i} ({pname}) as {declared}, cannot be called with {}",
                             nat_sig.name, self.nss.display_type(&arg_ty));
                     }
                 }

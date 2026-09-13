@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use crate::{ffi::{ffi_types::CType, native_libs::NativeLibs}, ir::{instructions::{BasicBlock, Function, GlobalBinding, Instruction, SsaInfo}, ir_types::{BlockId, FunctionId, Rep, SpecAbi, SsaId, SymbolId, Type, TypeRep, TypedValue}}};
 use anyhow::Result;
+use libffi::middle::Cif;
 
 pub struct CompilationState {
     pub functions: HashMap<FunctionId, Function>,
@@ -42,6 +43,8 @@ pub struct CompilationState {
 
     pub native_libs: NativeLibs,
     pub native_functions: HashMap<SymbolId, NativeFunction>,
+    /// Never freed: emitted code holds their addresses for the session.
+    pub native_cifs: Vec<Box<Cif>>,
     pub native_wrappers: HashMap<SymbolId, FunctionId>,
     pub warnings: Vec<String>,
 }
@@ -64,6 +67,7 @@ impl CompilationState {
             entry_fn_id: None,
             native_libs: NativeLibs::new(),
             native_functions: HashMap::new(),
+            native_cifs: Vec::new(),
             native_wrappers: HashMap::new(),
             warnings: Vec::new(),
         }
@@ -104,9 +108,10 @@ impl CompilationState {
             name: &str, 
             param_ctypes: Vec<(String, CType)>, 
             return_ctype: CType, 
-            lib: Option<&str>) -> Result<()> {
+            lib: Option<&str>,
+            cif: Option<Cif>) -> Result<()> {
         let native_sym_addr = self.native_libs.symbol(lib, name)?;
-        let sig = NativeFunction::new(name, lib, param_ctypes, return_ctype, native_sym_addr);
+        let mut sig = NativeFunction::new(name, lib, param_ctypes, return_ctype, native_sym_addr);
         // Redeclaration is a REPL fact of life (`(import-native "x")` twice,
         // a `:refer [a]` then `:refer :all`): identical is a no-op, different
         // is last-wins with a warning — the policy `defnative` already has
@@ -117,6 +122,10 @@ impl CompilationState {
             }
             self.warn(format!("defnative {name} redeclared with a different signature"));
         }
+        sig.cif = cif.map(|cif| {
+            self.native_cifs.push(Box::new(cif));
+            self.native_cifs.len() - 1
+        });
         self.native_functions.insert(sym_id, sig);
         Ok(())
 
@@ -401,7 +410,8 @@ pub struct NativeFunction {
     pub lib: Option<String>, // :lib spec, RTLD_DEFAULT if None
     pub params: Vec<(String, CType)>, 
     pub return_type: CType,
-    pub addr: u64
+    pub addr: u64,
+    pub cif: Option<usize>,
 }
 
 impl NativeFunction {
@@ -411,7 +421,8 @@ impl NativeFunction {
             lib: lib.map(|l| l.to_string()),
             params,
             return_type,
-            addr
+            addr,
+            cif: None,
         }
     }
 
