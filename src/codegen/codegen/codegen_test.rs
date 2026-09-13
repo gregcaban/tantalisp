@@ -5625,6 +5625,11 @@ mod codegen_test {
         let err = lisp.eval(r#"(error "boom")"#).unwrap_err().to_string();
         assert!(err.contains("boom"), "{err}");
         assert_eq!(lisp.eval("(+ 1 2)").unwrap(), "3");
+        // An error already pending wins: `error` must not paper over the
+        // first, most specific message (a macro keeps running after a failed
+        // primitive and would otherwise replace "cannot read <x.h>").
+        let err = lisp.eval(r#"(do (spit "/nonexistent-dir-xyz/f" "x") (error "later"))"#).unwrap_err().to_string();
+        assert!(err.contains("spit") && !err.contains("later"), "{err}");
     }
 
     #[test]
@@ -5641,7 +5646,7 @@ mod codegen_test {
     #[cfg(target_os = "macos")]
     fn native_decls_answers_data_for_a_header() {
         let mut lisp = new_import_native_lisp();
-        lisp.eval(r#"(def ds (native-decls "sqlite3" "sqlite3.h"))"#).unwrap();
+        lisp.eval(r#"(def ds (native-decls "sqlite3" "sqlite3.h" []))"#).unwrap();
         assert!(lisp.eval("(count ds)").unwrap().parse::<i64>().unwrap() > 200);
         lisp.eval("(def o (some (fn [d] (if (= (get d :name) 'sqlite3_open) d nil)) ds))").unwrap();
         assert_eq!(lisp.eval("(get o :kind)").unwrap(), ":function");
@@ -5650,6 +5655,71 @@ mod codegen_test {
         lisp.eval("(def m (some (fn [d] (if (= (get d :name) 'sqlite3_mprintf) d nil)) ds))").unwrap();
         assert_eq!(lisp.eval("(get m :kind)").unwrap(), ":skipped");
         assert_eq!(lisp.eval("(get m :reason)").unwrap(), "variadic");
+        lisp.eval("(def k (some (fn [d] (if (= (get d :name) 'SQLITE_ROW) d nil)) ds))").unwrap();
+        assert_eq!(lisp.eval("(get k :kind)").unwrap(), ":constant");
+        assert_eq!(lisp.eval("(get k :value)").unwrap(), "100");
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn import_native_binds_constants_and_null_is_a_language_constant() {
+        let mut lisp = new_import_native_lisp();
+        lisp.eval(r#"(import-native "sqlite3" :refer [SQLITE_OK SQLITE_ROW sqlite3_open sqlite3_exec sqlite3_close])"#).unwrap();
+        assert_eq!(lisp.eval("SQLITE_OK").unwrap(), "0");
+        assert_eq!(lisp.eval("SQLITE_ROW").unwrap(), "100");
+        assert_eq!(lisp.eval("NULL").unwrap(), "#<ptr 0x0>");
+        assert_eq!(lisp.eval("(null? NULL)").unwrap(), "true");
+        assert_eq!(lisp.eval("(if NULL 1 2)").unwrap(), "2");
+        assert_eq!(lisp.eval("(nil? NULL)").unwrap(), "false");
+        assert_eq!(itype(&mut lisp, "NULL"), "CPtr^Boxed");
+        lisp.eval("(defnative malloc [n@USize] Ptr)").unwrap();
+        lisp.eval("(def cell (malloc 8))").unwrap();
+        assert_eq!(lisp.eval(r#"(= (sqlite3_open ":memory:" cell) SQLITE_OK)"#).unwrap(), "true");
+        lisp.eval("(def db (ptr-deref cell Ptr))").unwrap();
+        assert_eq!(lisp.eval(r#"(sqlite3_exec db "CREATE TABLE t(n INT)" NULL NULL NULL)"#).unwrap(), "0");
+        assert_eq!(lisp.eval("(sqlite3_close db)").unwrap(), "0");
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn import_native_refer_all_includes_constants() {
+        let mut lisp = new_import_native_lisp();
+        lisp.eval(r#"(import-native "sqlite3")"#).unwrap();
+        assert_eq!(lisp.eval("SQLITE_DONE").unwrap(), "101");
+        assert_eq!(lisp.eval("(+ SQLITE_ROW 1)").unwrap(), "101");
+    }
+
+    #[test]
+    fn import_native_include_path_finds_a_header_off_the_search_path() {
+        let dir = std::env::temp_dir().join(format!("tantalisp-inc-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("tl_inc.h"), "#define TL_ANSWER 42\nunsigned long strlen(const char *s);\n").unwrap();
+        let mut lisp = new_import_native_lisp();
+        let err = lisp.eval(r#"(import-native "sqlite3" :header "tl_inc.h" :refer [strlen])"#).unwrap_err().to_string();
+        assert!(err.contains("tl_inc.h"), "{err}");
+        lisp.eval(&format!(r#"(import-native "sqlite3" :header "tl_inc.h" :include-path ["{}"] :refer [strlen TL_ANSWER])"#, dir.display())).unwrap();
+        assert_eq!(lisp.eval(r#"(strlen "abcd")"#).unwrap(), "4");
+        assert_eq!(lisp.eval("TL_ANSWER").unwrap(), "42");
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn gen_native_bindings_writes_a_requireable_namespace() {
+        std::fs::create_dir_all("target/gentest").unwrap();
+        let mut lisp = new_import_native_lisp();
+        lisp.eval(r#"(gen-native-bindings "sqlite3" target.gentest.sqlite3 "target/gentest/sqlite3.tlsp" :refer [sqlite3_libversion SQLITE_ROW])"#).unwrap();
+        let text = std::fs::read_to_string("target/gentest/sqlite3.tlsp").unwrap();
+        assert!(text.starts_with("(in-ns target.gentest.sqlite3)\n(native-load \"sqlite3\")\n"), "{text}");
+        assert!(text.contains("(defnative sqlite3_libversion [] CStr)"), "{text}");
+        assert!(text.contains("(def SQLITE_ROW 100)"), "{text}");
+        lisp.eval("(require '[target.gentest.sqlite3 :refer [sqlite3_libversion SQLITE_ROW]])").unwrap();
+        assert!(lisp.eval("(sqlite3_libversion)").unwrap().starts_with("3."));
+        assert_eq!(lisp.eval("SQLITE_ROW").unwrap(), "100");
+        // :refer :all writes every binding and the skips as comments.
+        lisp.eval(r#"(gen-native-bindings "sqlite3" target.gentest.sqlite3all "target/gentest/sqlite3all.tlsp")"#).unwrap();
+        let text = std::fs::read_to_string("target/gentest/sqlite3all.tlsp").unwrap();
+        assert!(text.contains(";; skipped sqlite3_mprintf (variadic)"), "{text}");
+        assert!(text.contains("(defnative sqlite3_open [(@ filename CStr) (@ ppDb Ptr)] I32)"), "{text}");
     }
 
     #[test]

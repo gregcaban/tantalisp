@@ -64,6 +64,7 @@ pub const MINIMAL_PRELUDE: &[&str] = &[
 /// build a session with `new_with_prelude_subset` and both lists.
 pub const IMPORT_NATIVE_PRELUDE: &[&str] = &[
     "kw-opts", "seq->list", "native-decl-form", "native-find", "native-refer-forms", "import-native",
+    "gen-native-bindings",
 ];
 
 pub struct Tantalisp<'l> {

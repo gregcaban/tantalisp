@@ -11,6 +11,7 @@ pub(crate) const DEFNATIVE: &str = "defnative";
 pub(crate) const NATIVE_LOAD: &str = "native-load";
 pub(crate) const PTR_DEREF: &str = "ptr-deref";
 pub(crate) const PTR_SET: &str = "ptr-set!";
+pub(crate) const NULL_PTR: &str = "NULL";
 pub(crate) const IN_NS: &str = "in-ns";
 pub(crate) const NIL: &str = "nil";
 pub(crate) const AT_OP: &str = "@";
@@ -44,7 +45,7 @@ pub(crate) const ARRAY: &str = "array";
 pub(crate) const AGET: &str = "aget";
 pub(crate) const ASET: &str = "aset!";
 pub(crate) const ALENGTH: &str = "alength";
-pub(crate) const SPECIAL_FORMS: &[&str] = &[IF, FN, DEF, LET, DO, DEFMACRO, IN_NS, NIL, QUOTE, AT_OP, DEFTYPE, DEFSUM, MATCH, DEFPROTOCOL, EXTEND_TYPE, NEW, SATISFIES, INFERRED_TYPE, FN_TYPE, MAKE_ARRAY, ARRAY, AGET, ASET, ALENGTH, DEFNATIVE, NATIVE_LOAD, PTR_DEREF, PTR_SET];
+pub(crate) const SPECIAL_FORMS: &[&str] = &[IF, FN, DEF, LET, DO, DEFMACRO, IN_NS, NIL, QUOTE, AT_OP, DEFTYPE, DEFSUM, MATCH, DEFPROTOCOL, EXTEND_TYPE, NEW, SATISFIES, INFERRED_TYPE, FN_TYPE, MAKE_ARRAY, ARRAY, AGET, ASET, ALENGTH, DEFNATIVE, NATIVE_LOAD, PTR_DEREF, PTR_SET, NULL_PTR];
 pub(crate) fn is_special_form(s: &str) -> bool {SPECIAL_FORMS.contains(&s)}
 pub(crate) fn is_quote(e: &SExpr) -> bool { matches!(e, SExpr::Symbol(_, q) if q == QUOTE)}
 pub(crate) fn is_if(e: &SExpr) -> bool { matches!(e, SExpr::Symbol(_, n) if n == IF)}
@@ -56,6 +57,7 @@ pub(crate) fn is_defnative(e: &SExpr) -> bool { matches!(e, SExpr::Symbol(_, n) 
 pub(crate) fn is_native_load(e: &SExpr) -> bool { matches!(e, SExpr::Symbol(_, n) if n == NATIVE_LOAD)}
 pub(crate) fn is_ptr_deref(e: &SExpr) -> bool { matches!(e, SExpr::Symbol(_, n) if n == PTR_DEREF)}
 pub(crate) fn is_ptr_set(e: &SExpr) -> bool { matches!(e, SExpr::Symbol(_, n) if n == PTR_SET)}
+pub(crate) fn is_null_ptr(e: &SExpr) -> bool { matches!(e, SExpr::Symbol(_, n) if n == NULL_PTR)}
 pub(crate) fn is_defmacro(e: &SExpr) -> bool { matches!(e, SExpr::Symbol(_, n) if n == DEFMACRO)}
 pub(crate) fn is_in_ns(e: &SExpr) -> bool { matches!(e, SExpr::Symbol(_, n) if n == IN_NS)}
 pub(crate) fn is_at_op(e: &SExpr) -> bool { matches!(e, SExpr::Symbol(_, at) if at == AT_OP)}

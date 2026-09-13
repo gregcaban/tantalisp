@@ -1,0 +1,38 @@
+;; The C FFI, bottom up (proposals/ffi.md): declare a C function by hand,
+;; call it with scalars and strings, work with raw memory and pointers.
+;;
+;;   tantalisp --file samples/ffi_basics.tlsp
+;;
+;; For binding a whole library from its header, see samples/import_native.tlsp.
+
+;; ---- 1. scalars and strings: libc is already in the process image ----
+(defnative strlen [s@CStr] Int)
+(defnative cos [x@F64] F64)
+(defnative getenv [name@CStr] CStr)
+(println (str "strlen: " (strlen "hello, native world")))
+(println (str "cos 0 = " (cos 0) "   (an Int promoted into the F64 slot)"))
+(println (str "HOME = " (getenv "HOME")))
+
+;; ---- 2. natives are values: reduce over one ----
+(defnative toupper [c@I32] I32)
+(println (str "shout: " (reduce (fn [acc c] (str acc (int-char (toupper (char-int c))))) "" "tantalisp")))
+
+;; ---- 3. raw memory: malloc, ptr-set!, ptr-deref, ptr+ ----
+(defnative malloc [n@USize] Ptr)
+(defnative free [p@Ptr] Void)
+(def buf (malloc 16))
+(println (str "buf = " buf "   type: " (type buf) "   null? " (null? buf)))
+(ptr-set! buf I32 42)
+(ptr-set! (ptr+ buf 8) F64 2.5)
+(println (str "read back: " (ptr-deref buf I32) " and " (ptr-deref (ptr+ buf 8) F64)))
+(ptr-set! buf U8 200)
+(println (str "same byte as U8 / I8: " (ptr-deref buf U8) " / " (ptr-deref buf I8)))
+(free buf)
+
+;; ---- 4. NULL is a constant of the language: falsy, but not nil ----
+(println (str "NULL = " NULL "   " (if NULL "truthy" "falsy") "   nil? " (nil? NULL) "   null? " (null? NULL)))
+
+;; ---- 5. a library not in the process image: native-load, then no :lib needed ----
+(native-load "sqlite3")
+(defnative sqlite3_libversion [] CStr)
+(println (str "sqlite " (sqlite3_libversion)))

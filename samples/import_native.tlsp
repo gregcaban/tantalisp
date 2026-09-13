@@ -1,0 +1,31 @@
+;; Binding a C library from its header (proposals/ffi-import-native.md):
+;; the header is read through libclang, and every function and constant
+;; becomes a defnative / def — no declarations typed by hand.
+;;
+;;   tantalisp --file samples/import_native.tlsp     (from the repo root)
+
+;; ---- 1. the header as DATA: what native-decls sees in sqlite3.h ----
+(def decls (native-decls "sqlite3" "sqlite3.h" []))
+(println (str (count decls) " declarations in sqlite3.h"))
+(println (str "sqlite3_open: " (some (fn [d] (if (= (get d :name) 'sqlite3_open) d nil)) decls)))
+(println (str "SQLITE_ROW:   " (some (fn [d] (if (= (get d :name) 'SQLITE_ROW) d nil)) decls)))
+(println (str "skipped: " (count (filter (fn [d] (= (get d :kind) :skipped)) decls))
+              " (variadic / struct by value / not exported)"))
+
+;; ---- 2. bind by name: functions and constants alike ----
+(import-native "sqlite3" :refer [sqlite3_libversion sqlite3_libversion_number SQLITE_OK])
+(println (str "sqlite " (sqlite3_libversion) " = " (sqlite3_libversion_number) ", SQLITE_OK = " SQLITE_OK))
+
+;; ---- 3. bind everything bindable (each skip is printed with its reason) ----
+(import-native "sqlite3")
+(println (str "SQLITE_DONE = " SQLITE_DONE ", SQLITE_ROW = " SQLITE_ROW))
+
+;; ---- 4. the same from an ns form — a C library imports like a namespace ----
+(ns app (:import-native ["sqlite3" :refer [sqlite3_threadsafe]]))
+(println (str "threadsafe: " (sqlite3_threadsafe)))
+
+;; ---- 5. offline: write the bindings as a namespace file, then require it ----
+(gen-native-bindings "sqlite3" target.samples.sqlite3 "target/samples/sqlite3.tlsp"
+  :refer [sqlite3_libversion SQLITE_ROW])
+(require '[target.samples.sqlite3 :refer [SQLITE_ROW]])
+(println (str "from the generated file: SQLITE_ROW = " SQLITE_ROW))

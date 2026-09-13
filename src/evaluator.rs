@@ -584,7 +584,7 @@ impl Interpreter {
                 ns.set_current(ns_name);
                 Ok(nil_value())
             }
-            [SExpr::Symbol(_, s), ..] if s == DEFNATIVE || s == NATIVE_LOAD || s == PTR_DEREF || s == PTR_SET => {
+            [SExpr::Symbol(_, s), ..] if s == DEFNATIVE || s == NATIVE_LOAD || s == PTR_DEREF || s == PTR_SET || s == "native-decls" => {
                 Err(anyhow!("{s}: FFI is JIT-only (not available in --interpreter mode)"))
             }
             // (let [a 1 b (+ a 1)] body…) — sequential binds in a child scope;
@@ -863,7 +863,7 @@ mod evaluator_tests {
     fn ffi_forms_are_an_honest_error_in_interpreter_mode() {
         let mut lisp = crate::Tantalisp::new(false, true, false).unwrap();
         for form in ["(defnative strlen [s@CStr] Int)", r#"(native-load "sqlite3")"#,
-                     "(ptr-deref p I32)", "(ptr-set! p I32 1)"] {
+                     "(ptr-deref p I32)", "(ptr-set! p I32 1)", r#"(native-decls "m" "math.h" [])"#] {
             let e = lisp.eval(form).unwrap_err().to_string();
             assert!(e.contains("JIT-only") && !e.contains("Undefined variable"), "{form}: {e}");
         }

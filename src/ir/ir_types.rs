@@ -1348,7 +1348,8 @@ impl Operator {
             IntChar => vec![Type::Int],
             IsNull => vec![Type::CPtr(None)],
             PtrAdd => vec![Type::CPtr(None), Type::Int],
-            NativeDecls | Spit => vec![Type::Any, Type::Any],
+            NativeDecls => vec![Type::Any, Type::Any, Type::Any],
+            Spit => vec![Type::Any, Type::Any],
             Error => vec![Type::Any],
             Require => vec![Type::Any],
             RecordGetDyn => vec![Type::Any, Type::String],
@@ -1778,6 +1779,10 @@ pub enum Constant {
     Keyword(String),
     Unit, 
     Nil,
+    /// `NULL` — the null C pointer, a TAG_PTR box holding address 0. A
+    /// constant of the language (like `nil`), not something a header has to
+    /// hand out: `((void*)0)` lives in system headers no import reads.
+    NullPtr,
     /// `()` — the empty list, DISTINCT from nil since phase 2
     /// (partial-operations-and-optional-types.md §3.2). Lowers to the
     /// immortal `runtime_empty_list` singleton rather than `box_nil`, which
@@ -1797,6 +1802,7 @@ impl Constant {
             // phase 2 gave `'()` its own constant. This is what makes
             // `(first xs nil)` derive `(? T)` rather than `(T | List<Bottom>)`.
             Constant::Nil => Type::Nil, 
+            Constant::NullPtr => Type::CPtr(None),
             // An uninhabitable list — which is exactly what `()` is, and the
             // same type a nil literal carries while the two are identified.
             Constant::EmptyList => Type::list(Type::Bottom),

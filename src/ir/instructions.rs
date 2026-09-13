@@ -947,6 +947,7 @@ impl fmt::Display for Instruction {
                     Constant::String(s) => write!(f, "\"{}\"", s.escape_debug()),
                     Constant::Unit => write!(f, "unit"),
                     Constant::Nil => write!(f, "nil"),
+                    Constant::NullPtr => write!(f, "NULL"),
                     Constant::EmptyList => write!(f, "()"),
                     Constant::Symbol(s) => write!(f, "{}", s.escape_debug()),
                     Constant::Keyword(s) => write!(f, "{}", s.escape_debug()),
