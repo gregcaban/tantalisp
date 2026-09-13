@@ -635,7 +635,7 @@ impl<'n> IrLoweringContext<'n> {
                     let flat: Vec<SExpr> = pairs.iter()
                         .flat_map(|(k, v)| [SExpr::quoted(k.clone()), SExpr::quoted(v.clone())])
                         .collect();
-                    let elements = self.lower_sequence(&flat)?;
+                    let elements = flat.iter().map(|e| self.lower_expr(e)).collect::<Result<Vec<_>>>()?;
                     let element_types = elements.iter()
                             .map(|id| self.get_ssa_type(*id).map(|tr| tr.ty))
                             .collect::<Result<Vec<Type>>>()?;
@@ -689,7 +689,10 @@ impl<'n> IrLoweringContext<'n> {
                 let flat: Vec<SExpr> = pairs.iter()
                     .flat_map(|(k, v)| [k.clone(), v.clone()])
                     .collect();
-                let elements = self.lower_sequence(&flat)?;
+                // Not `lower_sequence`: its empty-body nil is a block's value,
+                // and a nil element in `{}` would be retained as consumed and
+                // never adopted.
+                let elements = flat.iter().map(|e| self.lower_expr(e)).collect::<Result<Vec<_>>>()?;
                 let element_type = elements
                     .iter().map(|&id| self.get_ssa_type(id).map(|tr| tr.ty))
                     .collect::<Result<Vec<Type>>>()?;

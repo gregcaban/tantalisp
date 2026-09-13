@@ -1590,16 +1590,11 @@ the function batch was discarded and the session continues", f.name);
                 let vals_arr_type = self.ptr_type.array_type(count as u32);
                 let keys_alloca = self.builder.build_alloca(keys_arr_type, "map_keys")?;
                 let vals_alloca = self.builder.build_alloca(vals_arr_type, "map_vals")?;
+                let mut temps = Vec::new();
                 for i in 0..count {
-                    // Representation-driven boxing (the MakeVector recipe) —
-                    // the old is-pointer-else-box_int fallback minted an Int
-                    // box from ANY native value (a native \a key became 97).
-                    let (TypeRep { ty: k_ty, rep: k_rep }, k_val) = self.lookup_ssa_id_with_type(&elements[i * 2])?;
-                    let (k_ty, k_rep, k_val) = (k_ty.clone(), *k_rep, *k_val);
-                    let k_ptr = self.box_value(k_val, &k_ty, k_rep, BoxOwnership::Borrowed)?;
-                    let (TypeRep { ty: v_ty, rep: v_rep }, v_val) = self.lookup_ssa_id_with_type(&elements[i * 2 + 1])?;
-                    let (v_ty, v_rep, v_val) = (v_ty.clone(), *v_rep, *v_val);
-                    let v_ptr = self.box_value(v_val, &v_ty, v_rep, BoxOwnership::Borrowed)?;
+                    // Keys are copied into a MapKey (borrowed), values adopted.
+                    let k_ptr = self.borrowed_box(&elements[i * 2], &mut temps)?;
+                    let v_ptr = self.adopted_box(&elements[i * 2 + 1])?;
                     let k_gep = unsafe { self.builder.build_gep(keys_arr_type, keys_alloca, &[self.ctx.i64_type().const_zero(), self.ctx.i64_type().const_int(i as u64, false)], &format!("mk_{}", i))? };
                     let v_gep = unsafe { self.builder.build_gep(vals_arr_type, vals_alloca, &[self.ctx.i64_type().const_zero(), self.ctx.i64_type().const_int(i as u64, false)], &format!("mv_{}", i))? };
                     self.builder.build_store(k_gep, k_ptr)?;
@@ -1607,6 +1602,7 @@ the function batch was discarded and the session continues", f.name);
                 }
                 let result = self.builder.build_call(self.rt.runtime_map_new_fn, &[keys_alloca.into(), vals_alloca.into(), count_val.into()], "map_new")?
                     .try_as_basic_value().basic().ok_or(anyhow!("runtime_map_new returned void"))?;
+                self.release_temps(temps)?;
                 self.bind_ssa(dest, result);
                 Ok(())
             },
@@ -1615,15 +1611,15 @@ the function batch was discarded and the session continues", f.name);
                 let count_val = self.ctx.i64_type().const_int(count as u64, false);
                 let arr_type = self.ptr_type.array_type(count as u32);
                 let arr_alloca = self.builder.build_alloca(arr_type, "set_elems")?;
+                let mut temps = Vec::new();
                 for (i, elem_ssa) in elements.iter().enumerate() {
-                    let (TypeRep { ty: elem_ty, rep: elem_rep }, elem_val) = self.lookup_ssa_id_with_type(elem_ssa)?;
-                    let (elem_ty, elem_rep, elem_val) = (elem_ty.clone(), *elem_rep, *elem_val);
-                    let elem_ptr = self.box_value(elem_val, &elem_ty, elem_rep, BoxOwnership::Borrowed)?;
+                    let elem_ptr = self.borrowed_box(elem_ssa, &mut temps)?;
                     let gep = unsafe { self.builder.build_gep(arr_type, arr_alloca, &[self.ctx.i64_type().const_zero(), self.ctx.i64_type().const_int(i as u64, false)], &format!("se_{}", i))? };
                     self.builder.build_store(gep, elem_ptr)?;
                 }
                 let result = self.builder.build_call(self.rt.runtime_set_new_fn, &[arr_alloca.into(), count_val.into()], "set_new")?
                     .try_as_basic_value().basic().ok_or(anyhow!("runtime_set_new returned void"))?;
+                self.release_temps(temps)?;
                 self.bind_ssa(dest, result);
                 Ok(())
             },
@@ -1818,12 +1814,7 @@ the function batch was discarded and the session continues", f.name);
         let arr_alloca = self.builder.build_alloca(arr_type, "array_from_args")?;
         let mut temps = Vec::new();
         for (i, arg_ssa) in args.iter().enumerate() {
-            let (TypeRep { ty, rep }, val) = self.lookup_ssa_id_with_type(arg_ssa)?;
-            let (ty, rep, val) = (ty.clone(), *rep, *val);
-            let boxed = self.box_value(val, &ty, rep, BoxOwnership::Borrowed)?;
-            if rep == Rep::Native {
-                temps.push(boxed);
-            }
+            let boxed = self.borrowed_box(arg_ssa, &mut temps)?;
             let gep = unsafe {
                 self.builder.build_gep(arr_type, arr_alloca, &[
                     self.ctx.i64_type().const_zero(),
@@ -1836,9 +1827,7 @@ the function batch was discarded and the session continues", f.name);
         let arr = self.builder.build_call(self.rt.runtime_array_from_values_fn,
             &[tag_val.into(), arr_alloca.into(), count_val.into()], "array_from")?
             .try_as_basic_value().basic().ok_or(anyhow!("runtime_array_from_values returned void"))?;
-        for t in temps {
-            self.builder.build_call(self.rt.release_fn, &[t.into()], "")?;
-        }
+        self.release_temps(temps)?;
         self.bind_ssa(dest, arr);
         Ok(())
     }
@@ -2749,19 +2738,32 @@ the function batch was discarded and the session continues", f.name);
         let mut temps = Vec::new();
         let mut vals: Vec<BasicMetadataValueEnum<'ctx>> = leading.to_vec();
         for a in args {
-            let (TypeRep { ty, rep }, val) = self.lookup_ssa_id_with_type(a)?;
-            let (ty, rep, val) = (ty.clone(), *rep, *val);
-            let boxed = self.box_value(val, &ty, rep, BoxOwnership::Borrowed)?;
-            if rep == Rep::Native {
-                temps.push(boxed);
-            }
-            vals.push(boxed.into());
+            vals.push(self.borrowed_box(a, &mut temps)?.into());
         }
         let result = self.builder.build_call(func, &vals, name)?.try_as_basic_value().basic();
+        self.release_temps(temps)?;
+        Ok(result)
+    }
+
+    /// Box an operand for a callee that BORROWS it: a boxed value passes as
+    /// is, a native one becomes a temporary that `release_temps` frees after
+    /// the call. Map keys and set elements are borrowed even inside a
+    /// constructor — the runtime copies them into a `MapKey`.
+    fn borrowed_box(&mut self, ssa: &SsaId, temps: &mut Vec<PointerValue<'ctx>>) -> Result<PointerValue<'ctx>> {
+        let (TypeRep { ty, rep }, val) = self.lookup_ssa_id_with_type(ssa)?;
+        let (ty, rep, val) = (ty.clone(), *rep, *val);
+        let boxed = self.box_value(val, &ty, rep, BoxOwnership::Borrowed)?;
+        if rep == Rep::Native {
+            temps.push(boxed);
+        }
+        Ok(boxed)
+    }
+
+    fn release_temps(&mut self, temps: Vec<PointerValue<'ctx>>) -> Result<()> {
         for t in temps {
             self.builder.build_call(self.rt.release_fn, &[t.into()], "")?;
         }
-        Ok(result)
+        Ok(())
     }
 
     fn emit_box(&mut self, dest: &TypedValue, value: &SsaId) -> Result<()> {
@@ -3045,13 +3047,14 @@ the function batch was discarded and the session continues", f.name);
                 // runtime_str.
                 let count = args.len();
                 let count_val = self.ctx.i64_type().const_int(count as u64, false);
+                let mut temps = Vec::new();
                 let arr_alloca = if count == 0 {
                     self.ptr_type.const_null()
                 } else {
                     let arr_type = self.ptr_type.array_type(count as u32);
                     let alloca = self.builder.build_alloca(arr_type, "str_args")?;
                     for (i, elem_ssa) in args.iter().enumerate() {
-                        let elem_ptr = self.boxed_operand(elem_ssa)?;
+                        let elem_ptr = self.borrowed_box(elem_ssa, &mut temps)?;
                         let gep = unsafe {
                             self.builder.build_gep(arr_type, alloca, &[
                                 self.ctx.i64_type().const_zero(),
@@ -3064,21 +3067,14 @@ the function batch was discarded and the session continues", f.name);
                 };
                 let result = self.builder.build_call(self.rt.runtime_str_fn, &[arr_alloca.into(), count_val.into()], "str_concat")?
                     .try_as_basic_value().basic().ok_or(anyhow!("runtime_str returned void"))?;
+                self.release_temps(temps)?;
                 Ok(result)
             },
             Operator::Println => {
                 match args {
                     [val_ssa] => {
-                        let (TypeRep { ty, rep}, val) = self.lookup_ssa_id_with_type(val_ssa)?;
-      
-                        let (ty, rep, val) = (ty.clone(), *rep, *val);
-
-                        let val_ptr = match rep {
-                            Rep::Boxed => val.into_pointer_value(),
-                            Rep::Native => self.box_value(val, &ty, rep, BoxOwnership::Owned)?
-                        };
-                        let result = self.builder.build_call(self.rt.runtime_println_fn, &[val_ptr.into()], "println")?
-                            .try_as_basic_value().basic().ok_or(anyhow!("runtime_println returned void"))?;
+                        let result = self.call_borrowing(self.rt.runtime_println_fn, &[], &[val_ssa], "println")?
+                            .ok_or(anyhow!("runtime_println returned void"))?;
                         Ok(result)
                     }
                     _ => bail!("println expects 1 argument"),
@@ -3261,23 +3257,25 @@ the function batch was discarded and the session continues", f.name);
                 let vals_arr_type = self.ptr_type.array_type(count as u32);
                 let keys_alloca = self.builder.build_alloca(keys_arr_type, "map_keys")?;
                 let vals_alloca = self.builder.build_alloca(vals_arr_type, "map_vals")?;
+                let mut temps = Vec::new();
                 for i in 0..count {
-                    let k_ptr = self.boxed_operand(&args[i * 2])?;
-                    let v_ptr = self.boxed_operand(&args[i * 2 + 1])?;
+                    let k_ptr = self.borrowed_box(&args[i * 2], &mut temps)?;
+                    let v_ptr = self.adopted_box(&args[i * 2 + 1])?;
                     let k_gep = unsafe { self.builder.build_gep(keys_arr_type, keys_alloca, &[self.ctx.i64_type().const_zero(), self.ctx.i64_type().const_int(i as u64, false)], &format!("map_k_{}", i))? };
                     let v_gep = unsafe { self.builder.build_gep(vals_arr_type, vals_alloca, &[self.ctx.i64_type().const_zero(), self.ctx.i64_type().const_int(i as u64, false)], &format!("map_v_{}", i))? };
                     self.builder.build_store(k_gep, k_ptr)?;
                     self.builder.build_store(v_gep, v_ptr)?;
                 }
-                Ok(self.builder.build_call(self.rt.runtime_map_new_fn, &[keys_alloca.into(), vals_alloca.into(), count_val.into()], "map_new")?
-                    .try_as_basic_value().basic().ok_or(anyhow!("map_new void"))?)
+                let result = self.builder.build_call(self.rt.runtime_map_new_fn, &[keys_alloca.into(), vals_alloca.into(), count_val.into()], "map_new")?
+                    .try_as_basic_value().basic().ok_or(anyhow!("map_new void"))?;
+                self.release_temps(temps)?;
+                Ok(result)
             },
             Operator::MapDissoc => {
                 if args.len() != 2 { bail!("MapDissoc expects 2 args (map, key)"); }
                 let map_val = self.ir_boxed_arg(&args[0], "dissoc", 0)?;
-                let key_ptr = self.boxed_operand(&args[1])?;
-                Ok(self.builder.build_call(self.rt.runtime_map_dissoc_fn, &[map_val.into(), key_ptr.into()], "map_dissoc")?
-                    .try_as_basic_value().basic().ok_or(anyhow!("map_dissoc void"))?)
+                Ok(self.call_borrowing(self.rt.runtime_map_dissoc_fn, &[map_val.into()], &[&args[1]], "map_dissoc")?
+                    .ok_or(anyhow!("map_dissoc void"))?)
             },
             Operator::MapKeys => {
                 if args.len() != 1 { bail!("MapKeys expects 1 arg (map)"); }
@@ -3303,20 +3301,22 @@ the function batch was discarded and the session continues", f.name);
                 let count_val = self.ctx.i64_type().const_int(count as u64, false);
                 let arr_type = self.ptr_type.array_type(count as u32);
                 let arr_alloca = self.builder.build_alloca(arr_type, "set_elems")?;
+                let mut temps = Vec::new();
                 for (i, arg_ssa) in args.iter().enumerate() {
-                    let arg_ptr = self.boxed_operand(arg_ssa)?;
+                    let arg_ptr = self.borrowed_box(arg_ssa, &mut temps)?;
                     let gep = unsafe { self.builder.build_gep(arr_type, arr_alloca, &[self.ctx.i64_type().const_zero(), self.ctx.i64_type().const_int(i as u64, false)], &format!("set_elem_{}", i))? };
                     self.builder.build_store(gep, arg_ptr)?;
                 }
-                Ok(self.builder.build_call(self.rt.runtime_set_new_fn, &[arr_alloca.into(), count_val.into()], "set_new")?
-                    .try_as_basic_value().basic().ok_or(anyhow!("set_new void"))?)
+                let result = self.builder.build_call(self.rt.runtime_set_new_fn, &[arr_alloca.into(), count_val.into()], "set_new")?
+                    .try_as_basic_value().basic().ok_or(anyhow!("set_new void"))?;
+                self.release_temps(temps)?;
+                Ok(result)
             },
             Operator::SetRemove => {
                 if args.len() != 2 { bail!("SetRemove expects 2 args (set, elem)"); }
                 let set_val = self.ir_boxed_arg(&args[0], "disj", 0)?;
-                let elem_ptr = self.boxed_operand(&args[1])?;
-                Ok(self.builder.build_call(self.rt.runtime_set_remove_fn, &[set_val.into(), elem_ptr.into()], "set_remove")?
-                    .try_as_basic_value().basic().ok_or(anyhow!("set_remove void"))?)
+                Ok(self.call_borrowing(self.rt.runtime_set_remove_fn, &[set_val.into()], &[&args[1]], "set_remove")?
+                    .ok_or(anyhow!("set_remove void"))?)
             },
             Operator::SetUnion => {
                 if args.len() != 2 { bail!("SetUnion expects 2 args"); }
@@ -3550,7 +3550,11 @@ the function batch was discarded and the session continues", f.name);
         Ok(val.into_pointer_value())
     }
 
-    fn boxed_operand(&mut self, ssa: &SsaId) -> Result<PointerValue<'ctx>> {
+    /// Box an operand for a callee that ADOPTS it (a list/vector element, a
+    /// map value): a native value gets a fresh box the callee will own, a
+    /// boxed value passes as is — the RefCountOptimizer retained it as
+    /// consumed.
+    fn adopted_box(&mut self, ssa: &SsaId) -> Result<PointerValue<'ctx>> {
         let (TypeRep { ty, rep }, val) = self.lookup_ssa_id_with_type(ssa)?;
         let (ty, rep, val) = (ty.clone(), *rep, *val);
         self.box_value(val, &ty, rep, BoxOwnership::Borrowed)
@@ -4183,6 +4187,14 @@ the function batch was discarded and the session continues", f.name);
         // write set tag to 0 on new_lisp_val
         self.builder.build_store(tag_ptr, tag)?;
         Ok(())
+    }
+
+    pub(crate) fn global_refcount(&self, sym: SymbolId) -> Option<i32> {
+        unsafe {
+            (&*self.runtime_env).get(sym.0 as usize)
+                .filter(|p| !p.is_null())
+                .map(|p| (**p).refcount)
+        }
     }
 
     fn lisp_val_set_type_id(&mut self, lisp_val: PointerValue<'ctx>, tid: IrTypeId) -> Result<()> {
