@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use crate::ir::special_forms::{ AT_OP, DEF, DEFMACRO, DO, FN, IF, IN_NS, LET, NIL, is_quote};
+use crate::ir::special_forms::{ AT_OP, DEF, DEFMACRO, DEFNATIVE, DO, FN, IF, IN_NS, LET, NATIVE_LOAD, NIL, is_quote};
 use crate::ir::namespaces::{CORE_NAMESPACE_NAME, Namespaces};
 use crate::{MacroEvaluator, ir::{ir_types::SymbolId}, parser::SExpr};
 use anyhow::{anyhow, bail, Result};
@@ -584,6 +584,9 @@ impl Interpreter {
                 ns.set_current(ns_name);
                 Ok(nil_value())
             }
+            [SExpr::Symbol(_, s), ..] if s == DEFNATIVE || s == NATIVE_LOAD => {
+                Err(anyhow!("{s}: FFI is JIT-only (not available in --interpreter mode)"))
+            }
             // (let [a 1 b (+ a 1)] body…) — sequential binds in a child scope;
             // multi-expression body returns the last value, like the JIT's
             // lower_block. Annotations aren't meaningful here (untyped
@@ -854,6 +857,15 @@ mod evaluator_tests {
         let e = lisp.eval("(reduce-internal (list 1) 0 0)").unwrap_err().to_string();
         assert!(e.contains("no value") || e.contains("Undefined variable"),
             "foreign names must error honestly, not alias into builtin slots: {e}");
+    }
+
+    #[test]
+    fn ffi_forms_are_an_honest_error_in_interpreter_mode() {
+        let mut lisp = crate::Tantalisp::new(false, true, false).unwrap();
+        for form in ["(defnative strlen [s@CStr] Int)", r#"(native-load "sqlite3")"#] {
+            let e = lisp.eval(form).unwrap_err().to_string();
+            assert!(e.contains("JIT-only") && !e.contains("Undefined variable"), "{form}: {e}");
+        }
     }
 
     // ===== Arithmetic Tests =====
