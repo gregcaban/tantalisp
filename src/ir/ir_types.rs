@@ -628,6 +628,8 @@ impl Type {
             // dispatch order `Record(v) < SumT(s) < Any` fall out of the
             // method table with no changes there.
             (Record { sum: Some(s), .. }, SumT(target)) => s == target,
+            // A struct pointer is a void* (C's implicit `Point*` → `void*`).
+            (CPtr(Some(_)), CPtr(None)) => true,
             // `List(Bottom)` is the type of `'()` — the EMPTY LIST, which is
             // no longer nil either. A `nil` literal is now `Type::Nil`, and
             // that is what satisfies a `(? T)` annotation.
@@ -708,6 +710,9 @@ impl Type {
             // A sum absorbs its own variants (Record <: SumT).
             (SumT(s), Record { sum: Some(s2), .. })
             | (Record { sum: Some(s2), .. }, SumT(s)) if s == s2 => SumT(*s),
+            // Two different pointers have void* as their upper bound — a
+            // `Point*`/`sqlite3*` phi is a void*, not a Union.
+            (CPtr(_), CPtr(_)) => CPtr(None),
             // Note: why not (Int | Float) => Numeric
             // join feeds phi nodes. A phi merging an unboxed i64 (Int) and an unboxed f64 (Float) 
             // has no single native representation and needs to be boxed, this is handled by collape_union
@@ -801,6 +806,10 @@ impl Type {
             // (and a record of a DIFFERENT sum) fall through to Bottom.
             (SumT(s), r @ Record { sum: Some(s2), .. })
             | (r @ Record { sum: Some(s2), .. }, SumT(s)) if s == s2 => r.clone(),
+            // C's other implicit conversion: a void* narrows to `Point*` by
+            // declaration (an unchecked cast — the header type id stays 0).
+            // Two DIFFERENT struct pointers fall through to Bottom.
+            (CPtr(None), p @ CPtr(Some(_))) | (p @ CPtr(Some(_)), CPtr(None)) => p.clone(),
             // Typed Collections, return join of element type
             (List(ty1), List(ty2)) => List(Box::new(ty1.meet(ty2))),
             (Vector(ty1), Vector(ty2)) => Vector(Box::new(ty1.meet(ty2))),
@@ -2027,21 +2036,26 @@ use super::*;
         assert_eq!(Type::Any.meet(&cptr()), cptr());
         assert_eq!(cptr().meet(&cptr()), cptr());
         // Nominal identity by the same fallthrough: a Point* is not a
-        // sqlite3*, and today not a void* either (step 15 owns that call).
+        // sqlite3*. A void* IS compatible both ways, as in C: it narrows to
+        // the declared struct pointer.
         assert_eq!(cptr_to(1).meet(&cptr_to(2)), Type::Bottom);
-        assert_eq!(cptr().meet(&cptr_to(1)), Type::Bottom);
+        assert_eq!(cptr().meet(&cptr_to(1)), cptr_to(1));
+        assert_eq!(cptr_to(1).meet(&cptr()), cptr_to(1));
         assert_eq!(cptr_to(1).meet(&cptr_to(1)), cptr_to(1));
+        assert!(cptr_to(1).is_subtype_of(&cptr()));
+        assert!(!cptr().is_subtype_of(&cptr_to(1)));
     }
 
     #[test]
     fn cptr_joins_like_any_concrete_pair() {
         assert_eq!(cptr().join(&cptr()), cptr());
+        assert_eq!(cptr_to(1).join(&cptr_to(2)), cptr());
+        assert_eq!(cptr_to(1).join(&cptr()), cptr());
         assert_eq!(cptr().join(&Type::Int), Type::Union(vec![Type::Int, cptr()]));
         assert_eq!(cptr().join(&Type::Any), Type::Any);
         assert_eq!(cptr().join(&Type::Bottom), cptr());
-        // Two distinct handles survive sort+dedup — the Ord arms' one consumer.
-        assert_eq!(cptr_to(1).join(&cptr()), Type::Union(vec![cptr(), cptr_to(1)]));
-        assert_eq!(cptr_to(1).join(&cptr_to(2)), Type::Union(vec![cptr_to(1), cptr_to(2)]));
+        // A handle still sorts against other members — the Ord arms' consumer.
+        assert_eq!(cptr_to(1).join(&Type::Int), Type::Union(vec![Type::Int, cptr_to(1)]));
     }
 
     #[test]
@@ -2049,7 +2063,9 @@ use super::*;
         assert!(cptr().is_subtype_of(&cptr()));
         assert!(cptr().is_subtype_of(&Type::Any));
         assert!(!cptr().is_subtype_of(&Type::Int));
-        assert!(!cptr_to(1).is_subtype_of(&cptr()));
+        // A Point* is a void*; a void* is not a Point*.
+        assert!(cptr_to(1).is_subtype_of(&cptr()));
+        assert!(!cptr().is_subtype_of(&cptr_to(1)));
         assert!(Type::Bottom.is_subtype_of(&cptr()));
     }
 

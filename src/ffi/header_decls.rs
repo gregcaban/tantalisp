@@ -294,7 +294,7 @@ unsafe fn ctype_of(ty: CXType, is_return: bool) -> std::result::Result<CType, St
                     // `const unsigned char *` is text when RETURNED (sqlite,
                     // libxml) and usually a byte buffer as a parameter.
                     CXType_UChar if is_const && is_return => CType::CStr,
-                    _ => CType::Ptr,
+                    _ => CType::Ptr(None),
                 }
             }
             CXType_Record => return Err("struct by value".into()),
@@ -341,7 +341,7 @@ mod header_decls_tests {
         let decls = header_decls("tl_probe.h", &[dir]).unwrap();
         let get = |n: &str| get(&decls, n).unwrap();
         assert_eq!(get("f_size"), Decl::Function { name: "f_size".into(),
-            params: vec![("s".into(), CType::CStr), ("buf".into(), CType::Ptr), ("b".into(), CType::U8)],
+            params: vec![("s".into(), CType::CStr), ("buf".into(), CType::Ptr(None)), ("b".into(), CType::U8)],
             ret: CType::U64 });
         assert_eq!(get("f_typedef"), Decl::Function { name: "f_typedef".into(),
             params: vec![("a".into(), CType::I32), ("u".into(), CType::U32), ("s".into(), CType::I16),
@@ -349,15 +349,15 @@ mod header_decls_tests {
             ret: CType::I64 });
         assert_eq!(get("f_void"), Decl::Function { name: "f_void".into(), params: vec![], ret: CType::Void });
         assert_eq!(get("f_handle"), Decl::Function { name: "f_handle".into(),
-            params: vec![("out".into(), CType::Ptr), ("c".into(), CType::I32), ("xs".into(), CType::Ptr)],
-            ret: CType::Ptr });
+            params: vec![("out".into(), CType::Ptr(None)), ("c".into(), CType::I32), ("xs".into(), CType::Ptr(None))],
+            ret: CType::Ptr(None) });
         assert_eq!(get("f_byval"), Decl::Skipped { name: "f_byval".into(), reason: "struct by value".into() });
         assert_eq!(get("f_varargs"), Decl::Skipped { name: "f_varargs".into(), reason: "variadic".into() });
         // A function-pointer PARAM binds as Ptr (NULL is the common case).
         assert_eq!(get("f_callback"), Decl::Function { name: "f_callback".into(),
-            params: vec![("cb".into(), CType::Ptr), ("arg".into(), CType::Ptr)], ret: CType::Void });
+            params: vec![("cb".into(), CType::Ptr(None)), ("arg".into(), CType::Ptr(None))], ret: CType::Void });
         assert_eq!(get("f_utext"), Decl::Function { name: "f_utext".into(),
-            params: vec![("bytes".into(), CType::Ptr)], ret: CType::CStr });
+            params: vec![("bytes".into(), CType::Ptr(None))], ret: CType::CStr });
         assert_eq!(get("RED"), Decl::Constant { name: "RED".into(), value: ConstValue::Int(0) });
         assert_eq!(get("GREEN"), Decl::Constant { name: "GREEN".into(), value: ConstValue::Int(1) });
         // 8 functions + 2 enum members; nothing from <stddef.h> leaked in.
@@ -410,7 +410,7 @@ mod header_decls_tests {
     fn sqlite3_h_from_the_sdk() {
         let decls = header_decls("sqlite3.h", &[]).unwrap();
         assert_eq!(get(&decls, "sqlite3_open"), Some(Decl::Function { name: "sqlite3_open".into(),
-            params: vec![("filename".into(), CType::CStr), ("ppDb".into(), CType::Ptr)], ret: CType::I32 }));
+            params: vec![("filename".into(), CType::CStr), ("ppDb".into(), CType::Ptr(None))], ret: CType::I32 }));
         assert_eq!(get(&decls, "sqlite3_mprintf"), Some(Decl::Skipped { name: "sqlite3_mprintf".into(), reason: "variadic".into() }));
         assert_eq!(get(&decls, "SQLITE_OK"), Some(Decl::Constant { name: "SQLITE_OK".into(), value: ConstValue::Int(0) }));
         assert_eq!(get(&decls, "SQLITE_ROW"), Some(Decl::Constant { name: "SQLITE_ROW".into(), value: ConstValue::Int(100) }));

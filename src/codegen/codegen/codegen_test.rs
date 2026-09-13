@@ -5620,6 +5620,87 @@ mod codegen_test {
     }
 
     #[test]
+    fn defnativestruct_registers_a_nominal_pointer_type() {
+        let mut lisp = new_bare();
+        assert_eq!(lisp.eval("(defnativestruct Point [x@F64 y@F64])").unwrap(), "nil");
+        assert_eq!(lisp.eval("(defnativestruct Other [n@I32])").unwrap(), "nil");
+        // The Lisp-side name is the POINTER type, usable in any annotation.
+        lisp.eval("(def id (fn [p@Point] p))").unwrap();
+        assert_eq!(itype(&mut lisp, "(id NULL)"), "(Ptr Point)^Boxed");
+        // C's rules: a void* narrows to Point* by declaration…
+        assert_eq!(lisp.eval("(null? (id NULL))").unwrap(), "true");
+        // …a Point* is not an Other*, and never an Int.
+        lisp.eval("(def other (fn [o@Other] o))").unwrap();
+        let err = lisp.eval("(other (id NULL))").unwrap_err().to_string();
+        assert!(err.contains("Point") && err.contains("Other"), "{err}");
+        let err = lisp.eval("(id 42)").unwrap_err().to_string();
+        assert!(err.contains("Point") && err.contains("Int"), "{err}");
+        // …and a Point* IS a void* where one is declared (free(NULL) is a no-op).
+        lisp.eval("(defnative free [p@Ptr] Void)").unwrap();
+        assert_eq!(lisp.eval("(free (id NULL))").unwrap(), "nil");
+        assert_eq!(lisp.eval("(+ 1 2)").unwrap(), "3");
+    }
+
+    #[test]
+    fn defnativestruct_opaque_handle_types_a_native_signature() {
+        let mut lisp = new_bare();
+        lisp.eval("(defnativestruct sqlite3)").unwrap();
+        lisp.eval("(defnative malloc [n@USize] Ptr)").unwrap();
+        lisp.eval("(defnative free [p@Ptr] Void)").unwrap();
+        lisp.eval(r#"(native-load "sqlite3")"#).unwrap();
+        lisp.eval("(defnative sqlite3_open [filename@CStr ppDb@Ptr] I32)").unwrap();
+        lisp.eval("(defnative sqlite3_close [db@(Ptr sqlite3)] I32)").unwrap();
+        lisp.eval("(def cell (malloc 8))").unwrap();
+        assert_eq!(lisp.eval(r#"(sqlite3_open ":memory:" cell)"#).unwrap(), "0");
+        // The out-param cell holds a sqlite3*: read it back typed.
+        assert_eq!(itype(&mut lisp, "(ptr-deref cell (Ptr sqlite3))"), "(Ptr sqlite3)^Boxed");
+        assert_eq!(lisp.eval("(sqlite3_close (ptr-deref cell (Ptr sqlite3)))").unwrap(), "0");
+        // A struct pointer is a void* where the native declares Ptr.
+        lisp.eval("(ptr-set! cell Ptr (malloc 8))").unwrap();
+        assert_eq!(lisp.eval("(free (ptr-deref cell (Ptr sqlite3)))").unwrap(), "nil");
+        assert_eq!(lisp.eval("(free cell)").unwrap(), "nil");
+        // A void* is accepted by a typed parameter (C's implicit conversion).
+        lisp.eval("(defnative sqlite3_libversion_number [] I32)").unwrap();
+        lisp.eval("(def db2 (malloc 8))").unwrap();
+        assert_eq!(lisp.eval(r#"(sqlite3_open ":memory:" db2)"#).unwrap(), "0");
+        assert_eq!(lisp.eval("(sqlite3_close (ptr-deref db2 Ptr))").unwrap(), "0");
+    }
+
+    #[test]
+    fn defnativestruct_rejects_what_it_cannot_lay_out() {
+        let mut lisp = new_bare();
+        let err = lisp.eval("(defnativestruct P [x@Void])").unwrap_err().to_string();
+        assert!(err.contains("'x'") && err.contains("Void"), "{err}");
+        let err = lisp.eval("(defnativestruct P [x@F64 x@F64])").unwrap_err().to_string();
+        assert!(err.contains("duplicate") && err.contains("'x'"), "{err}");
+        let err = lisp.eval("(defnativestruct P [x@Widget])").unwrap_err().to_string();
+        assert!(err.contains("Widget"), "{err}");
+        let err = lisp.eval("(defnativestruct P [x])").unwrap_err().to_string();
+        assert!(err.contains("'x'") && err.contains("x@CType"), "{err}");
+        let err = lisp.eval("(defnativestruct P x)").unwrap_err().to_string();
+        assert!(err.contains("defnativestruct"), "{err}");
+        // A field of a Lisp-only type is not C memory.
+        let err = lisp.eval("(defnativestruct P [xs@(list Int)])").unwrap_err().to_string();
+        assert!(err.contains("CType"), "{err}");
+        assert_eq!(lisp.eval("(+ 1 2)").unwrap(), "3");
+    }
+
+    #[test]
+    fn defnative_refuses_a_struct_by_value_until_libffi() {
+        let mut lisp = new_bare();
+        lisp.eval("(defnativestruct Vector2 [x@F32 y@F32])").unwrap();
+        let err = lisp.eval("(defnative free [v@Vector2] Void)").unwrap_err().to_string();
+        assert!(err.contains("by value") && err.contains("(Ptr Vector2)"), "{err}");
+        let err = lisp.eval("(defnative malloc [n@USize] Vector2)").unwrap_err().to_string();
+        assert!(err.contains("by value"), "{err}");
+        // A pointer to it is fine, and an embedded one lays out by value.
+        lisp.eval("(defnative free [v@(Ptr Vector2)] Void)").unwrap();
+        lisp.eval("(defnativestruct Camera2D [offset@Vector2 target@Vector2 rotation@F32 zoom@F32])").unwrap();
+        lisp.eval("(def f (fn [c@Camera2D] c))").unwrap();
+        assert_eq!(itype(&mut lisp, "(f NULL)"), "(Ptr Camera2D)^Boxed");
+    }
+
+    #[test]
     fn error_raises_a_graceful_runtime_error() {
         let mut lisp = new_bare();
         let err = lisp.eval(r#"(error "boom")"#).unwrap_err().to_string();

@@ -2437,7 +2437,7 @@ the function batch was discarded and the session continues", f.name);
                 }
             }
             CType::Bool => self.to_truthy(value)?.into(),
-            CType::CStr | CType::Ptr => *self.lookup_ssa_id(value)?,
+            CType::CStr | CType::Ptr(_) => *self.lookup_ssa_id(value)?,
             _ => self.get_int_operand(*value)?.into(),
         };
         let c_val = self.to_c(ctype, val)?;
@@ -2457,7 +2457,7 @@ the function batch was discarded and the session continues", f.name);
             CType::F32 =>
                 self.builder.build_float_ext(val.into_float_value(), self.ctx.f64_type(), "c_fpext")?.into(),
             CType::I64 | CType::U64 | CType::USize | CType::F64 => val,
-            CType::Ptr => self.box_ptr(val.into_pointer_value())?.into(),
+            CType::Ptr(_) => self.box_ptr(val.into_pointer_value())?.into(),
             other => bail!("{other:?} cannot cross a native return yet"),
         })
     }
@@ -2481,7 +2481,7 @@ the function batch was discarded and the session continues", f.name);
               self.lisp_val_check_tag(ptr, TAG_STRING)?;
               self.lisp_val_data_as_ptr(ptr)?.into()
           }
-          CType::Ptr => {
+          CType::Ptr(_) => {
               let ptr = val.into_pointer_value();
               self.lisp_val_check_tag(ptr, TAG_PTR)?;
               self.lisp_val_data_as_ptr(ptr)?.into()
@@ -3756,7 +3756,7 @@ the function batch was discarded and the session continues", f.name);
                 I64| U64 | USize  => BasicTypeEnum::IntType(self.ctx.i64_type()),
                 F32 => BasicTypeEnum::FloatType(self.ctx.f32_type()),
                 F64 => BasicTypeEnum::FloatType(self.ctx.f64_type()),
-                CStr | Ptr => BasicTypeEnum::PointerType(self.ptr_type),
+                CStr | Ptr(_) => BasicTypeEnum::PointerType(self.ptr_type),
                 Void => bail!("Void is not a value type"),
                 Struct(..) | Array(..) | FnPtr { .. } => bail!("{ct:?} has no calling convention yet"),
             })

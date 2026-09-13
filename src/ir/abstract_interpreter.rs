@@ -269,7 +269,8 @@ impl<'n> AbstractInterpreter<'n> {
                 // that is not itself `Bottom`, so a top-level test lets the call
                 // through and the failure surfaces later as an internal message.
                 if declared_ty.contradicts(param_ty) {
-                    bail!("TypeError: FunctionId: {original_id} declares parameter {i} as {declared_ty}, cannot be called with {param_ty}");
+                    bail!("TypeError: FunctionId: {original_id} declares parameter {i} as {}, cannot be called with {}",
+                        self.nss.display_type(&declared_ty), self.nss.display_type(param_ty));
                 }
                 // …and a PROTOCOL annotation is a bound, which `contradicts`
                 // cannot see: `meet` narrows a protocol to whatever it meets,
@@ -680,8 +681,8 @@ impl<'n> AbstractInterpreter<'n> {
                     let arg_ty = self.cs.lookup_ssa_type(arg).cloned().unwrap_or(Type::Any);
                     let promotes = matches!(ctype, CType::F32 | CType::F64) && arg_ty == Type::Int;
                     if !promotes && Type::from(ctype).contradicts(&arg_ty) {
-                        bail!("TypeError: {} declares parameter {i} ({pname}) as {ctype:?}, cannot be called with {arg_ty}",
-                            nat_sig.name);
+                        bail!("TypeError: {} declares parameter {i} ({pname}) as {ctype}, cannot be called with {}",
+                            nat_sig.name, self.nss.display_type(&arg_ty));
                     }
                 }
                 Ok(nat_sig.return_type.type_rep().ty)
