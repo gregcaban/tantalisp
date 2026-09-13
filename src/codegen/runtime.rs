@@ -2736,13 +2736,13 @@ pub extern "C" fn runtime_native_decls(handle: *mut JitCompilerHandle, lib: *mut
             let params: Vec<_> = params.iter().map(|(pname, ctype)| build_list_from_elements(&[
                 lisp_text(TAG_SYMBOL, "@"),
                 lisp_text(TAG_SYMBOL, pname),
-                lisp_text(TAG_SYMBOL, &format!("{ctype:?}")),
+                lisp_text(TAG_SYMBOL, &ctype.to_string()),
             ])).collect();
             lisp_map(&[
                 ("kind", lisp_text(TAG_KEYWORD, "function")),
                 ("name", lisp_text(TAG_SYMBOL, &name)),
                 ("params", runtime_vector_new(params.as_ptr(), params.len() as u64)),
-                ("return", lisp_text(TAG_SYMBOL, &format!("{ret:?}"))),
+                ("return", lisp_text(TAG_SYMBOL, &ret.to_string())),
             ])
         }
     }).collect();

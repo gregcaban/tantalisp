@@ -1,9 +1,10 @@
 use std::collections::{HashMap, HashSet};
 
 use anyhow::{anyhow, bail, Result};
-use crate::ffi::ffi_types::{CType, read_cparam, read_ctype};
+use crate::ffi::ffi_types::{CType, read_cbinding, read_cparam, read_ctype};
+use crate::ffi::layout::struct_layout;
 use crate::ir::compilation_state::CompilationState;
-use crate::ir::special_forms::{is_aget, is_alength, is_array, is_aset, is_at_op, is_def, is_defmacro, is_defnative, is_defprotocol, is_defsum, is_deftype, is_do, is_extend_type, is_fn, is_fn_type, is_if, is_in_ns, is_inferred_type, is_let, is_make_array, is_match, is_native_load, is_new, is_nil, is_null_ptr, is_prim_op, is_ptr_deref, is_ptr_set, is_quote, is_satisfies, is_special_form};
+use crate::ir::special_forms::{is_aget, is_alength, is_array, is_aset, is_at_op, is_def, is_defmacro, is_defnative, is_defnativestruct, is_defprotocol, is_defsum, is_deftype, is_do, is_extend_type, is_fn, is_fn_type, is_if, is_in_ns, is_inferred_type, is_let, is_make_array, is_match, is_native_load, is_new, is_nil, is_null_ptr, is_prim_op, is_ptr_deref, is_ptr_set, is_quote, is_satisfies, is_special_form};
 use crate::ir::type_applicator::{coerce, CoerceAction};
 use crate::ir::type_reader::read_type_in_scope;
 use crate::ir::ir_types::{Rep, TypeId, TypeRep};
@@ -273,6 +274,13 @@ impl<'n> IrLoweringContext<'n> {
             [e, SExpr::Symbol(_, var_sym), val] if is_def(e) => self.lower_def(var_sym, val),
             [e, SExpr::Symbol(_, ty_name), SExpr::Vector(fields)] if is_deftype(e) =>
                 self.lower_deftype(ty_name, fields),
+            [e, SExpr::Symbol(_, name), SExpr::Vector(fields)] if is_defnativestruct(e) =>
+                self.lower_native_struct_def(name, fields),
+            [e, SExpr::Symbol(_, name)] if is_defnativestruct(e) =>
+                self.lower_native_struct_def(name, &[]),
+            [e, ..] if is_defnativestruct(e) =>
+                bail!("defnativestruct: expected (defnativestruct Name [field@CType …]) or the opaque (defnativestruct Name), found {}",
+                    SExpr::List(items.to_vec())),
             [e, SExpr::Symbol(_, sum_name), variant_forms @ ..] if is_defsum(e) => {
                 let sum_name = sum_name.clone();
                 self.lower_defsum(&sum_name, variant_forms)
@@ -418,7 +426,7 @@ impl<'n> IrLoweringContext<'n> {
                 if is_let(e) => self.emit_let(bindings, body),
             [e, ptr_e, ty_form] if is_ptr_deref(e) => {
                 let ptr = self.lower_expr(ptr_e)?;
-                let ctype = read_pointee_ctype("ptr-deref", ty_form)?;
+                let ctype = read_pointee_ctype("ptr-deref", ty_form, self.namespaces)?;
                 let dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, Type::from(&ctype));
                 let dest_id = dest.id;
                 let bb = self.current_block()?;
@@ -428,7 +436,7 @@ impl<'n> IrLoweringContext<'n> {
             [e, ..] if is_ptr_deref(e) => bail!("ptr-deref: expected (ptr-deref ptr CType)"),
             [e, ptr_e, ty_form, val_e] if is_ptr_set(e) => {
                 let ptr = self.lower_expr(ptr_e)?;
-                let ctype = read_pointee_ctype("ptr-set!", ty_form)?;
+                let ctype = read_pointee_ctype("ptr-set!", ty_form, self.namespaces)?;
                 let value = self.lower_expr(val_e)?;
                 let bb = self.current_block()?;
                 bb.emit(Instruction::PtrStore { ptr, ctype, value });
@@ -530,8 +538,14 @@ impl<'n> IrLoweringContext<'n> {
             };
             self.compilation_state.warn(format!("defnative {fn_name} replaces {previous}"));
         }
-        let param_ctypes = params.iter().map(read_cparam).collect::<Result<Vec<_>>>()?;
-        let return_ctype = read_ctype(return_type)?;
+        let param_ctypes = params.iter().map(|p| read_cparam(p, self.namespaces)).collect::<Result<Vec<_>>>()?;
+        let return_ctype = read_ctype(return_type, self.namespaces)?;
+        if let Some(by_value) = param_ctypes.iter().map(|(_, ct)| ct).chain([&return_ctype])
+            .find_map(|ct| match ct { CType::Struct(tid) => Some(*tid), _ => None })
+        {
+            let name = self.namespaces.type_def(by_value).map(|d| d.name().to_string()).unwrap_or_default();
+            bail!("defnative {fn_name}: struct by value is not supported yet — declare (Ptr {name}) for a {name}*");
+        }
 
         self.compilation_state.add_native_function(sym_id, fn_name, param_ctypes, return_ctype, lib_name)?;
 
@@ -1426,6 +1440,32 @@ impl<'n> IrLoweringContext<'n> {
     /// value; the type-position meaning is unaffected.
     fn lower_deftype(&mut self, name: &str, fields: &[SExpr]) -> Result<SsaId> {
         self.lower_record_def(name, fields, None).map(|(_, store_id)| store_id)
+    }
+
+    /// `(defnativestruct Point [x@F64 y@F64])` — a nominal C struct. Unlike
+    /// `deftype` there is no register-then-patch: a struct cannot embed
+    /// itself by value, and a self-pointer is a plain `Ptr`. The Lisp-side
+    /// type name is the POINTER (`p@Point` is `CPtr(Some(tid))`) because a
+    /// Lisp value can only ever hold a handle; the C-side reader spells the
+    /// same thing `(Ptr Point)` and reserves bare `Point` for by-value.
+    /// `(defnativestruct sqlite3)` with no fields is the opaque handle form.
+    fn lower_native_struct_def(&mut self, name: &str, fields: &[SExpr]) -> Result<SsaId> {
+        let form = format!("defnativestruct {name}");
+        let mut seen = HashSet::new();
+        let field_defs = fields.iter().map(|f| {
+            let (fname, ct) = read_cbinding(f, self.namespaces, &form, "field")?;
+            if !seen.insert(fname.clone()) {
+                bail!("defnativestruct {name}: duplicate field '{fname}'");
+            }
+            Ok((fname, ct))
+        }).collect::<Result<Vec<_>>>()?;
+        let layout = struct_layout(&field_defs, self.namespaces)
+            .map_err(|e| anyhow!("defnativestruct {name}: {e}"))?;
+        let tid = self.namespaces.add_type_def(TypeDef::CStruct {
+            name: name.to_string(), fields: field_defs,
+            offsets: layout.offsets, size: layout.size, align: layout.align });
+        self.namespaces.define_type(name, Type::CPtr(Some(tid)));
+        self.emit_nil()
     }
 
     /// The shared registration/constructor machinery behind `deftype` and each
@@ -2758,8 +2798,8 @@ fn create_primop_wrapper(namespace: &mut CompilationState, op: &Operator, arity:
 
 /// The CTypes a pointer can be read or written as: every scalar, `CStr`, `Ptr`.
 /// `Void` has no size, and structs/arrays/fn pointers wait on their phases.
-fn read_pointee_ctype(op: &str, ty_form: &SExpr) -> Result<CType> {
-    let ctype = read_ctype(ty_form)?;
+fn read_pointee_ctype(op: &str, ty_form: &SExpr, nss: &Namespaces) -> Result<CType> {
+    let ctype = read_ctype(ty_form, nss)?;
     match ctype {
         CType::Void | CType::Struct(_) | CType::Array(..) | CType::FnPtr { .. } =>
             bail!("{op}: cannot access memory as {ctype:?}"),
