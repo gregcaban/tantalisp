@@ -5,29 +5,12 @@
 ;;
 ;; W / S moves the left paddle, the right paddle follows the ball, ESC quits.
 
-(native-load "raylib")
-
-(defnativestruct Color [r@U8 g@U8 b@U8 a@U8])
-(defnativestruct Vector2 [x@F32 y@F32])
-(defnativestruct Rectangle [x@F32 y@F32 width@F32 height@F32])
-
-(defnative InitWindow [width@I32 height@I32 title@CStr] Void)
-(defnative CloseWindow [] Void)
-(defnative WindowShouldClose [] Bool)
-(defnative SetTargetFPS [fps@I32] Void)
-(defnative BeginDrawing [] Void)
-(defnative EndDrawing [] Void)
-(defnative ClearBackground [color@Color] Void)
-(defnative DrawLine [x1@I32 y1@I32 x2@I32 y2@I32 color@Color] Void)
-(defnative DrawRectangleRec [rec@Rectangle color@Color] Void)
-(defnative DrawCircleV [center@Vector2 radius@F32 color@Color] Void)
-(defnative DrawText [text@CStr x@I32 y@I32 size@I32 color@Color] Void)
-(defnative MeasureText [text@CStr size@I32] I32)
-(defnative CheckCollisionRecs [a@Rectangle b@Rectangle] Bool)
-(defnative IsKeyDown [key@I32] Bool)
-
-(def KEY_W 87)
-(def KEY_S 83)
+(ns samples.raylib_pong
+  (:import-native ["raylib" :include-path ["/usr/local/include"]
+                   :refer [InitWindow CloseWindow WindowShouldClose SetTargetFPS
+                           BeginDrawing EndDrawing ClearBackground DrawLine DrawRectangleRec
+                           DrawCircleV DrawText MeasureText CheckCollisionRecs IsKeyDown
+                           KEY_W KEY_S]]))
 
 (def WIDTH 800)
 (def HEIGHT 450)
