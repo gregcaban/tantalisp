@@ -535,9 +535,14 @@ pub extern "C" fn runtime_set_var(
                 // cleanup old value
                 lisp_val_decref(*old_val);
             } 
+            // One reference for the slot (the argument is borrowed), and one
+            // for the caller: the StoreGlobal dest is an owned value like any
+            // other, so a `(def x …)` result can be released by whoever ends
+            // up holding it — the REPL after display, or the pass when a `def`
+            // inside a `do` goes unused.
             lisp_val_incref(value_ptr);
             slots[slot_index] = value_ptr;
-            
+            lisp_val_incref(value_ptr);
             value_ptr
     }
 }

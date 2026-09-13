@@ -696,9 +696,10 @@ impl<'ctx> CodeGen<'ctx> {
             if lisp_val_ptr.is_null() {
                 bail!("JIT returned null pointer");
             }
-            // TODO - how to print things if we can't depend on result always being a LispVal ?
-            lisp_val_to_string(lisp_val_ptr)
-            // Ok("TODO - Learn how to print results".to_string())
+            // The form's result is ours (+1): display it, then release it.
+            let shown = lisp_val_to_string(lisp_val_ptr);
+            lisp_val_decref(lisp_val_ptr);
+            shown
             // let res = lisp_val_ptr ;
             // Ok(format!("{}", res))
         }
@@ -740,7 +741,9 @@ impl<'ctx> CodeGen<'ctx> {
             if lisp_val_ptr.is_null() {
                 bail!("JIT returned null pointer");
             }
-            lisp_val_to_sexpr(lisp_val_ptr)
+            let expanded = lisp_val_to_sexpr(lisp_val_ptr);
+            lisp_val_decref(lisp_val_ptr);
+            expanded
         }
     }
 
@@ -3391,6 +3394,7 @@ the function batch was discarded and the session continues", f.name);
                 if args.len() != 1 { bail!("int-char expects 1 argument"); }
                 Ok(self.get_int_operand(args[0])?.into())
             }
+            Operator::Truthy => Ok(self.to_truthy(&args[0])?.into()),
             Operator::IsNull => {
                 if args.len() != 1 { bail!("null? expects 1 argument"); }
                 let ptr = self.lookup_ssa_id(&args[0])?.into_pointer_value();
@@ -3876,8 +3880,12 @@ the function batch was discarded and the session continues", f.name);
                 // Box return value if needed:
                 // - Entry point functions must return BoxedLispVal per runtime contract
                 // - Functions with Any params must return ptr for indirect call ABI compatibility
+                // The returned SSA already carries the caller's +1 — an owned
+                // local transfers it, a borrowed param was retained by the
+                // RefCountOptimizer at the block end — so a boxed value passes
+                // through WITHOUT another retain; a native one is minted at rc 1.
                 let final_ret_val = if needs_return_boxing {
-                    self.box_value(ret_val, &ty, rep, BoxOwnership::Owned)?.into()
+                    self.box_value(ret_val, &ty, rep, BoxOwnership::Borrowed)?.into()
                 } else {
                     ret_val
                 };
@@ -4189,6 +4197,7 @@ the function batch was discarded and the session continues", f.name);
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn global_refcount(&self, sym: SymbolId) -> Option<i32> {
         unsafe {
             (&*self.runtime_env).get(sym.0 as usize)

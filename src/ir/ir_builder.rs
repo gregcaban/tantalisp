@@ -2116,6 +2116,18 @@ impl<'n> IrLoweringContext<'n> {
             .collect()
     }
     
+    /// The SSA a `Branch` tests: a native Bool as is, anything else through
+    /// `Operator::Truthy` so the (possibly boxed, owned) condition has an
+    /// instruction use and is released after the test, not never.
+    fn branch_condition(&mut self, cond: SsaId) -> Result<SsaId> {
+        let tr = self.get_ssa_type(cond)?;
+        if tr.ty == Type::Bool && tr.rep == Rep::Native {
+            return Ok(cond);
+        }
+        let ret = Operator::Truthy.result_type_rep(&[Type::Any]);
+        self.lower_primop(Operator::Truthy, vec![cond], &ret)
+    }
+
     fn emit_if(&mut self, pred: &SExpr, truthy_exprs: &SExpr, falsy_exprs: &SExpr) -> Result<SsaId> {
         let cond_val = self.lower_expr(pred)?;
 
@@ -2136,8 +2148,9 @@ impl<'n> IrLoweringContext<'n> {
         let falsy_bb = self.builder.fresh_bloc();
         let merge_bb = self.builder.fresh_bloc();
 
+        let test = self.branch_condition(cond_val)?;
         let entry_bb = self.current_block()?;
-        entry_bb.terminate(Terminator::Branch { condition: cond_val, truthy_block: truthy_bb, falsy_block: falsy_bb });
+        entry_bb.terminate(Terminator::Branch { condition: test, truthy_block: truthy_bb, falsy_block: falsy_bb });
 
         // truthy (then) block
         self.builder.switch_block(truthy_bb);
@@ -2223,9 +2236,10 @@ impl<'n> IrLoweringContext<'n> {
 
         // Branches are ordered (empty → default, else → first), so the
         // TRUTHY arm is the default and the FALSY arm does the read.
+        let test = self.branch_condition(is_empty)?;
         let entry_bb = self.current_block()?;
         entry_bb.terminate(Terminator::Branch {
-            condition: is_empty, truthy_block: falsy_bb, falsy_block: truthy_bb });
+            condition: test, truthy_block: falsy_bb, falsy_block: truthy_bb });
 
         self.builder.switch_block(truthy_bb);
         let seq_ty = self.get_ssa_type(seq_val)?.ty;

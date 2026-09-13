@@ -318,6 +318,7 @@ impl<'l> Tantalisp<'l> {
     /// interpreter has no compile step to warn from.
     /// The refcount of a global's value — the deterministic leak probe for
     /// tests: a helper that only BORROWS the value must leave it unchanged.
+    #[cfg(test)]
     pub(crate) fn global_refcount(&self, name: &str) -> Option<i32> {
         let sym = self.namespaces.resolve(name)?;
         match &self.backend {

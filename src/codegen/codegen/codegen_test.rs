@@ -5910,6 +5910,33 @@ mod codegen_test {
         assert_eq!(lisp.eval("(.x p)").unwrap(), "1.0");
     }
 
+    /// A runtime helper that only BORROWS a value must leave its refcount
+    /// where it was — through `count`, `=`, `type`, `str`, `println`, a map
+    /// or set keyed by it, and the rest. Before `call_borrowing` every one
+    /// of these retained (or minted) a reference nobody released: one leaked
+    /// ref per argument per evaluation. Positive control at the end: a `def`
+    /// alias DOES move the count, so the probe is live.
+    #[test]
+    fn borrowing_helpers_and_literal_keys_do_not_leak_a_reference() {
+        let mut lisp = new_bare();
+        lisp.eval("(def xs (list 1 2))").unwrap();
+        lisp.eval("(def kw :k)").unwrap();
+        let xs0 = lisp.global_refcount("xs").unwrap();
+        let kw0 = lisp.global_refcount("kw").unwrap();
+        for form in ["(count xs)", "(first xs)", "(rest xs)", "(seq xs)", "(empty? xs)", "(nth xs 0)",
+                     "(= xs xs)", "(type xs)", "(str xs)", "(println xs)", "(conj [] xs)",
+                     "(get {kw xs} kw)", "(count #{kw})", "(contains? #{kw} kw)", "(dissoc {kw 1} kw)",
+                     "(assoc {} kw xs)", "(count {})"] {
+            for _ in 0..3 {
+                lisp.eval(form).unwrap();
+            }
+            assert_eq!(lisp.global_refcount("xs").unwrap(), xs0, "{form} moved xs's refcount");
+            assert_eq!(lisp.global_refcount("kw").unwrap(), kw0, "{form} moved kw's refcount");
+        }
+        lisp.eval("(def alias xs)").unwrap();
+        assert_eq!(lisp.global_refcount("xs").unwrap(), xs0 + 1, "the probe must see a real retain");
+    }
+
     #[test]
     fn error_raises_a_graceful_runtime_error() {
         let mut lisp = new_bare();
