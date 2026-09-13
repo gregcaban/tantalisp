@@ -688,12 +688,13 @@ impl<'n> AbstractInterpreter<'n> {
                 }
                 Ok(nat_sig.return_type.type_rep().ty)
             },
-            Instruction::PtrLoad { ptr, ctype, .. } => {
+            Instruction::PtrLoad { ptr, slot, guard, .. } => {
                 let ptr_ty = self.cs.lookup_ssa_type(ptr).cloned().unwrap_or(Type::Any);
                 if Type::CPtr(None).contradicts(&ptr_ty) {
-                    bail!("TypeError: ptr-deref expects a Ptr, found {ptr_ty}");
+                    let op = if guard.is_some() { "field access" } else { "ptr-deref" };
+                    bail!("TypeError: {op} expects a Ptr, found {ptr_ty}");
                 }
-                Ok(Type::from(ctype))
+                Ok(Type::from(&slot.ctype))
             },
             Instruction::MakeCStruct { type_id, slots, args, .. } => {
                 for (i, (slot, arg)) in slots.iter().zip(args).enumerate() {
@@ -707,15 +708,16 @@ impl<'n> AbstractInterpreter<'n> {
                 }
                 Ok(Type::CPtr(Some(*type_id)))
             },
-            Instruction::PtrStore { ptr, ctype, value } => {
+            Instruction::PtrStore { ptr, slot, value, guard } => {
+                let op = if guard.is_some() { "set!" } else { "ptr-set!" };
                 let ptr_ty = self.cs.lookup_ssa_type(ptr).cloned().unwrap_or(Type::Any);
                 if Type::CPtr(None).contradicts(&ptr_ty) {
-                    bail!("TypeError: ptr-set! expects a Ptr, found {ptr_ty}");
+                    bail!("TypeError: {op} expects a Ptr, found {ptr_ty}");
                 }
                 let val_ty = self.cs.lookup_ssa_type(value).cloned().unwrap_or(Type::Any);
-                let promotes = matches!(ctype, CType::F32 | CType::F64) && val_ty == Type::Int;
-                if !promotes && Type::from(ctype).contradicts(&val_ty) {
-                    bail!("TypeError: ptr-set! stores a {ctype:?}, cannot store {val_ty}");
+                let promotes = matches!(slot.ctype, CType::F32 | CType::F64) && val_ty == Type::Int;
+                if !promotes && Type::from(&slot.ctype).contradicts(&val_ty) {
+                    bail!("TypeError: {op} stores a {}, cannot store {}", slot.ctype, self.nss.display_type(&val_ty));
                 }
                 Ok(Type::Nil)
             },

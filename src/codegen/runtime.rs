@@ -2947,6 +2947,17 @@ fn type_def_name(tid: crate::ir::ir_types::TypeId) -> Option<String> {
     t.namespaces.type_def(tid).map(|d| d.name().to_string())
 }
 
+/// The nominal guard on a struct field access found a pointer stamped with
+/// a DIFFERENT struct. Ids arrive as the header stores them (`tid + 1`).
+#[unsafe(no_mangle)]
+pub extern "C" fn cstruct_type_error_handler(actual: u32, expected: u32) {
+    let name = |raw: u32| raw.checked_sub(1)
+        .and_then(|t| type_def_name(crate::ir::ir_types::TypeId(t)))
+        .unwrap_or_else(|| format!("#<struct:{raw}>"));
+    set_runtime_error_if_unset(format!(
+        "Runtime type error: expected a {}, found a {}", name(expected), name(actual)));
+}
+
 pub(crate) fn header_type_id(tid: crate::ir::ir_types::TypeId) -> u32 {
     tid.0 + 1
 }
@@ -2958,6 +2969,19 @@ pub(crate) fn lisp_val_type_id(val: *mut LispValLayout) -> Option<crate::ir::ir_
 
 unsafe extern "C" {
     fn calloc(count: usize, size: usize) -> *mut std::ffi::c_void;
+}
+
+/// A C-owned copy of a Lisp string's bytes, for storing a `CStr` INTO C
+/// memory: the Lisp buffer belongs to a refcounted box that may be gone by
+/// the time C reads the field. Leaked until step 19 like the struct itself.
+#[unsafe(no_mangle)]
+pub extern "C" fn runtime_cstr_dup(s: *const std::os::raw::c_char) -> *mut std::os::raw::c_char {
+    unsafe {
+        let bytes = std::ffi::CStr::from_ptr(s).to_bytes_with_nul();
+        let copy = calloc(1, bytes.len()) as *mut u8;
+        ptr::copy_nonoverlapping(bytes.as_ptr(), copy, bytes.len());
+        copy as *mut std::os::raw::c_char
+    }
 }
 
 /// Zeroed C memory for a `defnativestruct` constructor. `calloc`, not the

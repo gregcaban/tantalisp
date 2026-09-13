@@ -5,7 +5,7 @@ use std::{
 
 use crate::{
     Backend, Tantalisp, codegen::{orc_jit::LLJit, runtime::{
-        self, DispatchCache, JitCompilerHandle, TAG_FLOAT, TAG_KEYWORD, TAG_LIST, TAG_PTR, TAG_RECORD, TAG_SYMBOL, alloc_closure, alloc_cons_cell, alloc_lisp_val, alloc_string, lisp_val_decref, lisp_val_incref, lisp_val_print_refcount, null_pointer_error_handler, runtime_cstruct_alloc, runtime_equals, runtime_error, runtime_native_decls, runtime_spit, runtime_get_var, runtime_list_concat, runtime_lookup_fn, runtime_map_assoc, runtime_map_contains, runtime_map_dissoc, runtime_map_get, runtime_map_keys, runtime_map_len, runtime_map_merge, runtime_map_new, runtime_map_vals, runtime_nano_time, runtime_poly_assoc, runtime_poly_conj, runtime_poly_contains, runtime_poly_count, runtime_poly_empty_q, runtime_poly_first, runtime_poly_get, runtime_poly_get_default, runtime_poly_nth, runtime_poly_nth_default, runtime_poly_rest, runtime_poly_seq, runtime_println, runtime_register_fn, runtime_require, runtime_set_add, runtime_set_contains, runtime_set_difference, runtime_set_intersection, runtime_set_len, runtime_set_new, runtime_set_remove, runtime_set_union, runtime_set_var, runtime_specialize_and_call, runtime_str, runtime_string_from_cstr, runtime_type_keyword, runtime_vector_get, runtime_vector_len, runtime_vector_new, runtime_vector_push, runtime_vector_set, type_assert_error_handler, value_not_a_function_error_handler
+        self, DispatchCache, JitCompilerHandle, TAG_FLOAT, TAG_KEYWORD, TAG_LIST, TAG_PTR, TAG_RECORD, TAG_SYMBOL, alloc_closure, alloc_cons_cell, alloc_lisp_val, alloc_string, lisp_val_decref, lisp_val_incref, lisp_val_print_refcount, cstruct_type_error_handler, null_pointer_error_handler, runtime_cstr_dup, runtime_cstruct_alloc, runtime_equals, runtime_error, runtime_native_decls, runtime_spit, runtime_get_var, runtime_list_concat, runtime_lookup_fn, runtime_map_assoc, runtime_map_contains, runtime_map_dissoc, runtime_map_get, runtime_map_keys, runtime_map_len, runtime_map_merge, runtime_map_new, runtime_map_vals, runtime_nano_time, runtime_poly_assoc, runtime_poly_conj, runtime_poly_contains, runtime_poly_count, runtime_poly_empty_q, runtime_poly_first, runtime_poly_get, runtime_poly_get_default, runtime_poly_nth, runtime_poly_nth_default, runtime_poly_rest, runtime_poly_seq, runtime_println, runtime_register_fn, runtime_require, runtime_set_add, runtime_set_contains, runtime_set_difference, runtime_set_intersection, runtime_set_len, runtime_set_new, runtime_set_remove, runtime_set_union, runtime_set_var, runtime_specialize_and_call, runtime_str, runtime_string_from_cstr, runtime_type_keyword, runtime_vector_get, runtime_vector_len, runtime_vector_new, runtime_vector_push, runtime_vector_set, type_assert_error_handler, value_not_a_function_error_handler
     }}, ffi::{ffi_types::CType, layout::FieldSlot}, ir::{
         abstract_interpreter::AbstractInterpreter, compilation_state::{CompilationState, SpecKey}, instructions::{self, Function, Instruction, Terminator}, ir_types::{BlockId, Constant, FunctionId, FunctionSpecializationInterner, Operator, Rep, SpecAbi, SpecializationKey, SsaId, SymbolId, Type, TypeId as IrTypeId, TypeRep, TypedValue}, lower_to_ir, ref_count_optimizer::RefCountOptimizer, type_applicator::{CoerceAction, TypeApplicator, coerce}
     }, parser::SExpr
@@ -176,6 +176,8 @@ pub(crate) struct RuntimeFns<'ctx> {
     runtime_string_from_cstr_fn: FunctionValue<'ctx>,
     null_pointer_error_handler_fn: FunctionValue<'ctx>,
     runtime_cstruct_alloc_fn: FunctionValue<'ctx>,
+    cstruct_type_error_handler_fn: FunctionValue<'ctx>,
+    runtime_cstr_dup_fn: FunctionValue<'ctx>,
     runtime_native_decls_fn: FunctionValue<'ctx>,
     runtime_error_fn: FunctionValue<'ctx>,
     runtime_spit_fn: FunctionValue<'ctx>,
@@ -367,6 +369,10 @@ impl<'ctx> RuntimeFns<'ctx> {
             ctx.void_type().fn_type(&[ptr_type.into()], false), None);
         let runtime_cstruct_alloc_fn = module.add_function("runtime_cstruct_alloc",
             ptr_type.fn_type(&[ctx.i64_type().into()], false), None);
+        let cstruct_type_error_handler_fn = module.add_function("cstruct_type_error_handler",
+            ctx.void_type().fn_type(&[ctx.i32_type().into(), ctx.i32_type().into()], false), None);
+        let runtime_cstr_dup_fn = module.add_function("runtime_cstr_dup",
+            ptr_type.fn_type(&[ptr_type.into()], false), None);
         let runtime_native_decls_fn = module.add_function("runtime_native_decls",
             ptr_type.fn_type(&[ptr_type.into(), ptr_type.into(), ptr_type.into(), ptr_type.into()], false), None);
         let runtime_error_fn = module.add_function("runtime_error",
@@ -471,6 +477,8 @@ impl<'ctx> RuntimeFns<'ctx> {
             runtime_string_from_cstr_fn,
             null_pointer_error_handler_fn,
             runtime_cstruct_alloc_fn,
+            cstruct_type_error_handler_fn,
+            runtime_cstr_dup_fn,
             runtime_native_decls_fn,
             runtime_error_fn,
             runtime_spit_fn,
@@ -1181,6 +1189,8 @@ impl<'ctx> CodeGen<'ctx> {
             sym!(runtime_string_from_cstr),
             sym!(null_pointer_error_handler),
             sym!(runtime_cstruct_alloc),
+            sym!(cstruct_type_error_handler),
+            sym!(runtime_cstr_dup),
             sym!(runtime_native_decls),
             sym!(runtime_error),
             sym!(runtime_spit),
@@ -1536,8 +1546,8 @@ the function batch was discarded and the session continues", f.name);
     
             Instruction::DirectCall { dest, func, args } => self.emit_direct_call(ns, dest, *func, args),
             Instruction::NativeCall { dest, func, args } => self.emit_native_call(ns, dest, *func, args),
-            Instruction::PtrLoad { dest, ptr, ctype } => self.emit_ptr_load(dest, ptr, ctype),
-            Instruction::PtrStore { ptr, ctype, value } => self.emit_ptr_store(ptr, ctype, value),
+            Instruction::PtrLoad { dest, ptr, slot, guard } => self.emit_ptr_load(dest, ptr, slot, *guard),
+            Instruction::PtrStore { ptr, slot, value, guard } => self.emit_ptr_store(ptr, slot, value, *guard),
             Instruction::MakeCStruct { dest, type_id, size, slots, args } =>
                 self.emit_make_cstruct(dest, *type_id, *size, slots, args),
             Instruction::Call { dest, func, args, .. } => self.emit_call(bb.id, ns, dest, func, args),
@@ -2410,35 +2420,57 @@ the function batch was discarded and the session continues", f.name);
         Ok(())
     }
 
-    /// The raw address inside a TAG_PTR box, after the tag check and a NULL
-    /// trap — the shared prologue of every pointer access.
-    fn checked_c_pointer(&mut self, ptr: &SsaId, op: &str) -> Result<PointerValue<'ctx>> {
+    /// The raw address inside a TAG_PTR box, after the tag check, a NULL
+    /// trap, and — for a field access — the nominal guard: the header must
+    /// name `guard`'s struct or nothing at all (a void* narrowed by
+    /// declaration is the programmer's word). The shared prologue of every
+    /// pointer access.
+    fn checked_c_pointer(&mut self, ptr: &SsaId, op: &str, guard: Option<IrTypeId>) -> Result<PointerValue<'ctx>> {
         let boxed = self.lookup_ssa_id(ptr)?.into_pointer_value();
         self.lisp_val_check_tag(boxed, TAG_PTR)?;
         let addr = self.lisp_val_data_as_ptr(boxed)?;
         let non_null = self.builder.build_is_not_null(addr, "ptr_non_null")?;
         let op_name = self.builder.build_global_string_ptr(op, "ptr_op")?.as_pointer_value();
         self.trap_unless(non_null, self.rt.null_pointer_error_handler_fn, &[op_name.into()])?;
+        if let Some(tid) = guard {
+            let actual = self.lisp_val_type_id(boxed)?;
+            let expected = self.ctx.i32_type().const_int(runtime::header_type_id(tid) as u64, false);
+            let same = self.builder.build_int_compare(IntPredicate::EQ, actual, expected, "struct_id_same")?;
+            let unset = self.builder.build_int_compare(IntPredicate::EQ, actual, self.ctx.i32_type().const_zero(), "struct_id_unset")?;
+            let ok = self.builder.build_or(same, unset, "struct_id_ok")?;
+            self.trap_unless(ok, self.rt.cstruct_type_error_handler_fn, &[actual.into(), expected.into()])?;
+        }
         Ok(addr)
     }
 
-    fn emit_ptr_load(&mut self, dest: &TypedValue, ptr: &SsaId, ctype: &CType) -> Result<()> {
-        let addr = self.checked_c_pointer(ptr, "ptr-deref")?;
-        let raw = self.builder.build_load(self.ctype_to_llvm_type(ctype)?, addr, "ptr_load")?;
-        let val = match ctype {
-            CType::CStr => self.builder
-                .build_call(self.rt.runtime_string_from_cstr_fn, &[raw.into()], "cstr_copy")?
-                .try_as_basic_value().basic()
-                .ok_or_else(|| anyhow!("runtime_string_from_cstr returned void"))?,
-            c => self.from_c(c, raw)?,
+    fn emit_ptr_load(&mut self, dest: &TypedValue, ptr: &SsaId, slot: &FieldSlot, guard: Option<IrTypeId>) -> Result<()> {
+        let op = if guard.is_some() { "field access" } else { "ptr-deref" };
+        let base = self.checked_c_pointer(ptr, op, guard)?;
+        let addr = self.field_address(base, slot.offset)?;
+        let val = match &slot.ctype {
+            // An embedded struct decays to a stamped pointer into the parent.
+            CType::Struct(inner) => self.box_ptr_typed(addr, Some(*inner))?.as_basic_value_enum(),
+            CType::CStr => {
+                let raw = self.builder.build_load(self.ptr_type, addr, "ptr_load")?;
+                self.builder
+                    .build_call(self.rt.runtime_string_from_cstr_fn, &[raw.into()], "cstr_copy")?
+                    .try_as_basic_value().basic()
+                    .ok_or_else(|| anyhow!("runtime_string_from_cstr returned void"))?
+            }
+            c => {
+                let raw = self.builder.build_load(self.ctype_to_llvm_type(c)?, addr, "ptr_load")?;
+                self.from_c(c, raw)?
+            }
         };
         self.bind_ssa(dest, val);
         Ok(())
     }
 
-    fn emit_ptr_store(&mut self, ptr: &SsaId, ctype: &CType, value: &SsaId) -> Result<()> {
-        let addr = self.checked_c_pointer(ptr, "ptr-set!")?;
-        self.store_c_value(addr, ctype, value)
+    fn emit_ptr_store(&mut self, ptr: &SsaId, slot: &FieldSlot, value: &SsaId, guard: Option<IrTypeId>) -> Result<()> {
+        let op = if guard.is_some() { "set!" } else { "ptr-set!" };
+        let base = self.checked_c_pointer(ptr, op, guard)?;
+        let addr = self.field_address(base, slot.offset)?;
+        self.store_c_value(addr, slot, value)
     }
 
     /// The constructor body: zeroed C memory, one store per field at its
@@ -2453,15 +2485,7 @@ the function batch was discarded and the session continues", f.name);
             .into_pointer_value();
         for (slot, arg) in slots.iter().zip(args) {
             let addr = self.field_address(raw, slot.offset)?;
-            match &slot.ctype {
-                // An embedded struct is copied in from the argument's memory.
-                CType::Struct(_) => {
-                    let src = self.checked_c_pointer(arg, "struct copy")?;
-                    let n = self.ctx.i64_type().const_int(slot.size, false);
-                    self.builder.build_memcpy(addr, 1, src, 1, n)?;
-                }
-                ct => self.store_c_value(addr, ct, arg)?,
-            }
+            self.store_c_value(addr, slot, arg)?;
         }
         let boxed = self.box_ptr_typed(raw, Some(type_id))?;
         self.bind_ssa(dest, boxed.as_basic_value_enum());
@@ -2473,10 +2497,18 @@ the function batch was discarded and the session continues", f.name);
         Ok(unsafe { self.builder.build_gep(self.ctx.i8_type(), base, &[off], "field_addr")? })
     }
 
-    /// Store a Lisp operand into C memory as `ctype` — the shared body of
-    /// `ptr-set!` and the constructor. An Int promotes into a float slot as
-    /// at a native call.
-    fn store_c_value(&mut self, addr: PointerValue<'ctx>, ctype: &CType, value: &SsaId) -> Result<()> {
+    /// Store a Lisp operand into C memory as the slot's ctype — the shared
+    /// body of `ptr-set!`, `set!` and the constructor. An Int promotes into
+    /// a float slot as at a native call; an embedded struct is memcpy'd from
+    /// the value's memory (stamped with that struct, or a bare void*).
+    fn store_c_value(&mut self, addr: PointerValue<'ctx>, slot: &FieldSlot, value: &SsaId) -> Result<()> {
+        let ctype = &slot.ctype;
+        if let CType::Struct(inner) = ctype {
+            let src = self.checked_c_pointer(value, "struct copy", Some(*inner))?;
+            let n = self.ctx.i64_type().const_int(slot.size, false);
+            self.builder.build_memcpy(addr, 1, src, 1, n)?;
+            return Ok(());
+        }
         let val: BasicValueEnum = match ctype {
             CType::F32 | CType::F64 => {
                 let vty = self.lookup_ssa_id_with_type(value)?.0.ty.clone();
@@ -2492,6 +2524,14 @@ the function batch was discarded and the session continues", f.name);
             _ => self.get_int_operand(*value)?.into(),
         };
         let c_val = self.to_c(ctype, val)?;
+        // A string stored into C memory outlives its Lisp box: copy the bytes.
+        let c_val = match ctype {
+            CType::CStr => self.builder
+                .build_call(self.rt.runtime_cstr_dup_fn, &[c_val.into()], "cstr_dup")?
+                .try_as_basic_value().basic()
+                .ok_or_else(|| anyhow!("runtime_cstr_dup returned void"))?,
+            _ => c_val,
+        };
         self.builder.build_store(addr, c_val)?;
         Ok(())
     }
@@ -4160,6 +4200,11 @@ the function batch was discarded and the session continues", f.name);
         let encoded = self.ctx.i32_type().const_int(runtime::header_type_id(tid) as u64, false);
         self.builder.build_store(slot, encoded)?;
         Ok(())
+    }
+
+    fn lisp_val_type_id(&mut self, lisp_val: PointerValue<'ctx>) -> Result<IntValue<'ctx>> {
+        let slot = self.builder.build_struct_gep(self.lisp_val_type, lisp_val, 1, "type_id_ptr")?;
+        Ok(self.builder.build_load(self.ctx.i32_type(), slot, "type_id")?.into_int_value())
     }
 
     fn lisp_val_set_int_data(&mut self, lisp_val: PointerValue<'ctx>, int_val: IntValue<'ctx>) -> Result<()> {

@@ -426,20 +426,20 @@ impl<'n> IrLoweringContext<'n> {
                 if is_let(e) => self.emit_let(bindings, body),
             [e, ptr_e, ty_form] if is_ptr_deref(e) => {
                 let ptr = self.lower_expr(ptr_e)?;
-                let ctype = read_pointee_ctype("ptr-deref", ty_form, self.namespaces)?;
-                let dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, Type::from(&ctype));
+                let slot = read_pointee_slot("ptr-deref", ty_form, self.namespaces)?;
+                let dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, Type::from(&slot.ctype));
                 let dest_id = dest.id;
                 let bb = self.current_block()?;
-                bb.emit(Instruction::PtrLoad { dest, ptr, ctype });
+                bb.emit(Instruction::PtrLoad { dest, ptr, slot, guard: None });
                 Ok(dest_id)
             }
             [e, ..] if is_ptr_deref(e) => bail!("ptr-deref: expected (ptr-deref ptr CType)"),
             [e, ptr_e, ty_form, val_e] if is_ptr_set(e) => {
                 let ptr = self.lower_expr(ptr_e)?;
-                let ctype = read_pointee_ctype("ptr-set!", ty_form, self.namespaces)?;
+                let slot = read_pointee_slot("ptr-set!", ty_form, self.namespaces)?;
                 let value = self.lower_expr(val_e)?;
                 let bb = self.current_block()?;
-                bb.emit(Instruction::PtrStore { ptr, ctype, value });
+                bb.emit(Instruction::PtrStore { ptr, slot, value, guard: None });
                 self.emit_nil()
             }
             [e, ..] if is_ptr_set(e) => bail!("ptr-set!: expected (ptr-set! ptr CType value)"),
@@ -1926,6 +1926,20 @@ impl<'n> IrLoweringContext<'n> {
                 bb.emit(Instruction::RecordGet { dest, value: recv_id, type_id: tid, field_index: index });
                 Ok(dest_id)
             }
+            // A struct field is a guarded load at a byte offset with a native
+            // result — `(.x p)` on an F64 field is `Float^Native`. An embedded
+            // struct field answers a stamped pointer into the parent.
+            Type::CPtr(Some(tid)) => {
+                let slot = self.struct_field_slot(tid, field)?;
+                let dest = self.builder.fresh_ssa(
+                    &mut self.compilation_state.next_ssa_id, Type::from(&slot.ctype));
+                let dest_id = dest.id;
+                let bb = self.current_block()?;
+                bb.emit(Instruction::PtrLoad { dest, ptr: recv_id, slot, guard: Some(tid) });
+                Ok(dest_id)
+            }
+            Type::CPtr(None) =>
+                bail!("field access .{field} on a void* — annotate the receiver with its struct type (p@Point)"),
             ty @ (Type::Any | Type::Union(_) | Type::Bottom) => {
                 let name_id = self.emit_constant(Type::String, Constant::String(field.to_string()))?;
                 let ret = Operator::RecordGetDyn.result_type_rep(&[ty, Type::String]);
@@ -1933,6 +1947,18 @@ impl<'n> IrLoweringContext<'n> {
             }
             ty => bail!("field access .{field} on non-record type {ty}"),
         }
+    }
+
+    fn struct_field_slot(&self, tid: TypeId, field: &str) -> Result<FieldSlot> {
+        let Some(TypeDef::CStruct { name, fields, offsets, .. }) = self.namespaces.type_def(tid) else {
+            bail!("field access .{field}: unregistered struct type");
+        };
+        let Some(i) = fields.iter().position(|(n, _)| n == field) else {
+            bail!("no field :{field} on {name}");
+        };
+        let ctype = fields[i].1.clone();
+        let (size, _) = size_align(&ctype, self.namespaces)?;
+        Ok(FieldSlot { offset: offsets[i], size, ctype })
     }
 
     fn lower_def(&mut self,  sym: &str,  val_expr: &SExpr) -> Result<SsaId> {
@@ -2827,11 +2853,15 @@ fn create_primop_wrapper(namespace: &mut CompilationState, op: &Operator, arity:
 
 /// The CTypes a pointer can be read or written as: every scalar, `CStr`, `Ptr`.
 /// `Void` has no size, and structs/arrays/fn pointers wait on their phases.
-fn read_pointee_ctype(op: &str, ty_form: &SExpr, nss: &Namespaces) -> Result<CType> {
+/// Answers the slot at offset 0.
+fn read_pointee_slot(op: &str, ty_form: &SExpr, nss: &Namespaces) -> Result<FieldSlot> {
     let ctype = read_ctype(ty_form, nss)?;
     match ctype {
         CType::Void | CType::Struct(_) | CType::Array(..) | CType::FnPtr { .. } =>
-            bail!("{op}: cannot access memory as {ctype:?}"),
-        _ => Ok(ctype),
+            bail!("{op}: cannot access memory as {ctype}"),
+        _ => {
+            let (size, _) = size_align(&ctype, nss)?;
+            Ok(FieldSlot { offset: 0, size, ctype })
+        }
     }
 }

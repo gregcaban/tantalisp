@@ -2,7 +2,6 @@ use std::collections::HashMap;
 use crate::ir::compilation_state::CompilationState;
 
 use super::ir_types::{BlockId, Constant, FunctionId, Operator, Rep, SsaId, SymbolId, Type, TypeId, TypedValue};
-use crate::ffi::ffi_types::CType;
 use crate::ffi::layout::FieldSlot;
 
 
@@ -56,10 +55,16 @@ pub enum Instruction {
         func: SymbolId, 
         args: Vec<SsaId>
     },
-    // Load a C value of `ctype` from the address held by a TAG_PTR value.
-    PtrLoad { dest: TypedValue, ptr: SsaId, ctype: CType },
-    // Store `value` as a C `ctype` at the address held by a TAG_PTR value.
-    PtrStore { ptr: SsaId, ctype: CType, value: SsaId },
+    // Load the C value in `slot` (a ctype at a byte offset) from the address
+    // held by a TAG_PTR value. `guard` is the struct the pointer must be
+    // stamped with — `Some` for a field access, `None` for `ptr-deref` —
+    // and an unstamped pointer (a void* narrowed by declaration) passes.
+    // A `Struct` slot does not load: it yields a stamped pointer INTO the
+    // memory, C's array-decay reading of an embedded struct.
+    PtrLoad { dest: TypedValue, ptr: SsaId, slot: FieldSlot, guard: Option<TypeId> },
+    // Store `value` into `slot` at the address held by a TAG_PTR value; an
+    // embedded `Struct` slot is memcpy'd from the value's memory.
+    PtrStore { ptr: SsaId, slot: FieldSlot, value: SsaId, guard: Option<TypeId> },
     // A `defnativestruct` constructor body: zeroed C memory of `size`
     // bytes, each arg stored at its slot (scalars copied in, a pointer's
     // address copied, an embedded struct memcpy'd from the arg's memory),
@@ -498,10 +503,10 @@ impl Instruction {
                     func: *func,
                     args: args.iter().map(&remap_ssa).collect(),
                 },
-            Instruction::PtrLoad { dest, ptr, ctype } =>
-                Instruction::PtrLoad { dest: remap_tv(dest), ptr: remap_ssa(ptr), ctype: ctype.clone() },
-            Instruction::PtrStore { ptr, ctype, value } =>
-                Instruction::PtrStore { ptr: remap_ssa(ptr), ctype: ctype.clone(), value: remap_ssa(value) },
+            Instruction::PtrLoad { dest, ptr, slot, guard } =>
+                Instruction::PtrLoad { dest: remap_tv(dest), ptr: remap_ssa(ptr), slot: slot.clone(), guard: *guard },
+            Instruction::PtrStore { ptr, slot, value, guard } =>
+                Instruction::PtrStore { ptr: remap_ssa(ptr), slot: slot.clone(), value: remap_ssa(value), guard: *guard },
             Instruction::MakeCStruct { dest, type_id, size, slots, args } =>
                 Instruction::MakeCStruct {
                     dest: remap_tv(dest), type_id: *type_id, size: *size, slots: slots.clone(),
@@ -992,10 +997,10 @@ impl fmt::Display for Instruction {
                 }
                 write!(f, ")")
             },
-            Instruction::PtrLoad { dest, ptr, ctype } =>
-                write!(f, "  {} = ptrload {:?} {}", dest, ctype, ptr),
-            Instruction::PtrStore { ptr, ctype, value } =>
-                write!(f, "  ptrstore {:?} {} <- {}", ctype, ptr, value),
+            Instruction::PtrLoad { dest, ptr, slot, .. } =>
+                write!(f, "  {} = ptrload {} @{} {}", dest, slot.ctype, slot.offset, ptr),
+            Instruction::PtrStore { ptr, slot, value, .. } =>
+                write!(f, "  ptrstore {} @{} {} <- {}", slot.ctype, slot.offset, ptr, value),
             Instruction::MakeCStruct { dest, type_id, args, .. } => {
                 write!(f, "  {} = makecstruct #{}(", dest, type_id.0)?;
                 for (i, arg) in args.iter().enumerate() {
