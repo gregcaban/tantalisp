@@ -1193,6 +1193,11 @@ pub enum Operator {
         IntChar,
         IsNull,
         PtrAdd,
+        // Internal (no surface name): the truthiness test an `if` branches
+        // on, as an INSTRUCTION so the condition has a use the refcount pass
+        // can see — a boxed condition used only by the Branch terminator was
+        // never released.
+        Truthy,
         // The three import-native primitives (proposals/ffi-import-native.md):
         // everything above them is prelude Lisp.
         NativeDecls,
@@ -1356,6 +1361,7 @@ impl Operator {
             CharInt => vec![Type::Char],
             IntChar => vec![Type::Int],
             IsNull => vec![Type::CPtr(None)],
+            Truthy => vec![Type::Any],
             PtrAdd => vec![Type::CPtr(None), Type::Int],
             NativeDecls => vec![Type::Any, Type::Any, Type::Any],
             Spit => vec![Type::Any, Type::Any],
@@ -1702,6 +1708,7 @@ impl Operator {
             CharInt => Type::Int,
             IntChar => Type::Char,
             IsNull => Type::Bool,
+            Truthy => Type::Bool,
             PtrAdd => Type::CPtr(None),
             NativeDecls | Error | Spit => Type::Any,
             Require => Type::Any, // returns nil

@@ -455,8 +455,8 @@ impl Instruction {
                 _ => vec![]
             }
 
-            // StoreGlobal transfers ownership to the global environment
-            Instruction::StoreGlobal { val_id, .. } => vec![*val_id],
+            // StoreGlobal BORROWS its value: runtime_set_var takes the slot's
+            // own reference (and returns another for the dest).
 
             // MakeRecord BORROWS its args (runtime_record_new increfs each
             // field itself), RecordGet borrows its receiver — both covered by
