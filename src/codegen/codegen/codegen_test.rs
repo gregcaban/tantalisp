@@ -3569,7 +3569,7 @@ mod codegen_test {
         let e = lisp.eval("(new Nope 1)").unwrap_err().to_string();
         assert!(e.contains("unknown type 'Nope'"), "got: {e}");
         let e = lisp.eval("(Int. 1)").unwrap_err().to_string();
-        assert!(e.contains("not a record type"), "got: {e}");
+        assert!(e.contains("not a record or struct type"), "got: {e}");
         let e = lisp.eval("(new 5 1)").unwrap_err().to_string();
         assert!(e.contains("expected (new TypeName"), "got: {e}");
     }
@@ -5622,8 +5622,10 @@ mod codegen_test {
     #[test]
     fn defnativestruct_registers_a_nominal_pointer_type() {
         let mut lisp = new_bare();
-        assert_eq!(lisp.eval("(defnativestruct Point [x@F64 y@F64])").unwrap(), "nil");
-        assert_eq!(lisp.eval("(defnativestruct Other [n@I32])").unwrap(), "nil");
+        // Like deftype, the form evaluates to the constructor it binds.
+        assert_eq!(lisp.eval("(defnativestruct Point [x@F64 y@F64])").unwrap(), "#<lambda>");
+        assert_eq!(lisp.eval("(defnativestruct Other [n@I32])").unwrap(), "#<lambda>");
+        assert_eq!(lisp.eval("(defnativestruct Opaque)").unwrap(), "nil");
         // The Lisp-side name is the POINTER type, usable in any annotation.
         lisp.eval("(def id (fn [p@Point] p))").unwrap();
         assert_eq!(itype(&mut lisp, "(id NULL)"), "(Ptr Point)^Boxed");
@@ -5654,6 +5656,7 @@ mod codegen_test {
         assert_eq!(lisp.eval(r#"(sqlite3_open ":memory:" cell)"#).unwrap(), "0");
         // The out-param cell holds a sqlite3*: read it back typed.
         assert_eq!(itype(&mut lisp, "(ptr-deref cell (Ptr sqlite3))"), "(Ptr sqlite3)^Boxed");
+        assert_eq!(lisp.eval("(type (ptr-deref cell (Ptr sqlite3)))").unwrap(), ":sqlite3");
         assert_eq!(lisp.eval("(sqlite3_close (ptr-deref cell (Ptr sqlite3)))").unwrap(), "0");
         // A struct pointer is a void* where the native declares Ptr.
         lisp.eval("(ptr-set! cell Ptr (malloc 8))").unwrap();
@@ -5698,6 +5701,77 @@ mod codegen_test {
         lisp.eval("(defnativestruct Camera2D [offset@Vector2 target@Vector2 rotation@F32 zoom@F32])").unwrap();
         lisp.eval("(def f (fn [c@Camera2D] c))").unwrap();
         assert_eq!(itype(&mut lisp, "(f NULL)"), "(Ptr Camera2D)^Boxed");
+    }
+
+    #[test]
+    fn a_struct_constructor_lays_fields_out_in_c_memory() {
+        let mut lisp = new_bare();
+        lisp.eval("(defnativestruct Point [x@F64 y@F64])").unwrap();
+        lisp.eval("(def p (Point. 1.5 2.5))").unwrap();
+        assert_eq!(itype(&mut lisp, "(Point. 1 2)"), "(Ptr Point)^Boxed");
+        let shown = lisp.eval("p").unwrap();
+        assert!(shown.starts_with("#<Point 0x"), "{shown}");
+        assert_eq!(lisp.eval("(type p)").unwrap(), ":Point");
+        assert_eq!(lisp.eval("(null? p)").unwrap(), "false");
+        // The layout, observed through the raw pointer ops.
+        assert_eq!(lisp.eval("(ptr-deref p F64)").unwrap(), "1.5");
+        assert_eq!(lisp.eval("(ptr-deref (ptr+ p 8) F64)").unwrap(), "2.5");
+        // An Int promotes into a float field, as at a native call.
+        assert_eq!(lisp.eval("(= (ptr-deref (Point. 3 4) F64) 3.0)").unwrap(), "true");
+        // `new` is the same constructor; a wrong field type is a compile error.
+        assert_eq!(lisp.eval("(type (new Point 1 2))").unwrap(), ":Point");
+        let err = lisp.eval(r#"(Point. "a" 2)"#).unwrap_err().to_string();
+        assert!(err.contains("Point") && err.contains("String"), "{err}");
+        // The {i8, i64} padding case, live.
+        lisp.eval("(defnativestruct Mixed [c@I8 n@I64])").unwrap();
+        lisp.eval("(def m (Mixed. -3 7))").unwrap();
+        assert_eq!(lisp.eval("(ptr-deref m I8)").unwrap(), "-3");
+        assert_eq!(lisp.eval("(ptr-deref (ptr+ m 8) I64)").unwrap(), "7");
+        assert_eq!(lisp.eval("(+ 1 2)").unwrap(), "3");
+    }
+
+    #[test]
+    fn an_embedded_struct_is_copied_into_its_parent() {
+        let mut lisp = new_bare();
+        lisp.eval("(defnativestruct V2 [x@F32 y@F32])").unwrap();
+        lisp.eval("(defnativestruct Cam [offset@V2 zoom@F32])").unwrap();
+        lisp.eval("(def c (Cam. (V2. 1 2) 3))").unwrap();
+        assert_eq!(lisp.eval("(= (ptr-deref c F32) 1.0)").unwrap(), "true");
+        assert_eq!(lisp.eval("(= (ptr-deref (ptr+ c 4) F32) 2.0)").unwrap(), "true");
+        assert_eq!(lisp.eval("(= (ptr-deref (ptr+ c 8) F32) 3.0)").unwrap(), "true");
+        // A copy, not a reference: writing the source afterwards changes nothing.
+        lisp.eval("(def v (V2. 5 6))").unwrap();
+        lisp.eval("(def c2 (Cam. v 0))").unwrap();
+        lisp.eval("(ptr-set! v F32 9)").unwrap();
+        assert_eq!(lisp.eval("(= (ptr-deref c2 F32) 5.0)").unwrap(), "true");
+        // The embedded slot wants a V2*, not a scalar.
+        let err = lisp.eval("(Cam. 1 2)").unwrap_err().to_string();
+        assert!(err.contains("Cam") && err.contains("Int"), "{err}");
+    }
+
+    #[test]
+    fn a_typed_pointer_keeps_its_struct_where_the_static_type_is_gone() {
+        let mut lisp = new_bare();
+        lisp.eval("(defnativestruct Point [x@F64 y@F64])").unwrap();
+        lisp.eval("(defnativestruct Other [n@I32])").unwrap();
+        lisp.eval("(defprotocol Describe (describe [x]))").unwrap();
+        lisp.eval(r#"(extend-type Point Describe (describe [p] "a point"))"#).unwrap();
+        lisp.eval(r#"(extend-type Other Describe (describe [o] "an other"))"#).unwrap();
+        assert_eq!(lisp.eval("(describe (Point. 1 2))").unwrap(), "a point");
+        assert_eq!(lisp.eval("(describe (Other. 1))").unwrap(), "an other");
+        // Through a tag-typed specialization the static type is only "a
+        // pointer"; the header's type id still picks the impl.
+        lisp.eval("(def d (fn [x] (describe x)))").unwrap();
+        assert_eq!(lisp.eval("(d (Other. 1))").unwrap(), "an other");
+        assert_eq!(lisp.eval("(d (Point. 1 2))").unwrap(), "a point");
+        lisp.eval("(def xs (list (Point. 1 2) (Other. 3)))").unwrap();
+        assert_eq!(lisp.eval("(type (car xs))").unwrap(), ":Point");
+        assert_eq!(lisp.eval("(type (car (cdr xs)))").unwrap(), ":Other");
+        // A void* stays a void*, and an opaque struct has no constructor.
+        assert_eq!(lisp.eval("(type NULL)").unwrap(), ":Ptr");
+        lisp.eval("(defnativestruct H)").unwrap();
+        let err = lisp.eval("(H.)").unwrap_err().to_string();
+        assert!(err.contains("opaque"), "{err}");
     }
 
     #[test]

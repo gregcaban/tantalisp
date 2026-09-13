@@ -3,6 +3,7 @@ use crate::ir::compilation_state::CompilationState;
 
 use super::ir_types::{BlockId, Constant, FunctionId, Operator, Rep, SsaId, SymbolId, Type, TypeId, TypedValue};
 use crate::ffi::ffi_types::CType;
+use crate::ffi::layout::FieldSlot;
 
 
 
@@ -59,6 +60,12 @@ pub enum Instruction {
     PtrLoad { dest: TypedValue, ptr: SsaId, ctype: CType },
     // Store `value` as a C `ctype` at the address held by a TAG_PTR value.
     PtrStore { ptr: SsaId, ctype: CType, value: SsaId },
+    // A `defnativestruct` constructor body: zeroed C memory of `size`
+    // bytes, each arg stored at its slot (scalars copied in, a pointer's
+    // address copied, an embedded struct memcpy'd from the arg's memory),
+    // boxed as a TAG_PTR stamped with `type_id`. Args are borrowed. The
+    // memory is owned by nobody until step 19.
+    MakeCStruct { dest: TypedValue, type_id: TypeId, size: u64, slots: Vec<FieldSlot>, args: Vec<SsaId> },
     // Make closure (create lambda) - captures environment
     MakeClosure {
         dest: TypedValue,
@@ -299,7 +306,8 @@ impl Instruction {
                     | Instruction::MatchFail { dest, .. }
                     | Instruction::Coerce { dest, ..  }
                     | Instruction::NativeCall { dest, ..}
-                    | Instruction::PtrLoad { dest, .. } => Some(dest),
+                    | Instruction::PtrLoad { dest, .. }
+                    | Instruction::MakeCStruct { dest, .. } => Some(dest),
             Instruction::Retain { .. } | Instruction::Release { .. }
                     | Instruction::ArraySet { .. }
                     | Instruction::PtrStore { .. } => None
@@ -338,7 +346,8 @@ impl Instruction {
             | Instruction::MatchFail { dest, .. }
             | Instruction::Coerce { dest, ..  } 
             | Instruction::NativeCall { dest, .. }
-            | Instruction::PtrLoad { dest, .. } => Some(dest),
+            | Instruction::PtrLoad { dest, .. }
+            | Instruction::MakeCStruct { dest, .. } => Some(dest),
             Instruction::Retain { .. } | Instruction::Release { .. }
             | Instruction::ArraySet { .. }
             | Instruction::PtrStore { .. } => None,
@@ -493,6 +502,11 @@ impl Instruction {
                 Instruction::PtrLoad { dest: remap_tv(dest), ptr: remap_ssa(ptr), ctype: ctype.clone() },
             Instruction::PtrStore { ptr, ctype, value } =>
                 Instruction::PtrStore { ptr: remap_ssa(ptr), ctype: ctype.clone(), value: remap_ssa(value) },
+            Instruction::MakeCStruct { dest, type_id, size, slots, args } =>
+                Instruction::MakeCStruct {
+                    dest: remap_tv(dest), type_id: *type_id, size: *size, slots: slots.clone(),
+                    args: args.iter().map(&remap_ssa).collect(),
+                },
             Instruction::Call { dest, func, args, packed } =>
                 Instruction::Call {
                     packed: *packed,
@@ -669,6 +683,7 @@ impl Instruction {
             Instruction::NativeCall { args, .. } => args.clone(),
             Instruction::PtrLoad { ptr, .. } => vec![*ptr],
             Instruction::PtrStore { ptr, value, .. } => vec![*ptr, *value],
+            Instruction::MakeCStruct { args, .. } => args.clone(),
             Instruction::Call { func, args, .. } => {
                         let mut uses = args.clone();
                         uses.push(*func);
@@ -981,6 +996,14 @@ impl fmt::Display for Instruction {
                 write!(f, "  {} = ptrload {:?} {}", dest, ctype, ptr),
             Instruction::PtrStore { ptr, ctype, value } =>
                 write!(f, "  ptrstore {:?} {} <- {}", ctype, ptr, value),
+            Instruction::MakeCStruct { dest, type_id, args, .. } => {
+                write!(f, "  {} = makecstruct #{}(", dest, type_id.0)?;
+                for (i, arg) in args.iter().enumerate() {
+                    if i > 0 { write!(f, ", ")?; }
+                    write!(f, "{}", arg)?;
+                }
+                write!(f, ")")
+            }
             Instruction::Call { dest, func, args, .. } => {
                 write!(f, "  {} = call {}(", dest, func)?;
                 for (i, arg) in args.iter().enumerate() {

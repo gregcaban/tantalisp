@@ -269,7 +269,8 @@ impl<'n> AbstractInterpreter<'n> {
                 // that is not itself `Bottom`, so a top-level test lets the call
                 // through and the failure surfaces later as an internal message.
                 if declared_ty.contradicts(param_ty) {
-                    bail!("TypeError: FunctionId: {original_id} declares parameter {i} as {}, cannot be called with {}",
+                    bail!("TypeError: {} (FunctionId: {original_id}) declares parameter {i} as {}, cannot be called with {}",
+                        self.cs.functions[&original_id].name,
                         self.nss.display_type(&declared_ty), self.nss.display_type(param_ty));
                 }
                 // …and a PROTOCOL annotation is a bound, which `contradicts`
@@ -693,6 +694,18 @@ impl<'n> AbstractInterpreter<'n> {
                     bail!("TypeError: ptr-deref expects a Ptr, found {ptr_ty}");
                 }
                 Ok(Type::from(ctype))
+            },
+            Instruction::MakeCStruct { type_id, slots, args, .. } => {
+                for (i, (slot, arg)) in slots.iter().zip(args).enumerate() {
+                    let arg_ty = self.cs.lookup_ssa_type(arg).cloned().unwrap_or(Type::Any);
+                    let promotes = matches!(slot.ctype, CType::F32 | CType::F64) && arg_ty == Type::Int;
+                    if !promotes && Type::from(&slot.ctype).contradicts(&arg_ty) {
+                        let name = self.nss.type_def(*type_id).map(|d| d.name().to_string()).unwrap_or_default();
+                        bail!("TypeError: {name} field {i} is {}, cannot construct it from {}",
+                            slot.ctype, self.nss.display_type(&arg_ty));
+                    }
+                }
+                Ok(Type::CPtr(Some(*type_id)))
             },
             Instruction::PtrStore { ptr, ctype, value } => {
                 let ptr_ty = self.cs.lookup_ssa_type(ptr).cloned().unwrap_or(Type::Any);

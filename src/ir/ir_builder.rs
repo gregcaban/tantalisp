@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use anyhow::{anyhow, bail, Result};
 use crate::ffi::ffi_types::{CType, read_cbinding, read_cparam, read_ctype};
-use crate::ffi::layout::struct_layout;
+use crate::ffi::layout::{FieldSlot, size_align, struct_layout};
 use crate::ir::compilation_state::CompilationState;
 use crate::ir::special_forms::{is_aget, is_alength, is_array, is_aset, is_at_op, is_def, is_defmacro, is_defnative, is_defnativestruct, is_defprotocol, is_defsum, is_deftype, is_do, is_extend_type, is_fn, is_fn_type, is_if, is_in_ns, is_inferred_type, is_let, is_make_array, is_match, is_native_load, is_new, is_nil, is_null_ptr, is_prim_op, is_ptr_deref, is_ptr_set, is_quote, is_satisfies, is_special_form};
 use crate::ir::type_applicator::{coerce, CoerceAction};
@@ -483,8 +483,15 @@ impl<'n> IrLoweringContext<'n> {
         } else {
             self.namespaces.resolve_type_fqn(ns, ty_name)
         };
+        if let Some(Type::CPtr(Some(tid))) = ty {
+            if let Some(TypeDef::CStruct { fields, .. }) = self.namespaces.type_def(tid) {
+                if fields.is_empty() {
+                    bail!("{form}: '{ty_name}' is an opaque struct and has no constructor");
+                }
+            }
+        }
         match ty {
-            Some(Type::Record { .. }) => {
+            Some(Type::Record { .. } | Type::CPtr(Some(_))) => {
                 let mut items = Vec::with_capacity(args.len() + 1);
                 items.push(if ns.is_empty() {
                     SExpr::symbol(ty_name)
@@ -494,7 +501,7 @@ impl<'n> IrLoweringContext<'n> {
                 items.extend(args.iter().cloned());
                 self.emit_call(&items)
             }
-            Some(_) => bail!("{form}: '{ty_name}' is not a record type"),
+            Some(_) => bail!("{form}: '{ty_name}' is not a record or struct type"),
             None => bail!("{form}: unknown type '{ty_name}'"),
         }
     }
@@ -1461,11 +1468,28 @@ impl<'n> IrLoweringContext<'n> {
         }).collect::<Result<Vec<_>>>()?;
         let layout = struct_layout(&field_defs, self.namespaces)
             .map_err(|e| anyhow!("defnativestruct {name}: {e}"))?;
+        let slots = field_defs.iter().zip(&layout.offsets).map(|((_, ct), off)| {
+            let (size, _) = size_align(ct, self.namespaces)?;
+            Ok(FieldSlot { offset: *off, size, ctype: ct.clone() })
+        }).collect::<Result<Vec<_>>>()?;
+        // A float field takes an Int too — C's implicit conversion, which a
+        // native call already grants — so the constructor declares Numeric
+        // and the store promotes.
+        let param_types: Vec<Type> = field_defs.iter().map(|(_, ct)| match ct {
+            CType::F32 | CType::F64 => Type::Numeric,
+            ct => Type::from(ct),
+        }).collect();
         let tid = self.namespaces.add_type_def(TypeDef::CStruct {
             name: name.to_string(), fields: field_defs,
             offsets: layout.offsets, size: layout.size, align: layout.align });
-        self.namespaces.define_type(name, Type::CPtr(Some(tid)));
-        self.emit_nil()
+        let struct_ty = Type::CPtr(Some(tid));
+        self.namespaces.define_type(name, struct_ty.clone());
+        if slots.is_empty() {
+            return self.emit_nil();
+        }
+        let size = layout.size;
+        self.synthesize_constructor(name, param_types, struct_ty,
+            move |dest, args| Instruction::MakeCStruct { dest, type_id: tid, size, slots, args })
     }
 
     /// The shared registration/constructor machinery behind `deftype` and each
@@ -1519,11 +1543,20 @@ impl<'n> IrLoweringContext<'n> {
             }
         }
 
-        // Synthesize the constructor: a real IR function with the DECLARED
-        // signature `(field types) -> Record(tid)` and a one-instruction body.
-        // It participates in analyze_function/clone-on-refine like any
-        // function, and the declared param types give backward inference its
-        // constructor-argument constraints without a call site.
+        let param_types: Vec<Type> = field_defs.iter().map(|(_, t)| t.clone()).collect();
+        let store_id = self.synthesize_constructor(name, param_types, record_ty,
+            |dest, args| Instruction::MakeRecord { dest, type_id: tid, args })?;
+        Ok((tid, store_id))
+    }
+
+    /// Synthesize a constructor: a real IR function with the DECLARED
+    /// signature `(param_types) -> ret_ty` and a one-instruction body from
+    /// `make`, bound to the type name (value position: the name IS the
+    /// constructor). It participates in analyze_function/clone-on-refine
+    /// like any function, and the declared param types give backward
+    /// inference its constructor-argument constraints without a call site.
+    fn synthesize_constructor(&mut self, name: &str, param_types: Vec<Type>, ret_ty: Type,
+                              make: impl FnOnce(TypedValue, Vec<SsaId>) -> Instruction) -> Result<SsaId> {
         let old_builder = std::mem::replace(&mut self.builder, FunctionIrBuilder::new());
         let old_env = std::mem::replace(&mut self.env, HashMap::new());
         let old_params = std::mem::replace(&mut self.current_params, vec![]);
@@ -1532,16 +1565,16 @@ impl<'n> IrLoweringContext<'n> {
         self.compilation_state.next_function_id += 1;
         self.current_function_id = fun_id;
 
-        let typed_params: Vec<TypedValue> = field_defs.iter()
-            .map(|(_, ty)| self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, ty.clone()))
+        let typed_params: Vec<TypedValue> = param_types.iter()
+            .map(|ty| self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, ty.clone()))
             .collect();
         self.current_params = typed_params.clone();
 
-        let dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, record_ty.clone());
+        let dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, ret_ty.clone());
         let dest_id = dest.id;
         let args = typed_params.iter().map(|p| p.id).collect();
         let bb = self.current_block()?;
-        bb.emit(Instruction::MakeRecord { dest, type_id: tid, args });
+        bb.emit(make(dest, args));
         let bb = self.current_block()?;
         bb.terminate(Terminator::Return { value: dest_id });
 
@@ -1554,18 +1587,14 @@ impl<'n> IrLoweringContext<'n> {
             fun_id,
             name.to_string(),
             typed_params,
-            record_ty.clone(),
+            ret_ty.clone(),
             false,
         );
         self.compilation_state.add_function(func);
 
-        // The type name IS the constructor (value position).
         let sym_id = self.namespaces.resolve_or_intern("", name)
-            .ok_or_else(|| anyhow!("deftype: current namespace missing for '{name}'"))?;
-        let func_type = Type::Function {
-            params: field_defs.iter().map(|(_, t)| t.clone()).collect(),
-            return_type: Box::new(record_ty),
-        };
+            .ok_or_else(|| anyhow!("current namespace missing for '{name}'"))?;
+        let func_type = Type::Function { params: param_types, return_type: Box::new(ret_ty) };
         let closure_dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, func_type.clone());
         let closure_id = closure_dest.id;
         let bb = self.current_block()?;
@@ -1577,7 +1606,7 @@ impl<'n> IrLoweringContext<'n> {
         let store_id = store_dest.id;
         let bb = self.current_block()?;
         bb.emit(Instruction::StoreGlobal { dest: store_dest, sym_id, val_id: closure_id, expected_type: Some(func_type) });
-        Ok((tid, store_id))
+        Ok(store_id)
     }
 
     /// `(defsum Shape (Circle [r@Float]) (Rect [w@Float h@Float]))` — a
