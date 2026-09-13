@@ -62,3 +62,13 @@ fn merge_maps_shares_values() {
 fn dissoc_map_shares_surviving_value() {
     assert_evals("(first (get (dissoc {:a (list 7 8) :b 2} :b) :a))", "7");
 }
+
+// An OWNED local used by an instruction and then returned: the refcount pass
+// used to count only instruction uses, so `s`'s last instruction use got the
+// Release and the function returned freed memory (garbage tag). The Return
+// terminator is a use, after every instruction — the +1 transfers out.
+#[test]
+fn an_owned_local_used_then_returned_is_not_released_early() {
+    assert_evals(r#"(let [s (str "a" "b")] (str s "!") s)"#, "ab");
+    assert_evals(r#"(do (def f (fn [n] (let [s (str "a" n)] (str s "!") s))) (f 1))"#, "a1");
+}

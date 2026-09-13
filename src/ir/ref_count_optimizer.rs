@@ -91,6 +91,14 @@ impl RefCountOptimizer {
                     uses.insert(used, idx);
                 }
             }
+            // A returned value is used by the terminator, AFTER every
+            // instruction: an owned local's last instruction use is not its
+            // last use, so no Release may land there — its +1 transfers to
+            // the caller. Without this, `(let [s (str a b)] (str s "!") s)`
+            // released `s` at the inner `str` and returned freed memory.
+            if let Terminator::Return { value } = &bb.terminator {
+                uses.insert(*value, usize::MAX);
+            }
             // store last_idx for this block
             for (ssa_id, last_idx) in uses {
                 self.last_uses.insert((bb.id, ssa_id), last_idx);
