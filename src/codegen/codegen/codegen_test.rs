@@ -5527,6 +5527,30 @@ mod codegen_test {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
+    fn native_load_makes_a_library_searchable_without_lib() {
+        let mut lisp = new_bare();
+        // Control: sqlite is not in the process image, so the bare name misses…
+        // (this is the ONLY test that loads sqlite — on macOS a shared-cache
+        // dylib stays process-visible once any test has loaded it)
+        let err = lisp.eval("(defnative sqlite3_libversion [] CStr)").unwrap_err().to_string();
+        assert!(err.contains("sqlite3_libversion") && err.contains("not found"), "{err}");
+        // …until the library is loaded — then no :lib is needed.
+        assert_eq!(lisp.eval(r#"(native-load "sqlite3")"#).unwrap(), "nil");
+        lisp.eval("(defnative sqlite3_libversion [] CStr)").unwrap();
+        assert!(lisp.eval("(sqlite3_libversion)").unwrap().starts_with("3."));
+        // Loading again is idempotent, and a bogus name lists every candidate.
+        assert_eq!(lisp.eval(r#"(native-load "sqlite3")"#).unwrap(), "nil");
+        let err = lisp.eval(r#"(native-load "no-such-lib-xyz")"#).unwrap_err().to_string();
+        assert!(err.contains("libno-such-lib-xyz.dylib") && err.contains("no-such-lib-xyz:"), "{err}");
+        let err = lisp.eval("(native-load)").unwrap_err().to_string();
+        assert!(err.contains("native-load: expected"), "{err}");
+        let err = lisp.eval("native-load").unwrap_err().to_string();
+        assert!(err.contains("cannot be used as value"), "{err}");
+        assert_eq!(lisp.eval("(+ 1 2)").unwrap(), "3");
+    }
+
+    #[test]
     fn a_wrapper_param_narrows_to_cptr_by_backward_inference() {
         let mut lisp = new_bare();
         lisp.eval("(defnative free [p@Ptr] Void)").unwrap();
