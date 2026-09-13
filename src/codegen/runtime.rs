@@ -365,7 +365,7 @@ pub(crate) fn set_runtime_error(msg: String) {
 /// original fault so the first, most specific message survives — e.g. calling an
 /// undefined function: `runtime_get_var` already set "undefined variable …", and
 /// the not-callable guard shouldn't clobber it with a vaguer message.
-fn set_runtime_error_if_unset(msg: String) {
+pub(crate) fn set_runtime_error_if_unset(msg: String) {
     RUNTIME_ERROR.with(|slot| {
         let mut slot = slot.borrow_mut();
         if slot.is_none() {
@@ -847,7 +847,7 @@ pub extern "C" fn runtime_specialize_and_call(
         };
 
         if fn_ptr.is_null() {
-            set_runtime_error(
+            set_runtime_error_if_unset(
                 format!("runtime_specialize_and_call: no function found for function_id={}", function_id));
             if !packed_rest.is_null() {
                 lisp_val_decref(packed_rest);

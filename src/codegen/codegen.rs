@@ -945,8 +945,9 @@ impl<'ctx> CodeGen<'ctx> {
             Ok(addr) => addr as *const u8,
             Err(e) => {
                 // Null tells the caller to fall back to the all-Any function-table
-                // entry; the error itself would otherwise vanish, so surface it.
-                eprintln!("runtime_specialize failed for function_id={}: {}", function_id, e);
+                // entry; the error itself would otherwise vanish, so record it —
+                // the caller's generic "no function found" defers to it.
+                runtime::set_runtime_error_if_unset(e.to_string());
                 std::ptr::null()
             },
         }
