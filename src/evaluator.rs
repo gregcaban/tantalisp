@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use crate::ir::special_forms::{ AT_OP, DEF, DEFMACRO, DEFNATIVE, DEFNATIVESTRUCT, DO, FN, IF, IN_NS, LET, NATIVE_LOAD, NIL, PTR_DEREF, PTR_SET, is_quote};
+use crate::ir::special_forms::{ AT_OP, DEF, DEFMACRO, DEFNATIVE, DEFNATIVESTRUCT, DO, FN, IF, IN_NS, LET, NATIVE_LOAD, NIL, PTR_DEREF, PTR_SET, SET_BANG, is_quote};
 use crate::ir::namespaces::{CORE_NAMESPACE_NAME, Namespaces};
 use crate::{MacroEvaluator, ir::{ir_types::SymbolId}, parser::SExpr};
 use anyhow::{anyhow, bail, Result};
@@ -584,7 +584,7 @@ impl Interpreter {
                 ns.set_current(ns_name);
                 Ok(nil_value())
             }
-            [SExpr::Symbol(_, s), ..] if s == DEFNATIVE || s == DEFNATIVESTRUCT || s == NATIVE_LOAD || s == PTR_DEREF || s == PTR_SET || s == "native-decls" => {
+            [SExpr::Symbol(_, s), ..] if s == DEFNATIVE || s == DEFNATIVESTRUCT || s == NATIVE_LOAD || s == PTR_DEREF || s == PTR_SET || s == SET_BANG || s == "native-decls" => {
                 Err(anyhow!("{s}: FFI is JIT-only (not available in --interpreter mode)"))
             }
             // (let [a 1 b (+ a 1)] body…) — sequential binds in a child scope;
@@ -862,7 +862,7 @@ mod evaluator_tests {
     #[test]
     fn ffi_forms_are_an_honest_error_in_interpreter_mode() {
         let mut lisp = crate::Tantalisp::new(false, true, false).unwrap();
-        for form in ["(defnative strlen [s@CStr] Int)", "(defnativestruct P [x@F64])", r#"(native-load "sqlite3")"#,
+        for form in ["(defnative strlen [s@CStr] Int)", "(defnativestruct P [x@F64])", "(set! (.x p) 1)", r#"(native-load "sqlite3")"#,
                      "(ptr-deref p I32)", "(ptr-set! p I32 1)", r#"(native-decls "m" "math.h" [])"#] {
             let e = lisp.eval(form).unwrap_err().to_string();
             assert!(e.contains("JIT-only") && !e.contains("Undefined variable"), "{form}: {e}");

@@ -4,7 +4,7 @@ use anyhow::{anyhow, bail, Result};
 use crate::ffi::ffi_types::{CType, read_cbinding, read_cparam, read_ctype};
 use crate::ffi::layout::{FieldSlot, size_align, struct_layout};
 use crate::ir::compilation_state::CompilationState;
-use crate::ir::special_forms::{is_aget, is_alength, is_array, is_aset, is_at_op, is_def, is_defmacro, is_defnative, is_defnativestruct, is_defprotocol, is_defsum, is_deftype, is_do, is_extend_type, is_fn, is_fn_type, is_if, is_in_ns, is_inferred_type, is_let, is_make_array, is_match, is_native_load, is_new, is_nil, is_null_ptr, is_prim_op, is_ptr_deref, is_ptr_set, is_quote, is_satisfies, is_special_form};
+use crate::ir::special_forms::{is_aget, is_alength, is_array, is_aset, is_at_op, is_def, is_defmacro, is_defnative, is_defnativestruct, is_defprotocol, is_defsum, is_deftype, is_do, is_extend_type, is_fn, is_fn_type, is_if, is_in_ns, is_inferred_type, is_let, is_make_array, is_match, is_native_load, is_new, is_nil, is_null_ptr, is_prim_op, is_ptr_deref, is_ptr_set, is_quote, is_satisfies, is_set_bang, is_special_form};
 use crate::ir::type_applicator::{coerce, CoerceAction};
 use crate::ir::type_reader::read_type_in_scope;
 use crate::ir::ir_types::{Rep, TypeId, TypeRep};
@@ -330,6 +330,20 @@ impl<'n> IrLoweringContext<'n> {
             [SExpr::Symbol(_, dot), receiver]
                 if dot.len() > 1 && dot.starts_with('.') && !dot.starts_with("..") =>
                 self.lower_field_access(&dot[1..], receiver),
+            // (set! (.x p) v) — assignment to a defnativestruct field, and to
+            // nothing else: the target shape is checked before anything is
+            // lowered, so a record field or a bare symbol is a read-time error.
+            [e, target, val_e] if is_set_bang(e) => match target {
+                SExpr::List(t) => match t.as_slice() {
+                    [SExpr::Symbol(_, dot), receiver]
+                        if dot.len() > 1 && dot.starts_with('.') && !dot.starts_with("..") =>
+                        self.lower_field_set(&dot[1..], receiver, val_e),
+                    _ => bail!("set!: the target must be a struct field (.x p), found {target}"),
+                },
+                _ => bail!("set!: the target must be a struct field (.x p), found {target}"),
+            },
+            [e, ..] if is_set_bang(e) =>
+                bail!("set!: expected (set! (.field struct) value), found {}", SExpr::List(items.to_vec())),
             // (Point. 1 2) — the Clojure constructor-call surface; (new Point
             // 1 2) below is the explicit form. Both validate the name as a
             // record type, then lower as a call to the constructor global the
@@ -1947,6 +1961,23 @@ impl<'n> IrLoweringContext<'n> {
             }
             ty => bail!("field access .{field} on non-record type {ty}"),
         }
+    }
+
+    fn lower_field_set(&mut self, field: &str, receiver: &SExpr, val_e: &SExpr) -> Result<SsaId> {
+        let recv_id = self.lower_expr(receiver)?;
+        let tid = match self.get_ssa_type(recv_id)?.ty {
+            Type::CPtr(Some(tid)) => tid,
+            Type::CPtr(None) =>
+                bail!("set! .{field}: on a void* — annotate the receiver with its struct type (p@Point)"),
+            Type::Record { .. } =>
+                bail!("set! .{field}: records are immutable — assoc yields an updated copy; only a defnativestruct field can be assigned"),
+            ty => bail!("set! .{field}: not a struct field, the receiver is {}", self.namespaces.display_type(&ty)),
+        };
+        let slot = self.struct_field_slot(tid, field)?;
+        let value = self.lower_expr(val_e)?;
+        let bb = self.current_block()?;
+        bb.emit(Instruction::PtrStore { ptr: recv_id, slot, value, guard: Some(tid) });
+        Ok(value)
     }
 
     fn struct_field_slot(&self, tid: TypeId, field: &str) -> Result<FieldSlot> {

@@ -5849,6 +5849,68 @@ mod codegen_test {
     }
 
     #[test]
+    fn set_bang_writes_a_struct_field_in_place() {
+        let mut lisp = new_bare();
+        lisp.eval("(defnativestruct Point [x@F64 y@F64])").unwrap();
+        lisp.eval("(def p (Point. 1.5 2.5))").unwrap();
+        lisp.eval("(def q p)").unwrap();
+        // The form yields the stored value; an Int promotes into a float field.
+        assert_eq!(lisp.eval("(set! (.x p) 9.25)").unwrap(), "9.25");
+        assert_eq!(lisp.eval("(.x p)").unwrap(), "9.25");
+        assert_eq!(lisp.eval("(set! (.y p) 3)").unwrap(), "3");
+        assert_eq!(lisp.eval("(= (.y p) 3.0)").unwrap(), "true");
+        // Pointer semantics: the write is visible through every alias.
+        assert_eq!(lisp.eval("(.x q)").unwrap(), "9.25");
+        // Narrow and string fields, and an embedded struct (a copy in).
+        lisp.eval("(defnativestruct Mixed [c@I8 s@CStr])").unwrap();
+        lisp.eval(r#"(def m (Mixed. 1 "one"))"#).unwrap();
+        lisp.eval("(set! (.c m) 200)").unwrap();
+        assert_eq!(lisp.eval("(.c m)").unwrap(), "-56");
+        lisp.eval(r#"(set! (.s m) (str "t" "wo"))"#).unwrap();
+        assert_eq!(lisp.eval("(.s m)").unwrap(), "two");
+        lisp.eval("(defnativestruct V2 [x@F32 y@F32])").unwrap();
+        lisp.eval("(defnativestruct Cam [offset@V2 zoom@F32])").unwrap();
+        lisp.eval("(def c (Cam. (V2. 1 2) 3))").unwrap();
+        lisp.eval("(def v (V2. 7 8))").unwrap();
+        lisp.eval("(set! (.offset c) v)").unwrap();
+        lisp.eval("(set! (.x v) 0)").unwrap();
+        assert_eq!(lisp.eval("(= (.x (.offset c)) 7.0)").unwrap(), "true");
+        assert_eq!(lisp.eval("(= (.y (.offset c)) 8.0)").unwrap(), "true");
+    }
+
+    #[test]
+    fn set_bang_targets_only_a_struct_field() {
+        let mut lisp = new_bare();
+        lisp.eval("(defnativestruct Point [x@F64 y@F64])").unwrap();
+        lisp.eval("(deftype Rec [x@Int])").unwrap();
+        lisp.eval("(def p (Point. 1 2))").unwrap();
+        lisp.eval("(def r (Rec. 1))").unwrap();
+        let err = lisp.eval("(set! (.x r) 5)").unwrap_err().to_string();
+        assert!(err.contains("immutable") && err.contains("assoc"), "{err}");
+        let err = lisp.eval("(set! p 5)").unwrap_err().to_string();
+        assert!(err.contains("(.x p)"), "{err}");
+        let err = lisp.eval("(set! (.x NULL) 5)").unwrap_err().to_string();
+        assert!(err.contains("void*") && err.contains("p@Point"), "{err}");
+        let err = lisp.eval(r#"(set! (.x p) "a")"#).unwrap_err().to_string();
+        assert!(err.contains("set!") && err.contains("String"), "{err}");
+        let err = lisp.eval("(set! (.z p) 1)").unwrap_err().to_string();
+        assert!(err.contains(":z"), "{err}");
+        let err = lisp.eval("(set! (.x p))").unwrap_err().to_string();
+        assert!(err.contains("expected (set!"), "{err}");
+        // The runtime guard and NULL trap apply to writes as to reads.
+        lisp.eval("(defnativestruct Other [n@I32])").unwrap();
+        lisp.eval("(def bump (fn [o@Other] (set! (.n o) 1)))").unwrap();
+        lisp.eval("(def pick (fn [c] (if c (Point. 1 2) (Other. 5))))").unwrap();
+        lisp.eval("(def relay (fn [x] (bump x)))").unwrap();
+        assert_eq!(lisp.eval("(relay (pick false))").unwrap(), "1");
+        let err = lisp.eval("(relay (pick true))").unwrap_err().to_string();
+        assert!(err.contains("expected a Other") && err.contains("found a Point"), "{err}");
+        let err = lisp.eval("(bump NULL)").unwrap_err().to_string();
+        assert!(err.contains("NULL"), "{err}");
+        assert_eq!(lisp.eval("(.x p)").unwrap(), "1.0");
+    }
+
+    #[test]
     fn error_raises_a_graceful_runtime_error() {
         let mut lisp = new_bare();
         let err = lisp.eval(r#"(error "boom")"#).unwrap_err().to_string();
