@@ -1,0 +1,223 @@
+;; Tetris on raylib.
+;;
+;;   DYLD_FALLBACK_LIBRARY_PATH=$(brew --prefix)/lib tantalisp --file samples/raylib_tetris.tlsp
+;;
+;; Left/Right move, Up rotates, Down soft-drops, Space hard-drops, R restarts
+;; after game over, ESC/close quits.
+;;
+;; Design note: state is a `GameState` record threaded through a pipeline of
+;; small pure functions (each takes/returns a GameState), with exactly ONE
+;; self-recursive call site in `frame` and ONE draw call per frame. An
+;; earlier version wrote `frame` as one big self-recursive function with
+;; ~10 plain params and ~6 distinct tail-call sites (rotate/move/hard-drop/
+;; gravity-tick/lock/game-over branches each recursing separately, mixing
+;; the board/piece logic with the raylib draw calls in the same function).
+;; That shape reliably hit an LLVM verification failure ("Call parameter
+;; type does not match function signature!") or, in one refactor, "Type
+;; inference pass did not converge in 1000 iterations" -- both are compiler
+;; bugs, not language gaps (CLAUDE.md; repros in handoff-docs/repro-2026-09-13-tetris/).
+;; The record + small-pipeline-functions shape below avoids it.
+
+(ns samples.raylib_tetris
+  (:import-native ["raylib" :include-path ["/usr/local/include"]
+                   :refer [InitWindow CloseWindow WindowShouldClose SetTargetFPS
+                           BeginDrawing EndDrawing ClearBackground DrawRectangle
+                           DrawRectangleLines DrawText MeasureText IsKeyPressed IsKeyDown
+                           GetRandomValue KEY_RIGHT KEY_LEFT KEY_DOWN KEY_UP KEY_SPACE KEY_R]]))
+
+(def BOARD_W 10)
+(def BOARD_H 20)
+(def CELL 24)
+(def BOARD_OX 20)
+(def BOARD_OY 20)
+(def PANEL_X 300)
+(def WIDTH 420)
+(def HEIGHT 520)
+
+(def BG (Color. 15 15 20 255))
+(def GRID (Color. 60 60 75 255))
+(def FG (Color. 235 235 235 255))
+(def OVER_COLOR (Color. 230 70 70 255))
+
+(def COLORS
+  [(Color. 0 240 240 255)
+   (Color. 240 240 0 255)
+   (Color. 160 0 240 255)
+   (Color. 0 240 0 255)
+   (Color. 240 0 0 255)
+   (Color. 40 90 240 255)
+   (Color. 240 160 0 255)])
+
+;; PIECES[type][rotation] = 4 [dx dy] cells within a 4x4 box
+(def PIECES
+  [[[[0 1] [1 1] [2 1] [3 1]] [[2 0] [2 1] [2 2] [2 3]] [[0 2] [1 2] [2 2] [3 2]] [[1 0] [1 1] [1 2] [1 3]]]
+   [[[1 0] [2 0] [1 1] [2 1]] [[1 0] [2 0] [1 1] [2 1]] [[1 0] [2 0] [1 1] [2 1]] [[1 0] [2 0] [1 1] [2 1]]]
+   [[[1 0] [0 1] [1 1] [2 1]] [[1 0] [1 1] [2 1] [1 2]] [[0 1] [1 1] [2 1] [1 2]] [[1 0] [0 1] [1 1] [1 2]]]
+   [[[1 0] [2 0] [0 1] [1 1]] [[1 0] [1 1] [2 1] [2 2]] [[1 1] [2 1] [0 2] [1 2]] [[0 0] [0 1] [1 1] [1 2]]]
+   [[[0 0] [1 0] [1 1] [2 1]] [[2 0] [1 1] [2 1] [1 2]] [[0 1] [1 1] [1 2] [2 2]] [[1 0] [0 1] [1 1] [0 2]]]
+   [[[0 0] [0 1] [1 1] [2 1]] [[1 0] [2 0] [1 1] [1 2]] [[0 1] [1 1] [2 1] [2 2]] [[1 0] [1 1] [0 2] [1 2]]]
+   [[[2 0] [0 1] [1 1] [2 1]] [[1 0] [1 1] [1 2] [2 2]] [[0 1] [1 1] [2 1] [0 2]] [[0 0] [1 0] [1 1] [1 2]]]])
+
+(defn piece-cells [ptype rot] (nth (nth PIECES ptype) rot))
+
+(defn empty-row [] (into [] (repeat BOARD_W 0)))
+(defn empty-board [] (into [] (repeat BOARD_H (empty-row))))
+
+(defn cell-at [board x y]
+  (if (or (< x 0) (>= x BOARD_W) (< y 0) (>= y BOARD_H)) -1 (nth (nth board y) x)))
+
+(defn check-cell-fit [board px py c]
+  (let [x (+ px (nth c 0)) y (+ py (nth c 1))]
+    (and (>= x 0) (< x BOARD_W) (< y BOARD_H) (= (cell-at board x y) 0))))
+
+(defn fits? [board ptype rot px py]
+  (every? (fn [c] (check-cell-fit board px py c)) (piece-cells ptype rot)))
+
+(defn lock-cell [board px py c color]
+  (let [x (+ px (nth c 0)) y (+ py (nth c 1))]
+    (assoc board y (assoc (nth board y) x color))))
+
+(defn lock-piece [board ptype rot px py]
+  (reduce (fn [b c] (lock-cell b px py c (+ ptype 1))) board (piece-cells ptype rot)))
+
+(defn row-full? [row] (every? (fn [v] (> v 0)) row))
+(defn kept-rows [board] (filter (fn [row] (not (row-full? row))) board))
+(defn cleared-count [board] (- BOARD_H (count (kept-rows board))))
+(defn cleared-board [board]
+  (let [kept (kept-rows board)
+        cleared (- BOARD_H (count kept))
+        fresh (into [] (repeat cleared (empty-row)))]
+    (into [] (append fresh kept))))
+
+(def SPAWN_X 3)
+(def SPAWN_Y 0)
+
+(defn line-score [n] (nth [0 100 300 500 800] n))
+(defn fall-frames [lines] (max2 6 (- 24 (* (quot lines 5) 2))))
+(defn rand-piece [] (GetRandomValue 0 6))
+
+(defn drop-y [board ptype rot px py]
+  (if (fits? board ptype rot px (+ py 1)) (drop-y board ptype rot px (+ py 1)) py))
+
+;; ---- state ----
+
+(deftype GameState [board@[Any] ptype@Int rot@Int px@Int py@Int ntype@Int
+                     score@Int lines@Int drop-timer@Int game-over@Bool])
+
+(defn new-game []
+  (GameState. (empty-board) (rand-piece) 0 SPAWN_X SPAWN_Y (rand-piece) 0 0 0 false))
+
+;; ---- pure step pipeline: each fn takes/returns a GameState ----
+
+(defn apply-rotate [s]
+  (let [board (.board s) ptype (.ptype s) rot (.rot s) px (.px s) py (.py s)
+        nrot (mod (+ rot 1) 4)]
+    (cond
+      (fits? board ptype nrot px py)
+        (GameState. board ptype nrot px py (.ntype s) (.score s) (.lines s) (.drop-timer s) (.game-over s))
+      (fits? board ptype nrot (- px 1) py)
+        (GameState. board ptype nrot (- px 1) py (.ntype s) (.score s) (.lines s) (.drop-timer s) (.game-over s))
+      (fits? board ptype nrot (+ px 1) py)
+        (GameState. board ptype nrot (+ px 1) py (.ntype s) (.score s) (.lines s) (.drop-timer s) (.game-over s))
+      :else s)))
+
+(defn apply-move [s dx]
+  (let [board (.board s) ptype (.ptype s) rot (.rot s) px (.px s) py (.py s)]
+    (if (fits? board ptype rot (+ px dx) py)
+      (GameState. board ptype rot (+ px dx) py (.ntype s) (.score s) (.lines s) (.drop-timer s) (.game-over s))
+      s)))
+
+(defn spawn-after-lock [board ntype score lines cleared]
+  (let [nb (cleared-board board)
+        c (cleared-count board)
+        ok (fits? nb ntype 0 SPAWN_X SPAWN_Y)]
+    (GameState. nb ntype 0 SPAWN_X SPAWN_Y (rand-piece)
+                (+ score (line-score c)) (+ lines c) 0 (not ok))))
+
+(defn hard-drop [s]
+  (let [board (.board s) ptype (.ptype s) rot (.rot s) px (.px s) py (.py s)
+        fy (drop-y board ptype rot px py)
+        locked (lock-piece board ptype rot px fy)]
+    (spawn-after-lock locked (.ntype s) (.score s) (.lines s) 0)))
+
+(defn tick-gravity [s]
+  (let [board (.board s) ptype (.ptype s) rot (.rot s) px (.px s) py (.py s)]
+    (if (fits? board ptype rot px (+ py 1))
+      (GameState. board ptype rot px (+ py 1) (.ntype s) (.score s) (.lines s) 0 (.game-over s))
+      (let [locked (lock-piece board ptype rot px py)]
+        (spawn-after-lock locked (.ntype s) (.score s) (.lines s) 0)))))
+
+(defn idle-state [s dt]
+  (GameState. (.board s) (.ptype s) (.rot s) (.px s) (.py s) (.ntype s) (.score s) (.lines s) dt (.game-over s)))
+
+(defn maybe-tick [s dt threshold]
+  (if (>= dt threshold) (tick-gravity s) (idle-state s dt)))
+
+(defn apply-restart [s key-r]
+  (if (and (.game-over s) key-r) (new-game) s))
+
+(defn step [s key-r key-left key-right key-up key-space key-down]
+  (if (.game-over s)
+    (apply-restart s key-r)
+    (let [s1 (if key-up (apply-rotate s) s)
+          s2 (if key-left (apply-move s1 -1) s1)
+          s3 (if key-right (apply-move s2 1) s2)
+          dt (+ (.drop-timer s3) 1)
+          threshold (if key-down 3 (fall-frames (.lines s3)))]
+      (if key-space (hard-drop s3) (maybe-tick s3 dt threshold)))))
+
+;; ---- drawing ----
+
+(defn each-int! [lo hi f]
+  (if (>= lo hi) nil (do (f lo) (each-int! (+ lo 1) hi f))))
+
+(defn draw-cell [x y color]
+  (DrawRectangle (+ BOARD_OX (* x CELL)) (+ BOARD_OY (* y CELL)) (- CELL 1) (- CELL 1) color))
+
+(defn draw-board-row [board y]
+  (each-int! 0 BOARD_W
+    (fn [x] (let [v (cell-at board x y)]
+              (if (> v 0) (draw-cell x y (nth COLORS (- v 1))) nil)))))
+
+(defn draw-board [board]
+  (each-int! 0 BOARD_H (fn [y] (draw-board-row board y))))
+
+(defn draw-piece-cells [ptype rot px py color]
+  (each-int! 0 4
+    (fn [i] (let [cs (piece-cells ptype rot) cell (nth cs i)]
+              (draw-cell (+ px (nth cell 0)) (+ py (nth cell 1)) color)))))
+
+(defn draw-next [ntype]
+  (let [color (nth COLORS ntype)]
+    (draw-piece-cells ntype 0 (+ (quot PANEL_X CELL) 1) 4 color)))
+
+(defn draw-frame [s]
+  (BeginDrawing)
+  (ClearBackground BG)
+  (DrawRectangleLines (- BOARD_OX 1) (- BOARD_OY 1) (+ (* BOARD_W CELL) 2) (+ (* BOARD_H CELL) 2) GRID)
+  (draw-board (.board s))
+  (if (not (.game-over s))
+    (draw-piece-cells (.ptype s) (.rot s) (.px s) (.py s) (nth COLORS (.ptype s)))
+    nil)
+  (DrawText "NEXT" PANEL_X 20 20 FG)
+  (draw-next (.ntype s))
+  (DrawText (str "SCORE " (.score s)) PANEL_X 140 20 FG)
+  (DrawText (str "LINES " (.lines s)) PANEL_X 170 20 FG)
+  (if (.game-over s)
+    (do (DrawText "GAME OVER" PANEL_X 300 20 OVER_COLOR)
+        (DrawText "PRESS R" PANEL_X 330 18 FG))
+    nil)
+  (EndDrawing))
+
+(defn frame [s]
+  (if (WindowShouldClose)
+    nil
+    (let [s2 (step s (IsKeyPressed KEY_R) (IsKeyPressed KEY_LEFT) (IsKeyPressed KEY_RIGHT)
+                     (IsKeyPressed KEY_UP) (IsKeyPressed KEY_SPACE) (IsKeyDown KEY_DOWN))]
+      (draw-frame s2)
+      (frame s2))))
+
+(InitWindow WIDTH HEIGHT "tantalisp tetris")
+(SetTargetFPS 60)
+(frame (new-game))
+(CloseWindow)
