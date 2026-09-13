@@ -5693,15 +5693,124 @@ mod codegen_test {
         assert_eq!(lisp.eval("(+ 1 2)").unwrap(), "3");
     }
 
-    #[test]
-    fn defnative_refuses_a_struct_by_value_until_libffi() {
+    #[repr(C)] pub struct TlColor { r: u8, g: u8, b: u8, a: u8 }
+    #[repr(C)] pub struct TlVec2 { x: f32, y: f32 }
+    #[repr(C)] pub struct TlRect { x: f32, y: f32, w: f32, h: f32 }
+    #[repr(C)] pub struct TlTex { id: u32, w: i32, h: i32, mipmaps: i32, format: i32 }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn tl_test_color_code(c: TlColor) -> i32 {
+        c.r as i32 + 2 * c.g as i32 + 3 * c.b as i32 + 4 * c.a as i32
+    }
+    #[unsafe(no_mangle)]
+    pub extern "C" fn tl_test_vec2_dot(a: TlVec2, b: TlVec2) -> f32 { a.x * b.x + a.y * b.y }
+    #[unsafe(no_mangle)]
+    pub extern "C" fn tl_test_rect_score(scale: f32, r: TlRect, bias: i32) -> f32 {
+        scale * (r.x + 2.0 * r.y + 3.0 * r.w + 4.0 * r.h) + bias as f32
+    }
+    #[unsafe(no_mangle)]
+    pub extern "C" fn tl_test_tex_code(t: TlTex) -> i64 {
+        t.id as i64 + 10 * t.w as i64 + 100 * t.h as i64 + 1000 * t.mipmaps as i64 + 10000 * t.format as i64
+    }
+    #[unsafe(no_mangle)]
+    pub extern "C" fn tl_test_vec2_make(x: f32, y: f32) -> TlVec2 { TlVec2 { x, y } }
+    #[unsafe(no_mangle)]
+    pub extern "C" fn tl_test_rect_grow(r: TlRect, d: f32) -> TlRect {
+        TlRect { x: r.x - d, y: r.y - d, w: r.w + 2.0 * d, h: r.h + 2.0 * d }
+    }
+    #[unsafe(no_mangle)]
+    pub extern "C" fn tl_test_tex_make(id: u32) -> TlTex { TlTex { id, w: 2, h: 3, mipmaps: 4, format: 5 } }
+    #[unsafe(no_mangle)]
+    pub extern "C" fn tl_test_color_invert(c: TlColor) -> TlColor {
+        TlColor { r: 255 - c.r, g: 255 - c.g, b: 255 - c.b, a: c.a }
+    }
+
+    struct Fixtures(#[allow(dead_code)] [*const (); 8]);
+    unsafe impl Sync for Fixtures {}
+    #[used]
+    static BY_VALUE_FIXTURES: Fixtures = Fixtures([
+        tl_test_color_code as *const (), tl_test_vec2_dot as *const (), tl_test_rect_score as *const (),
+        tl_test_tex_code as *const (), tl_test_vec2_make as *const (), tl_test_rect_grow as *const (),
+        tl_test_tex_make as *const (), tl_test_color_invert as *const (),
+    ]);
+
+    fn new_by_value_lisp() -> Tantalisp<'static> {
         let mut lisp = new_bare();
-        lisp.eval("(defnativestruct Vector2 [x@F32 y@F32])").unwrap();
-        let err = lisp.eval("(defnative free [v@Vector2] Void)").unwrap_err().to_string();
-        assert!(err.contains("by value") && err.contains("(Ptr Vector2)"), "{err}");
-        let err = lisp.eval("(defnative malloc [n@USize] Vector2)").unwrap_err().to_string();
-        assert!(err.contains("by value"), "{err}");
-        // A pointer to it is fine, and an embedded one lays out by value.
+        for form in [
+            "(defnativestruct Color [r@U8 g@U8 b@U8 a@U8])",
+            "(defnativestruct Vector2 [x@F32 y@F32])",
+            "(defnativestruct Rectangle [x@F32 y@F32 width@F32 height@F32])",
+            "(defnativestruct Texture [id@U32 width@I32 height@I32 mipmaps@I32 format@I32])",
+        ] {
+            lisp.eval(form).unwrap();
+        }
+        lisp
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_struct_passes_by_value_in_every_abi_class() {
+        let mut lisp = new_by_value_lisp();
+        lisp.eval("(defnative tl_test_color_code [c@Color] I32)").unwrap();
+        assert_eq!(lisp.eval("(tl_test_color_code (Color. 1 2 3 4))").unwrap(), "30");
+        lisp.eval("(defnative tl_test_vec2_dot [a@Vector2 b@Vector2] F32)").unwrap();
+        assert_eq!(lisp.eval("(tl_test_vec2_dot (Vector2. 1.5 2) (Vector2. 4 0.25))").unwrap(), "6.5");
+        lisp.eval("(defnative tl_test_rect_score [scale@F32 r@Rectangle bias@I32] F32)").unwrap();
+        assert_eq!(lisp.eval("(tl_test_rect_score 2 (Rectangle. 1 2 3 4) 7)").unwrap(), "67.0");
+        lisp.eval("(defnative tl_test_tex_code [t@Texture] I64)").unwrap();
+        assert_eq!(lisp.eval("(tl_test_tex_code (Texture. 1 2 3 4 5))").unwrap(), "54321");
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_struct_returns_by_value_into_a_fresh_handle() {
+        let mut lisp = new_by_value_lisp();
+        lisp.eval("(defnative tl_test_vec2_make [x@F32 y@F32] Vector2)").unwrap();
+        lisp.eval("(def v (tl_test_vec2_make 3 4))").unwrap();
+        assert_eq!(lisp.eval("(type v)").unwrap(), ":Vector2");
+        assert_eq!(lisp.eval("(.y v)").unwrap(), "4.0");
+        assert_eq!(itype(&mut lisp, "(tl_test_vec2_make 3 4)"), "(Ptr Vector2)^Boxed");
+        lisp.eval("(defnative tl_test_rect_grow [r@Rectangle d@F32] Rectangle)").unwrap();
+        lisp.eval("(def r (tl_test_rect_grow (Rectangle. 1 2 3 4) 0.5))").unwrap();
+        assert_eq!(lisp.eval("(.x r)").unwrap(), "0.5");
+        assert_eq!(lisp.eval("(.height r)").unwrap(), "5.0");
+        lisp.eval("(defnative tl_test_tex_make [id@U32] Texture)").unwrap();
+        assert_eq!(lisp.eval("(.id (tl_test_tex_make 9))").unwrap(), "9");
+        assert_eq!(lisp.eval("(.format (tl_test_tex_make 9))").unwrap(), "5");
+        lisp.eval("(defnative tl_test_color_invert [c@Color] Color)").unwrap();
+        assert_eq!(lisp.eval("(.g (tl_test_color_invert (Color. 0 10 200 255)))").unwrap(), "245");
+        lisp.eval("(defnative tl_test_vec2_dot [a@Vector2 b@Vector2] F32)").unwrap();
+        assert_eq!(lisp.eval("(tl_test_vec2_dot (tl_test_vec2_make 1 2) (tl_test_vec2_make 3 4))").unwrap(), "11.0");
+    }
+
+    #[test]
+    fn libc_div_returns_its_struct_by_value() {
+        let mut lisp = new_bare();
+        lisp.eval("(defnativestruct div_t [quot@I32 rem@I32])").unwrap();
+        lisp.eval("(defnative div [n@I32 d@I32] div_t)").unwrap();
+        assert_eq!(lisp.eval("(.quot (div 17 5))").unwrap(), "3");
+        assert_eq!(lisp.eval("(.rem (div 17 5))").unwrap(), "2");
+        lisp.eval("(defnativestruct ldiv_t [quot@I64 rem@I64])").unwrap();
+        lisp.eval("(defnative ldiv [n@I64 d@I64] ldiv_t)").unwrap();
+        assert_eq!(lisp.eval("(.quot (ldiv 100000000000 7))").unwrap(), "14285714285");
+        assert_eq!(lisp.eval("(.rem (ldiv 100000000000 7))").unwrap(), "5");
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_by_value_native_checks_its_struct_and_works_as_a_value() {
+        let mut lisp = new_by_value_lisp();
+        lisp.eval("(defnative tl_test_color_code [c@Color] I32)").unwrap();
+        assert_eq!(lisp.eval("((fn [f c] (f c)) tl_test_color_code (Color. 1 1 1 1))").unwrap(), "10");
+        let err = lisp.eval("(tl_test_color_code (Vector2. 1 2))").unwrap_err().to_string();
+        assert!(err.contains("Color") && err.contains("Vector2"), "{err}");
+        let err = lisp.eval("(tl_test_color_code NULL)").unwrap_err().to_string();
+        assert!(err.contains("NULL pointer"), "{err}");
+        assert_eq!(lisp.eval("(+ 1 2)").unwrap(), "3");
+
+        lisp.eval("(defnativestruct sqlite3)").unwrap();
+        let err = lisp.eval("(defnative sqlite3_close [db@sqlite3] I32)").unwrap_err().to_string();
+        assert!(err.contains("opaque") && err.contains("(Ptr sqlite3)"), "{err}");
         lisp.eval("(defnative free [v@(Ptr Vector2)] Void)").unwrap();
         lisp.eval("(defnativestruct Camera2D [offset@Vector2 target@Vector2 rotation@F32 zoom@F32])").unwrap();
         lisp.eval("(def f (fn [c@Camera2D] c))").unwrap();
