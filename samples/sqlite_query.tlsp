@@ -5,29 +5,23 @@
 ;;   (exec db "CREATE TABLE t(n INT)")
 ;;   (query db "SELECT * FROM t")        ; => a vector of row vectors
 ;;
-;; No bindings generator yet: every C function is declared by hand, NULL is
-;; read out of a zeroed cell, and 100 is SQLITE_ROW. import-native (D1/D2)
-;; removes all three. See samples/sqlite_query_demo.tlsp.
+;; The bindings come from sqlite3.h via import-native (proposals/
+;; ffi-import-native.md). Still hand-made until D2 lands constants: NULL is
+;; read out of a zeroed cell, and 100 is SQLITE_ROW.
+;; See samples/sqlite_query_demo.tlsp.
 (in-ns samples.sqlite_query)
+
+(import-native "sqlite3"
+  :refer [sqlite3_open sqlite3_close sqlite3_exec
+          sqlite3_prepare_v2 sqlite3_step sqlite3_finalize
+          sqlite3_column_count sqlite3_column_type
+          sqlite3_column_int sqlite3_column_double sqlite3_column_text])
 
 (defnative malloc [n@USize] Ptr)
 (defnative free [p@Ptr] Void)
 (def zero (malloc 8))
 (ptr-set! zero I64 0)
 (def NULL (ptr-deref zero Ptr))
-
-(native-load "sqlite3")
-(defnative sqlite3_open [filename@CStr ppDb@Ptr] I32)
-(defnative sqlite3_close [db@Ptr] I32)
-(defnative sqlite3_exec [db@Ptr sql@CStr cb@Ptr arg@Ptr errmsg@Ptr] I32)
-(defnative sqlite3_prepare_v2 [db@Ptr sql@CStr n@I32 ppStmt@Ptr pzTail@Ptr] I32)
-(defnative sqlite3_step [stmt@Ptr] I32)
-(defnative sqlite3_finalize [stmt@Ptr] I32)
-(defnative sqlite3_column_count [stmt@Ptr] I32)
-(defnative sqlite3_column_type [stmt@Ptr col@I32] I32)
-(defnative sqlite3_column_int [stmt@Ptr col@I32] I32)
-(defnative sqlite3_column_double [stmt@Ptr col@I32] F64)
-(defnative sqlite3_column_text [stmt@Ptr col@I32] CStr)
 
 ;; (open-db path) => a db handle (Ptr); ":memory:" for an in-memory database.
 (defn open-db [path]

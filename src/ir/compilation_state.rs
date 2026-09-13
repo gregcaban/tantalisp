@@ -105,11 +105,18 @@ impl CompilationState {
             param_ctypes: Vec<(String, CType)>, 
             return_ctype: CType, 
             lib: Option<&str>) -> Result<()> {
-        if self.native_functions.contains_key(&sym_id) { bail!("Native function {name} already defined")}
-
         let native_sym_addr = self.native_libs.symbol(lib, name)?;
-
         let sig = NativeFunction::new(name, lib, param_ctypes, return_ctype, native_sym_addr);
+        // Redeclaration is a REPL fact of life (`(import-native "x")` twice,
+        // a `:refer [a]` then `:refer :all`): identical is a no-op, different
+        // is last-wins with a warning — the policy `defnative` already has
+        // against protocol methods.
+        if let Some(previous) = self.native_functions.get(&sym_id) {
+            if previous.params == sig.params && previous.return_type == sig.return_type && previous.lib == sig.lib {
+                return Ok(());
+            }
+            self.warn(format!("defnative {name} redeclared with a different signature"));
+        }
         self.native_functions.insert(sym_id, sig);
         Ok(())
 

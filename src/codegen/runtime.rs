@@ -2636,6 +2636,109 @@ pub extern "C" fn null_pointer_error_handler(op: *const std::os::raw::c_char) {
     set_runtime_error_if_unset(format!("{op}: NULL pointer"));
 }
 
+// ---- the import-native primitives (proposals/ffi-import-native.md) ----
+
+fn text_of(v: *mut LispValLayout) -> Option<String> {
+    unsafe {
+        if v.is_null() || (*v).tag != TAG_STRING || (*v).data == 0 { return None; }
+        Some(std::ffi::CStr::from_ptr((*v).data as *const std::os::raw::c_char).to_string_lossy().into_owned())
+    }
+}
+
+fn lisp_text(tag: u8, s: &str) -> *mut LispValLayout {
+    let v = alloc_lisp_val();
+    unsafe {
+        (*v).tag = tag;
+        (*v).data = std::ffi::CString::new(s).unwrap_or_default().into_raw() as i64;
+    }
+    v
+}
+
+/// A map from keyword names to OWNED values (adopted by the map).
+fn lisp_map(pairs: &[(&str, *mut LispValLayout)]) -> *mut LispValLayout {
+    let keys: Vec<_> = pairs.iter().map(|(k, _)| lisp_text(TAG_KEYWORD, k)).collect();
+    let vals: Vec<_> = pairs.iter().map(|(_, v)| *v).collect();
+    let map = runtime_map_new(keys.as_ptr(), vals.as_ptr(), keys.len() as u64);
+    for k in keys { lisp_val_decref(k); }
+    map
+}
+
+/// `(native-decls "lib" "header.h")` — load the library, read the header
+/// through libclang, and answer one map per declaration:
+/// `{:kind :function :name sym :params [(@ name CType) …] :return CType}` or
+/// `{:kind :skipped :name sym :reason "…"}`. Names and types are SYMBOLS so a
+/// macro can splice them into `defnative` unchanged. A function the loaded
+/// library does not export is `:skipped` too — `:refer :all` must never fail
+/// two hundred bindings over one.
+pub extern "C" fn runtime_native_decls(handle: *mut JitCompilerHandle, lib: *mut LispValLayout, header: *mut LispValLayout) -> *mut LispValLayout {
+    let tantalisp_ptr = unsafe { (*handle).tantalisp_ptr };
+    if tantalisp_ptr.is_null() {
+        set_runtime_error("native-decls called without Tantalisp context".into());
+        return alloc_nil();
+    }
+    let tantalisp = unsafe { &mut *(tantalisp_ptr as *mut Tantalisp<'_>) };
+    let (Some(lib), Some(header)) = (text_of(lib), text_of(header)) else {
+        set_runtime_error("native-decls: expected (native-decls \"lib\" \"header.h\")".into());
+        return alloc_nil();
+    };
+    let Some(libs) = tantalisp.native_libs_mut() else {
+        set_runtime_error("native-decls is JIT-only".into());
+        return alloc_nil();
+    };
+    if let Err(e) = libs.load(&lib) {
+        set_runtime_error(e.to_string());
+        return alloc_nil();
+    }
+    let decls = match crate::ffi::header_decls::header_decls(&header, &[]) {
+        Ok(d) => d,
+        Err(e) => { set_runtime_error(e.to_string()); return alloc_nil(); }
+    };
+    let skipped = |name: &str, reason: &str| lisp_map(&[
+        ("kind", lisp_text(TAG_KEYWORD, "skipped")),
+        ("name", lisp_text(TAG_SYMBOL, name)),
+        ("reason", lisp_text(TAG_STRING, reason)),
+    ]);
+    let items: Vec<*mut LispValLayout> = decls.into_iter().map(|d| match d {
+        crate::ffi::header_decls::Decl::Skipped { name, reason } => skipped(&name, &reason),
+        crate::ffi::header_decls::Decl::Function { name, params, ret } => {
+            if libs.symbol(Some(&lib), &name).is_err() {
+                return skipped(&name, &format!("not exported by {lib}"));
+            }
+            let params: Vec<_> = params.iter().map(|(pname, ctype)| build_list_from_elements(&[
+                lisp_text(TAG_SYMBOL, "@"),
+                lisp_text(TAG_SYMBOL, pname),
+                lisp_text(TAG_SYMBOL, &format!("{ctype:?}")),
+            ])).collect();
+            lisp_map(&[
+                ("kind", lisp_text(TAG_KEYWORD, "function")),
+                ("name", lisp_text(TAG_SYMBOL, &name)),
+                ("params", runtime_vector_new(params.as_ptr(), params.len() as u64)),
+                ("return", lisp_text(TAG_SYMBOL, &format!("{ret:?}"))),
+            ])
+        }
+    }).collect();
+    build_list_from_elements(&items)
+}
+
+/// `(error msg)` — raise a graceful runtime error from Lisp.
+pub extern "C" fn runtime_error(msg: *mut LispValLayout) -> *mut LispValLayout {
+    set_runtime_error(text_of(msg).unwrap_or_else(|| lisp_val_to_display_string(msg)));
+    alloc_nil()
+}
+
+/// `(spit path content)` — write a file, overwriting.
+pub extern "C" fn runtime_spit(path: *mut LispValLayout, content: *mut LispValLayout) -> *mut LispValLayout {
+    match (text_of(path), text_of(content)) {
+        (Some(path), Some(content)) => {
+            if let Err(e) = std::fs::write(&path, content) {
+                set_runtime_error(format!("spit: cannot write {path}: {e}"));
+            }
+        }
+        _ => set_runtime_error("spit: expected (spit \"path\" \"content\")".into()),
+    }
+    alloc_nil()
+}
+
 /// Box one element read from an array buffer (the generic/boxed access path
 /// and display both use this).
 unsafe fn array_elem_boxed(layout: *const ArrayLayout, i: usize) -> *mut LispValLayout {

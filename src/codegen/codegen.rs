@@ -5,7 +5,7 @@ use std::{
 
 use crate::{
     Backend, Tantalisp, codegen::{orc_jit::LLJit, runtime::{
-        self, DispatchCache, JitCompilerHandle, TAG_FLOAT, TAG_KEYWORD, TAG_LIST, TAG_PTR, TAG_RECORD, TAG_SYMBOL, alloc_closure, alloc_cons_cell, alloc_lisp_val, alloc_string, lisp_val_decref, lisp_val_incref, lisp_val_print_refcount, null_pointer_error_handler, runtime_equals, runtime_get_var, runtime_list_concat, runtime_lookup_fn, runtime_map_assoc, runtime_map_contains, runtime_map_dissoc, runtime_map_get, runtime_map_keys, runtime_map_len, runtime_map_merge, runtime_map_new, runtime_map_vals, runtime_nano_time, runtime_poly_assoc, runtime_poly_conj, runtime_poly_contains, runtime_poly_count, runtime_poly_empty_q, runtime_poly_first, runtime_poly_get, runtime_poly_get_default, runtime_poly_nth, runtime_poly_nth_default, runtime_poly_rest, runtime_poly_seq, runtime_println, runtime_register_fn, runtime_require, runtime_set_add, runtime_set_contains, runtime_set_difference, runtime_set_intersection, runtime_set_len, runtime_set_new, runtime_set_remove, runtime_set_union, runtime_set_var, runtime_specialize_and_call, runtime_str, runtime_string_from_cstr, runtime_type_keyword, runtime_vector_get, runtime_vector_len, runtime_vector_new, runtime_vector_push, runtime_vector_set, type_assert_error_handler, value_not_a_function_error_handler
+        self, DispatchCache, JitCompilerHandle, TAG_FLOAT, TAG_KEYWORD, TAG_LIST, TAG_PTR, TAG_RECORD, TAG_SYMBOL, alloc_closure, alloc_cons_cell, alloc_lisp_val, alloc_string, lisp_val_decref, lisp_val_incref, lisp_val_print_refcount, null_pointer_error_handler, runtime_equals, runtime_error, runtime_native_decls, runtime_spit, runtime_get_var, runtime_list_concat, runtime_lookup_fn, runtime_map_assoc, runtime_map_contains, runtime_map_dissoc, runtime_map_get, runtime_map_keys, runtime_map_len, runtime_map_merge, runtime_map_new, runtime_map_vals, runtime_nano_time, runtime_poly_assoc, runtime_poly_conj, runtime_poly_contains, runtime_poly_count, runtime_poly_empty_q, runtime_poly_first, runtime_poly_get, runtime_poly_get_default, runtime_poly_nth, runtime_poly_nth_default, runtime_poly_rest, runtime_poly_seq, runtime_println, runtime_register_fn, runtime_require, runtime_set_add, runtime_set_contains, runtime_set_difference, runtime_set_intersection, runtime_set_len, runtime_set_new, runtime_set_remove, runtime_set_union, runtime_set_var, runtime_specialize_and_call, runtime_str, runtime_string_from_cstr, runtime_type_keyword, runtime_vector_get, runtime_vector_len, runtime_vector_new, runtime_vector_push, runtime_vector_set, type_assert_error_handler, value_not_a_function_error_handler
     }}, ffi::ffi_types::CType, ir::{
         abstract_interpreter::AbstractInterpreter, compilation_state::{CompilationState, SpecKey}, instructions::{self, Function, Instruction, Terminator}, ir_types::{BlockId, Constant, FunctionId, FunctionSpecializationInterner, Operator, Rep, SpecAbi, SpecializationKey, SsaId, SymbolId, Type, TypeId as IrTypeId, TypeRep, TypedValue}, lower_to_ir, ref_count_optimizer::RefCountOptimizer, type_applicator::{CoerceAction, TypeApplicator, coerce}
     }, parser::SExpr
@@ -175,6 +175,9 @@ pub(crate) struct RuntimeFns<'ctx> {
     runtime_str_fn: FunctionValue<'ctx>,
     runtime_string_from_cstr_fn: FunctionValue<'ctx>,
     null_pointer_error_handler_fn: FunctionValue<'ctx>,
+    runtime_native_decls_fn: FunctionValue<'ctx>,
+    runtime_error_fn: FunctionValue<'ctx>,
+    runtime_spit_fn: FunctionValue<'ctx>,
     runtime_vector_new_fn: FunctionValue<'ctx>,
     runtime_map_new_fn: FunctionValue<'ctx>,
     runtime_map_dissoc_fn: FunctionValue<'ctx>,
@@ -361,6 +364,12 @@ impl<'ctx> RuntimeFns<'ctx> {
             ptr_type.fn_type(&[ptr_type.into()], false), None);
         let null_pointer_error_handler_fn = module.add_function("null_pointer_error_handler",
             ctx.void_type().fn_type(&[ptr_type.into()], false), None);
+        let runtime_native_decls_fn = module.add_function("runtime_native_decls",
+            ptr_type.fn_type(&[ptr_type.into(), ptr_type.into(), ptr_type.into()], false), None);
+        let runtime_error_fn = module.add_function("runtime_error",
+            ptr_type.fn_type(&[ptr_type.into()], false), None);
+        let runtime_spit_fn = module.add_function("runtime_spit",
+            ptr_type.fn_type(&[ptr_type.into(), ptr_type.into()], false), None);
         // Vector: runtime_vector_new(elements_ptr, count) -> ptr
         let runtime_vector_new_fn = module.add_function("runtime_vector_new",
             ptr_type.fn_type(&[ptr_type.into(), ctx.i64_type().into()], false), None);
@@ -458,6 +467,9 @@ impl<'ctx> RuntimeFns<'ctx> {
             runtime_str_fn,
             runtime_string_from_cstr_fn,
             null_pointer_error_handler_fn,
+            runtime_native_decls_fn,
+            runtime_error_fn,
+            runtime_spit_fn,
             runtime_vector_new_fn,
             runtime_map_new_fn,
             runtime_map_dissoc_fn,
@@ -1159,6 +1171,9 @@ impl<'ctx> CodeGen<'ctx> {
             sym!(runtime_str),
             sym!(runtime_string_from_cstr),
             sym!(null_pointer_error_handler),
+            sym!(runtime_native_decls),
+            sym!(runtime_error),
+            sym!(runtime_spit),
             sym!(runtime_vector_new),
             sym!(runtime_vector_get),
             sym!(runtime_vector_set),
@@ -3299,6 +3314,28 @@ the function batch was discarded and the session continues", f.name);
                 let offset = self.get_int_operand(args[1])?;
                 let addr = self.builder.build_int_add(base, offset, "ptr_add")?;
                 Ok(self.box_ptr_addr(addr)?.into())
+            }
+            Operator::NativeDecls => {
+                if args.len() != 2 { bail!("native-decls expects 2 arguments"); }
+                let handle = self.compiler_handle_as_ptr()?;
+                let lib = self.ensure_boxed(&args[0])?;
+                let header = self.ensure_boxed(&args[1])?;
+                Ok(self.builder.build_call(self.rt.runtime_native_decls_fn,
+                    &[handle.into(), lib.into(), header.into()], "native_decls")?
+                    .try_as_basic_value().basic().ok_or(anyhow!("runtime_native_decls returned void"))?)
+            }
+            Operator::Error => {
+                if args.len() != 1 { bail!("error expects 1 argument"); }
+                let msg = self.ensure_boxed(&args[0])?;
+                Ok(self.builder.build_call(self.rt.runtime_error_fn, &[msg.into()], "error")?
+                    .try_as_basic_value().basic().ok_or(anyhow!("runtime_error returned void"))?)
+            }
+            Operator::Spit => {
+                if args.len() != 2 { bail!("spit expects 2 arguments"); }
+                let path = self.ensure_boxed(&args[0])?;
+                let content = self.ensure_boxed(&args[1])?;
+                Ok(self.builder.build_call(self.rt.runtime_spit_fn, &[path.into(), content.into()], "spit")?
+                    .try_as_basic_value().basic().ok_or(anyhow!("runtime_spit returned void"))?)
             }
             Operator::CharInt => {
                 if args.len() != 1 { bail!("char-int expects 1 argument"); }
