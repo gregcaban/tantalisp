@@ -4359,35 +4359,39 @@ mod codegen_test {
     }
 
     #[test]
-    fn test_arithmetic_baked_in_before_the_impl_stays_baked_in() {
-        // The phase's known gap, pinned rather than left to be rediscovered.
-        //
+    fn test_arithmetic_baked_in_before_the_impl_dispatches_on_records() {
         // Originals keep their PrimOps on purpose: backward inference reads
         // them to constrain uncalled params (site 2), so `+` cannot simply
-        // lower to a MethodCall everywhere. The cost is that a function
-        // compiled BEFORE the registration has `Add` baked into the IR every
-        // later specialization is cloned from, and passing it records runs the
-        // integer op on two pointers.
+        // lower to a MethodCall everywhere. A function compiled BEFORE an
+        // `extend-type … Arith` therefore has `Add` baked into the IR every
+        // later specialization is cloned from — and this used to pin that
+        // as a hard failure on record operands.
         //
-        // Rewriting the PrimOp back to a MethodCall in the applicator is not
-        // enough — that pass runs after inference, so the dest type and the
-        // param coercions have already been decided for an Int op, and the
-        // call dies on a tag assertion instead. The real fix is for originals
-        // to carry the MethodCall and the constraint solver to read declared
-        // method sigs; until then the natural authoring order (define the type
-        // and its impls, then the code that uses them) avoids it entirely.
+        // The applicator's §5e now sends an arithmetic PrimOp whose operands
+        // inference could not type as numbers back to the method table as a
+        // runtime-dispatched MethodCall, and the record clone reaches the
+        // impl registered after it was written. A clone with concrete
+        // numeric operands keeps its PrimOp, so `fib` pays nothing — the
+        // route the two reverted `bake_for` attempts could not take.
         let mut lisp = new_lisp();
         lisp.eval("(def add2 (fn [a b] (+ a b)))").unwrap();
         assert_eq!(lisp.eval("(add2 1 2)").unwrap(), "3");
 
         for form in COMPLEX_SETUP { lisp.eval(form).unwrap(); }
-        // Freshly-lowered code DOES see the new impl...
         assert_eq!(lisp.eval("(+ (Complex. 1.0 2.0) (Complex. 3.0 4.0))").unwrap(), "(4.0+6.0i)");
-        // ...the function that predates it does not, and says so rather than
-        // returning a wrong answer.
-        let e = lisp.eval("(add2 (Complex. 1.0 2.0) (Complex. 3.0 4.0))").unwrap_err().to_string();
-        assert!(e.contains("get_int_operand") || e.contains("no method"),
-            "expected a hard failure from the baked-in PrimOp, got: {e}");
+        assert_eq!(lisp.eval("(add2 (Complex. 1.0 2.0) (Complex. 3.0 4.0))").unwrap(), "(4.0+6.0i)");
+        assert_eq!(lisp.eval("(add2 1 2.5)").unwrap(), "3.5");
+    }
+
+    /// `(+ a b)` on two values inference only knows as `Any` dispatches on
+    /// their runtime tags instead of assuming Int: the §5e Int fallback used
+    /// to trap the moment one of them held a Float.
+    #[test]
+    fn arithmetic_on_any_operands_dispatches_at_runtime() {
+        let mut lisp = new_bare();
+        lisp.eval("(def step (fn [a] (+ a 1)))").unwrap();
+        lisp.eval("(def gen-loop (fn [f n a] (if (<= n 0) a (gen-loop f (- n 1) (f a)))))").unwrap();
+        assert_eq!(lisp.eval("(+ (gen-loop step 20 0) (gen-loop step 20 0.0))").unwrap(), "40.0");
     }
 
     #[test]
@@ -4460,67 +4464,204 @@ mod codegen_test {
         assert_eq!(lisp.eval("(g [1 2] 0)").unwrap(), "1");
     }
 
-    /// The good half of the cliff: a self-recursive function whose return type
-    /// is CONCRETE keeps its self-call as a `DirectCall`, which is what lets
-    /// `tailcallelim` turn it into a loop.
+    /// A self-recursive function whose self-call is in tail position is a
+    /// loop: no call, a back-edge. The rewrite happens in the builder,
+    /// before inference, so it cannot depend on the return type being
+    /// concrete — the four shapes below used to be a cliff keyed on exactly
+    /// that, and now compile to the same loop.
     #[test]
-    fn a_concrete_return_type_keeps_the_self_call_direct() {
-        assert!(self_call_is_direct("(def walk (fn [s@String i@Int acc@Int] \
-                                       (if (< i 3) (walk s (+ i 1) (+ acc 1)) acc)))",
-                                    "(walk \"abc\" 0 0)"),
-            "a concrete (Int) return type must keep the self-call direct");
+    fn a_concrete_return_type_keeps_the_self_call_a_loop() {
+        assert!(self_recursion_is_a_loop("(def walk (fn [s@String i@Int acc@Int] \
+                                            (if (< i 3) (walk s (+ i 1) (+ acc 1)) acc)))",
+                                         "(walk \"abc\" 0 0)"));
     }
 
-    /// FOOTGUN: the same loop, with a `(? Char)` flowing into the accumulator,
-    /// loses its `DirectCall` entirely — the self-call becomes a global load
-    /// plus `runtime_specialize_and_call`, once per iteration. Measured cost
-    /// on the equivalent `nth` loop: 127 ms/1M iterations → stack overflow.
-    ///
-    /// The union is written `(char-at s i nil)` — the DEFAULTED arity. Until
-    /// phase 3b, plain `(char-at s i)` declared `(? Char)` and this cliff was
-    /// reachable with no compiler change and nothing in the source saying so.
-    /// It is still reachable; what changed is that you now have to ask for the
-    /// union, once, visibly, at the call site. That is the whole claim of
-    /// §3.1 — the cliff is not gone, it is opt-in — and this test is what
-    /// keeps it honest.
+    /// The cliff this test used to pin: a `(? Char)` flowing into the
+    /// accumulator made the self-call a global load plus
+    /// `runtime_specialize_and_call`, once per iteration — 127 ms/1M on the
+    /// equivalent `nth` loop, then a stack overflow. For TAIL self-recursion
+    /// there is no longer a self-call to demote: the accumulator's phi joins
+    /// the union and stays boxed, which is the honest cost of the union, and
+    /// the loop is a loop. (A non-tail self-call with a widened argument
+    /// still takes the dynamic path — see
+    /// `test_self_recursive_call_with_widened_arg_stays_dynamic`.)
     ///
     /// See `proposals/partial-operations-and-optional-types.md` §5.
     #[test]
-    fn a_nilable_return_type_demotes_the_self_call() {
-        assert!(!self_call_is_direct("(def walkn (fn [s@String i@Int acc] \
-                                        (if (< i 3) (walkn s (+ i 1) (char-at s i nil)) acc)))",
-                                     "(walkn \"abc\" 0 nil)"),
-            "FOOTGUN: a (? Char) return type demotes the self-call to dynamic \
-             dispatch. If this assertion fails the cliff may be FIXED — check \
-             proposals/partial-operations-and-optional-types.md before touching it.");
+    fn a_nilable_accumulator_no_longer_demotes_a_tail_self_call() {
+        assert!(self_recursion_is_a_loop("(def walkn (fn [s@String i@Int acc] \
+                                            (if (< i 3) (walkn s (+ i 1) (char-at s i nil)) acc)))",
+                                         "(walkn \"abc\" 0 nil)"));
     }
 
-    /// The other half of the pair, and the reason 3b is a PERF change: the
-    /// same loop written with the bare (trapping) arity keeps its DirectCall.
-    /// Phase 0 §6 measured this column at 11× the union one.
+    /// The bare (trapping) arity declares Char; same loop either way now.
     #[test]
-    fn the_trapping_arity_keeps_the_self_call_direct() {
-        assert!(self_call_is_direct("(def walkt (fn [s@String i@Int acc] \
-                                       (if (< i 3) (walkt s (+ i 1) (char-at s i)) acc)))",
-                                    "(walkt \"abc\" 0 nil)"),
-            "a trapping `char-at` declares Char, so the self-call stays direct");
+    fn the_trapping_arity_keeps_the_self_call_a_loop() {
+        assert!(self_recursion_is_a_loop("(def walkt (fn [s@String i@Int acc] \
+                                            (if (< i 3) (walkt s (+ i 1) (char-at s i)) acc)))",
+                                         "(walkt \"abc\" 0 nil)"));
     }
 
-    /// Consuming a `(? T)` locally is fine — the union must reach the RETURN
-    /// type to do damage. This is the control, and it is the rule the string
-    /// library depends on: core.tlsp's `str-reduce-loop`/`strseq-count` step
-    /// strings with `char-at` on the hot path and specialize correctly.
+    /// core.tlsp's own shape: `strseq-count` steps a string this way on the
+    /// hot path, discharging a `(? Char)` with an `if` before recurring.
     #[test]
-    fn consuming_a_nilable_locally_is_still_direct() {
-        // The defaulted arity, so there is genuinely a union to discharge —
-        // with the bare (trapping) `char-at` this test would pass vacuously.
-        // This is core.tlsp's own shape: `strseq-count` steps a string this
-        // way on the hot path.
-        assert!(self_call_is_direct("(def cnt (fn [s@String i@Int acc@Int] \
-                                       (let [c (char-at s i nil)] \
-                                         (if c (cnt s (+ i 1) (+ acc 1)) acc))))",
-                                    "(cnt \"abc\" 0 0)"),
-            "a (? Char) discharged by an `if` must not demote the self-call");
+    fn consuming_a_nilable_locally_is_still_a_loop() {
+        assert!(self_recursion_is_a_loop("(def cnt (fn [s@String i@Int acc@Int] \
+                                            (let [c (char-at s i nil)] \
+                                              (if c (cnt s (+ i 1) (+ acc 1)) acc))))",
+                                         "(cnt \"abc\" 0 0)"));
+    }
+
+    /// `fib`/`fact`-shaped recursion is not in tail position and stays a call.
+    #[test]
+    fn a_non_tail_self_call_stays_a_call() {
+        assert!(!self_recursion_is_a_loop("(def fact (fn [n@Int] (if (<= n 1) 1 (* n (fact (- n 1))))))",
+                                          "(fact 10)"));
+        assert_result("(def fact (fn [n@Int] (if (<= n 1) 1 (* n (fact (- n 1)))))) (fact 10)", "3628800");
+    }
+
+    /// The Tetris crash (2026-09-23): a self-recursive loop threading a
+    /// RECORD overflowed the stack between 100k and 200k iterations, because
+    /// the caller released the record argument AFTER the self-call and that
+    /// release kept `tailcallelim` from firing. Int-threading loops never
+    /// had the problem — nothing to release. As a loop, the previous
+    /// iteration's record is released at its last use, before the jump.
+    #[test]
+    fn a_self_recursive_loop_threading_a_record_does_not_grow_the_stack() {
+        let mut lisp = new_bare();
+        lisp.eval("(deftype P [x@Int])").unwrap();
+        lisp.eval("(def spin (fn [p@P n@Int] (if (> n 0) (spin (P. (+ (.x p) 1)) (- n 1)) (.x p))))").unwrap();
+        assert_eq!(lisp.eval("(spin (P. 0) 200000)").unwrap(), "200000");
+    }
+
+    /// The `filter-helper` shape: the loop header itself holds a trapping
+    /// instruction (here `(.x p)`, a checked record read), which splits its
+    /// LLVM block. The back-edge must land on the header's ENTRY — its phis
+    /// — not on the post-split tail codegen re-registers for the benefit of
+    /// successor phis ("PHINode should have one entry for each predecessor").
+    #[test]
+    fn a_loop_header_holding_a_trapping_instruction_is_entered_at_its_head() {
+        let mut lisp = new_bare();
+        lisp.eval("(deftype P [x@Int])").unwrap();
+        lisp.eval("(def f (fn [p@P n@Int] (if (< n (.x p)) (f p (+ n 1)) n)))").unwrap();
+        assert_eq!(lisp.eval("(f (P. 5) 0)").unwrap(), "5");
+    }
+
+    /// A loop variable passed through unchanged lists its own phi as an
+    /// input. Joining in the phi's own seed — `Any` for an unannotated param
+    /// — pinned it at `Any`, turning every `(pred x)` in a HOF helper into a
+    /// fully dynamic call; the self-input must contribute nothing.
+    #[test]
+    fn a_pass_through_loop_variable_keeps_its_function_type() {
+        use crate::ir::instructions::Instruction;
+        let mut lisp = new_bare();
+        lisp.eval("(def app (fn [f n acc] (if (> n 0) (app f (- n 1) (f acc)) acc)))").unwrap();
+        lisp.eval("(app (fn [x] (+ x 1)) 3 0)").unwrap();
+        let Backend::Jit { cs, .. } = &lisp.backend else { panic!("JIT expected") };
+        // `app`'s specialization: the only three-param function here (the
+        // inline step lambda, defined later, has one).
+        let f = cs.functions.values().filter(|f| f.params.len() == 3)
+            .max_by_key(|f| f.id.0).unwrap();
+        let fn_typed_phi = f.blocks.iter().flat_map(|bb| bb.instructions.iter()).any(|i| matches!(i,
+            Instruction::Phi { dest, .. } if matches!(dest.ty.ty, Type::Function { .. })));
+        assert!(fn_typed_phi, "the `f` loop variable must keep its function type:\n{f}");
+    }
+
+    // --- loop / recur ---------------------------------------------------------
+
+    #[test]
+    fn loop_and_recur_iterate_without_a_call() {
+        assert_result("(loop [i 0 acc 0] (if (< i 10) (recur (+ i 1) (+ acc i)) acc))", "45");
+        assert_result("(def f (fn [n] (loop [i 0 acc (list)] (if (< i n) (recur (+ i 1) (cons i acc)) acc)))) (f 3)",
+                      "(2 1 0)");
+        assert!(self_recursion_is_a_loop("(def f (fn [i acc] (if (< i 5) (recur (+ i 1) (+ acc i)) acc)))",
+                                         "(f 0 0)"),
+            "recur in a fn body targets the fn's own params");
+        assert_result("(def f (fn [i acc] (if (< i 5) (recur (+ i 1) (+ acc i)) acc))) (f 0 0)", "10");
+    }
+
+    /// Every argument is evaluated before any variable is rebound.
+    #[test]
+    fn recur_rebinds_all_variables_at_once() {
+        assert_result("(loop [a 1 b 2 n 0] (if (< n 1) (recur b a (+ n 1)) (list a b)))", "(2 1)");
+    }
+
+    #[test]
+    fn recur_arity_and_position_are_checked() {
+        let mut lisp = new_bare();
+        let err = lisp.eval("(loop [i 0] (if (< i 1) (recur 1 2) i))").unwrap_err().to_string();
+        assert!(err.contains("recur: expected 1 argument(s), got 2"), "{err}");
+        let err = lisp.eval("(loop [i 0] (+ 1 (recur (+ i 1))))").unwrap_err().to_string();
+        assert!(err.contains("recur: only allowed in tail position"), "{err}");
+        let err = lisp.eval("(loop [i 0] (recur (+ i 1)))").unwrap_err().to_string();
+        assert!(err.contains("loop: every tail position recurs"), "{err}");
+        let err = lisp.eval("(recur 1)").unwrap_err().to_string();
+        assert!(err.contains("recur: not inside a loop or fn body"), "{err}");
+        let err = lisp.eval("(def f (fn [x] (recur x)))").unwrap_err().to_string();
+        assert!(err.contains("never returns"), "{err}");
+        assert_eq!(lisp.eval("(+ 1 2)").unwrap(), "3", "a loop error must not brick the session");
+    }
+
+    /// An annotated variable asserts each `recur` argument, as a `let`
+    /// binding asserts its value — the loop's contract stays a contract.
+    #[test]
+    fn an_annotated_loop_variable_checks_each_recur() {
+        let mut lisp = new_bare();
+        let err = lisp.eval("(loop [i@Int 0] (if (< i 3) (recur \"x\") i))").unwrap_err().to_string();
+        assert!(err.contains("String") && err.contains("Int"), "{err}");
+        assert_eq!(lisp.eval("(loop [i@Int 0] (if (< i 3) (recur (+ i 1)) i))").unwrap(), "3");
+    }
+
+    /// The rewrite is lexical: a `let` that rebinds the fn's name shadows it.
+    #[test]
+    fn a_self_call_shadowed_by_a_let_is_an_ordinary_call() {
+        assert_result("(def f (fn [x] (let [f (fn [y] (* y 10))] (if (> x 0) (f x) 0)))) (f 3)", "30");
+    }
+
+    // --- refcounts around loops and branches ----------------------------------
+
+    /// Releases go where a value DIES, not only after its last use: an owned
+    /// value the taken branch never reads is released at that branch's head.
+    /// Before liveness, `(if c (count k) 1)` leaked `k` on every false path —
+    /// ~46 bytes per call, measured on a 2M-call loop.
+    #[test]
+    fn a_value_unused_on_one_branch_is_released_on_that_branch() {
+        let mut lisp = new_bare();
+        lisp.eval("(def xs (list 1 2))").unwrap();
+        let xs0 = lisp.global_refcount("xs").unwrap();
+        lisp.eval("(def g (fn [c] (let [k xs] (if c (count k) 1))))").unwrap();
+        for form in ["(g false)", "(g false)", "(g true)", "(g false)"] {
+            lisp.eval(form).unwrap();
+            assert_eq!(lisp.global_refcount("xs").unwrap(), xs0, "{form} moved xs's refcount");
+        }
+    }
+
+    /// The old value of a loop variable the `recur` path never reads dies on
+    /// the edge into that path — one release per iteration, or the loop
+    /// leaks a list every time round.
+    #[test]
+    fn a_loop_variable_unused_on_the_recur_path_is_released_each_iteration() {
+        let mut lisp = new_bare();
+        lisp.eval("(def xs (list 1 2))").unwrap();
+        let xs0 = lisp.global_refcount("xs").unwrap();
+        assert_eq!(lisp.eval("(count (loop [i 0 acc xs] (if (< i 3) (recur (+ i 1) (list i)) acc)))").unwrap(), "1");
+        assert_eq!(lisp.global_refcount("xs").unwrap(), xs0);
+    }
+
+    /// The record `spin` shape, watched through a global: the entry retain
+    /// that makes the borrowed param an owned loop variable is paid back by
+    /// the first iteration's release.
+    #[test]
+    fn a_self_recursive_loop_releases_the_previous_iterations_record() {
+        let mut lisp = new_bare();
+        lisp.eval("(deftype P [x@Int])").unwrap();
+        lisp.eval("(def p0 (P. 0))").unwrap();
+        let p0 = lisp.global_refcount("p0").unwrap();
+        lisp.eval("(def spin (fn [p@P n@Int] (if (> n 0) (spin (P. (+ (.x p) 1)) (- n 1)) (.x p))))").unwrap();
+        assert_eq!(lisp.eval("(spin p0 3)").unwrap(), "3");
+        assert_eq!(lisp.global_refcount("p0").unwrap(), p0);
+        assert_eq!(lisp.eval("(spin p0 0)").unwrap(), "0");
+        assert_eq!(lisp.global_refcount("p0").unwrap(), p0);
     }
 
     // ============================================================================
@@ -5173,8 +5314,15 @@ mod codegen_test {
     ///
     /// Newest-by-id rather than by shape: `cs.functions` is a HashMap, ids are
     /// handed out in compilation order, and user code compiles last.
-    fn self_call_is_direct(def_src: &str, call_src: &str) -> bool {
+    /// The user function's latest specialization recursed as a LOOP: no
+    /// call to itself survives and a back-edge (a jump to a block no later
+    /// in RPO) does. A direct self-call in tail position lowers exactly as
+    /// `recur` does — that is what makes explicit recursion as fast as
+    /// `loop`, whatever the types involved.
+    fn self_recursion_is_a_loop(def_src: &str, call_src: &str) -> bool {
         use crate::ir::instructions::Instruction;
+        use crate::ir::ir_types::BlockId;
+        use std::collections::HashMap;
         let mut lisp = new_bare();
         lisp.eval(def_src).unwrap();
         lisp.eval(call_src).unwrap();
@@ -5182,8 +5330,12 @@ mod codegen_test {
         let Backend::Jit { cs, .. } = &lisp.backend else { panic!("JIT expected") };
         let f = cs.functions.values().max_by_key(|f| f.id.0)
             .expect("the user function's specialization must exist");
-        f.blocks.iter().flat_map(|bb| bb.instructions.iter()).any(|i| matches!(i,
-            Instruction::DirectCall { func, .. } if *func == f.id))
+        let calls_itself = f.blocks.iter().flat_map(|bb| bb.instructions.iter()).any(|i| matches!(i,
+            Instruction::DirectCall { func, .. } if *func == f.id));
+        let index: HashMap<BlockId, usize> = f.blocks.iter().enumerate().map(|(i, bb)| (bb.id, i)).collect();
+        let has_back_edge = f.blocks.iter().enumerate()
+            .any(|(i, bb)| bb.terminator.successors().iter().any(|s| index[s] <= i));
+        !calls_itself && has_back_edge
     }
 
     // ---------------------------------------------------------------------
@@ -5845,6 +5997,28 @@ mod codegen_test {
         lisp.eval("(defnative div [n@I32 d@I32] div_t)").unwrap();
         lisp.eval("(def spin (fn [n acc] (if (> n 0) (spin (- n 1) (+ acc (.rem (div n 7)))) acc)))").unwrap();
         assert_eq!(lisp.eval("(spin 200000 0)").unwrap(), "599997");
+    }
+
+    /// A struct constructor's ORIGINAL declares a float field's param as
+    /// `Numeric` so Int and Float callers both fit — and that param must be
+    /// BOXED: there is no native "Int or Float", and with the canonical
+    /// (native) rep every call that could not specialize (`(.width tex)` on
+    /// an `Any` texture, in the Wolf3D sample's `blit`) failed with "illegal
+    /// unboxed coercion Int → Numeric". The float-slot store promotes on the
+    /// runtime tag, so both flavors land in the field.
+    #[test]
+    fn a_struct_constructor_called_with_unknown_args_promotes_on_the_tag() {
+        let mut lisp = new_bare();
+        lisp.eval("(defnativestruct Rect [x@F32 y@F32 w@F32 h@F32])").unwrap();
+        lisp.eval("(def xs (list 3 4))").unwrap();
+        lisp.eval("(def ys (list 2.5 4))").unwrap();
+        lisp.eval("(def mk (fn [a] (Rect. 0 0 (first a) (first a))))").unwrap();
+        // Erase mk's identity so the call is dynamic and `(first a)` is Any:
+        // the constructor is then reached through its original.
+        lisp.eval("(def g (first (list mk)))").unwrap();
+        assert_eq!(lisp.eval("(let [r@Rect (g xs)] (.w r))").unwrap(), "3.0");
+        assert_eq!(lisp.eval("(let [r@Rect (g ys)] (.w r))").unwrap(), "2.5");
+        assert_eq!(lisp.eval("(.x (Rect. 1 2 3.5 4))").unwrap(), "1.0");
     }
 
     #[test]

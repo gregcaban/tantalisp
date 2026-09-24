@@ -69,6 +69,9 @@ pub const IMPORT_NATIVE_PRELUDE: &[&str] = &[
 
 pub struct Tantalisp<'l> {
     debug_mode: bool,
+    /// Dumps show only what each form minted (the CLI's `--debug`); off
+    /// means the whole namespace every time (`--debug-full`).
+    debug_scoped: bool,
     print_ir: bool,
     macro_expander: MacroExpander,
     namespaces: Namespaces,
@@ -108,6 +111,17 @@ impl<'l> Tantalisp<'l> {
         Ok(lisp)
     }
 
+    /// Turn the IR/LLVM dumps on or off after construction: the CLI's
+    /// `--debug` loads the prelude silently and starts dumping at the first
+    /// user form (`--debug-full` constructs with it on).
+    pub fn set_debug(&mut self, on: bool) {
+        self.debug_mode = on;
+        self.debug_scoped = on;
+        if let Backend::Jit { codegen, .. } = &mut self.backend {
+            codegen.set_debug(on);
+        }
+    }
+
     /// Construct with only [`MINIMAL_PRELUDE`] — the subset of `prelude.tlsp`
     /// the lib test suite actually uses. FOR TESTS: the full prelude compile
     /// dominates the suite's wall clock (~7s per construction even at
@@ -139,6 +153,7 @@ impl<'l> Tantalisp<'l> {
             // evaluator lacks in-ns/defprotocol (bug #12's backend drift).
             Ok(Self {
                 debug_mode,
+                debug_scoped: false,
                 print_ir,
                 backend: Backend::Interpreted(interpreter),
                 macro_expander: MacroExpander::new(),
@@ -158,6 +173,7 @@ impl<'l> Tantalisp<'l> {
             
             let mut lisp = Self {
                 debug_mode,
+                debug_scoped: false,
                 print_ir,
                 macro_expander: MacroExpander::new(),
                 namespaces: Namespaces::new(DEFAULT_NAMESPACE_NAME),
@@ -296,6 +312,11 @@ impl<'l> Tantalisp<'l> {
                 Ok(interpreter.eval(&mut self.namespaces, vec![expanded])?.to_string())
             },
             Backend::Jit { codegen, cs, jit } => {
+                // Before expansion: a macro call is lowered and run on the
+                // way to its expansion, and that belongs to this form's dump.
+                if self.debug_scoped {
+                    cs.debug_scope = Some((cs.next_function_id, cs.next_ssa_id));
+                }
                 let mut jit_evaluator = JitEvaluator { codegen, cs, jit, tantalisp_ptr};
                 let expanded = self.macro_expander.expand(&mut self.namespaces, &mut jit_evaluator, expr)?;
                 lower_to_ir(cs, &mut self.namespaces, &[expanded], self.debug_mode)?;

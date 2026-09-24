@@ -32,6 +32,10 @@ pub struct CompilationState {
 
     pub next_function_id: u32,
     pub next_ssa_id: u32,  // Global SSA ID counter (unique across all functions)
+    /// Debug dumps show only what the current form minted: the function and
+    /// SSA ids this was set to when the form started lowering. `None` dumps
+    /// the whole namespace (`--debug-full`).
+    pub debug_scope: Option<(u32, u32)>,
 
     /// Bumped once per lower_program call; makes each line's entry-function
     /// NAME session-unique (`<toplevel>_{N}`). The entry keeps FunctionId(0) —
@@ -63,6 +67,7 @@ impl CompilationState {
             intrinsic_wrappers: HashMap::new(),
             next_function_id: 0,
             next_ssa_id: 0,
+            debug_scope: None,
             eval_counter: 0,
             entry_fn_id: None,
             native_libs: NativeLibs::new(),
@@ -152,6 +157,14 @@ impl CompilationState {
                 e.ty = ty.ty.clone();
             })
             .or_insert_with(|| SsaInfo { rep: ty.rep, ty: ty.ty, function_id: None });
+    }
+
+    /// The function a value is statically known to BE (what lets a call
+    /// through it become a `DirectCall`); `None` withdraws a previous answer.
+    pub(crate) fn set_ssa_function_id(&mut self, id: SsaId, function_id: Option<FunctionId>) {
+        if let Some(info) = self.ssa_types.get_mut(&id) {
+            info.function_id = function_id;
+        }
     }
 
     pub(crate) fn set_ssa_type(&mut self, id: SsaId, ty: Type) {

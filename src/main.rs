@@ -8,8 +8,13 @@ struct Args {
     #[arg(short, long, default_value = None)]
     file: Option<String>,
 
+    /// Dump IR and LLVM for the forms you enter; the prelude loads silently.
     #[arg(short, long, default_value_t = false)]
     debug: bool,
+
+    /// Like --debug, but from the first prelude form on.
+    #[arg(long, default_value_t = false)]
+    debug_full: bool,
 
     #[arg(short, long, default_value_t = false)]
     interpreter: bool,
@@ -31,7 +36,10 @@ fn main() -> Result<()> {
     // let args: Vec<String> = env::args().collect();
     let args = Args::parse();
 
-    let mut lisp = Tantalisp::new(args.debug, args.interpreter, args.print_ir)?;
+    let mut lisp = Tantalisp::new(args.debug_full, args.interpreter, args.print_ir)?;
+    if args.debug && !args.debug_full {
+        lisp.set_debug(true);
+    }
 
     match args.file {
         Some(file) => {

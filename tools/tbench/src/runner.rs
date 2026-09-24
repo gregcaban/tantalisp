@@ -13,6 +13,9 @@ use std::time::{Duration, Instant};
 
 pub struct RunResult {
     pub stdout: String,
+    /// The program's own diagnostics — what a FAILED/TIMEOUT row needs to
+    /// say why.
+    pub stderr: String,
     pub process_wall_ms: f64,
     pub timed_out: bool,
 }
@@ -111,11 +114,16 @@ pub fn run(
     if let Some(mut out) = child.stdout.take() {
         let _ = out.read_to_string(&mut stdout);
     }
+    let mut stderr = String::new();
+    if let Some(mut err) = child.stderr.take() {
+        let _ = err.read_to_string(&mut stderr);
+    }
 
     let _ = std::fs::remove_file(&tmp_path);
 
     Ok(RunResult {
         stdout,
+        stderr,
         process_wall_ms,
         timed_out,
     })

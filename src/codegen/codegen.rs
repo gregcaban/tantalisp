@@ -595,7 +595,12 @@ pub struct CodeGen<'ctx> {
     
     // Mapping IR Ids to LLVM values
     ssa_values: HashMap<SsaId, (TypeRep, BasicValueEnum<'ctx>)>,
+    /// An IR block's ENTRY: what a branch to it targets.
     basic_blocks: HashMap<BlockId, BasicBlock<'ctx>>,
+    /// An IR block's EXIT — the last LLVM block after any trap/dispatch
+    /// splits, i.e. the block that actually branches to its successors, so
+    /// the one a successor's phi must name as predecessor.
+    block_ends: HashMap<BlockId, BasicBlock<'ctx>>,
     functions: HashMap<SpecializationKey, FunctionValue<'ctx>>,
     // Track which FunctionIds have been emitted to LLVM (for incremental compilation)
     emitted_functions: HashSet<FunctionId>,
@@ -915,13 +920,13 @@ impl<'ctx> CodeGen<'ctx> {
         let arg_types = match arg_types {
             Ok(t) => t,
             Err(e) => {
-                runtime::set_runtime_error(format!("method dispatch: {e}"));
+                runtime::set_runtime_error_if_unset(format!("method dispatch: {e}"));
                 return std::ptr::null();
             }
         };
 
         let Some(entry) = nss.method_entry(mid) else {
-            runtime::set_runtime_error(format!("method dispatch: unknown method '{method_name}'"));
+            runtime::set_runtime_error_if_unset(format!("method dispatch: unknown method '{method_name}'"));
             return std::ptr::null();
         };
         let impl_fid = match entry.resolve(&arg_types) {
@@ -955,7 +960,7 @@ impl<'ctx> CodeGen<'ctx> {
             _ => match entry.intrinsic_fallback(&arg_types) {
                 Some(op) => crate::ir::ir_builder::intrinsic_wrapper(cs, &op, arg_types.len()),
                 None => {
-                    runtime::set_runtime_error(format!(
+                    runtime::set_runtime_error_if_unset(format!(
                         "no method '{}' for ({})",
                         method_name,
                         arg_types.iter().map(|t| nss.display_type(t)).collect::<Vec<_>>().join(", ")));
@@ -967,7 +972,7 @@ impl<'ctx> CodeGen<'ctx> {
         match self.specialize_for_types(jit, cs, nss, impl_fid, arg_types) {
             Ok(addr) => addr as *const u8,
             Err(e) => {
-                runtime::set_runtime_error(format!(
+                runtime::set_runtime_error_if_unset(format!(
                     "method dispatch: failed to compile impl of '{method_name}': {e}"));
                 std::ptr::null()
             }
@@ -1013,6 +1018,10 @@ impl<'ctx> CodeGen<'ctx> {
             (*self.compiler_handle).tantalisp_ptr = tantalisp_ptr;
             scope
         }
+    }
+
+    pub fn set_debug(&mut self, on: bool) {
+        self.debug = on;
     }
 
     pub fn new(ctx: &'ctx Context, debug_mode: bool) -> Self {
@@ -1108,6 +1117,7 @@ impl<'ctx> CodeGen<'ctx> {
             debug: debug_mode,
             ssa_values: HashMap::new(),
             basic_blocks: HashMap::new(),
+            block_ends: HashMap::new(),
             functions: HashMap::new(),
             emitted_functions: HashSet::new(),
             function_interner: FunctionSpecializationInterner::new(),
@@ -1460,6 +1470,7 @@ the function batch was discarded and the session continues", f.name);
         }
         
         self.pending_phis.clear();
+        self.block_ends.clear();
         // First pass, pre-register all basic blocks so they're available for block_id lookup, like for brach and Phi nodes
         for bb in &f.blocks {
             let llvm_bb = self.ctx.append_basic_block(fn_val, &bb.id.to_string());
@@ -1511,32 +1522,27 @@ the function batch was discarded and the session continues", f.name);
         self.builder.position_at_end(*llvm_bb);
 
         for i in &bb.instructions {
-            self.emit_instruction(bb, i, ns)?;
+            self.emit_instruction(i, ns)?;
         }
 
         // A trapping instruction (checked tag/type_id/bounds: RecordGet,
-        // ArrayGet/Set/Len) splits the block — the terminator below is then
-        // emitted in the LAST split (e.g. bounds_ok), not the block
-        // registered at pre-pass. Re-register so the deferred phi resolution
+        // ArrayGet/Set/Len) or a dynamic dispatch splits the block — the
+        // terminator below is then emitted in the LAST split (e.g.
+        // bounds_ok), not the block registered at pre-pass. Record that as
+        // the block's exit so the deferred phi resolution
         // (complete_pending_phis, which runs after ALL blocks) cites the
-        // ACTUAL predecessor of the merge block; the stale mapping made LLVM
-        // reject any trapping instruction inside an if branch ("PHINode
-        // entry != predecessor" — latent since Phase R for records, loud the
-        // moment array loops existed). Safe for BRANCH targets (which need
-        // the ENTRY block) because this IR has no back-edges: blocks emit in
-        // RPO and every branch targets a later block, so targets are always
-        // resolved before their block is re-registered here.
-        if let Some(cur) = self.builder.get_insert_block() {
-            if *self.lookup_block_id(&bb.id)? != cur {
-                self.basic_blocks.insert(bb.id, cur);
-            }
-        }
+        // ACTUAL predecessor of a successor. The entry mapping is left alone:
+        // a loop back-edge branches to a header that has ALREADY emitted, and
+        // must land on its phis, not on its post-split tail.
+        let cur = self.builder.get_insert_block()
+            .ok_or_else(|| anyhow!("no insertion block at the end of {}", bb.id))?;
+        self.block_ends.insert(bb.id, cur);
 
         self.emit_terminator(bb, f.is_entry_point())?;
         Ok(())
     }
       
-    fn emit_instruction(&mut self, bb: &instructions::BasicBlock, i: &instructions::Instruction, ns: &CompilationState) -> Result<()> {
+    fn emit_instruction(&mut self, i: &instructions::Instruction, ns: &CompilationState) -> Result<()> {
         match i {
             Instruction::Const { dest, value } => {
                         let val = self.emit_constant(value)?;
@@ -1558,7 +1564,7 @@ the function batch was discarded and the session continues", f.name);
             Instruction::PtrStore { ptr, slot, value, guard } => self.emit_ptr_store(ptr, slot, value, *guard),
             Instruction::MakeCStruct { dest, type_id, size, slots, args } =>
                 self.emit_make_cstruct(dest, *type_id, *size, slots, args),
-            Instruction::Call { dest, func, args, .. } => self.emit_call(bb.id, ns, dest, func, args),
+            Instruction::Call { dest, func, args, .. } => self.emit_call(ns, dest, func, args),
             Instruction::MakeClosure { dest, func, captures } => self.emit_lambda(ns, dest, *func, captures),
             Instruction::MakeVector { dest, elements } => {
                 // Allocate a stack array of element pointers, call runtime_vector_new
@@ -2062,11 +2068,6 @@ the function batch was discarded and the session continues", f.name);
         }
 
         self.builder.position_at_end(ok_bb);
-        // Same block-split bookkeeping as lisp_val_check_tag: successor Phis
-        // naming this IR block must resolve to the block that defines `dest`.
-        if let Some(bid) = self.current_block_id {
-            self.basic_blocks.insert(bid, ok_bb);
-        }
         Ok(())
     }
 
@@ -2208,7 +2209,7 @@ the function batch was discarded and the session continues", f.name);
         )?)
     }
 
-    fn emit_call(&mut self, block_id: BlockId, ns: &CompilationState, dest: &TypedValue, func: &SsaId, args: &Vec<SsaId>) -> Result<()> {
+    fn emit_call(&mut self, ns: &CompilationState, dest: &TypedValue, func: &SsaId, args: &Vec<SsaId>) -> Result<()> {
         let (TypeRep { ty: lambda_type, .. }, _) = self.lookup_ssa_id_with_type(func)?;
         let lambda_type = lambda_type.clone();
 
@@ -2358,12 +2359,6 @@ the function batch was discarded and the session continues", f.name);
                 // `apply_types` had recorded at the CANONICAL rep, which both
                 // hid a leak and made the rep a lie.)
                 self.bind_ssa(dest, phi.as_basic_value());
-
-                // This IR block split into multiple LLVM blocks; `merge_bb` is now
-                // its exit. Re-point the block map so the IR-block terminator emits
-                // here and any successor Phi that names this block resolves to the
-                // block that actually branches to it (and where `dest` is defined).
-                self.basic_blocks.insert(block_id, merge_bb);
                 Ok(())
             }
 
@@ -2612,12 +2607,19 @@ the function batch was discarded and the session continues", f.name);
         }
         let val: BasicValueEnum = match ctype {
             CType::F32 | CType::F64 => {
-                let vty = self.lookup_ssa_id_with_type(value)?.0.ty.clone();
-                if vty == Type::Int {
-                    let i = self.get_int_operand(*value)?;
-                    self.builder.build_signed_int_to_float(i, self.ctx.f64_type(), "ptr_sitofp")?.into()
-                } else {
-                    self.get_float_operand(*value)?.into()
+                let (TypeRep { ty, rep }, v) = self.lookup_ssa_id_with_type(value)?;
+                let (ty, rep, v) = (ty.clone(), *rep, *v);
+                match (rep, &ty) {
+                    (_, Type::Int) => {
+                        let i = self.get_int_operand(*value)?;
+                        self.builder.build_signed_int_to_float(i, self.ctx.f64_type(), "ptr_sitofp")?.into()
+                    }
+                    (_, Type::Float) => self.get_float_operand(*value)?.into(),
+                    // A number whose flavor is only known at runtime (a
+                    // constructor original's `Numeric` param, an `Any`):
+                    // promote on the tag, as a native call would.
+                    (Rep::Boxed, _) => self.boxed_number_to_f64(v.into_pointer_value())?.into(),
+                    _ => self.get_float_operand(*value)?.into(),
                 }
             }
             CType::Bool => self.to_truthy(value)?.into(),
@@ -2943,7 +2945,8 @@ the function batch was discarded and the session continues", f.name);
         for (phi_node, incoming ) in std::mem::take(&mut self.pending_phis) {
             let incoming_pairs: Vec<(&BasicValueEnum<'ctx>, BasicBlock<'ctx>)> = incoming.iter().map(|(ssa_id, block_id)| {
                 let incoming_val = self.lookup_ssa_id(ssa_id)?;
-                let bb = self.lookup_block_id(block_id)?;
+                let bb = self.block_ends.get(block_id)
+                    .ok_or_else(|| anyhow!("phi predecessor {block_id} was never emitted"))?;
                 Ok((incoming_val, *bb))
             }).collect::<Result<Vec<_>>>()?;
             // Now build the trait object slice for add_incoming
@@ -3891,6 +3894,37 @@ the function batch was discarded and the session continues", f.name);
         Ok(int_val)
     }
 
+    /// A boxed Int or Float as an f64, decided by its tag: an Int promotes,
+    /// anything else goes through the checked Float unbox.
+    fn boxed_number_to_f64(&mut self, lisp_val_ptr: PointerValue<'ctx>) -> Result<FloatValue<'ctx>> {
+        let current_fn = self.current_function
+            .ok_or(anyhow!("boxed_number_to_f64 called without current_function set"))?;
+        let int_bb = self.ctx.append_basic_block(current_fn, "num_int");
+        let float_bb = self.ctx.append_basic_block(current_fn, "num_float");
+        let merge_bb = self.ctx.append_basic_block(current_fn, "num_merge");
+
+        let tag = self.lisp_val_tag(lisp_val_ptr)?;
+        let int_tag = self.ctx.i8_type().const_int(TAG_INT as u64, false);
+        let is_int = self.builder.build_int_compare(IntPredicate::EQ, tag, int_tag, "num_is_int")?;
+        self.builder.build_conditional_branch(is_int, int_bb, float_bb)?;
+
+        self.builder.position_at_end(int_bb);
+        let bits = self.lisp_val_data(lisp_val_ptr)?;
+        let promoted = self.builder.build_signed_int_to_float(bits, self.ctx.f64_type(), "num_sitofp")?;
+        self.builder.build_unconditional_branch(merge_bb)?;
+
+        self.builder.position_at_end(float_bb);
+        let f = self.unbox_float(lisp_val_ptr)?;
+        let float_end = self.builder.get_insert_block()
+            .ok_or(anyhow!("boxed_number_to_f64: no insertion block after the float unbox"))?;
+        self.builder.build_unconditional_branch(merge_bb)?;
+
+        self.builder.position_at_end(merge_bb);
+        let phi = self.builder.build_phi(self.ctx.f64_type(), "num_f64")?;
+        phi.add_incoming(&[(&promoted, int_bb), (&f, float_end)]);
+        Ok(phi.as_basic_value().into_float_value())
+    }
+
     fn unbox_float(&mut self, lisp_val_ptr: PointerValue<'ctx>) -> Result<FloatValue<'ctx>> {
         self.lisp_val_check_tag(lisp_val_ptr, TAG_FLOAT)?;
         let bits = self.lisp_val_data(lisp_val_ptr)?;
@@ -4290,9 +4324,6 @@ the function batch was discarded and the session continues", f.name);
         }
 
         self.builder.position_at_end(ok_bb);
-        if let Some(bid) = self.current_block_id {
-            self.basic_blocks.insert(bid, ok_bb);
-        }
         Ok(())
     }
 

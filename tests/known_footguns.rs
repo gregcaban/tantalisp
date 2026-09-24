@@ -278,3 +278,32 @@ fn a_record_field_box_is_not_over_released() {
          and answers 2043; the bare bind `(Circle [r] r)` stays correct because it \
          never unboxes");
 }
+
+/// Wolf3D bug (c), isolated (2026-09-24): Int colour channels through a
+/// closure doing Float math. `shade-table`'s lambda captures `rgb`, a
+/// `Vector<Int>`, and `(* (nth rgb 0) f)` with a Float `f` should coerce the
+/// Int; instead a checked Float unbox meets an Int box — "type assertion
+/// failed — value has tag 0, expected tag 11". Pre-existing (reproduces on
+/// `4847e67`); the sample works around it by writing the channels as Floats.
+/// Next experiment: `--debug` on this program, find the `shade-color` clone
+/// the lambda's call targets and the recorded types of its `f` argument.
+///
+///        cargo test --test known_footguns int_channels -- --ignored
+#[test]
+#[ignore]
+fn int_channels_through_a_float_closure_do_not_trap() {
+    assert_survives(
+        "(defnativestruct Color [r@U8 g@U8 b@U8 a@U8]) \
+         (defnative lround [x@F64] I64) \
+         (def STYLES [[112 112 112] [40 56 140]]) \
+         (def LEVELS 8) \
+         (defn shade-color [rgb f] \
+           (Color. (lround (* (nth rgb 0) f)) (lround (* (nth rgb 1) f)) (lround (* (nth rgb 2) f)) 255)) \
+         (defn shade-table [rgb k] \
+           (into [] (map (fn [l] (shade-color rgb (* k (/ (+ l 1.0) LEVELS)))) (range LEVELS)))) \
+         (def WALL_SHADES (into [] (map (fn [rgb] (shade-table rgb 1.0)) STYLES))) \
+         (println (.r (nth (nth WALL_SHADES 1) 7)))",
+        "40",
+        "Int vector elements captured into Float math trap on a checked Float unbox",
+    );
+}

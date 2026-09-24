@@ -836,7 +836,7 @@ impl TypeApplicator {
 
     /// Apply inferred types to IR: update dest types, remove redundant boxes,
     /// compute return types, fix up self-recursive call return types.
-    pub fn apply_types(ns: &mut CompilationState, f: &mut Function, abi: SpecAbi) {
+    pub fn apply_types(ns: &mut CompilationState, nss: &Namespaces, f: &mut Function, abi: SpecAbi) {
         for bb in &mut f.blocks {
             for i in &mut bb.instructions {
                 if let Instruction::Call { dest, func, .. } = i {
@@ -859,25 +859,36 @@ impl TypeApplicator {
             }
         }
 
-        // §5e: a `Numeric` that survives to here means a PrimOp ran on abstract
-        // (boxed Any) operands — e.g. `+` reached indirectly through `reduce` —
-        // so inference had no concrete type to offer. Resolve to Int, the
-        // boxed-fallback flavor: any op with a concretely-Float operand already
-        // resolved to Float via result_type, and a Float value reaching this
-        // int-flavored path hits the unbox_int tag trap gracefully. Must run
-        // before the return-type join below so f.return_type is never Numeric.
+        // §5e: a `Numeric` that survives to here means an arithmetic PrimOp
+        // ran on operands inference could not type as numbers — boxed `Any`,
+        // a union — so there is no static flavor. It used to resolve to Int,
+        // the boxed-fallback flavor, which made `(+ a b)` on two `Any` values
+        // trap the moment one held a Float. The op now goes back to the
+        // method table as a `MethodCall` the runtime dispatches on the
+        // operands' tags (compiling the operator wrapper for those types on a
+        // miss, so mixed numerics and user `Arith` impls both work), with an
+        // honestly `Any^boxed` dest. A `Numeric` on anything else — a `First`
+        // over a `List(Numeric)` — still resolves to Int, keeping the
+        // instruction's forced rep (`runtime_poly_first` returns a pointer
+        // whatever the type says). Must run before the return-type join below
+        // so f.return_type is never Numeric.
         for bb in &mut f.blocks {
             for i in &mut bb.instructions {
-                // Resolve the type but KEEP the instruction's forced rep: a
-                // `First` over a `List(Numeric)` is `Numeric^boxed`, and
-                // `runtime_poly_first` still returns a pointer after we rewrite
-                // the type to Int. Computed before `dest_mut()` borrows `i`.
+                if !i.dest().is_some_and(|d| d.ty.ty == Type::Numeric) {
+                    continue;
+                }
+                if let Instruction::PrimOp { dest, op, args } = i {
+                    if let Some(method) = op.name().and_then(|n| nss.resolve_fqs(CORE_NAMESPACE_NAME, n)) {
+                        let dest = TypedValue::with_rep(dest.id, TypeRep::boxed(Type::Any));
+                        ns.set_ssa_type_and_rep(dest.id, dest.ty.clone());
+                        *i = Instruction::MethodCall { dest, method, args: args.clone() };
+                        continue;
+                    }
+                }
                 let rep = i.dest_rep(&Type::Int);
                 if let Some(dest) = i.dest_mut() {
-                    if dest.ty.ty == Type::Numeric {
-                        dest.ty = TypeRep { ty: Type::Int, rep };
-                        ns.set_ssa_type_and_rep(dest.id, dest.ty.clone());
-                    }
+                    dest.ty = TypeRep { ty: Type::Int, rep };
+                    ns.set_ssa_type_and_rep(dest.id, dest.ty.clone());
                 }
             }
         }
@@ -1201,7 +1212,7 @@ impl TypeApplicator {
         spec_cache: &HashMap<SpecKey, FunctionId>,
     ) -> Result<()> {
         Self::rewrite_calls(ns, nss, f, spec_cache);
-        Self::apply_types(ns, f, abi);
+        Self::apply_types(ns, nss, f, abi);
         // Right after apply_types, which finalizes the types it reports: an
         // `(inferred-type e)` inside a lambda reached only through runtime
         // specialization would otherwise hit codegen's unreachable! arm.

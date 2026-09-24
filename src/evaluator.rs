@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use crate::ir::special_forms::{ AT_OP, DEF, DEFMACRO, DEFNATIVE, DEFNATIVESTRUCT, DO, FN, IF, IN_NS, LET, NATIVE_LOAD, NIL, PTR_DEREF, PTR_SET, SET_BANG, is_quote};
+use crate::ir::special_forms::{ AT_OP, DEF, DEFMACRO, DEFNATIVE, DEFNATIVESTRUCT, DO, FN, IF, IN_NS, LET, LOOP, NATIVE_LOAD, NIL, PTR_DEREF, PTR_SET, RECUR, SET_BANG, is_quote};
 use crate::ir::namespaces::{CORE_NAMESPACE_NAME, Namespaces};
 use crate::{MacroEvaluator, ir::{ir_types::SymbolId}, parser::SExpr};
 use anyhow::{anyhow, bail, Result};
@@ -620,6 +620,46 @@ impl Interpreter {
                 }
                 Ok(result)
             }
+            // (loop [x init …] body…) — `let`-style sequential binds, then the
+            // body runs until it yields something other than a `recur`
+            // signal; a signal rebinds every variable at once and goes round.
+            [SExpr::Symbol(_, s), SExpr::Vector(bindings), body @ ..] if s == LOOP => {
+                if bindings.len() % 2 != 0 {
+                    bail!("loop: bindings need an even number of forms, got {}", bindings.len());
+                }
+                let mut scope = locals.clone();
+                let mut names = Vec::with_capacity(bindings.len() / 2);
+                for pair in bindings.chunks(2) {
+                    let [target, val] = pair else { unreachable!("chunks(2) of an even-length slice") };
+                    let Some(name) = binding_name(target) else {
+                        bail!("loop: binding name must be a symbol (optionally annotated), found {}", target);
+                    };
+                    let v = self.eval_expr(ns, &mut scope, val.clone())?;
+                    scope.insert(name.to_string(), v);
+                    names.push(name.to_string());
+                }
+                loop {
+                    let mut result = nil_value();
+                    for e in body {
+                        result = self.eval_expr(ns, &mut scope, e.clone())?;
+                    }
+                    let Some(vals) = recur_values(&result) else { return Ok(result) };
+                    if vals.len() != names.len() {
+                        bail!("recur: expected {} argument(s), got {}", names.len(), vals.len());
+                    }
+                    for (name, v) in names.iter().zip(vals) {
+                        scope.insert(name.clone(), v.clone());
+                    }
+                }
+            }
+            // (recur args…) — evaluate the arguments, then hand the enclosing
+            // loop (or fn) a signal carrying them.
+            [SExpr::Symbol(_, s), args @ ..] if s == RECUR => {
+                let vals = args.iter()
+                    .map(|a| self.eval_expr(ns, locals, a.clone()))
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(recur_signal(vals))
+            }
             _ => self.eval_apply(ns, locals, items),
         }
     }
@@ -701,7 +741,22 @@ impl Interpreter {
                         new_locals.insert(rest_sym.to_string(),
                             SExpr::List(args[fixed_params.len()..].to_vec()));
                     }
-                    self.eval_expr(ns, &mut new_locals, body.clone())
+                    // A fn body is a `recur` target over its params, as in the
+                    // JIT (which also lowers a tail self-call this way).
+                    loop {
+                        let result = self.eval_expr(ns, &mut new_locals, body.clone())?;
+                        let Some(vals) = recur_values(&result) else { return Ok(result) };
+                        if rest_param.is_some() {
+                            bail!("recur: not supported in a variadic fn yet");
+                        }
+                        if vals.len() != fixed_params.len() {
+                            bail!("recur: expected {} argument(s), got {}", fixed_params.len(), vals.len());
+                        }
+                        for (p, v) in fixed_params.iter().zip(vals) {
+                            let name = binding_name(p).expect("checked while binding the params");
+                            new_locals.insert(name.to_string(), v.clone());
+                        }
+                    }
                 }
                 fn_val => bail!("Not a function: {:?}", fn_val),
             },
@@ -725,6 +780,25 @@ impl MacroEvaluator for Interpreter {
 /// interpreter is untyped, so the annotation is simply dropped — but it must
 /// not be an ERROR, or an annotated prelude (`(defn take [n@Int coll] …)`)
 /// stops loading in `--interpreter` mode.
+/// A `recur` unwinds to its loop as a value no source form can spell: a list
+/// headed by `recur` in a namespace with a NUL in it.
+const RECUR_SIGNAL_NS: &str = "\u{0}recur";
+
+fn recur_signal(vals: Vec<SExpr>) -> SExpr {
+    let head = SExpr::Symbol(RECUR_SIGNAL_NS.to_string(), RECUR.to_string());
+    SExpr::List(std::iter::once(head).chain(vals).collect())
+}
+
+fn recur_values(v: &SExpr) -> Option<&[SExpr]> {
+    match v {
+        SExpr::List(items) => match items.as_slice() {
+            [SExpr::Symbol(ns, _), vals @ ..] if ns == RECUR_SIGNAL_NS => Some(vals),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 fn binding_name(target: &SExpr) -> Option<&str> {
     match target {
         SExpr::Symbol(_, name) => Some(name),
@@ -781,6 +855,17 @@ mod evaluator_tests {
         // Inner shadow does not leak out.
         assert_eq!(eval_display("(let [x 1] (let [x 2] x))"), "2");
         assert!(eval_str("(let [x] x)").is_err(), "odd binding forms error");
+    }
+
+    #[test]
+    fn eval_loop_and_recur_rebind_and_go_round() {
+        assert_eq!(eval_display("(loop [i 0 acc 0] (if (< i 10) (recur (+ i 1) (+ acc i)) acc))"), "45");
+        // All arguments are evaluated before any variable is rebound.
+        assert_eq!(eval_display("(loop [a 1 b 2 n 0] (if (< n 1) (recur b a (+ n 1)) (list a b)))"), "(2 1)");
+        // A fn body is a recur target over its params.
+        assert_eq!(eval_display("((fn [i acc] (if (< i 5) (recur (+ i 1) (+ acc i)) acc)) 0 0)"), "10");
+        let err = eval_str("(loop [i 0] (if (< i 1) (recur 1 2) i))").unwrap_err().to_string();
+        assert!(err.contains("recur: expected 1 argument(s), got 2"), "{err}");
     }
 
     #[test]

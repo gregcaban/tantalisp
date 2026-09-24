@@ -32,7 +32,9 @@ pub fn lower_to_ir(cs: &mut CompilationState, ns: &mut Namespaces, ast: &[SExpr]
     }
     ctx.lower_program(&ast)?;
     if debug_mode {
-        println!("{}", ns);
+        if cs.debug_scope.is_none() {
+            println!("{}", ns);
+        }
         println!("IR:\n{}", cs);
     }
 
