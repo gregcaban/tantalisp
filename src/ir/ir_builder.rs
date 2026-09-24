@@ -5,7 +5,7 @@ use crate::ffi::ffi_types::{CType, read_cbinding, read_cparam, read_ctype};
 use crate::ffi::layout::{FieldSlot, size_align, struct_layout};
 use crate::ffi::call_interface::by_value_cif;
 use crate::ir::compilation_state::CompilationState;
-use crate::ir::special_forms::{is_aget, is_alength, is_array, is_aset, is_at_op, is_def, is_defmacro, is_defnative, is_defnativestruct, is_defprotocol, is_defsum, is_deftype, is_do, is_extend_type, is_fn, is_fn_type, is_if, is_in_ns, is_inferred_type, is_let, is_make_array, is_match, is_native_load, is_new, is_nil, is_null_ptr, is_prim_op, is_ptr_deref, is_ptr_set, is_quote, is_satisfies, is_set_bang, is_special_form};
+use crate::ir::special_forms::{is_aget, is_alength, is_array, is_aset, is_at_op, is_def, is_defmacro, is_defnative, is_defnativestruct, is_defprotocol, is_defsum, is_deftype, is_do, is_extend_type, is_fn, is_fn_type, is_if, is_in_ns, is_inferred_type, is_let, is_loop, is_make_array, is_match, is_native_load, is_new, is_nil, is_null_ptr, is_prim_op, is_ptr_deref, is_ptr_set, is_quote, is_recur, is_satisfies, is_set_bang, is_special_form};
 use crate::ir::type_applicator::{coerce, CoerceAction};
 use crate::ir::type_reader::read_type_in_scope;
 use crate::ir::ir_types::{Rep, TypeId, TypeRep};
@@ -74,6 +74,14 @@ impl FunctionIrBuilder {
 
     pub fn switch_block(&mut self, bb_id: BlockId) {
         self.current_block = bb_id;
+    }
+
+    /// A fresh block carries the `Unreachable` placeholder; any other
+    /// terminator means the block already ended (a `recur` jumped away).
+    pub fn current_is_terminated(&self) -> bool {
+        self.blocks.iter()
+            .find(|bb| bb.id == self.current_block)
+            .is_some_and(|bb| !matches!(bb.terminator, Terminator::Unreachable))
     }
 
     pub fn emit(&mut self, bb: &mut BasicBlock, i: Instruction) {
@@ -147,12 +155,49 @@ fn empty_block(id: BlockId) -> BasicBlock {
     }
 }
 
+/// An open `recur` target: a header block whose phis are the loop variables.
+/// A `loop` form pushes one; so does a `fn` body that recurs, explicitly or
+/// through a direct self-call in tail position.
+#[derive(Clone)]
+struct LoopCtx {
+    header: BlockId,
+    /// Index of each loop variable's `Phi` in the header block, in binding order.
+    phi_idx: Vec<usize>,
+    /// Declared type per variable; a `recur` argument is asserted against it.
+    annots: Vec<Option<Type>>,
+}
+
+/// One loop variable as `open_loop` receives it: `ty` seeds its phi, `annot`
+/// is the declared type every `recur` argument is asserted against.
+struct LoopVar {
+    name: String,
+    annot: Option<Type>,
+    ty: Type,
+    entry_val: SsaId,
+}
+
+/// What `scan_tail` found in a body's tail positions.
+#[derive(Default)]
+struct TailScan {
+    any: bool,
+    all: bool,
+    explicit_recur: bool,
+}
+
+/// Lowering state of the function whose body is being built; swapped whole
+/// around a nested body (the `builder` and `env` are swapped alongside).
+#[derive(Default)]
+struct FnScope {
+    params: Vec<TypedValue>,
+    /// Open `recur` targets, innermost last.
+    loops: Vec<LoopCtx>,
+}
+
 pub struct IrLoweringContext<'n> {
     builder: FunctionIrBuilder,
     env: HashMap<String, SsaId>,
-    current_function_id: FunctionId,
+    scope: FnScope,
     pub compilation_state: &'n mut CompilationState,
-    current_params: Vec<TypedValue>,
     /// Protocol type variables in scope while reading `defprotocol` method
     /// signatures (`T` in `(defprotocol (Seq T) …)`); empty everywhere else.
     type_var_scope: Vec<String>,
@@ -189,10 +234,9 @@ impl<'n> IrLoweringContext<'n> {
         Self {
             builder: FunctionIrBuilder::new(),
             env: HashMap::new(),
-            current_function_id: FunctionId(compilation_state.next_function_id),
+            scope: FnScope::default(),
             compilation_state: compilation_state,
             namespaces,
-            current_params: Vec::new(),
             type_var_scope: Vec::new(),
         }
     }
@@ -206,10 +250,7 @@ impl<'n> IrLoweringContext<'n> {
         }
         self.compilation_state.eval_counter += 1;
 
-        self.current_function_id = toplevel_id;
-
-        // Top-level has no parameters
-        self.current_params = vec![];
+        self.scope = FnScope::default();
 
         // Lower all expressions
         let mut last_val = None;
@@ -271,7 +312,7 @@ impl<'n> IrLoweringContext<'n> {
             }
             [e, sexpr] if is_quote(e)=> self.emit_quoted(sexpr),
             [e, pred, truthy_exprs, falsy_exprs] if is_if(e) => self.emit_if(pred, truthy_exprs, falsy_exprs),
-            [e, SExpr::Vector(params), body @ ..] if is_fn(e) => self.emit_lambda(params, body),
+            [e, SExpr::Vector(params), body @ ..] if is_fn(e) => self.emit_lambda(None, params, body),
             [e, SExpr::Symbol(_, var_sym), val] if is_def(e) => self.lower_def(var_sym, val),
             [e, SExpr::Symbol(_, ty_name), SExpr::Vector(fields)] if is_deftype(e) =>
                 self.lower_deftype(ty_name, fields),
@@ -439,6 +480,10 @@ impl<'n> IrLoweringContext<'n> {
             [e, ..] if is_alength(e) => bail!("alength: expected (alength array)"),
             [e, SExpr::Vector(bindings), body@..]
                 if is_let(e) => self.emit_let(bindings, body),
+            [e, SExpr::Vector(bindings), body @ ..] if is_loop(e) => self.emit_loop(bindings, body),
+            [e, ..] if is_loop(e) =>
+                bail!("loop: expected (loop [name init …] body…), found {}", SExpr::List(items.to_vec())),
+            [e, args @ ..] if is_recur(e) => self.emit_recur(args),
             [e, ptr_e, ty_form] if is_ptr_deref(e) => {
                 let ptr = self.lower_expr(ptr_e)?;
                 let slot = read_pointee_slot("ptr-deref", ty_form, self.namespaces)?;
@@ -932,16 +977,15 @@ impl<'n> IrLoweringContext<'n> {
     fn synthesize_method_stub(&mut self, mid: crate::ir::method_table::MethodId, mname: &str, arity: usize, declared_ret: &Type) -> Result<()> {
         let old_builder = std::mem::replace(&mut self.builder, FunctionIrBuilder::new());
         let old_env = std::mem::replace(&mut self.env, HashMap::new());
-        let old_params = std::mem::replace(&mut self.current_params, vec![]);
+        let old_scope = std::mem::take(&mut self.scope);
 
         let fun_id = FunctionId(self.compilation_state.next_function_id);
         self.compilation_state.next_function_id += 1;
-        self.current_function_id = fun_id;
 
         let typed_params: Vec<TypedValue> = (0..arity)
             .map(|_| self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, Type::Any))
             .collect();
-        self.current_params = typed_params.clone();
+        self.scope.params = typed_params.clone();
 
         let dest = self.builder.fresh_ssa_with_rep(
             &mut self.compilation_state.next_ssa_id, TypeRep::of(declared_ret.clone()));
@@ -965,7 +1009,7 @@ impl<'n> IrLoweringContext<'n> {
 
         let mut stub_builder = std::mem::replace(&mut self.builder, old_builder);
         self.env = old_env;
-        self.current_params = old_params;
+        self.scope = old_scope;
 
         stub_builder.re_arrange_blocks();
         let func = stub_builder.finish(
@@ -1128,7 +1172,7 @@ impl<'n> IrLoweringContext<'n> {
                     }
                 }
 
-                let closure_ssa = self.emit_lambda(&impl_params, mbody)?;
+                let closure_ssa = self.emit_lambda(None, &impl_params, mbody)?;
                 let fn_id = self.compilation_state.lookup_ssa_info(&closure_ssa)
                     .and_then(|info| info.function_id)
                     .ok_or_else(|| anyhow!("extend-type: impl lambda produced no function id"))?;
@@ -1501,10 +1545,12 @@ impl<'n> IrLoweringContext<'n> {
         }).collect::<Result<Vec<_>>>()?;
         // A float field takes an Int too — C's implicit conversion, which a
         // native call already grants — so the constructor declares Numeric
-        // and the store promotes.
-        let param_types: Vec<Type> = field_defs.iter().map(|(_, ct)| match ct {
-            CType::F32 | CType::F64 => Type::Numeric,
-            ct => Type::from(ct),
+        // and the store promotes on the runtime tag. BOXED: there is no
+        // native "Int or Float", and a canonical (native) Numeric param made
+        // every unspecialized call fail to coerce an Int into it.
+        let param_types: Vec<TypeRep> = field_defs.iter().map(|(_, ct)| match ct {
+            CType::F32 | CType::F64 => TypeRep::boxed(Type::Numeric),
+            ct => TypeRep::of(Type::from(ct)),
         }).collect();
         let has_array_field = field_defs.iter().any(|(_, ct)| matches!(ct, CType::Array(..)));
         let tid = self.namespaces.add_type_def(TypeDef::CStruct {
@@ -1571,7 +1617,7 @@ impl<'n> IrLoweringContext<'n> {
             }
         }
 
-        let param_types: Vec<Type> = field_defs.iter().map(|(_, t)| t.clone()).collect();
+        let param_types: Vec<TypeRep> = field_defs.iter().map(|(_, t)| TypeRep::of(t.clone())).collect();
         let store_id = self.synthesize_constructor(name, param_types, record_ty,
             |dest, args| Instruction::MakeRecord { dest, type_id: tid, args })?;
         Ok((tid, store_id))
@@ -1583,20 +1629,19 @@ impl<'n> IrLoweringContext<'n> {
     /// constructor). It participates in analyze_function/clone-on-refine
     /// like any function, and the declared param types give backward
     /// inference its constructor-argument constraints without a call site.
-    fn synthesize_constructor(&mut self, name: &str, param_types: Vec<Type>, ret_ty: Type,
+    fn synthesize_constructor(&mut self, name: &str, param_types: Vec<TypeRep>, ret_ty: Type,
                               make: impl FnOnce(TypedValue, Vec<SsaId>) -> Instruction) -> Result<SsaId> {
         let old_builder = std::mem::replace(&mut self.builder, FunctionIrBuilder::new());
         let old_env = std::mem::replace(&mut self.env, HashMap::new());
-        let old_params = std::mem::replace(&mut self.current_params, vec![]);
+        let old_scope = std::mem::take(&mut self.scope);
 
         let fun_id = FunctionId(self.compilation_state.next_function_id);
         self.compilation_state.next_function_id += 1;
-        self.current_function_id = fun_id;
 
         let typed_params: Vec<TypedValue> = param_types.iter()
-            .map(|ty| self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, ty.clone()))
+            .map(|tr| self.builder.fresh_ssa_with_rep(&mut self.compilation_state.next_ssa_id, tr.clone()))
             .collect();
-        self.current_params = typed_params.clone();
+        self.scope.params = typed_params.clone();
 
         let dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, ret_ty.clone());
         let dest_id = dest.id;
@@ -1608,7 +1653,7 @@ impl<'n> IrLoweringContext<'n> {
 
         let mut ctor_builder = std::mem::replace(&mut self.builder, old_builder);
         self.env = old_env;
-        self.current_params = old_params;
+        self.scope = old_scope;
 
         ctor_builder.re_arrange_blocks();
         let func = ctor_builder.finish(
@@ -1622,7 +1667,10 @@ impl<'n> IrLoweringContext<'n> {
 
         let sym_id = self.namespaces.resolve_or_intern("", name)
             .ok_or_else(|| anyhow!("current namespace missing for '{name}'"))?;
-        let func_type = Type::Function { params: param_types, return_type: Box::new(ret_ty) };
+        let func_type = Type::Function {
+            params: param_types.into_iter().map(|tr| tr.ty).collect(),
+            return_type: Box::new(ret_ty),
+        };
         let closure_dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, func_type.clone());
         let closure_id = closure_dest.id;
         let bb = self.current_block()?;
@@ -2014,7 +2062,7 @@ impl<'n> IrLoweringContext<'n> {
             .resolve_or_intern("", sym)  // "" = current namespace
             .ok_or_else(|| anyhow!("lower_def: current namespace missing for '{}'", sym))?;
 
-        let val_id = self.lower_expr(val_expr)?;
+        let val_id = self.lower_def_value(sym_id, val_expr)?;
 
         // try to find the type of this value
         let val_type = self.get_ssa_type(val_id)?;
@@ -2057,7 +2105,23 @@ impl<'n> IrLoweringContext<'n> {
         Ok(dest_id)
     }
     
+    /// The value of a `def`. A `(def name (fn …))` tells the fn its own
+    /// symbol, so a direct self-call in tail position can lower as a `recur`.
+    fn lower_def_value(&mut self, sym_id: SymbolId, val_expr: &SExpr) -> Result<SsaId> {
+        if let SExpr::List(items) = val_expr {
+            if let [e, SExpr::Vector(params), body @ ..] = items.as_slice() {
+                if is_fn(e) {
+                    return self.emit_lambda(Some(sym_id), params, body);
+                }
+            }
+        }
+        self.lower_expr(val_expr)
+    }
+
     fn current_block(&mut self) -> Result<&mut BasicBlock>  {
+        if self.builder.current_is_terminated() {
+            bail!("recur: only allowed in tail position");
+        }
         self.builder.current_block_mut().ok_or(anyhow!("IRBuilder current_block not found!"))
     }
 
@@ -2072,6 +2136,96 @@ impl<'n> IrLoweringContext<'n> {
     fn lower_block(&mut self, exprs:&[SExpr]) -> Result<SsaId> {
         let body_exprs = self.lower_sequence(exprs)?;
         Ok(body_exprs.last().copied().expect("lower_sequence guarantees non-empty"))
+    }
+
+    /// `(recur args…)`: evaluate the arguments, then jump to the innermost
+    /// loop's header with them as the next values of its variables. This
+    /// terminates the current block, which is what makes tail position the
+    /// only legal one — anything lowered after it would have to be emitted
+    /// into a terminated block, and `current_block` refuses that. The
+    /// returned SSA is a placeholder no instruction defines.
+    fn emit_recur(&mut self, args: &[SExpr]) -> Result<SsaId> {
+        let Some(ctx) = self.scope.loops.last().cloned() else {
+            bail!("recur: not inside a loop or fn body");
+        };
+        if args.len() != ctx.phi_idx.len() {
+            bail!("recur: expected {} argument(s), got {}", ctx.phi_idx.len(), args.len());
+        }
+        let mut vals = Vec::with_capacity(args.len());
+        for (a, ann) in args.iter().zip(&ctx.annots) {
+            let v = self.lower_expr(a)?;
+            vals.push(match ann {
+                Some(ty) => self.emit_type_assert(v, ty)?,
+                None => v,
+            });
+        }
+        let from = self.builder.current_block_id();
+        self.current_block()?.terminate(Terminator::Jump { target: ctx.header });
+        let header = self.builder.blocks.iter_mut().find(|b| b.id == ctx.header)
+            .expect("loop header block exists");
+        for (idx, v) in ctx.phi_idx.iter().zip(vals) {
+            let Instruction::Phi { incoming, .. } = &mut header.instructions[*idx] else {
+                unreachable!("loop header holds its phis at the recorded indices");
+            };
+            incoming.push((v, from));
+        }
+        Ok(self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, Type::Bottom).id)
+    }
+
+    /// Open a loop over `vars`: jump from the current block into a fresh
+    /// header holding one phi per variable, seeded with the entry value, and
+    /// bind each name to its phi. The context is pushed; the caller pops it
+    /// after the body.
+    fn open_loop(&mut self, vars: Vec<LoopVar>) -> Result<()> {
+        let entry = self.builder.current_block_id();
+        let header = self.builder.fresh_bloc();
+        self.current_block()?.terminate(Terminator::Jump { target: header });
+        self.builder.switch_block(header);
+        let mut ctx = LoopCtx { header, phi_idx: vec![], annots: vec![] };
+        for var in vars {
+            let dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, var.ty);
+            let dest_id = dest.id;
+            let bb = self.current_block()?;
+            ctx.phi_idx.push(bb.instructions.len());
+            bb.emit(Instruction::Phi { dest, incoming: vec![(var.entry_val, entry)] });
+            ctx.annots.push(var.annot);
+            self.env.insert(var.name, dest_id);
+        }
+        self.scope.loops.push(ctx);
+        Ok(())
+    }
+
+    /// `(loop [x init …] body…)`: inits are bound sequentially like `let`,
+    /// then each variable becomes a header phi the body reads through the
+    /// env. An unannotated variable is `Any`, exactly like an unannotated fn
+    /// param; inference recomputes the phi per clone from what flows in.
+    fn emit_loop(&mut self, bindings: &[SExpr], body: &[SExpr]) -> Result<SsaId> {
+        if bindings.len() % 2 != 0 {
+            bail!("loop: bindings need an even number of forms, got {}", bindings.len());
+        }
+        let saved_env = self.env.clone();
+        let mut vars = Vec::with_capacity(bindings.len() / 2);
+        for pair in bindings.chunks(2) {
+            let [e, val] = pair else { unreachable!("chunks(2) of an even-length slice") };
+            let v = self.lower_expr(val)?;
+            let (name, annot) = self.extract_type_annotation(e)?;
+            let v = match &annot {
+                Some(ty) => self.emit_type_assert(v, ty)?,
+                None => v,
+            };
+            self.env.insert(name.clone(), v);
+            let ty = annot.clone().unwrap_or(Type::Any);
+            vars.push(LoopVar { name, annot, ty, entry_val: v });
+        }
+        self.open_loop(vars)?;
+        let result = self.lower_block(body);
+        self.scope.loops.pop();
+        self.env = saved_env;
+        let result = result?;
+        if self.builder.current_is_terminated() {
+            bail!("loop: every tail position recurs, so the loop never exits");
+        }
+        Ok(result)
     }
 
     fn emit_nil(&mut self) -> Result<SsaId> {
@@ -2151,6 +2305,11 @@ impl<'n> IrLoweringContext<'n> {
         }
     }
 
+    /// An arm that `recur`s ends in its jump to the loop header, so it is not
+    /// a predecessor of the merge block and contributes nothing to its phi.
+    /// When both arms did, the `if` has no value: the current block stays
+    /// terminated and the placeholder is returned, so a use of it is caught
+    /// exactly as a use after a bare `recur` is.
     fn emit_if(&mut self, pred: &SExpr, truthy_exprs: &SExpr, falsy_exprs: &SExpr) -> Result<SsaId> {
         if let Some(truthy) = Self::literal_truthiness(pred) {
             return self.lower_expr(if truthy { truthy_exprs } else { falsy_exprs });
@@ -2178,42 +2337,39 @@ impl<'n> IrLoweringContext<'n> {
         let entry_bb = self.current_block()?;
         entry_bb.terminate(Terminator::Branch { condition: test, truthy_block: truthy_bb, falsy_block: falsy_bb });
 
-        // truthy (then) block
-        self.builder.switch_block(truthy_bb);
-        let saved = self.bind_narrowed(&scrutinee, cond_val, true)?;
-        let t_val = self.lower_expr(truthy_exprs)?;
-        self.restore_binding(saved);
-        let t_end_block = self.current_block()?;
-        t_end_block.terminate(Terminator::Jump { target: merge_bb });
-        let t_end_block = self.builder.current_block;
-
-        // falsy (else) block
-        self.builder.switch_block(falsy_bb);
-        let saved = self.bind_narrowed(&scrutinee, cond_val, false)?;
-        let f_val = self.lower_expr(falsy_exprs)?;
-        self.restore_binding(saved);
-        let f_end_block = self.current_block()?;
-        f_end_block.terminate(Terminator::Jump { target: merge_bb });
-        let f_end_block = self.builder.current_block;
+        let mut incoming = Vec::with_capacity(2);
+        let mut last_val = None;
+        for (bb, arm, truthy) in [(truthy_bb, truthy_exprs, true), (falsy_bb, falsy_exprs, false)] {
+            self.builder.switch_block(bb);
+            let saved = self.bind_narrowed(&scrutinee, cond_val, truthy)?;
+            let val = self.lower_expr(arm)?;
+            self.restore_binding(saved);
+            if !self.builder.current_is_terminated() {
+                self.current_block()?.terminate(Terminator::Jump { target: merge_bb });
+                incoming.push((val, self.builder.current_block_id()));
+            }
+            last_val = Some(val);
+        }
+        if incoming.is_empty() {
+            return Ok(last_val.expect("two arms were lowered"));
+        }
 
         // merge with Phi node — compute type from incoming values
         self.builder.switch_block(merge_bb);
-        let t_type = self.get_ssa_type(t_val)?;
-        let f_type = self.get_ssa_type(f_val)?;
+        let arm_types = incoming.iter()
+            .map(|(v, _)| self.get_ssa_type(*v).map(|tr| tr.ty))
+            .collect::<Result<Vec<Type>>>()?;
         // Types join; the rep stays canonical. A phi over two `Int^boxed` arms
         // is therefore built as native Int and re-boxed by
         // `normalize_phi_inputs` — redundant but correct, and inference
         // overwrites this dest's rep anyway (`Instruction::dest_rep` has no
         // Phi arm). Revisit if phi-of-boxed shows up in a profile.
-        let phi_type = t_type.ty.join(&f_type.ty);
+        let phi_type = Type::join_all(arm_types.iter());
         let result = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, phi_type);
         let result_id = result.id;
         let merge_block = self.current_block()?;
-        merge_block.emit(Instruction::Phi { dest: result, incoming: vec![
-            (t_val, t_end_block),
-            (f_val, f_end_block)
-        ] });
-        
+        merge_block.emit(Instruction::Phi { dest: result, incoming });
+
         Ok(result_id)
     }
 
@@ -2407,7 +2563,9 @@ impl<'n> IrLoweringContext<'n> {
         free_vars
     }
     
-    fn emit_lambda(&mut self, params: &[SExpr], body: &[SExpr]) -> Result<SsaId> {
+    /// `self_sym` names the global a `(def name (fn …))` binds this lambda to;
+    /// a direct call to it in tail position becomes a `recur`.
+    fn emit_lambda(&mut self, self_sym: Option<SymbolId>, params: &[SExpr], body: &[SExpr]) -> Result<SsaId> {
         // Variadic form `[x & xs]`: strip the `&`, remember the shape. The
         // compiled function's LAST param IS the rest-list; packing happens at
         // call boundaries (emit_call for known callees, the runtime vararg
@@ -2430,11 +2588,10 @@ impl<'n> IrLoweringContext<'n> {
         // need to store current state, as new function needs fresh env and builder
         let old_builder = std::mem::replace(&mut self.builder, FunctionIrBuilder::new());
         let old_env = std::mem::replace(&mut self.env, HashMap::new());
-        let old_params = std::mem::replace(&mut self.current_params, vec![]);
+        let old_scope = std::mem::take(&mut self.scope);
 
         let fun_id = FunctionId(self.compilation_state.next_function_id);
         self.compilation_state.next_function_id += 1;
-        self.current_function_id = fun_id;
 
         let param_names: HashSet<String> = params.iter().filter_map(|p| match p {
              SExpr::Symbol(_, sym) => Some(sym.clone()),
@@ -2472,9 +2629,9 @@ impl<'n> IrLoweringContext<'n> {
                 self.env.insert(sym, id.id);
             Ok(id)
          }).collect::<Result<_>>()?;
-         self.current_params = typed_params.clone();
+         self.scope.params = typed_params.clone();
 
-         let mut result = self.lower_block(body)?;
+         let mut result = self.lower_fn_body(self_sym, params, &typed_params, variadic, body)?;
          let result_type = self.get_ssa_type(result)?;
 
          // Originals always return BoxedLispVal (ptr ABI) so they can be called
@@ -2492,7 +2649,7 @@ impl<'n> IrLoweringContext<'n> {
          // swap builder and env back
          let mut lambda_builder = std::mem::replace(&mut self.builder, old_builder);
          self.env = old_env;
-         self.current_params = old_params;
+         self.scope = old_scope;
 
          // now lambda_builder can be consumed (with it's blocks etc.) to finish function definition
          // Lambda return type is inferred (Int, Bool, BoxedLispVal, etc.)
@@ -2534,7 +2691,105 @@ impl<'n> IrLoweringContext<'n> {
          Ok(dest_id)
 
     }
-    
+
+    /// Lower a fn body, as a loop when some tail position recurs — explicitly
+    /// or by a direct self-call. The params flow into header phis and the
+    /// body reads those, so a recurring arm is a jump to the header instead
+    /// of a call; there is nothing after the jump for a release to land on.
+    ///
+    /// A body EVERY tail position of which recurs never returns: with a
+    /// self-call it stays a call, as it always was (an exitless loop has no
+    /// value to return); with an explicit `recur` it is an error.
+    fn lower_fn_body(&mut self, self_sym: Option<SymbolId>, params: &[SExpr], typed_params: &[TypedValue],
+                     variadic: bool, body: &[SExpr]) -> Result<SsaId> {
+        let names = params.iter()
+            .map(|p| self.extract_type_annotation(p))
+            .collect::<Result<Vec<_>>>()?;
+        // The interned name is `ns/name`; the body spells it bare. A param
+        // of the fn's own name shadows it throughout the body.
+        let self_name = self_sym
+            .and_then(|s| self.namespaces.symbol_name(s))
+            .map(|q| q.rsplit_once('/').map_or(q, |(_, n)| n))
+            .filter(|n| !names.iter().any(|(p, _)| p == n))
+            .map(str::to_string);
+        let Some((last, init)) = body.split_last() else { return self.lower_block(body) };
+        let (last, scan) = self.recur_tail_self_calls(last, self_name.as_deref(), params.len());
+        if scan.explicit_recur && variadic {
+            bail!("recur: not supported in a variadic fn yet");
+        }
+        if scan.explicit_recur && scan.all {
+            bail!("recur: every tail position of the fn recurs, so it never returns");
+        }
+        if !scan.any || scan.all || variadic {
+            return self.lower_block(body);
+        }
+
+        let vars = names.into_iter().zip(typed_params)
+            .map(|((name, annot), tv)| LoopVar { name, annot, ty: tv.ty.ty.clone(), entry_val: tv.id })
+            .collect();
+        self.open_loop(vars)?;
+        let body: Vec<SExpr> = init.iter().cloned().chain(std::iter::once(last)).collect();
+        let result = self.lower_block(&body);
+        self.scope.loops.pop();
+        result
+    }
+
+    /// Rewrite the tail-position self-calls of `e` — a direct call to
+    /// `self_name` with the fn's arity — into `(recur …)`, and report what
+    /// the tail positions hold. Lexical: a `let` rebinding the name shadows
+    /// it for that body; nested `fn` and `loop` forms are not entered. The
+    /// namespace of a self-call must be the current one, so `other/f` inside
+    /// `f` is left alone.
+    fn recur_tail_self_calls(&self, e: &SExpr, self_name: Option<&str>, arity: usize) -> (SExpr, TailScan) {
+        let SExpr::List(items) = e else { return (e.clone(), TailScan::default()) };
+        let rewrite = |e| self.recur_tail_self_calls(e, self_name, arity);
+        let rewrite_last = |h: &SExpr, mid: &[SExpr], body: &[SExpr], self_name| {
+            let Some((last, rest)) = body.split_last() else { return (e.clone(), TailScan::default()) };
+            let (last, scan) = self.recur_tail_self_calls(last, self_name, arity);
+            let items = std::iter::once(h).chain(mid).chain(rest).cloned().chain(std::iter::once(last)).collect();
+            (SExpr::List(items), scan)
+        };
+        match items.as_slice() {
+            [h, pred, t, f] if is_if(h) => match Self::literal_truthiness(pred) {
+                Some(true) => rewrite(t),
+                Some(false) => rewrite(f),
+                None => {
+                    let ((t, ts), (f, fs)) = (rewrite(t), rewrite(f));
+                    let scan = TailScan { any: ts.any || fs.any, all: ts.all && fs.all,
+                                          explicit_recur: ts.explicit_recur || fs.explicit_recur };
+                    (SExpr::List(vec![h.clone(), pred.clone(), t, f]), scan)
+                }
+            },
+            [h, bindings @ SExpr::Vector(binds), body @ ..] if is_let(h) => {
+                let shadowed = binds.chunks(2)
+                    .any(|pair| pair.first().and_then(Self::binding_name) == self_name);
+                rewrite_last(h, std::slice::from_ref(bindings), body, if shadowed { None } else { self_name })
+            }
+            [h, body @ ..] if is_do(h) => rewrite_last(h, &[], body, self_name),
+            [h, ..] if is_recur(h) => (e.clone(), TailScan { any: true, all: true, explicit_recur: true }),
+            [SExpr::Symbol(ns, n), args @ ..]
+                if Some(n.as_str()) == self_name && args.len() == arity && self.namespaces.is_current(ns) =>
+            {
+                let recur = SExpr::Symbol(String::new(), crate::ir::special_forms::RECUR.to_string());
+                let items = std::iter::once(recur).chain(args.iter().cloned()).collect();
+                (SExpr::List(items), TailScan { any: true, all: true, explicit_recur: false })
+            }
+            _ => (e.clone(), TailScan::default()),
+        }
+    }
+
+    /// The name a `let`/`loop`/`fn` binding form binds: `x` or `(@ x T)`.
+    fn binding_name(e: &SExpr) -> Option<&str> {
+        match e {
+            SExpr::Symbol(_, s) => Some(s),
+            SExpr::List(xs) => match xs.as_slice() {
+                [op, SExpr::Symbol(_, s), _] if is_at_op(op) => Some(s),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     fn emit_method_call(&mut self, ns:&str, m_id: MethodId, args: Vec<SsaId>) -> Result<SsaId> {
         let me = self.namespaces.method_entry(m_id).expect("just resolved by caller");
         let nary_arith = args.len() > 2 && me.intrinsic_core
@@ -2724,8 +2979,8 @@ impl<'n> IrLoweringContext<'n> {
     }
     
     fn get_ssa_type(&self, val_id: SsaId) -> Result<TypeRep> {
-        // first check current function's params 
-        for param in &self.current_params {
+        // first check current function's params
+        for param in &self.scope.params {
             if param.id == val_id {
                 return Ok(param.ty.clone());
             }

@@ -279,6 +279,15 @@ fn cmd_run(
             }
             if !ok {
                 any_failed = true;
+                // Say why: the program's last diagnostics, and where its
+                // output stopped.
+                let stderr_tail: Vec<&str> = run_out.stderr.lines().rev().take(5).collect();
+                for line in stderr_tail.iter().rev() {
+                    println!("    stderr: {line}");
+                }
+                if let Some(last) = run_out.stdout.lines().last() {
+                    println!("    last stdout line: {last}");
+                }
             }
 
             let iter_stats = stats::compute(&parsed.iters_ns);
