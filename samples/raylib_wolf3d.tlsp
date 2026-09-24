@@ -1,0 +1,232 @@
+;; A port of albertnadal/Wolf3DClone (main.c) to raylib through import-native,
+;; restyled after Wolfenstein 3D: the walls projected into a first-person view
+;; framed in a teal border, over a status bar holding the original's two maps —
+;; the world, and the world turned into the player's view space.
+;;
+;;   DYLD_FALLBACK_LIBRARY_PATH=$(brew --prefix)/lib tantalisp --file samples/raylib_wolf3d.tlsp
+;;
+;; Left/Right turn, Up/Down walk, ESC/close quits.
+;;
+;; Differences from the C original:
+;; - grey ceiling and floor, stone-coloured walls shaded by distance and
+;;   orientation, with mortar courses; walls taller.
+;; - the eighth wall, which the C arrays leave zero-filled (a point at the
+;;   origin, whose clipping divides by zero), is dropped.
+
+(ns samples.raylib_wolf3d
+  (:import-native ["raylib" :include-path ["/usr/local/include"]
+                   :refer [InitWindow CloseWindow WindowShouldClose SetTargetFPS
+                           BeginDrawing EndDrawing ClearBackground DrawRectangle DrawText MeasureText
+                           LoadRenderTexture UnloadRenderTexture BeginTextureMode EndTextureMode
+                           DrawTexturePro DrawLineV DrawCircleV IsKeyDown
+                           KEY_RIGHT KEY_LEFT KEY_UP KEY_DOWN WHITE]]))
+
+(defnative cos [x@F64] F64)
+(defnative sin [x@F64] F64)
+(defnative lround [x@F64] I64)
+
+(def SCREEN_W 800)
+(def SCREEN_H 640)
+(def MAP_W 114)
+(def MAP_H 128)
+(def VIEW_W 160)
+(def VIEW_H 100)
+(def CX 80.0)
+(def CY 50)
+(def HALF 80.0)
+(def FOCAL 118.0)
+(def WALL 400.0)
+
+(def BORDER (Color. 0 64 64 255))
+(def BAR (Color. 0 0 120 255))
+(def BAR_TEXT (Color. 200 200 255 255))
+(def CEILING (Color. 56 56 56 255))
+(def FLOOR (Color. 112 112 112 255))
+(def MAP_BG (Color. 16 16 24 255))
+(def PLAYER (Color. 230 60 40 255))
+
+;; [x1 y1 x2 y2] in map coordinates
+(def WALLS
+  [[63 20 63 60] [63 60 20 50] [20 50 36 40] [36 40 60 0]
+   [60 0 90 10] [90 20 63 20] [90 10 90 20]])
+
+;; grey stone, blue stone, wood, red brick
+(def STYLES
+  [[112.0 112.0 112.0] [40.0 56.0 140.0] [120.0 76.0 36.0] [148.0 40.0 28.0]
+   [96.0 96.0 108.0] [36.0 48.0 120.0] [128.0 84.0 44.0]])
+
+(def LEVELS 8)
+
+(defn shade-color [rgb f]
+  (Color. (lround (* (nth rgb 0) f)) (lround (* (nth rgb 1) f)) (lround (* (nth rgb 2) f)) 255))
+
+(defn shade-table [rgb k]
+  (into [] (map (fn [l] (shade-color rgb (* k (/ (+ l 1.0) LEVELS)))) (range LEVELS))))
+
+(def WALL_SHADES (into [] (map (fn [rgb] (shade-table rgb 1.0)) STYLES)))
+(def MORTAR_SHADES (into [] (map (fn [rgb] (shade-table rgb 0.55)) STYLES)))
+(def WALL_COLORS (into [] (map (fn [t] (nth t (- LEVELS 1))) WALL_SHADES)))
+
+;; walls running east-west are lit, north-south ones in shadow
+(def SIDES
+  (into [] (map (fn [w] (if (> (abs (- (nth w 2) (nth w 0))) (abs (- (nth w 3) (nth w 1)))) 1.0 0.7))
+                WALLS)))
+
+(defn line [x1 y1 x2 y2 color] (DrawLineV (Vector2. x1 y1) (Vector2. x2 y2) color))
+
+;; ---- world map ----
+
+(defn draw-absolute [px py angle]
+  (ClearBackground MAP_BG)
+  (dotimes [i (count WALLS)]
+    (let [w (nth WALLS i)]
+      (line (nth w 0) (nth w 1) (nth w 2) (nth w 3) (nth WALL_COLORS i))))
+  (line px py (+ px (* 5 (cos angle))) (+ py (* 5 (sin angle))) PLAYER)
+  (DrawCircleV (Vector2. px py) 1.5 PLAYER))
+
+;; ---- view space: x across the view, z along it ----
+
+(deftype Seg [x1@Float z1@Float x2@Float z2@Float])
+(deftype Pt [x@Float z@Float])
+
+(defn view-x [x y px py c s] (- (* (- x px) s) (* (- y py) c)))
+(defn view-z [x y px py c s] (+ (* (- x px) c) (* (- y py) s)))
+
+(defn to-view [w px py angle]
+  (let [c (cos angle) s (sin angle)
+        x1 (nth w 0) y1 (nth w 1) x2 (nth w 2) y2 (nth w 3)]
+    (Seg. (view-x x1 y1 px py c s) (view-z x1 y1 px py c s)
+          (view-x x2 y2 px py c s) (view-z x2 y2 px py c s))))
+
+(defn draw-transformed [segs]
+  (ClearBackground MAP_BG)
+  (dotimes [i (count segs)]
+    (let [g (nth segs i)]
+      (line (- 50 (.x1 g)) (- 50 (.z1 g)) (- 50 (.x2 g)) (- 50 (.z2 g)) (nth WALL_COLORS i))))
+  (line 50.0 50.0 50.0 45.0 PLAYER)
+  (DrawCircleV (Vector2. 50 50) 1.5 PLAYER))
+
+;; ---- perspective ----
+
+(defn cross [x1 y1 x2 y2] (- (* x1 y2) (* y1 x2)))
+
+;; where the segment's line meets the line through (x3,y3)-(x4,y4)
+(defn intersect [g x3 y3 x4 y4]
+  (let [x1 (.x1 g) y1 (.z1 g) x2 (.x2 g) y2 (.z2 g)
+        a (cross x1 y1 x2 y2)
+        b (cross x3 y3 x4 y4)
+        det (cross (- x1 x2) (- y1 y2) (- x3 x4) (- y3 y4))]
+    (Pt. (/ (cross a (- x1 x2) b (- x3 x4)) det)
+         (/ (cross a (- y1 y2) b (- y3 y4)) det))))
+
+;; an endpoint behind the player moves to where the wall crosses the view
+;; frustum's left edge, or failing that its right edge
+(defn clip [g]
+  (let [i1 (intersect g -0.0001 0.0001 -10.0 5.0)
+        i2 (intersect g 0.0001 0.0001 10.0 5.0)
+        near (if (> (.z i1) 0.0) i1 i2)
+        front1 (> (.z1 g) 0.0)
+        front2 (> (.z2 g) 0.0)]
+    (Seg. (if front1 (.x1 g) (.x near)) (if front1 (.z1 g) (.z near))
+          (if front2 (.x2 g) (.x near)) (if front2 (.z2 g) (.z near)))))
+
+;; screen x and half-height of a wall's two ends
+(deftype Span [x1@Float x2@Float h1@Float h2@Float])
+
+(defn shade-level [h side]
+  (let [f (* side (min2 1.0 (+ 0.25 (/ h 30.0))))]
+    (max2 0 (min2 (- LEVELS 1) (lround (* f (- LEVELS 1)))))))
+
+(defn draw-mortar [px top h color]
+  (DrawRectangle px (lround (+ top (* 0.5 h))) 1 1 color)
+  (DrawRectangle px (lround (+ top h)) 1 1 color)
+  (DrawRectangle px (lround (+ top (* 1.5 h))) 1 1 color))
+
+(defn draw-column [x sp i]
+  (let [t (/ (- x (.x1 sp)) (+ (- (.x2 sp) (.x1 sp)) 1.0))
+        h (+ (.h1 sp) (* t (- (.h2 sp) (.h1 sp))))
+        level (shade-level h (nth SIDES i))
+        px (lround (+ CX x))
+        top (- CY h)]
+    (DrawRectangle px (lround top) 1 (lround (* 2.0 h)) (nth (nth WALL_SHADES i) level))
+    (draw-mortar px top h (nth (nth MORTAR_SHADES i) level))))
+
+(defn draw-columns [x hi sp i]
+  (when (<= x hi)
+    (draw-column x sp i)
+    (draw-columns (+ x 1.0) hi sp i)))
+
+(defn draw-projected [g i]
+  (let [x1 (/ (* (- 0 (.x1 g)) FOCAL) (.z1 g))
+        x2 (/ (* (- 0 (.x2 g)) FOCAL) (.z2 g))]
+    (when (>= x2 x1)
+      (draw-columns (max2 x1 (- 0 HALF)) (min2 x2 HALF)
+                    (Span. x1 x2 (/ WALL (.z1 g)) (/ WALL (.z2 g))) i))))
+
+(defn draw-wall-3d [g i]
+  (when (or (> (.z1 g) 0.0) (> (.z2 g) 0.0))
+    (let [c (clip g)]
+      (when (and (>= (.z1 c) 0.0) (>= (.z2 c) 0.0))
+        (draw-projected c i)))))
+
+(defn draw-perspective [segs]
+  (DrawRectangle 0 0 VIEW_W CY CEILING)
+  (DrawRectangle 0 CY VIEW_W (- VIEW_H CY) FLOOR)
+  (dotimes [i (count segs)]
+    (draw-wall-3d (nth segs i) i)))
+
+;; ---- frame ----
+
+(InitWindow SCREEN_W SCREEN_H "wolf3d clone")
+(SetTargetFPS 60)
+(def ABS_MAP (LoadRenderTexture MAP_W MAP_H))
+(def VIEW_MAP (LoadRenderTexture MAP_W MAP_H))
+(def VIEW (LoadRenderTexture VIEW_W VIEW_H))
+
+(defn blit [rt@RenderTexture x y w h]
+  (let [tex (.texture rt)]
+    (DrawTexturePro tex (Rectangle. 0 0 (.width tex) (- 0 (.height tex)))
+                    (Rectangle. x y w h) (Vector2. 0 0) 0 WHITE)))
+
+(defn draw-centered [text y size color]
+  (DrawText text (quot (- SCREEN_W (MeasureText text size)) 2) y size color))
+
+(defn draw-status-bar []
+  (DrawRectangle 0 504 SCREEN_W 136 BAR)
+  (blit ABS_MAP 20 516 100 112)
+  (blit VIEW_MAP 680 516 100 112)
+  (draw-centered "WOLF3D CLONE" 540 30 WHITE)
+  (draw-centered "ARROWS MOVE  -  ESC QUITS" 588 16 BAR_TEXT))
+
+(defn draw-frame [px py angle]
+  (let [segs (into [] (map (fn [w] (to-view w px py angle)) WALLS))]
+    (BeginTextureMode ABS_MAP) (draw-absolute px py angle) (EndTextureMode)
+    (BeginTextureMode VIEW_MAP) (draw-transformed segs) (EndTextureMode)
+    (BeginTextureMode VIEW) (draw-perspective segs) (EndTextureMode)
+    (BeginDrawing)
+    (ClearBackground BORDER)
+    (blit VIEW 16 16 768 480)
+    (draw-status-bar)
+    (EndDrawing)))
+
+(defn turn [angle]
+  (+ angle (if (IsKeyDown KEY_RIGHT) 0.05 0.0) (if (IsKeyDown KEY_LEFT) -0.05 0.0)))
+
+(defn walk []
+  (+ (if (IsKeyDown KEY_UP) 0.5 0.0) (if (IsKeyDown KEY_DOWN) -0.5 0.0)))
+
+(defn frame [px py angle]
+  (if (WindowShouldClose)
+    nil
+    (let [a (turn angle)
+          d (walk)
+          nx (+ px (* d (cos a)))
+          ny (+ py (* d (sin a)))]
+      (draw-frame nx ny a)
+      (frame nx ny a))))
+
+(frame 80.0 15.0 3.14)
+(UnloadRenderTexture ABS_MAP)
+(UnloadRenderTexture VIEW_MAP)
+(UnloadRenderTexture VIEW)
+(CloseWindow)
