@@ -207,6 +207,15 @@ date        commit    label              div2      fib   ...   vs prev  cumulati
 
 ---
 
+## A FAILED or TIMEOUT row
+
+The harness prints the program's last five stderr lines and its last stdout
+line under the row (since 2026-09-24), so a crash says "stack overflow", a
+compile error names itself, and a hang shows where the driver protocol
+stopped (`bench:warmup` = never finished the first call). Read those before
+anything else — the three Gabriel programs that "broke" between 2026-08-12
+and 2026-09-24 were the programs, not the compiler (phase 2 nil-punning).
+
 ## Diagnosing a regression
 
 Before attributing a slowdown to code, apply the **uniformity test**. Compute

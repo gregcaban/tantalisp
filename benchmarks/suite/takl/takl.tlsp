@@ -1,14 +1,21 @@
+;; List ends are tested with empty?, not nil?/if: since phase 2 the empty
+;; list is a truthy VALUE and (nil? '()) is false, so the Gabriel-style walk
+;; ran off the end (boyer overflowed its stack, browse and takl never
+;; returned — the suite's three failures from 2026-08-12 on). A nil tail is
+;; not an option either: cdr of a List is typed List, so the compiler folds
+;; (if y …) to true and warns.
+
 (def listn (fn [n]
   (if (= n 0)
     '()
     (cons n (listn (- n 1))))))
 
 (def shorterp (fn [x y]
-  (if y
-    (if x
-      (shorterp (cdr x) (cdr y))
-      true)
-    false)))
+  (if (empty? y)
+    false
+    (if (empty? x)
+      true
+      (shorterp (cdr x) (cdr y))))))
 
 (def mas (fn [x y z]
   (if (shorterp y x)
