@@ -1,3 +1,12 @@
+;; List ends are tested with empty?, not nil?/if: since phase 2 the empty
+;; list is a truthy VALUE and (nil? '()) is false, so the Gabriel-style walk
+;; ran off the end (boyer overflowed its stack, browse and takl never
+;; returned — the suite's three failures from 2026-08-12 on). A nil tail is
+;; not an option either: cdr of a List is typed List, so the compiler folds
+;; (if y …) to true and warns. null? is Lisp's null — nil OR the empty
+;; list — which is also what these walks need where a car can be an atom.
+(defn null? [x] (or (nil? x) (and (list? x) (empty? x))))
+
 ;; BOYER — Gabriel benchmark, reduced. Term rewriting engine
 ;; (rewrite/rewrite-args/one-way-unify, verbatim in structure to the
 ;; classic benchmark) plus a case-split tautology checker, run over a
@@ -65,16 +74,16 @@
 (def match-var? (fn [p] (if (list? p) (= (car p) '?) false)))
 
 (def lookup (fn [var bindings]
-  (if (nil? bindings)
+  (if (null? bindings)
     nil
     (if (= (car (car bindings)) var)
       (car bindings)
       (lookup var (cdr bindings))))))
 
 (def one-way-unify-args (fn [args1 args2 bindings]
-  (if (nil? args1)
-    (if (nil? args2) bindings 'fail)
-    (if (nil? args2)
+  (if (null? args1)
+    (if (null? args2) bindings 'fail)
+    (if (null? args2)
       'fail
       (one-way-unify-args (cdr args1) (cdr args2) (one-way-unify (car args1) (car args2) bindings))))))
 
@@ -83,7 +92,7 @@
     'fail
     (if (match-var? term2)
       (let [b (lookup (car (cdr term2)) bindings)]
-        (if (nil? b)
+        (if (null? b)
           (cons (list (car (cdr term2)) term1) bindings)
           (if (= (car (cdr b)) term1) bindings 'fail)))
       (if (list? term2)
@@ -95,7 +104,7 @@
         (if (= term1 term2) bindings 'fail))))))
 
 (def instantiate-args (fn [args bindings]
-  (if (nil? args)
+  (if (null? args)
     '()
     (cons (instantiate (car args) bindings) (instantiate-args (cdr args) bindings)))))
 
@@ -133,12 +142,12 @@
           (list (list 'implies (V 'x) (V 'y)) (list 'or (list 'not (V 'x)) (V 'y))))})
 
 (def rewrite-args (fn [args]
-  (if (nil? args)
+  (if (null? args)
     '()
     (cons (rewrite (car args)) (rewrite-args (cdr args))))))
 
 (def try-rules (fn [term rules-for]
-  (if (nil? rules-for)
+  (if (null? rules-for)
     term
     (let [rule (car rules-for)
           lhs (car rule)
@@ -152,16 +161,16 @@
   (if (list? term)
     (let [newterm (cons (car term) (rewrite-args (cdr term)))
           rs (get rules (car newterm))]
-      (if (nil? rs)
+      (if (null? rs)
         newterm
         (try-rules newterm rs)))
     term)))
 
 (def find-var-list (fn [args]
-  (if (nil? args)
+  (if (null? args)
     nil
     (let [v (find-var (car args))]
-      (if (nil? v) (find-var-list (cdr args)) v)))))
+      (if (null? v) (find-var-list (cdr args)) v)))))
 
 (def find-var (fn [term]
   (if (list? term)
@@ -169,7 +178,7 @@
     (if (= term 'true) nil (if (= term 'false) nil term)))))
 
 (def term-subst-args (fn [args var val]
-  (if (nil? args)
+  (if (null? args)
     '()
     (cons (term-subst (car args) var val) (term-subst-args (cdr args) var val)))))
 
@@ -181,7 +190,7 @@
 (def tautp (fn [term]
   (let [r (rewrite term)
         v (find-var r)]
-    (if (nil? v)
+    (if (null? v)
       (if (= r 'true) 1 0)
       (if (= (tautp (term-subst r v 'true)) 1)
         (tautp (term-subst r v 'false))

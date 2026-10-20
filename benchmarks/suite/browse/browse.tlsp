@@ -1,3 +1,12 @@
+;; List ends are tested with empty?, not nil?/if: since phase 2 the empty
+;; list is a truthy VALUE and (nil? '()) is false, so the Gabriel-style walk
+;; ran off the end (boyer overflowed its stack, browse and takl never
+;; returned — the suite's three failures from 2026-08-12 on). A nil tail is
+;; not an option either: cdr of a List is typed List, so the compiler folds
+;; (if y …) to true and warns. null? is Lisp's null — nil OR the empty
+;; list — which is also what these walks need where a car can be an atom.
+(defn null? [x] (or (nil? x) (and (list? x) (empty? x))))
+
 ;; BROWSE — Gabriel benchmark. Builds a small unit database (property
 ;; lists) and repeatedly pattern-matches queries against it.
 ;;
@@ -41,7 +50,7 @@
 (def match-var? (fn [p] (if (list? p) (= (car p) '?) false)))
 
 (def lookup (fn [var bindings]
-  (if (nil? bindings)
+  (if (null? bindings)
     nil
     (if (= (car (car bindings)) var)
       (car bindings)
@@ -49,15 +58,15 @@
 
 (def match-variable (fn [var datum bindings]
   (let [b (lookup var bindings)]
-    (if (nil? b)
+    (if (null? b)
       (cons (list var datum) bindings)
       (if (= (car (cdr b)) datum) bindings 'fail)))))
 
 (def match (fn [pattern datum bindings]
   (if (= bindings 'fail)
     'fail
-    (if (nil? pattern)
-      (if (nil? datum) bindings 'fail)
+    (if (null? pattern)
+      (if (null? datum) bindings 'fail)
       (if (match-var? pattern)
         (match-variable pattern datum bindings)
         (if (list? pattern)
@@ -100,12 +109,12 @@
   (if (= (match p u '()) 'fail) 0 1)))
 
 (def match-pattern-all (fn [p us]
-  (if (nil? us)
+  (if (null? us)
     0
     (+ (match-count p (car us)) (match-pattern-all p (cdr us))))))
 
 (def match-all-patterns (fn [ps us]
-  (if (nil? ps)
+  (if (null? ps)
     0
     (+ (match-pattern-all (car ps) us) (match-all-patterns (cdr ps) us)))))
 
