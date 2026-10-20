@@ -235,16 +235,25 @@ impl TypeApplicator {
             }
         }
 
-        // Remove LoadGlobal instructions that produced now-dead func SSAs
+        // Remove LoadGlobal instructions that produced now-dead func SSAs. A
+        // Retain/Release of the SSA is not a use — the RefCountOptimizer
+        // re-derives them, and on the runtime-specialization path it has
+        // already run once, so counting its Release kept a `runtime_get_var`
+        // per call in front of every rewritten DirectCall.
         for dead_ssa in &dead_func_ssas {
             let still_used = f.blocks.iter().any(|bb| {
-                bb.instructions.iter().any(|instr| instr.uses().contains(dead_ssa))
+                bb.instructions.iter().any(|instr|
+                    !matches!(instr, Instruction::Retain { .. } | Instruction::Release { .. })
+                        && instr.uses().contains(dead_ssa))
                     || matches!(&bb.terminator, Terminator::Return { value } if value == dead_ssa)
             });
             if !still_used {
                 for bb in &mut f.blocks {
                     bb.instructions.retain(|instr| {
                         instr.dest().map(|d| d.id) != Some(*dead_ssa)
+                            && !matches!(instr,
+                                Instruction::Retain { value } | Instruction::Release { value }
+                                    if value == dead_ssa)
                     });
                 }
             }

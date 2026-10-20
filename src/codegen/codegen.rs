@@ -1575,7 +1575,7 @@ the function batch was discarded and the session continues", f.name);
                     self.ptr_type.const_null()
                 } else {
                     let arr_type = self.ptr_type.array_type(count as u32);
-                    let alloca = self.builder.build_alloca(arr_type, "vec_elems")?;
+                    let alloca = self.entry_alloca(arr_type, "vec_elems")?;
                     for (i, elem_ssa) in elements.iter().enumerate() {
                         let (TypeRep { ty: elem_ty, rep: elem_rep }, elem_val) = self.lookup_ssa_id_with_type(elem_ssa)?;
                         let (elem_ty, elem_rep, elem_val) = (elem_ty.clone(), *elem_rep, *elem_val);
@@ -1602,8 +1602,8 @@ the function batch was discarded and the session continues", f.name);
                 let count_val = self.ctx.i64_type().const_int(count as u64, false);
                 let keys_arr_type = self.ptr_type.array_type(count as u32);
                 let vals_arr_type = self.ptr_type.array_type(count as u32);
-                let keys_alloca = self.builder.build_alloca(keys_arr_type, "map_keys")?;
-                let vals_alloca = self.builder.build_alloca(vals_arr_type, "map_vals")?;
+                let keys_alloca = self.entry_alloca(keys_arr_type, "map_keys")?;
+                let vals_alloca = self.entry_alloca(vals_arr_type, "map_vals")?;
                 let mut temps = Vec::new();
                 for i in 0..count {
                     // Keys are copied into a MapKey (borrowed), values adopted.
@@ -1624,7 +1624,7 @@ the function batch was discarded and the session continues", f.name);
                 let count = elements.len();
                 let count_val = self.ctx.i64_type().const_int(count as u64, false);
                 let arr_type = self.ptr_type.array_type(count as u32);
-                let arr_alloca = self.builder.build_alloca(arr_type, "set_elems")?;
+                let arr_alloca = self.entry_alloca(arr_type, "set_elems")?;
                 let mut temps = Vec::new();
                 for (i, elem_ssa) in elements.iter().enumerate() {
                     let elem_ptr = self.borrowed_box(elem_ssa, &mut temps)?;
@@ -1661,10 +1661,7 @@ the function batch was discarded and the session continues", f.name);
             },
             Instruction::MethodCall { dest, method, args } => {
                 let arg_count = args.len();
-                let args_array = self.builder.build_array_alloca(
-                    self.ptr_type,
-                    self.ctx.i32_type().const_int(arg_count as u64, false),
-                    "method_args_array")?;
+                let args_array = self.entry_alloca(self.ptr_type.array_type(arg_count as u32), "method_args_array")?;
                 for (i, a) in args.iter().enumerate() {
                     let boxed = self.ir_boxed_arg(a, "MethodCall", i)?;
                     let slot = unsafe {
@@ -1711,7 +1708,7 @@ the function batch was discarded and the session continues", f.name);
                     self.ptr_type.const_null()
                 } else {
                     let arr_type = self.ptr_type.array_type(count as u32);
-                    let alloca = self.builder.build_alloca(arr_type, "record_fields")?;
+                    let alloca = self.entry_alloca(arr_type, "record_fields")?;
                     for (i, arg_ssa) in args.iter().enumerate() {
                         let field_ptr = self.ir_boxed_arg(arg_ssa, "MakeRecord", i)?;
                         let gep = unsafe {
@@ -1825,7 +1822,7 @@ the function batch was discarded and the session continues", f.name);
         // boxed BY REPRESENTATION (a native Float must not mint an Int box).
         let count = args.len();
         let arr_type = self.ptr_type.array_type(count.max(1) as u32);
-        let arr_alloca = self.builder.build_alloca(arr_type, "array_from_args")?;
+        let arr_alloca = self.entry_alloca(arr_type, "array_from_args")?;
         let mut temps = Vec::new();
         for (i, arg_ssa) in args.iter().enumerate() {
             let boxed = self.borrowed_box(arg_ssa, &mut temps)?;
@@ -2288,11 +2285,7 @@ the function batch was discarded and the session continues", f.name);
 
                 // Box all args and store in a stack-allocated array
                 let arg_count = args.len();
-                let args_array = self.builder.build_array_alloca(
-                    self.ptr_type,
-                    self.ctx.i32_type().const_int(arg_count as u64, false),
-                    "args_array"
-                )?;
+                let args_array = self.entry_alloca(self.ptr_type.array_type(arg_count as u32), "args_array")?;
 
                 for (i, a) in args.iter().enumerate() {
                     // The boxing that used to happen HERE is now an
@@ -3139,7 +3132,7 @@ the function batch was discarded and the session continues", f.name);
                     self.ptr_type.const_null()
                 } else {
                     let arr_type = self.ptr_type.array_type(count as u32);
-                    let alloca = self.builder.build_alloca(arr_type, "concat_lists")?;
+                    let alloca = self.entry_alloca(arr_type, "concat_lists")?;
                     for (i, elem_ssa) in args.iter().enumerate() {
                         let elem_val = *self.lookup_ssa_id(elem_ssa)?;
                         let elem_ptr = elem_val.into_pointer_value();
@@ -3169,7 +3162,7 @@ the function batch was discarded and the session continues", f.name);
                     self.ptr_type.const_null()
                 } else {
                     let arr_type = self.ptr_type.array_type(count as u32);
-                    let alloca = self.builder.build_alloca(arr_type, "str_args")?;
+                    let alloca = self.entry_alloca(arr_type, "str_args")?;
                     for (i, elem_ssa) in args.iter().enumerate() {
                         let elem_ptr = self.borrowed_box(elem_ssa, &mut temps)?;
                         let gep = unsafe {
@@ -3350,7 +3343,7 @@ the function batch was discarded and the session continues", f.name);
                 let count = args.len();
                 let count_val = self.ctx.i64_type().const_int(count as u64, false);
                 let arr_type = self.ptr_type.array_type(count as u32);
-                let arr_alloca = self.builder.build_alloca(arr_type, "vec_elems")?;
+                let arr_alloca = self.entry_alloca(arr_type, "vec_elems")?;
                 for (i, arg_ssa) in args.iter().enumerate() {
                     let (TypeRep { ty: arg_ty, rep: arg_rep }, arg_val) = self.lookup_ssa_id_with_type(arg_ssa)?;
                     let (arg_ty, arg_rep, arg_val) = (arg_ty.clone(), *arg_rep, *arg_val);
@@ -3372,8 +3365,8 @@ the function batch was discarded and the session continues", f.name);
                 let count_val = self.ctx.i64_type().const_int(count as u64, false);
                 let keys_arr_type = self.ptr_type.array_type(count as u32);
                 let vals_arr_type = self.ptr_type.array_type(count as u32);
-                let keys_alloca = self.builder.build_alloca(keys_arr_type, "map_keys")?;
-                let vals_alloca = self.builder.build_alloca(vals_arr_type, "map_vals")?;
+                let keys_alloca = self.entry_alloca(keys_arr_type, "map_keys")?;
+                let vals_alloca = self.entry_alloca(vals_arr_type, "map_vals")?;
                 let mut temps = Vec::new();
                 for i in 0..count {
                     let k_ptr = self.borrowed_box(&args[i * 2], &mut temps)?;
@@ -3417,7 +3410,7 @@ the function batch was discarded and the session continues", f.name);
                 let count = args.len();
                 let count_val = self.ctx.i64_type().const_int(count as u64, false);
                 let arr_type = self.ptr_type.array_type(count as u32);
-                let arr_alloca = self.builder.build_alloca(arr_type, "set_elems")?;
+                let arr_alloca = self.entry_alloca(arr_type, "set_elems")?;
                 let mut temps = Vec::new();
                 for (i, arg_ssa) in args.iter().enumerate() {
                     let arg_ptr = self.borrowed_box(arg_ssa, &mut temps)?;
@@ -3472,6 +3465,11 @@ the function batch was discarded and the session continues", f.name);
             }
             Operator::EmptyQ => {
                 if args.len() != 1 { bail!("empty? expects 1 argument"); }
+                let (TypeRep { ty, rep }, v) = self.lookup_ssa_id_with_type(&args[0])?;
+                if *rep == Rep::Boxed {
+                    let known_list = matches!(ty, Type::List(..));
+                    return self.emit_empty_q_boxed(v.into_pointer_value(), known_list);
+                }
                 let raw = self.call_borrowing(self.rt.runtime_poly_empty_q_fn, &[], &[&args[0]], "empty_q")?
                     .ok_or(anyhow!("runtime_poly_empty_q returned void"))?;
                 let bit = self.builder.build_int_compare(
@@ -3482,6 +3480,17 @@ the function batch was discarded and the session continues", f.name);
                 Ok(bit.into())
             }
             Operator::Count | Operator::First | Operator::Rest | Operator::Seq => {
+                if matches!(op, Operator::First | Operator::Rest) {
+                    let (TypeRep { ty, rep }, v) = self.lookup_ssa_id_with_type(&args[0])?;
+                    if *rep == Rep::Boxed && matches!(ty, Type::List(..)) {
+                        let ptr = v.into_pointer_value();
+                        return if matches!(op, Operator::Rest) {
+                            self.emit_list_rest_inline(ptr)
+                        } else {
+                            self.emit_list_first_inline(ptr)
+                        };
+                    }
+                }
                 let func = match op {
                     Operator::Count => self.rt.runtime_poly_count_fn,
                     Operator::First => self.rt.runtime_poly_first_fn,
@@ -3894,6 +3903,128 @@ the function batch was discarded and the session continues", f.name);
         Ok(int_val)
     }
 
+    /// `rest` of a value statically typed List, inline: the cons cell's tail,
+    /// retained; the empty list for a missing cell, a null tail or a nil tail
+    /// — `runtime_poly_rest`'s TAG_LIST arm without the call and the tag
+    /// match. Every list walk's step used to be that call.
+    fn emit_list_rest_inline(&mut self, ptr: PointerValue<'ctx>) -> Result<BasicValueEnum<'ctx>> {
+        let current_fn = self.current_function
+            .ok_or(anyhow!("emit_list_rest_inline called without current_function set"))?;
+        let cell_bb = self.ctx.append_basic_block(current_fn, "rest_cell");
+        let tail_bb = self.ctx.append_basic_block(current_fn, "rest_tail");
+        let live_bb = self.ctx.append_basic_block(current_fn, "rest_live");
+        let empty_bb = self.ctx.append_basic_block(current_fn, "rest_empty");
+        let merge_bb = self.ctx.append_basic_block(current_fn, "rest_merge");
+        let ptr_type = self.ctx.ptr_type(AddressSpace::default());
+
+        let cell = self.lisp_val_data_as_ptr(ptr)?;
+        let no_cell = self.builder.build_is_null(cell, "rest_no_cell")?;
+        self.builder.build_conditional_branch(no_cell, empty_bb, cell_bb)?;
+
+        self.builder.position_at_end(cell_bb);
+        let tail_slot = self.builder.build_struct_gep(self.cons_cell_type, cell, 1, "cons_cell_tail_ptr")?;
+        let tail = self.builder.build_load(ptr_type, tail_slot, "cons_cell_load_tail")?.into_pointer_value();
+        let tail_null = self.builder.build_is_null(tail, "rest_tail_null")?;
+        self.builder.build_conditional_branch(tail_null, empty_bb, tail_bb)?;
+
+        self.builder.position_at_end(tail_bb);
+        let tag = self.lisp_val_tag(tail)?;
+        let nil_tag = self.ctx.i8_type().const_int(runtime::TAG_NIL as u64, false);
+        let is_nil = self.builder.build_int_compare(IntPredicate::EQ, tag, nil_tag, "rest_tail_nil")?;
+        self.builder.build_conditional_branch(is_nil, empty_bb, live_bb)?;
+
+        self.builder.position_at_end(live_bb);
+        self.builder.build_call(self.rt.retain_fn, &[tail.into()], "retain_tail")?;
+        self.builder.build_unconditional_branch(merge_bb)?;
+
+        self.builder.position_at_end(empty_bb);
+        let empty = self.builder.build_call(self.rt.runtime_empty_list_fn, &[], "empty_list")?
+            .try_as_basic_value().basic()
+            .ok_or(anyhow!("runtime_empty_list returned void"))?;
+        self.builder.build_unconditional_branch(merge_bb)?;
+
+        self.builder.position_at_end(merge_bb);
+        let phi = self.builder.build_phi(ptr_type, "rest")?;
+        phi.add_incoming(&[(&tail, live_bb), (&empty, empty_bb)]);
+        Ok(phi.as_basic_value())
+    }
+
+    /// `first` of a value statically typed List, inline: the cons cell's
+    /// head, retained. An empty list has no first element — that case goes to
+    /// `runtime_poly_first`, which raises the error.
+    fn emit_list_first_inline(&mut self, ptr: PointerValue<'ctx>) -> Result<BasicValueEnum<'ctx>> {
+        let current_fn = self.current_function
+            .ok_or(anyhow!("emit_list_first_inline called without current_function set"))?;
+        let cell_bb = self.ctx.append_basic_block(current_fn, "first_cell");
+        let slow_bb = self.ctx.append_basic_block(current_fn, "first_empty");
+        let merge_bb = self.ctx.append_basic_block(current_fn, "first_merge");
+        let ptr_type = self.ctx.ptr_type(AddressSpace::default());
+
+        let cell = self.lisp_val_data_as_ptr(ptr)?;
+        let no_cell = self.builder.build_is_null(cell, "first_no_cell")?;
+        self.builder.build_conditional_branch(no_cell, slow_bb, cell_bb)?;
+
+        self.builder.position_at_end(cell_bb);
+        let head = self.emit_list_car(cell)?;
+        self.builder.build_call(self.rt.retain_fn, &[head.into()], "retain_head")?;
+        self.builder.build_unconditional_branch(merge_bb)?;
+
+        self.builder.position_at_end(slow_bb);
+        let slow = self.builder.build_call(self.rt.runtime_poly_first_fn, &[ptr.into()], "first")?
+            .try_as_basic_value().basic()
+            .ok_or(anyhow!("runtime_poly_first returned void"))?;
+        let slow_end = self.builder.get_insert_block()
+            .ok_or(anyhow!("emit_list_first_inline: no insertion block after the runtime call"))?;
+        self.builder.build_unconditional_branch(merge_bb)?;
+
+        self.builder.position_at_end(merge_bb);
+        let phi = self.builder.build_phi(ptr_type, "first")?;
+        phi.add_incoming(&[(&head, cell_bb), (&slow, slow_end)]);
+        Ok(phi.as_basic_value())
+    }
+
+    /// `empty?` of a boxed operand, inline for the case every seq walk hits:
+    /// a list is empty when its payload is null (`()` is a TAG_LIST with no
+    /// cons cell). A statically List-typed operand is just that load; an
+    /// unknown one tests the tag first and leaves everything else — vectors,
+    /// maps, strings, the not-a-collection error — to `runtime_poly_empty_q`.
+    /// Before this, the guard of every list walk was a runtime call.
+    fn emit_empty_q_boxed(&mut self, ptr: PointerValue<'ctx>, known_list: bool) -> Result<BasicValueEnum<'ctx>> {
+        let zero = self.ctx.i64_type().const_zero();
+        if known_list {
+            let data = self.lisp_val_data(ptr)?;
+            return Ok(self.builder.build_int_compare(IntPredicate::EQ, data, zero, "empty_q_list")?.into());
+        }
+        let current_fn = self.current_function
+            .ok_or(anyhow!("emit_empty_q_boxed called without current_function set"))?;
+        let list_bb = self.ctx.append_basic_block(current_fn, "empty_q_list");
+        let slow_bb = self.ctx.append_basic_block(current_fn, "empty_q_slow");
+        let merge_bb = self.ctx.append_basic_block(current_fn, "empty_q_merge");
+
+        let tag = self.lisp_val_tag(ptr)?;
+        let list_tag = self.ctx.i8_type().const_int(TAG_LIST as u64, false);
+        let is_list = self.builder.build_int_compare(IntPredicate::EQ, tag, list_tag, "empty_q_is_list")?;
+        self.builder.build_conditional_branch(is_list, list_bb, slow_bb)?;
+
+        self.builder.position_at_end(list_bb);
+        let data = self.lisp_val_data(ptr)?;
+        let list_empty = self.builder.build_int_compare(IntPredicate::EQ, data, zero, "empty_q_payload")?;
+        self.builder.build_unconditional_branch(merge_bb)?;
+
+        self.builder.position_at_end(slow_bb);
+        let raw = self.builder
+            .build_call(self.rt.runtime_poly_empty_q_fn, &[ptr.into()], "empty_q")?
+            .try_as_basic_value().basic()
+            .ok_or(anyhow!("runtime_poly_empty_q returned void"))?;
+        let slow_empty = self.builder.build_int_compare(IntPredicate::NE, raw.into_int_value(), zero, "empty_q_bit")?;
+        self.builder.build_unconditional_branch(merge_bb)?;
+
+        self.builder.position_at_end(merge_bb);
+        let phi = self.builder.build_phi(self.ctx.bool_type(), "empty_q")?;
+        phi.add_incoming(&[(&list_empty, list_bb), (&slow_empty, slow_bb)]);
+        Ok(phi.as_basic_value())
+    }
+
     /// A boxed Int or Float as an f64, decided by its tag: an Int promotes,
     /// anything else goes through the checked Float unbox.
     fn boxed_number_to_f64(&mut self, lisp_val_ptr: PointerValue<'ctx>) -> Result<FloatValue<'ctx>> {
@@ -4085,8 +4216,9 @@ the function batch was discarded and the session continues", f.name);
             Type::List(..) | Type::Vector(..) | Type::Map(..) | Type::Set(..) => {
                 let msg = format!(
                     "condition of type {ty} is always truthy — a collection is \
-                     never nil/false. If this asks whether it has elements, use \
-                     `(seq …)` or `(not (empty? …))`.");
+                     never nil/false, and `seq` is total (an empty collection \
+                     seqs to `()`, not nil). If this asks whether it has \
+                     elements, use `(not (empty? …))`.");
                 self.warn(msg);
                 Ok(self.ctx.bool_type().const_int(1, false))
             }
@@ -4157,6 +4289,22 @@ the function batch was discarded and the session continues", f.name);
         let is_truthy = self.builder.build_not(is_falsy, "is_truthy")?;
 
         Ok(is_truthy)
+    }
+
+    /// A stack slot in the current function's entry block. An alloca at the
+    /// builder's position inside a loop body is a dynamic alloca: it grows the
+    /// frame on every iteration and is freed only when the function returns.
+    fn entry_alloca<T: BasicType<'ctx>>(&self, ty: T, name: &str) -> Result<PointerValue<'ctx>> {
+        let entry = self.builder.get_insert_block()
+            .and_then(|bb| bb.get_parent())
+            .and_then(|f| f.get_first_basic_block())
+            .ok_or(anyhow!("entry_alloca: builder is not inside a function"))?;
+        let b = self.ctx.create_builder();
+        match entry.get_first_instruction() {
+            Some(first) => b.position_before(&first),
+            None => b.position_at_end(entry),
+        }
+        Ok(b.build_alloca(ty, name)?)
     }
 
     /// The emitted LLVM value alone — the common case.

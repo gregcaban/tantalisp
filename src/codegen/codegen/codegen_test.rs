@@ -5999,6 +5999,14 @@ mod codegen_test {
         assert_eq!(lisp.eval("(spin 200000 0)").unwrap(), "599997");
     }
 
+    #[test]
+    fn a_loop_building_a_literal_each_iteration_does_not_grow_the_stack() {
+        let mut lisp = new_bare();
+        lisp.eval("(def spin (fn [n acc] (if (> n 0) (spin (- n 1) (+ acc (count [n n]))) acc)))").unwrap();
+        assert_eq!(lisp.eval("(spin 200000 0)").unwrap(), "400000");
+        assert_eq!(lisp.eval("(loop [n 200000 acc 0] (if (> n 0) (recur (- n 1) (+ acc (count {:a n}))) acc))").unwrap(), "200000");
+    }
+
     /// A struct constructor's ORIGINAL declares a float field's param as
     /// `Numeric` so Int and Float callers both fit — and that param must be
     /// BOXED: there is no native "Int or Float", and with the canonical
