@@ -1022,10 +1022,14 @@ impl TypeApplicator {
             for (ii, instr) in bb.instructions.iter().enumerate() {
                 if let Instruction::TypeAssert { dest, value, .. }
                      | Instruction::Narrow { dest, value, .. } = instr {
-                    let vty = ns.lookup_ssa_type(value).cloned().unwrap_or(Type::Any);
-                    let dty = ns.lookup_ssa_type(&dest.id).cloned().unwrap_or(dest.ty.ty.clone());
-                    let action = match coerce(
-                        &TypeRep::of(vty.clone()), &TypeRep::of(dty.clone()))
+                    let from = ns.lookup_ssa_info(value)
+                        .map(|i| TypeRep { ty: i.ty.clone(), rep: i.rep })
+                        .unwrap_or_else(|| TypeRep::boxed(Type::Any));
+                    let to = ns.lookup_ssa_info(&dest.id)
+                        .map(|i| TypeRep { ty: i.ty.clone(), rep: i.rep })
+                        .unwrap_or_else(|| dest.ty.clone());
+                    let (vty, dty) = (from.ty.clone(), to.ty.clone());
+                    let action = match coerce(&from, &to)
                         .with_context(|| format!(
                             "TypeAssert {vty} -> {dty}: unboxed scalar mismatch \
                              should have been a meet contradiction"))?
@@ -1697,6 +1701,36 @@ mod lower_type_asserts_tests {
                 assert_eq!(*to, Type::Float);
             }
             other => panic!("expected Coerce, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn narrow_of_a_boxed_scalar_lowers_to_a_checked_unbox() {
+        // `(if m (g n m) 0)` where m is Int^Boxed (an AllBoxed clone's param, a
+        // record field, a `count` dest): the Narrow dest is Int in the canonical
+        // rep, so comparing canonical reps of the TYPES elided the narrow and
+        // aliased a boxed ptr into every use normalize_call_args had already
+        // judged native — the Tetris "ptr passed where the callee declares i1".
+        let mut ns = CompilationState::new();
+        ns.set_ssa_type_and_rep(SsaId(0), TypeRep::boxed(Type::Int));
+        ns.set_ssa_type(SsaId(1), Type::Int);
+
+        let mut f = one_block_fn(
+            vec![Instruction::Narrow { dest: tv(1, Type::Int), value: SsaId(0), truthy: true }],
+            SsaId(1),
+        );
+
+        TypeApplicator::lower_type_asserts(&mut ns, &mut f).unwrap();
+
+        let instrs = &f.blocks[0].instructions;
+        assert_eq!(instrs.len(), 1);
+        match &instrs[0] {
+            Instruction::Unbox { dest, value, expected_type } => {
+                assert_eq!(dest.id, SsaId(1));
+                assert_eq!(*value, SsaId(0));
+                assert_eq!(*expected_type, Type::Int);
+            }
+            other => panic!("expected Unbox, got {other:?}"),
         }
     }
 
