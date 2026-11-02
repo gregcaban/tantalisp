@@ -10,7 +10,7 @@ edition = "2024"
 anyhow = "1.0.100"
 atty = "0.2"
 clap = { version = "4.5.50", features = ["derive"] }
-inkwell = {version = "0.10.0", features = ["llvm18-1"] }
+inkwell = {version = "0.11.0", features = ["llvm23-1"] }
 rustyline = "14.0"
 imbl = "4"
 libloading = "0.9.0"
