@@ -307,3 +307,33 @@ fn int_channels_through_a_float_closure_do_not_trap() {
         "Int vector elements captured into Float math trap on a checked Float unbox",
     );
 }
+
+/// A local narrowed by `(if m …)` and passed on inside the branch, when `m`
+/// is a scalar the IR carries BOXED — a runtime-specialized clone's param, a
+/// record field, a `count` result. `Narrow`'s dest takes the canonical
+/// (native) rep; `lower_type_asserts` compared canonical reps of the two TYPES
+/// instead of the recorded reps, elided the narrow, and aliased the boxed ptr
+/// into a DirectCall argument `normalize_call_args` had already passed as
+/// native: "Call parameter type does not match function signature! ptr … i1".
+/// The Tetris frame loop (`handoff-docs/repro-2026-09-13-tetris/`) was this
+/// with `game-over`; by-value `Color` only pushed `frame` onto the dynamic
+/// path. FIXED 2026-11-02: the lowering coerces on the recorded reps.
+#[test]
+fn a_narrowed_boxed_scalar_is_unboxed_before_a_native_param() {
+    assert_survives(
+        "(defn g [n b] (if b n (- 0 n))) \
+         (defn f [n b] (if b (g n b) (+ 1 (g n b)))) \
+         (def h (if (= 1 1) f nil)) \
+         (println (list (h 5 true) (h 5 false)))",
+        "(5 -4)",
+        "a Bool param of an AllBoxed clone, narrowed by the if, reaches a native i1 param as a ptr",
+    );
+    assert_survives(
+        "(deftype P [x@Int]) \
+         (defn g [n] (+ n 1)) \
+         (defn f [p@P] (let [c (.x p)] (if c (g c) 0))) \
+         (println (f (P. 5)))",
+        "6",
+        "a record field (Int^boxed), narrowed by the if, reaches a native i64 param as a ptr",
+    );
+}
