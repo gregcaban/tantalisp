@@ -4,10 +4,11 @@ use std::sync::Mutex;
 
 use anyhow::{Result, anyhow, bail};
 use imbl::HashMap;
-use inkwell::{OptimizationLevel, llvm_sys::{core::{LLVMSetDataLayout, LLVMSetTarget}, error::{LLVMDisposeErrorMessage, LLVMErrorRef, LLVMGetErrorMessage}, orc2::{LLVMJITEvaluatedSymbol, LLVMJITSymbolFlags, LLVMJITSymbolGenericFlags::{LLVMJITSymbolGenericFlagsCallable, LLVMJITSymbolGenericFlagsExported}, LLVMOrcAbsoluteSymbols, LLVMOrcCSymbolMapPair, LLVMOrcCreateNewThreadSafeContext, LLVMOrcCreateNewThreadSafeModule, LLVMOrcDisposeMaterializationUnit, LLVMOrcDisposeThreadSafeContext, LLVMOrcExecutionSessionSetErrorReporter, LLVMOrcExecutorAddress, LLVMOrcJITDylibDefine, LLVMOrcJITTargetMachineBuilderCreateFromTargetMachine, LLVMOrcThreadSafeContextGetContext, LLVMOrcThreadSafeContextRef, lljit::{LLVMOrcCreateLLJIT, LLVMOrcCreateLLJITBuilder, LLVMOrcDisposeLLJIT, LLVMOrcLLJITAddLLVMIRModule, LLVMOrcLLJITBuilderRef, LLVMOrcLLJITBuilderSetJITTargetMachineBuilder, LLVMOrcLLJITGetDataLayoutStr, LLVMOrcLLJITGetExecutionSession, LLVMOrcLLJITGetMainJITDylib, LLVMOrcLLJITGetTripleString, LLVMOrcLLJITLookup, LLVMOrcLLJITMangleAndIntern, LLVMOrcLLJITRef}}, prelude::LLVMContextRef}, module::Module, targets::{CodeModel, InitializationConfig, RelocMode, Target, TargetMachine}};
+use inkwell::{OptimizationLevel, llvm_sys::{core::{LLVMContextCreate, LLVMSetDataLayout, LLVMSetTarget}, error::{LLVMDisposeErrorMessage, LLVMErrorRef, LLVMGetErrorMessage}, orc2::{LLVMJITEvaluatedSymbol, LLVMJITSymbolFlags, LLVMJITSymbolGenericFlags::{LLVMJITSymbolGenericFlagsCallable, LLVMJITSymbolGenericFlagsExported}, LLVMOrcAbsoluteSymbols, LLVMOrcCSymbolMapPair, LLVMOrcCreateNewThreadSafeContextFromLLVMContext, LLVMOrcCreateNewThreadSafeModule, LLVMOrcDisposeMaterializationUnit, LLVMOrcDisposeThreadSafeContext, LLVMOrcExecutionSessionSetErrorReporter, LLVMOrcExecutorAddress, LLVMOrcJITDylibDefine, LLVMOrcJITTargetMachineBuilderCreateFromTargetMachine, LLVMOrcThreadSafeContextRef, lljit::{LLVMOrcCreateLLJIT, LLVMOrcCreateLLJITBuilder, LLVMOrcDisposeLLJIT, LLVMOrcLLJITAddLLVMIRModule, LLVMOrcLLJITBuilderRef, LLVMOrcLLJITBuilderSetJITTargetMachineBuilder, LLVMOrcLLJITGetDataLayoutStr, LLVMOrcLLJITGetExecutionSession, LLVMOrcLLJITGetMainJITDylib, LLVMOrcLLJITGetTripleString, LLVMOrcLLJITLookup, LLVMOrcLLJITMangleAndIntern, LLVMOrcLLJITRef}}, prelude::LLVMContextRef}, module::Module, targets::{CodeModel, InitializationConfig, RelocMode, Target, TargetMachine}};
 pub struct LLJit {
     jit: LLVMOrcLLJITRef,
     tsc: LLVMOrcThreadSafeContextRef,
+    ctx: LLVMContextRef,
     /// collects errors from each operation via LLVMOrcExecutionSessionSetErrorReporter
     session_errors: Box<Mutex<Vec<String>>>,
     absolute_symbols: HashMap<String, u64>
@@ -60,7 +61,8 @@ impl LLJit {
             consume_error(err)?
         }
 
-        let tsc = unsafe { LLVMOrcCreateNewThreadSafeContext() };
+        let ctx = unsafe { LLVMContextCreate() };
+        let tsc = unsafe { LLVMOrcCreateNewThreadSafeContextFromLLVMContext(ctx) };
 
         let session_errors: Box<Mutex<Vec<String>>> = Box::new(Mutex::new(Vec::new()));
         unsafe {
@@ -71,7 +73,7 @@ impl LLJit {
             );
         }
 
-        Ok(LLJit { jit, tsc, session_errors, absolute_symbols: HashMap::new() })
+        Ok(LLJit { jit, tsc, ctx, session_errors, absolute_symbols: HashMap::new() })
     }
 
     /// Consume an operation's error, attaching any root-cause diagnostics the
@@ -101,7 +103,7 @@ impl LLJit {
     /// - The `OrcJit` must outlive every inkwell object built on this context; the leaked
     ///   wrapper's `'static` describes the wrapper, not the context.
     pub fn raw_context(&self) -> LLVMContextRef {
-        unsafe { LLVMOrcThreadSafeContextGetContext(self.tsc) }
+        self.ctx
     }
 
     /// Add one line's module.
