@@ -2976,8 +2976,9 @@ the function batch was discarded and the session continues", f.name);
         match (rep, ty) {
             (Rep::Native, Type::Float) => Ok(op_val.into_float_value()),
             // Nil: dead-branch operand, same rationale as get_int_operand.
-            (Rep::Boxed, Type::Float | Type::Any | Type::Union(_) | Type::Nil) => {
-                self.unbox_float(op_val.into_pointer_value())
+            (Rep::Boxed, Type::Float) => self.unbox_float(op_val.into_pointer_value()),
+            (Rep::Boxed, Type::Any | Type::Union(_) | Type::Nil) => {
+                self.boxed_number_to_f64(op_val.into_pointer_value())
             },
             _ => bail!("Unexpected value {}{} in get_float_operand — cannot produce an f64 from it", ty, rep)
         }

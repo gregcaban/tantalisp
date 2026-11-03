@@ -282,15 +282,14 @@ fn a_record_field_box_is_not_over_released() {
 /// Wolf3D bug (c), isolated (2026-09-24): Int colour channels through a
 /// closure doing Float math. `shade-table`'s lambda captures `rgb`, a
 /// `Vector<Int>`, and `(* (nth rgb 0) f)` with a Float `f` should coerce the
-/// Int; instead a checked Float unbox meets an Int box — "type assertion
-/// failed — value has tag 0, expected tag 11". Pre-existing (reproduces on
-/// `4847e67`); the sample works around it by writing the channels as Floats.
-/// Next experiment: `--debug` on this program, find the `shade-color` clone
-/// the lambda's call targets and the recorded types of its `f` argument.
-///
-///        cargo test --test known_footguns int_channels -- --ignored
+/// Int; instead a checked Float unbox met an Int box — "type assertion
+/// failed — value has tag 0, expected tag 11". FIXED 2026-11-02: not a
+/// capture bug — any BOXED `Any`/union operand of a Float-flavoured binop went
+/// through `unbox_float`, a one-tag check. `get_float_operand` now promotes a
+/// boxed number on its tag (`boxed_number_to_f64`), the rule the native float
+/// slot already followed. The field is read through `red`'s annotated param
+/// because `(.r x)` on a struct typed `Any` is a separate open bug (Wolf3D d).
 #[test]
-#[ignore]
 fn int_channels_through_a_float_closure_do_not_trap() {
     assert_survives(
         "(defnativestruct Color [r@U8 g@U8 b@U8 a@U8]) \
@@ -302,9 +301,22 @@ fn int_channels_through_a_float_closure_do_not_trap() {
          (defn shade-table [rgb k] \
            (into [] (map (fn [l] (shade-color rgb (* k (/ (+ l 1.0) LEVELS)))) (range LEVELS)))) \
          (def WALL_SHADES (into [] (map (fn [rgb] (shade-table rgb 1.0)) STYLES))) \
-         (println (.r (nth (nth WALL_SHADES 1) 7)))",
+         (defn red [c@Color] (.r c)) \
+         (println (red (nth (nth WALL_SHADES 1) 7)))",
         "40",
         "Int vector elements captured into Float math trap on a checked Float unbox",
+    );
+}
+
+#[test]
+fn a_boxed_int_operand_promotes_into_float_arithmetic() {
+    assert_survives(
+        "(defn t [x] ((fn [l] (* x 0.5)) 1)) \
+         (println (list (t 112) (* (first (list 112 \"a\")) 0.5) (< (first (list 112 \"a\")) 0.5) \
+                        (let [x 112] (map (fn [l] (* x 0.5)) (range 3)))))",
+        "(56.0 56.0 false (56.0 56.0 56.0))",
+        "a boxed Any holding an Int meets the Float flavour's one-tag unbox: \
+         a trap in a direct call, a silent nil per element under map",
     );
 }
 
