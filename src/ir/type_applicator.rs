@@ -6,7 +6,6 @@ use crate::ir::namespaces::{Namespaces, CORE_NAMESPACE_NAME};
 
 use super::instructions::{Function, InferredField, Instruction, SsaInfo, Terminator};
 use super::ir_types::{BlockId, Constant, FunctionId, Rep, SsaId, Type, TypeRep, TypedValue};
-#[cfg(test)]
 use super::ir_types::Operator;
 
 /// What it takes to move a value from one `(Type, Rep)` state to another.
@@ -876,23 +875,61 @@ impl TypeApplicator {
         // method table as a `MethodCall` the runtime dispatches on the
         // operands' tags (compiling the operator wrapper for those types on a
         // miss, so mixed numerics and user `Arith` impls both work), with an
-        // honestly `Any^boxed` dest. A `Numeric` on anything else — a `First`
+        // honestly `Any^boxed` dest. A comparison has a `Bool` dest, so its
+        // operands carry the same signal: when their numeric flavor is
+        // `Numeric` the `<` used to take the Int flavor and trap on a Float
+        // (`sort-by` with Float keys through a captured key fn); it now
+        // dispatches the same way, landing the boxed result into the
+        // comparison's own native `Bool` dest through a checked `Unbox` — the
+        // dest keeps its rep, so a `Branch` reading it (invisible to the
+        // RefCountOptimizer, which is why the builder only gives a BOXED
+        // condition a `Truthy` use) is not left reading a released box. A
+        // `Numeric` on
+        // anything else — a `First`
         // over a `List(Numeric)` — still resolves to Int, keeping the
         // instruction's forced rep (`runtime_poly_first` returns a pointer
         // whatever the type says). Must run before the return-type join below
         // so f.return_type is never Numeric.
         for bb in &mut f.blocks {
-            for i in &mut bb.instructions {
-                if !i.dest().is_some_and(|d| d.ty.ty == Type::Numeric) {
-                    continue;
-                }
-                if let Instruction::PrimOp { dest, op, args } = i {
-                    if let Some(method) = op.name().and_then(|n| nss.resolve_fqs(CORE_NAMESPACE_NAME, n)) {
+            let mut ii = 0;
+            while ii < bb.instructions.len() {
+                let rewrite = match &bb.instructions[ii] {
+                    Instruction::PrimOp { dest, op, args } => {
+                        let dynamic_result = match op {
+                            Operator::Lt | Operator::Gt | Operator::Le | Operator::Ge => {
+                                let arg_types: Vec<Type> = args.iter()
+                                    .map(|a| ns.lookup_ssa_type(a).cloned().unwrap_or(Type::Any))
+                                    .collect();
+                                (Operator::numeric_flavor(&arg_types) == Type::Numeric).then_some(Type::Bool)
+                            }
+                            _ => (dest.ty.ty == Type::Numeric).then_some(Type::Any),
+                        };
+                        dynamic_result
+                            .and_then(|ty| op.name().and_then(|n| nss.resolve_fqs(CORE_NAMESPACE_NAME, n)).map(|m| (ty, m)))
+                            .map(|(ty, method)| (ty, method, dest.clone(), args.clone()))
+                    }
+                    _ => None,
+                };
+                if let Some((ty, method, dest, args)) = rewrite {
+                    if ty == Type::Bool {
+                        let boxed = TypedValue::with_rep(SsaId(ns.next_ssa_id), TypeRep::boxed(Type::Bool));
+                        ns.next_ssa_id += 1;
+                        ns.set_ssa_type_and_rep(boxed.id, boxed.ty.clone());
+                        bb.instructions[ii] = Instruction::MethodCall { dest: boxed.clone(), method, args };
+                        bb.instructions.insert(ii + 1, Instruction::Unbox { dest, value: boxed.id, expected_type: Type::Bool });
+                        ii += 2;
+                    } else {
                         let dest = TypedValue::with_rep(dest.id, TypeRep::boxed(Type::Any));
                         ns.set_ssa_type_and_rep(dest.id, dest.ty.clone());
-                        *i = Instruction::MethodCall { dest, method, args: args.clone() };
-                        continue;
+                        bb.instructions[ii] = Instruction::MethodCall { dest, method, args };
+                        ii += 1;
                     }
+                    continue;
+                }
+                let i = &mut bb.instructions[ii];
+                ii += 1;
+                if !i.dest().is_some_and(|d| d.ty.ty == Type::Numeric) {
+                    continue;
                 }
                 let rep = i.dest_rep(&Type::Int);
                 if let Some(dest) = i.dest_mut() {

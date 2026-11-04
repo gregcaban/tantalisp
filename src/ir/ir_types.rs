@@ -1532,6 +1532,23 @@ impl Operator {
     }
 
 
+    pub(crate) fn numeric_flavor(arg_types: &[Type]) -> Type {
+        let known: Vec<&Type> = arg_types.iter()
+            .filter(|t| !matches!(t, Type::Bottom))
+            .collect();
+        if known.is_empty() {
+            // Every operand is ⊥ — this like is is F(⊥) of a recursive body, not
+            // an integer | Float add, we need to return Bottom to let type_inference converge on this type in Kleen iteration
+            Type::Bottom
+        } else if known.iter().any(|t| matches!(t, Type::Float)) {
+            Type::Float
+        } else if known.iter().all(|t| matches!(t, Type::Int)) {
+            Type::Int
+        } else {
+            Type::Numeric
+        }
+    }
+
     pub(crate) fn result_type(&self, arg_types: &[Type]) -> Type { 
         use Operator::*;
         // arg_type access helpers 
@@ -1551,22 +1568,7 @@ impl Operator {
         // it at once.
         let default_ty = |i: usize| arg_types.get(i).cloned();
         match self {
-            Add | Sub | Mul | Div | Mod => {
-                let known: Vec<&Type> = arg_types.iter()
-                    .filter(|t| !matches!(t, Type::Bottom))
-                    .collect();
-                if known.is_empty() {
-                    // Every operand is ⊥ — this like is is F(⊥) of a recursive body, not
-                    // an integer | Float add, we need to return Bottom to let type_inference converge on this type in Kleen iteration
-                    Type::Bottom
-                } else if known.iter().any(|t| matches!(t, Type::Float)) {
-                    Type::Float
-                } else if known.iter().all(|t| matches!(t, Type::Int)) {
-                    Type::Int
-                } else {
-                    Type::Numeric
-                }
-            },
+            Add | Sub | Mul | Div | Mod => Operator::numeric_flavor(arg_types),
             Lt | Gt | Eq | Le | Ge | Ne => Type::Bool,
             Or => Type::Bool,
             Not => {
