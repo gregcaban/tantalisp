@@ -4395,6 +4395,15 @@ mod codegen_test {
     }
 
     #[test]
+    fn comparison_on_any_operands_dispatches_at_runtime() {
+        let mut lisp = new_bare();
+        lisp.eval("(def lt (fn [k] ((fn [] (< (k 1.0) (k 2.0))))))").unwrap();
+        assert_eq!(lisp.eval("(lt (fn [x] x))").unwrap(), "true");
+        assert_eq!(lisp.eval("(lt (fn [x] (- 0.0 x)))").unwrap(), "false");
+        assert_eq!(lisp.eval("(if (lt (fn [x] x)) 1 2)").unwrap(), "1");
+    }
+
+    #[test]
     fn test_an_explicit_annotation_registers_a_mixed_arithmetic_row() {
         // Homogeneous-by-default is a DEFAULT, not a rule: annotating a
         // non-receiver param writes that position into the dispatch tuple, so

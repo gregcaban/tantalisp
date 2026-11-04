@@ -308,6 +308,22 @@ fn int_channels_through_a_float_closure_do_not_trap() {
     );
 }
 
+/// Wolf3D bug (g): `(sort-by f coll)` with Float keys answered its input
+/// unsorted. `sort-by`'s comparator calls the CAPTURED `f`, so both operands
+/// of its `<` are indirect-call results typed `Any`; with no Float operand in
+/// sight codegen took the Int flavour, the checked unbox trapped on the Float
+/// key, `<` answered nil at every comparison and the merge kept the input
+/// order. FIXED 2026-11-03: a comparison whose operands have no static numeric
+/// flavour dispatches at runtime, as arithmetic on `Any` operands already did.
+#[test]
+fn sort_by_with_float_keys_sorts() {
+    assert_survives(
+        "(println (list (sort-by (fn [x] (- 0.0 x)) [1.0 3.0 2.0]) (sort-by (fn [x] x) (list 2.5 1.5))))",
+        "((3.0 2.0 1.0) (1.5 2.5))",
+        "a comparison of two Any operands takes the Int flavour and traps on a Float",
+    );
+}
+
 #[test]
 fn a_boxed_int_operand_promotes_into_float_arithmetic() {
     assert_survives(
