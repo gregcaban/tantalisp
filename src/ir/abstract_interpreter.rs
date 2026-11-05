@@ -427,11 +427,14 @@ impl<'n> AbstractInterpreter<'n> {
 
     fn run_worklist(&mut self, function: &Function) -> Result<()> {
         let mut worklist = VecDeque::new();
+        let mut queued = HashSet::new();
         let mut visited = HashSet::new();
         let mut iterations = 0;
         worklist.push_back(function.entry_block);
+        queued.insert(function.entry_block);
 
         while let Some(bb_id) = worklist.pop_front() {
+            queued.remove(&bb_id);
             // A block's first processing is a change to every successor: a
             // successor's phi that ran earlier read this block's values as
             // `Bottom` (not yet in `typed`), even if the values' types match
@@ -441,7 +444,9 @@ impl<'n> AbstractInterpreter<'n> {
 
             if let Some(bb) = function.find_bloc(bb_id) {
                 for successor_id in bb.terminator.successors() {
-                    if first_visit || type_changed || !visited.contains(&successor_id) {
+                    if (first_visit || type_changed || !visited.contains(&successor_id))
+                        && queued.insert(successor_id)
+                    {
                         worklist.push_back(successor_id);
                     }
                 }
