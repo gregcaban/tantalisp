@@ -4387,6 +4387,17 @@ mod codegen_test {
     /// their runtime tags instead of assuming Int: the §5e Int fallback used
     /// to trap the moment one of them held a Float.
     #[test]
+    fn a_long_chain_of_conditional_bindings_converges() {
+        let mut lisp = new_bare();
+        let binds: Vec<String> = (1..=14)
+            .map(|i| format!("a{i} (if c (+ a{} 1) a{})", i - 1, i - 1))
+            .collect();
+        lisp.eval(&format!("(def f (fn [c] (let [a0 0 {}] a14)))", binds.join(" "))).unwrap();
+        assert_eq!(lisp.eval("(f true)").unwrap(), "14");
+        assert_eq!(lisp.eval("(f false)").unwrap(), "0");
+    }
+
+    #[test]
     fn arithmetic_on_any_operands_dispatches_at_runtime() {
         let mut lisp = new_bare();
         lisp.eval("(def step (fn [a] (+ a 1)))").unwrap();
@@ -4640,6 +4651,25 @@ mod codegen_test {
         let xs0 = lisp.global_refcount("xs").unwrap();
         lisp.eval("(def g (fn [c] (let [k xs] (if c (count k) 1))))").unwrap();
         for form in ["(g false)", "(g false)", "(g true)", "(g false)"] {
+            lisp.eval(form).unwrap();
+            assert_eq!(lisp.global_refcount("xs").unwrap(), xs0, "{form} moved xs's refcount");
+        }
+    }
+
+    /// An owned value flowing into a phi while still live after the merge
+    /// keeps its own reference, so the phi gets a retained one. `(or a 5)`
+    /// is `(let [v a] (if v v 5))`: `a` used to be released at its last use
+    /// AND through `m`, freeing the box both still aliased. A second phi
+    /// taking the same value on one edge (`(loop [x a y a] …)`) is the
+    /// same transfer counted twice.
+    #[test]
+    fn a_phi_input_used_after_the_merge_is_not_double_released() {
+        let mut lisp = new_bare();
+        lisp.eval("(def xs (list 1 2))").unwrap();
+        let xs0 = lisp.global_refcount("xs").unwrap();
+        lisp.eval("(def g (fn [c] (let [a xs m (if c a (list 9))] (list (count m) (count a)))))").unwrap();
+        lisp.eval("(def h (fn [n] (let [a xs] (loop [x a y a i n] (if (> i 0) (recur y x (- i 1)) (count x))))))").unwrap();
+        for form in ["(g true)", "(g false)", "(h 0)", "(h 3)"] {
             lisp.eval(form).unwrap();
             assert_eq!(lisp.global_refcount("xs").unwrap(), xs0, "{form} moved xs's refcount");
         }

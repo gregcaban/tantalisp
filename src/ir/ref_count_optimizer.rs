@@ -257,12 +257,24 @@ impl RefCountOptimizer {
             }
         }
 
+        // An OWNED phi input transfers its +1 only if it dies on the edge:
+        // one still live in the merge block (`(let [m (or a 5)] … a …)`)
+        // keeps its reference and is released at its own last use, so the
+        // phi needs one of its own — as does a second phi taking the same
+        // value on the same edge.
         let mut retain_at_block_end: HashMap<BlockId, Vec<SsaId>> = HashMap::new();
         for bb in &f.blocks {
+            let mut moved: HashSet<(BlockId, SsaId)> = HashSet::new();
             for i in &bb.instructions {
                 if let Instruction::Phi { incoming, .. } = i {
                     for (val, pred) in incoming {
-                        if borrowed_ids.contains(val) && needs_rc(val) {
+                        if !needs_rc(val) {
+                            continue;
+                        }
+                        if borrowed_ids.contains(val)
+                            || live.live_in[&bb.id].contains(val)
+                            || !moved.insert((*pred, *val))
+                        {
                             retain_at_block_end.entry(*pred).or_default().push(*val);
                         }
                     }
@@ -731,6 +743,38 @@ mod ref_count_optimizer_tests {
             "Sanity check: Should not have absurd number of releases, got {}",
             release_count
         );
+    }
+
+    #[test]
+    fn a_phi_input_still_live_after_the_merge_is_retained_on_its_edge() {
+        let mut ir = source_to_ir(r#"
+            (def f (fn [c] (let [a (list 1 2) m (if c a (list 9))] (list (car a) (car m)))))
+        "#).unwrap();
+        let mut opt = RefCountOptimizer::new();
+        opt.process(&mut ir).unwrap();
+
+        let mut checked = 0;
+        for f in ir.functions.values() {
+            for bb in &f.blocks {
+                for i in &bb.instructions {
+                    let Instruction::Phi { incoming, .. } = i else { continue };
+                    for (val, pred) in incoming {
+                        let used_after = f.blocks.iter()
+                            .flat_map(|b| &b.instructions)
+                            .filter(|j| !matches!(j, Instruction::Phi { .. } | Instruction::Retain { .. } | Instruction::Release { .. }))
+                            .any(|j| j.uses().contains(val));
+                        if !used_after {
+                            continue;
+                        }
+                        let retained = f.find_bloc(*pred).unwrap().instructions.iter()
+                            .any(|j| matches!(j, Instruction::Retain { value } if value == val));
+                        assert!(retained, "phi input {val:?} is used after the merge but {pred:?} does not retain it:\n{ir}");
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(checked, 1);
     }
 
     #[test]
