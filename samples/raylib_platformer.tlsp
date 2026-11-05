@@ -1,0 +1,322 @@
+;; A small platformer on raylib with Kenney's CC0 "Pixel Platformer" sprites
+;; (samples/assets/pixel-platformer, see its README.md).
+;;
+;;   DYLD_FALLBACK_LIBRARY_PATH=$(brew --prefix)/lib tantalisp --file samples/raylib_platformer.tlsp
+;;
+;; Run from the repository root (asset paths are relative to it).
+;;
+;; Left/Right or A/D run, Space/Up/W jump, jump on an enemy to stomp it,
+;; touching one from the side kills you, collect coins, reach the flag.
+;; R restarts, ESC/close quits.
+;;
+;; Design note: `step` is deliberately ONE big function. It takes the
+;; GameState record plus the input flags and threads ~35 interdependent `let`
+;; bindings (movement, tile collision, enemies, stomps, coins, camera, score)
+;; through many `if`/`and`/`or`/`cond` merges, reusing values after the
+;; merges, and returns a new GameState. It exercises two compiler fixes: the
+;; inference worklist no longer visits a merge block once per queued arm (it
+;; used to fail with "Type inference pass did not converge"), and an owned
+;; boxed value flowing into a merge and used afterwards is no longer released
+;; twice. Do not split it into small pipeline functions.
+;;
+;; MAX_FRAMES > 0 stops the loop after that many frames (and prints timings);
+;; SHOT_FRAME > 0 saves a screenshot to SHOT_PATH at that frame; AUTOPLAY
+;; scripts the input (run right, jump periodically).
+
+(ns samples.raylib_platformer
+  (:import-native ["raylib" :include-path ["/usr/local/include"]
+                   :refer [InitWindow CloseWindow WindowShouldClose SetTargetFPS
+                           BeginDrawing EndDrawing ClearBackground DrawRectangle DrawText
+                           IsKeyDown IsKeyPressed LoadTexture UnloadTexture
+                           DrawTexturePro TakeScreenshot BeginMode2D EndMode2D
+                           KEY_LEFT KEY_RIGHT KEY_UP KEY_SPACE KEY_A KEY_D KEY_W KEY_R WHITE]]))
+
+(defnative floor [x@F64] F64)
+(defnative lround [x@F64] I64)
+
+(def T0 (nano-time))
+(def MAX_FRAMES 0)
+(def SHOT_FRAME 0)
+(def SHOT_PATH "platformer.png")
+(def AUTOPLAY false)
+
+(def SCREEN_W 800)
+(def SCREEN_H 450)
+(def S 3)
+(def TILE 18)
+(def VIEW_W 266.0)
+
+(def PW 12.0)
+(def PH 16.0)
+(def EW 14.0)
+(def EH 14.0)
+(def RUN 1.6)
+(def GRAV 0.35)
+(def JUMP -6.2)
+(def BOUNCE -4.0)
+(def MAXFALL 8.0)
+(def PATROL 0.5)
+
+(def SKY (Color. 135 206 235 255))
+(def HUD_BG (Color. 0 0 0 120))
+(def HUD_FG (Color. 255 255 255 255))
+(def DEAD_FG (Color. 255 90 90 255))
+(def WIN_FG (Color. 255 230 80 255))
+
+(def LEVEL
+  ["............................................................"
+   "............................................................"
+   "............................................................"
+   ".................o.o............ooo........................."
+   "................=====...........=====......................."
+   "............o.................o................o............"
+   "..P.....o.e.......e........o.....e.........e............F..."
+   "############..#########..####..#######..######..############"
+   "############..#########..####..#######..######..############"])
+
+(def H (count LEVEL))
+(def W (count (nth LEVEL 0)))
+(def FALL_Y (* (+ H 2) TILE))
+
+(defn tile-ch [c r]
+  (cond (or (< c 0) (>= c W)) \#
+        (or (< r 0) (>= r H)) \.
+        :else (nth (nth LEVEL r) c)))
+
+(defn solid-tile? [c r]
+  (let [ch (tile-ch c r)] (or (= ch \#) (= ch \=))))
+
+(defn tile-of [v] (lround (floor (/ v 18.0))))
+
+(defn point-solid? [x y] (solid-tile? (tile-of x) (tile-of y)))
+
+(defn box-solid? [x y]
+  (or (point-solid? x y)
+      (point-solid? (- (+ x PW) 0.01) y)
+      (point-solid? x (- (+ y PH) 0.01))
+      (point-solid? (- (+ x PW) 0.01) (- (+ y PH) 0.01))))
+
+(defn cells-of [ch]
+  (reduce (fn [acc r]
+            (reduce (fn [acc2 c] (if (= (tile-ch c r) ch) (conj acc2 [c r]) acc2)) acc (range W)))
+          [] (range H)))
+
+(def COIN_CELLS (cells-of \o))
+(def ENEMY_CELLS (cells-of \e))
+(def START_CELL (first (cells-of \P)))
+(def FLAG_CELL (first (cells-of \F)))
+(def GOAL_X (* (nth FLAG_CELL 0) 18.0))
+
+(deftype Enemy [x@Float y@Float dir@Float alive@Bool])
+
+(deftype GameState [px@Float py@Float vx@Float vy@Float ground@Bool face@Float
+                     coins@[Any] enemies@[Any] score@Int status@Int frame@Int cam@Float])
+
+(defn spawn-enemy [cell]
+  (Enemy. (* (nth cell 0) 18.0) (+ (* (nth cell 1) 18.0) 4.0) -1.0 true))
+
+(defn new-game []
+  (GameState. (+ (* (nth START_CELL 0) 18.0) 3.0) (+ (* (nth START_CELL 1) 18.0) 2.0)
+              0.0 0.0 false 1.0
+              (into [] (map (fn [c] 0) COIN_CELLS))
+              (into [] (map spawn-enemy ENEMY_CELLS))
+              0 0 0 0.0))
+
+;; ---- enemies ----
+
+(defn patrol [e@Enemy]
+  (if (.alive e)
+    (let [d (.dir e)
+          nx (+ (.x e) (* d PATROL))
+          front (if (> d 0.0) (+ nx EW) nx)
+          wall (point-solid? front (+ (.y e) 7.0))
+          floor-ahead (point-solid? front (+ (.y e) EH 1.0))]
+      (if (or wall (not floor-ahead))
+        (Enemy. (.x e) (.y e) (- 0.0 d) true)
+        (Enemy. nx (.y e) d true)))
+    e))
+
+(defn overlaps? [px py e@Enemy]
+  (and (.alive e)
+       (< px (+ (.x e) EW)) (> (+ px PW) (.x e))
+       (< py (+ (.y e) EH)) (> (+ py PH) (.y e))))
+
+(defn stomps? [px py vy e@Enemy]
+  (and (overlaps? px py e) (> vy 0.0) (< (+ py PH) (+ (.y e) 10.0))))
+
+(defn kills? [px py vy e@Enemy]
+  (and (overlaps? px py e) (not (stomps? px py vy e))))
+
+(defn kill [e@Enemy] (Enemy. (.x e) (.y e) (.dir e) false))
+
+(defn touches-coin? [px py i]
+  (let [cell (nth COIN_CELLS i)
+        cx (+ (* (nth cell 0) 18.0) 3.0)
+        cy (+ (* (nth cell 1) 18.0) 3.0)]
+    (and (< px (+ cx 12.0)) (> (+ px PW) cx) (< py (+ cy 12.0)) (> (+ py PH) cy))))
+
+(defn clamp-cam [v] (max2 0.0 (min2 (- (* W 18.0) VIEW_W) v)))
+
+;; ---- the big step ----
+
+(defn step [s left right jump restart]
+  (if (not (= (.status s) 0))
+    (if restart (new-game) s)
+    (let [px (.px s)
+          py (.py s)
+          vx (.vx s)
+          vy (.vy s)
+          grounded (.ground s)
+          dir (cond right 1.0 left -1.0 :else 0.0)
+          vx1 (+ vx (* 0.3 (- (* dir RUN) vx)))
+          jumped (and jump grounded)
+          vy1 (if jumped JUMP (min2 MAXFALL (+ vy GRAV)))
+          nx (+ px vx1)
+          hit-x (box-solid? nx py)
+          px2 (if hit-x px nx)
+          vx2 (if hit-x 0.0 vx1)
+          ny (+ py vy1)
+          hit-y (box-solid? px2 ny)
+          landed (and hit-y (> vy1 0.0))
+          py2 (cond (not hit-y) ny
+                    landed (- (* (tile-of (+ ny PH)) 18.0) PH)
+                    :else (* (+ (tile-of ny) 1) 18.0))
+          vy2 (if hit-y 0.0 vy1)
+          face (if (> (abs vx2) 0.1) (if (> vx2 0.0) 1.0 -1.0) (.face s))
+          moved (into [] (map (fn [e] (patrol e)) (.enemies s)))
+          stomped (into [] (filter (fn [e] (stomps? px2 py2 vy1 e)) moved))
+          killers (into [] (filter (fn [e] (kills? px2 py2 vy1 e)) moved))
+          victim (or (get stomped 0) (get killers 0))
+          hurt (and (not (empty? killers)) (empty? stomped))
+          survivors (into [] (map (fn [e] (if (stomps? px2 py2 vy1 e) (kill e) e)) moved))
+          stomp-n (count stomped)
+          old-coins (.coins s)
+          coins (into [] (map (fn [i] (if (or (= (nth old-coins i) 1) (touches-coin? px2 py2 i)) 1 0))
+                              (range (count old-coins))))
+          got (- (reduce + 0 coins) (reduce + 0 old-coins))
+          touched (not (nil? victim))
+          vy3 (if (and touched (not hurt)) BOUNCE vy2)
+          fell (> py2 FALL_Y)
+          reached (> (+ px2 PW) GOAL_X)
+          dead (or hurt fell)
+          status (cond dead 1 reached 2 :else 0)
+          cam-goal (- (+ px2 6.0) (/ VIEW_W 2.0))
+          cam (clamp-cam (+ (.cam s) (* 0.12 (- cam-goal (.cam s)))))
+          score (+ (.score s) (* 10 got) (* 50 stomp-n))]
+      (GameState. px2 py2 vx2 vy3 landed face coins survivors
+                  score status (+ (.frame s) 1) cam))))
+
+;; ---- drawing ----
+
+(defn draw-sprite [tex@Texture sx sy sw sh dx dy dw dh]
+  (DrawTexturePro tex (Rectangle. sx sy sw sh) (Rectangle. dx dy dw dh) (Vector2. 0 0) 0 WHITE))
+
+(defn draw-tile [tex@Texture idx wx wy]
+  (draw-sprite tex (* (mod idx 20) 18) (* (quot idx 20) 18) 18 18 wx wy 18 18))
+
+(defn draw-char [tex@Texture idx flip wx wy]
+  (draw-sprite tex (* (mod idx 9) 24) (* (quot idx 9) 24) (* flip 24) 24 wx wy 24 24))
+
+(defn tile-index [c r]
+  (let [ch (tile-ch c r)]
+    (cond (= ch \#) (if (solid-tile? c (- r 1)) 25 1)
+          (= ch \=) 6
+          :else -1)))
+
+(defn draw-level [tex@Texture cam]
+  (let [c0 (max2 0 (- (tile-of cam) 1))]
+    (dotimes [dc 17]
+      (dotimes [r H]
+        (let [c (+ c0 dc)
+              idx (tile-index c r)]
+          (if (>= idx 0) (draw-tile tex idx (* c 18.0) (* r 18.0)) nil))))))
+
+(defn draw-coins [tex@Texture coins]
+  (dotimes [i (count coins)]
+    (if (= (nth coins i) 0)
+      (let [cell (nth COIN_CELLS i)]
+        (draw-tile tex 151 (* (nth cell 0) 18.0) (* (nth cell 1) 18.0)))
+      nil)))
+
+(defn draw-enemy [tex@Texture e@Enemy n]
+  (if (.alive e)
+    (draw-char tex (if (< (mod (quot n 12) 2) 1) 18 19) (if (> (.dir e) 0.0) -1 1)
+               (- (.x e) 5.0) (- (.y e) 10.0))
+    nil))
+
+;; a let-bound `e@Enemy` inside this lambda loses the captured `enemies`
+;; (scratchpad r4c.tlsp: "undefined variable"), so the annotation lives on draw-enemy
+(defn draw-enemies [tex@Texture enemies n]
+  (dotimes [i (count enemies)]
+    (draw-enemy tex (nth enemies i) n)))
+
+(defn draw-flag [tex@Texture]
+  (draw-tile tex 111 GOAL_X (* (- (nth FLAG_CELL 1) 1) 18.0))
+  (draw-tile tex 131 GOAL_X (* (nth FLAG_CELL 1) 18.0)))
+
+(defn draw-player [tex@Texture s@GameState]
+  (draw-char tex (cond (= (.status s) 1) 9
+                       (not (.ground s)) 1
+                       :else (if (< (mod (quot (.frame s) 8) 2) 1) 0 1))
+             (if (> (.face s) 0.0) 1 -1)
+             (- (.px s) 6.0) (- (.py s) 8.0)))
+
+(defn draw-hud [s@GameState]
+  (DrawRectangle 0 0 SCREEN_W 30 HUD_BG)
+  (DrawText (str "SCORE " (.score s)) 10 6 20 HUD_FG)
+  (DrawText (str "COINS " (reduce + 0 (.coins s)) "/" (count (.coins s))) 200 6 20 HUD_FG)
+  (DrawText "ARROWS/SPACE  R RESTART" 480 8 16 HUD_FG)
+  (cond (= (.status s) 1) (DrawText "YOU DIED - PRESS R" 270 200 30 DEAD_FG)
+        (= (.status s) 2) (DrawText "YOU WIN! - PRESS R" 270 200 30 WIN_FG)
+        :else nil))
+
+(defn draw-frame [tiles@Texture chars@Texture s@GameState]
+  (BeginDrawing)
+  (ClearBackground SKY)
+  (BeginMode2D (Camera2D. (Vector2. 0.0 0.0) (Vector2. (.cam s) 0.0) 0.0 S))
+  (draw-level tiles (.cam s))
+  (draw-flag tiles)
+  (draw-coins tiles (.coins s))
+  (draw-enemies chars (.enemies s) (.frame s))
+  (draw-player chars s)
+  (EndMode2D)
+  (draw-hud s)
+  (EndDrawing))
+
+;; ---- input and loop ----
+
+(defn foe-ahead? [px e@Enemy]
+  (and (.alive e) (> (- (.x e) px) 0.0) (< (- (.x e) px) 60.0)))
+
+(defn bot-jump [s@GameState]
+  (let [ahead (+ (.px s) 16.0)
+        gap (not (point-solid? ahead (+ (.py s) 17.0)))
+        wall (point-solid? ahead (+ (.py s) 8.0))]
+    (or gap wall (any (fn [e] (foe-ahead? (.px s) e)) (.enemies s)))))
+
+(defn input-left [s] (and (not AUTOPLAY) (or (IsKeyDown KEY_LEFT) (IsKeyDown KEY_A))))
+(defn input-right [s] (if AUTOPLAY true (or (IsKeyDown KEY_RIGHT) (IsKeyDown KEY_D))))
+(defn input-jump [s]
+  (if AUTOPLAY (bot-jump s) (or (IsKeyDown KEY_SPACE) (IsKeyDown KEY_UP) (IsKeyDown KEY_W))))
+
+(defn frame [tiles@Texture chars@Texture s n]
+  (if (or (WindowShouldClose) (and (> MAX_FRAMES 0) (>= n MAX_FRAMES)))
+    s
+    (let [s2 (step s (input-left s) (input-right s) (input-jump s) (IsKeyPressed KEY_R))]
+      (draw-frame tiles chars s2)
+      (if (and (> SHOT_FRAME 0) (= n SHOT_FRAME)) (TakeScreenshot SHOT_PATH) nil)
+      (if (= n 0) (println (str "first frame ms " (quot (- (nano-time) T0) 1000000))) nil)
+      (frame tiles chars s2 (+ n 1)))))
+
+(InitWindow SCREEN_W SCREEN_H "tantalisp platformer")
+(SetTargetFPS 60)
+(def TILES (LoadTexture "samples/assets/pixel-platformer/Tilemap/tilemap_packed.png"))
+(def CHARS (LoadTexture "samples/assets/pixel-platformer/Tilemap/tilemap-characters_packed.png"))
+(def FINAL (frame TILES CHARS (new-game) 0))
+(if (> MAX_FRAMES 0)
+  (println (str "frames " (.frame FINAL) " status " (.status FINAL) " score " (.score FINAL)
+                " ms " (quot (- (nano-time) T0) 1000000)))
+  nil)
+(UnloadTexture TILES)
+(UnloadTexture CHARS)
+(CloseWindow)
