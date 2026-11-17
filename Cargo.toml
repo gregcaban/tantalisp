@@ -17,6 +17,9 @@ libloading = "0.9.0"
 clang-sys = { version = "1", features = ["runtime", "clang_14_0"] }
 libffi = { version = "5", features = ["system"] }
 
+[build-dependencies]
+cc = "1"
+
 [profile.test]
 # Measured 2026-08-25: one full-prelude test 11.2s -> see close-out handoff.
 # opt-level alone; debug-assertions and overflow-checks stay ON (inherited).

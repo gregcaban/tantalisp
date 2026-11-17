@@ -6571,4 +6571,66 @@ mod codegen_test {
         assert!(warnings.iter().any(|w| w.contains("overriding") && w.contains("len")), "{warnings:?}");
         assert_eq!(lisp.eval(r#"(len "abc")"#).unwrap(), "2");
     }
+
+    // --- runtime traps abandon the form -----------------------------------
+
+    #[test]
+    fn a_trap_abandons_the_rest_of_the_form() {
+        let mut lisp = new_bare();
+        let err = lisp.eval("(do (def flag 1) (first '()) (def flag 2))").unwrap_err().to_string();
+        assert!(err.contains("first"), "{err}");
+        assert_eq!(lisp.eval("flag").unwrap(), "1");
+    }
+
+    #[test]
+    fn error_abandons_the_form() {
+        let mut lisp = new_bare();
+        let err = lisp.eval(r#"(do (error "boom") (def after 1))"#).unwrap_err().to_string();
+        assert!(err.contains("boom"), "{err}");
+        assert!(lisp.eval("after").is_err());
+    }
+
+    #[test]
+    fn a_trap_under_map_fails_the_form_instead_of_yielding_nil() {
+        let mut lisp = new_lisp();
+        lisp.eval("(def hits (make-array Int 1))").unwrap();
+        let err = lisp.eval("(map (fn [x] (do (aset! hits 0 (+ (aget hits 0) 1)) (nth [1] x))) (list 5 0 0))")
+            .unwrap_err().to_string();
+        assert!(err.contains("nth"), "{err}");
+        assert_eq!(lisp.eval("(aget hits 0)").unwrap(), "1");
+        assert_eq!(lisp.eval("(map (fn [x] (nth [1 2] x)) (list 0 1))").unwrap(), "(1 2)");
+    }
+
+    #[test]
+    fn a_trap_inside_a_dynamically_specialized_call_is_raised_through_it() {
+        let mut lisp = new_lisp();
+        lisp.eval("(def hits (make-array Int 1))").unwrap();
+        lisp.eval("(def g (fn [x] (let [v (nth x 5)] (aset! hits 0 (+ (aget hits 0) 1)) v)))").unwrap();
+        let err = lisp.eval("(map g (list [1] [2]))").unwrap_err().to_string();
+        assert!(err.contains("nth"), "{err}");
+        assert_eq!(lisp.eval("(aget hits 0)").unwrap(), "0");
+        assert_eq!(lisp.eval("(g [0 1 2 3 4 5 6])").unwrap(), "5");
+    }
+
+    #[test]
+    fn a_trap_inside_a_dynamically_dispatched_method_is_raised_through_it() {
+        let mut lisp = new_bare();
+        lisp.eval("(defprotocol Head (head [x]))").unwrap();
+        lisp.eval("(deftype Cell [v])").unwrap();
+        lisp.eval("(def hits (make-array Int 1))").unwrap();
+        lisp.eval("(extend-type Cell Head (head [c] (let [v (first (.v c))] (aset! hits 0 1) v)))").unwrap();
+        let err = lisp.eval("(head (first (list (Cell '()) 1)))").unwrap_err().to_string();
+        assert!(err.contains("first"), "{err}");
+        assert_eq!(lisp.eval("(aget hits 0)").unwrap(), "0");
+        assert_eq!(lisp.eval("(head (first (list (Cell (list 7)) 1)))").unwrap(), "7");
+    }
+
+    #[test]
+    fn a_trapping_loop_stops_at_the_first_trap() {
+        let mut lisp = new_bare();
+        lisp.eval("(def hits (make-array Int 1))").unwrap();
+        lisp.eval("(def spin (fn [n] (if (> n 0) (do (first '()) (aset! hits 0 (+ (aget hits 0) 1)) (spin (- n 1))) nil)))").unwrap();
+        assert!(lisp.eval("(spin 100000000)").is_err());
+        assert_eq!(lisp.eval("(aget hits 0)").unwrap(), "0");
+    }
 }
