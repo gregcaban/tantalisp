@@ -198,3 +198,19 @@ fn reduce_combiner_capturing_int() {
         "60",
     );
 }
+
+#[test]
+fn annotated_let_inside_a_lambda_keeps_the_lambdas_captures() {
+    assert_evals(
+        "(do (defn f [xs] (map (fn [i] (let [e@Int (nth xs i)] (+ e 1))) (range 2))) (f [1 2]))",
+        "(2 3)",
+    );
+}
+
+#[test]
+fn annotated_let_binding_shadows_a_capture_inside_a_lambda() {
+    assert_evals(
+        "(do (defn f [xs e] (map (fn [i] (let [e@Int (nth xs i) k (+ e 1)] k)) (range 2))) (f [1 2] 100))",
+        "(2 3)",
+    );
+}

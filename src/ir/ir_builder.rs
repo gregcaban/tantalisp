@@ -2471,9 +2471,11 @@ impl<'n> IrLoweringContext<'n> {
                     [head, SExpr::Vector(bindings), body @ ..] if is_let(head) => {
                         let mut new_bound = bound.clone();
                         for pair in bindings.chunks(2) {
-                            if let [SExpr::Symbol(_, name), val_expr] = pair {
+                            if let [target, val_expr] = pair {
                                 self.free_var_collector(val_expr, &new_bound, free); // value expr sees outer bound + bindings defined before itself
-                                new_bound.insert(name.clone()); // `name` is visible for further val_expr in further bindings
+                                if let Some(name) = Self::binding_name(target) {
+                                    new_bound.insert(name.to_string()); // `name` is visible for further val_expr in further bindings
+                                }
                             }
                         }
                         for body_expr in body {
