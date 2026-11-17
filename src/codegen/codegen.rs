@@ -697,11 +697,14 @@ impl<'ctx> CodeGen<'ctx> {
 
             // Guard restores the previous handle on drop (success, `?`, or panic).
             let _handle_scope = self.setup_compiler_handle(tantalisp_ptr);
-            let lisp_val_ptr = main_fn();
+            let lisp_val_ptr = runtime::trap::protected(|| main_fn());
 
             if let Some(err) = runtime::take_runtime_error() {
                 bail!(err);
             }
+            let Ok(lisp_val_ptr) = lisp_val_ptr else {
+                bail!("runtime trap without a recorded error");
+            };
             if lisp_val_ptr.is_null() {
                 bail!("JIT returned null pointer");
             }
@@ -742,11 +745,14 @@ impl<'ctx> CodeGen<'ctx> {
 
             // Guard restores the previous handle on drop (success, `?`, or panic).
             let _handle_scope = self.setup_compiler_handle(tantalisp_ptr);
-            let lisp_val_ptr = main_fn();
+            let lisp_val_ptr = runtime::trap::protected(|| main_fn());
 
             if let Some(err) = runtime::take_runtime_error() {
                 bail!(err);
             }
+            let Ok(lisp_val_ptr) = lisp_val_ptr else {
+                bail!("runtime trap without a recorded error");
+            };
             if lisp_val_ptr.is_null() {
                 bail!("JIT returned null pointer");
             }
@@ -4442,8 +4448,8 @@ the function batch was discarded and the session continues", f.name);
     }
 
     /// The one block-splitting trap: branch on `ok`; on the trap arm call
-    /// `handler` (which records the error, per the runtime's graceful-trap
-    /// contract), return a benign value from the current function, and
+    /// `handler`, which records the error and abandons the form (the benign
+    /// return after it runs only when no `protected` frame is active), and
     /// continue codegen in the ok block. Re-points the IR block map so
     /// successor phis cite the post-split block as their predecessor.
     fn trap_unless(&mut self, ok: IntValue<'ctx>, handler: FunctionValue<'ctx>,

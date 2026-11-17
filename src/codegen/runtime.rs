@@ -2,6 +2,8 @@ use std::{alloc::{Layout, alloc, dealloc}, cell::RefCell, collections::HashMap, 
 
 use crate::{Tantalisp, codegen::codegen::lisp_val_to_sexpr, parser::SExpr};
 pub mod garbage_collector;
+pub mod trap;
+use trap::{Trapped, fail, protected, raise, trap};
 
 pub const TAG_INT: u8 = 0;
 pub const TAG_BOOL: u8 = 1;
@@ -305,13 +307,16 @@ fn record_show_string(val: *mut LispValLayout) -> Option<String> {
     // this execution nor leave its own error to poison the NEXT eval's check.
     let prior_error = take_runtime_error();
     let args = [val];
-    let result = runtime_method_dispatch(
-        cache_ptr as *mut std::ffi::c_void,
-        handle_ptr as *mut std::ffi::c_void,
-        mid.0,
-        args.as_ptr(),
-        1,
-    );
+    let result = unsafe {
+        method_dispatch(
+            cache_ptr as *mut std::ffi::c_void,
+            handle_ptr as *mut std::ffi::c_void,
+            mid.0,
+            args.as_ptr(),
+            1,
+        )
+    }
+    .unwrap_or(std::ptr::null_mut());
     let show_error = take_runtime_error();
     if let Some(e) = prior_error {
         set_runtime_error(e);
@@ -386,8 +391,7 @@ pub(crate) fn set_runtime_error_if_unset(msg: String) {
 /// error via `take_runtime_error` once control returns to the REPL.
 #[unsafe(no_mangle)]
 pub extern "C" fn value_not_a_function_error_handler(tag: u8) -> *mut LispValLayout {
-    set_runtime_error_if_unset(
-        format!("Error: value is not a function (tag {}), cannot call it", tag));
+    trap(format!("Error: value is not a function (tag {}), cannot call it", tag));
     alloc_lisp_val()
 }
 
@@ -399,9 +403,10 @@ pub extern "C" fn record_type_error_handler(actual_id: u32, expected_id: u32) {
     let name = |id: u32| record_def_info(id)
         .map(|(n, _)| n)
         .unwrap_or_else(|| format!("#<record:{id}>"));
-    set_runtime_error_if_unset(format!(
+    let msg = format!(
         "Runtime type error: expected record {}, found {}",
-        name(expected_id), name(actual_id)));
+        name(expected_id), name(actual_id));
+    trap(msg);
 }
 
 /// `match`'s fallthrough when no variant arm (and no `_`) matched the
@@ -410,28 +415,29 @@ pub extern "C" fn record_type_error_handler(actual_id: u32, expected_id: u32) {
 /// a nil box for the match's value slot.
 #[unsafe(no_mangle)]
 pub extern "C" fn match_no_variant_error_handler(val: *mut LispValLayout) -> *mut LispValLayout {
-    let what = if val.is_null() {
-        "a non-record value".to_string()
+    let msg = format!("match: no matching variant for {}", match_scrutinee_description(val));
+    trap(msg);
+    alloc_nil()
+}
+
+fn match_scrutinee_description(val: *mut LispValLayout) -> String {
+    if val.is_null() {
+        return "a non-record value".to_string();
+    }
+    let tag = unsafe { (*val).tag };
+    if tag == TAG_RECORD {
+        let id = runtime_record_type_id(val);
+        record_def_info(id)
+            .map(|(n, _)| format!("a {n}"))
+            .unwrap_or_else(|| format!("#<record:{id}>"))
     } else {
-        let tag = unsafe { (*val).tag };
-        if tag == TAG_RECORD {
-            let id = runtime_record_type_id(val);
-            record_def_info(id)
-                .map(|(n, _)| format!("a {n}"))
-                .unwrap_or_else(|| format!("#<record:{id}>"))
-        } else {
-            format!("a non-record value (tag {tag})")
-        }
-    };
-    set_runtime_error_if_unset(format!("match: no matching variant for {what}"));
-    let nil = alloc_lisp_val();
-    unsafe { (*nil).tag = TAG_NIL; }
-    nil
+        format!("a non-record value (tag {tag})")
+    }
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn type_assert_error_handler(actual_tag: u8, expected_tag: u8) {
-    set_runtime_error_if_unset(format!("Error: type assertion failed — value has tag {actual_tag}, expected tag {expected_tag}"));
+    trap(format!("Error: type assertion failed — value has tag {actual_tag}, expected tag {expected_tag}"));
 }
 
 /// Tag guard for the map-only and set-only primops (core-stdlib.md §9.2h).
@@ -447,8 +453,7 @@ fn receiver_tag_ok(op: &str, ptr: *mut LispValLayout, expected: u8) -> bool {
     let found = actual.map_or("null", tag_name);
     // No "Error: " prefix — the REPL adds one, and `68dccda` shipped these
     // reading "Error: Error: keys: …".
-    set_runtime_error_if_unset(format!(
-        "{op}: expected a {}, found {found}", tag_name(expected)));
+    trap(format!("{op}: expected a {}, found {found}", tag_name(expected)));
     false
 }
 
@@ -465,8 +470,8 @@ fn receiver_tag_ok(op: &str, ptr: *mut LispValLayout, expected: u8) -> bool {
 /// REPL surface it after the call returns. Not a process abort — a nil
 /// flowing into a concrete dest may trip the checked unbox first, but the
 /// FIRST error recorded is this one, and that is what gets reported.
-fn access_miss(op: &str, detail: String) -> *mut LispValLayout {
-    set_runtime_error_if_unset(format!("{op}: {detail}"));
+fn access_miss(msg: String) -> *mut LispValLayout {
+    trap(msg);
     alloc_lisp_val()
 }
 
@@ -495,7 +500,7 @@ pub extern "C" fn runtime_get_var(
         if let Some(val) = slots.get(symbol_id as usize) {
             let result = *val;
             if result.is_null() {
-                set_runtime_error(undefined_variable_message(symbol_id));
+                trap(undefined_variable_message(symbol_id));
                 // return nil (default tag)
                 return alloc_lisp_val();
             }
@@ -504,7 +509,7 @@ pub extern "C" fn runtime_get_var(
           //  eprintln!("  found: {:?}", result);
             result
         } else {
-            set_runtime_error(undefined_variable_message(symbol_id));
+            trap(undefined_variable_message(symbol_id));
             // return nil (default tag)
             alloc_lisp_val()
         }
@@ -693,6 +698,16 @@ pub extern "C" fn runtime_method_dispatch(
     args: *const *mut LispValLayout,
     arg_count: u32,
 ) -> *mut LispValLayout {
+    or_raise(unsafe { method_dispatch(cache_ptr, compiler_handle_ptr, method_id, args, arg_count) })
+}
+
+unsafe fn method_dispatch(
+    cache_ptr: *mut std::ffi::c_void,
+    compiler_handle_ptr: *mut std::ffi::c_void,
+    method_id: u32,
+    args: *const *mut LispValLayout,
+    arg_count: u32,
+) -> Result<*mut LispValLayout, Trapped> {
     unsafe {
         let cache = &mut *(cache_ptr as *mut MethodDispatchCache);
         let count = arg_count as usize;
@@ -712,9 +727,10 @@ pub extern "C" fn runtime_method_dispatch(
         };
 
         if fn_ptr.is_null() {
-            set_runtime_error_if_unset(format!(
-                "no method (id {method_id}) for the runtime argument types"));
-            return alloc_nil();
+            return fail(format!("no method (id {method_id}) for the runtime argument types"));
+        }
+        if count > 4 {
+            return fail(format!("dynamic method dispatch supports up to 4 arguments, got {count}"));
         }
 
         // (env, args…) all-ptr ABI — the specialize_and_call transmute ladder.
@@ -723,31 +739,40 @@ pub extern "C" fn runtime_method_dispatch(
         for i in 0..count {
             call_args.push(*args.add(i));
         }
-        match count {
-            0 => {
+        protected(|| call_all_ptr(fn_ptr, &call_args, None))
+    }
+}
+
+unsafe fn call_all_ptr(
+    fn_ptr: *const u8,
+    call_args: &[*mut LispValLayout],
+    ffi: Option<&(libffi::middle::Cif, Vec<libffi::middle::Arg<'_>>)>,
+) -> *mut LispValLayout {
+    unsafe {
+        match call_args.len() {
+            1 => {
                 let f: extern "C" fn(*mut LispValLayout) -> *mut LispValLayout = mem::transmute(fn_ptr);
                 f(call_args[0])
             }
-            1 => {
+            2 => {
                 let f: extern "C" fn(*mut LispValLayout, *mut LispValLayout) -> *mut LispValLayout = mem::transmute(fn_ptr);
                 f(call_args[0], call_args[1])
             }
-            2 => {
+            3 => {
                 let f: extern "C" fn(*mut LispValLayout, *mut LispValLayout, *mut LispValLayout) -> *mut LispValLayout = mem::transmute(fn_ptr);
                 f(call_args[0], call_args[1], call_args[2])
             }
-            3 => {
+            4 => {
                 let f: extern "C" fn(*mut LispValLayout, *mut LispValLayout, *mut LispValLayout, *mut LispValLayout) -> *mut LispValLayout = mem::transmute(fn_ptr);
                 f(call_args[0], call_args[1], call_args[2], call_args[3])
             }
-            4 => {
+            5 => {
                 let f: extern "C" fn(*mut LispValLayout, *mut LispValLayout, *mut LispValLayout, *mut LispValLayout, *mut LispValLayout) -> *mut LispValLayout = mem::transmute(fn_ptr);
                 f(call_args[0], call_args[1], call_args[2], call_args[3], call_args[4])
             }
             _ => {
-                set_runtime_error_if_unset(format!(
-                    "dynamic method dispatch supports up to 4 arguments, got {count}"));
-                alloc_nil()
+                let (cif, ffi_args) = ffi.expect("a cif is required past four arguments");
+                cif.call::<*mut LispValLayout>(libffi::middle::CodePtr::from_ptr(fn_ptr as *const std::ffi::c_void), ffi_args)
             }
         }
     }
@@ -770,6 +795,20 @@ pub extern "C" fn runtime_specialize_and_call(
     args: *const *mut LispValLayout,
     arg_count: u32,
 ) -> *mut LispValLayout {
+    or_raise(unsafe {
+        specialize_and_call(dispatch_cache_ptr, fn_table_ptr, compiler_handle_ptr, closure_ptr, function_id, args, arg_count)
+    })
+}
+
+unsafe fn specialize_and_call(
+    dispatch_cache_ptr: *mut std::ffi::c_void,
+    fn_table_ptr: *mut std::ffi::c_void,
+    compiler_handle_ptr: *mut std::ffi::c_void,
+    closure_ptr: *mut std::ffi::c_void,
+    function_id: u32,
+    args: *const *mut LispValLayout,
+    arg_count: u32,
+) -> Result<*mut LispValLayout, Trapped> {
     unsafe {
         let dispatch_cache = &mut *(dispatch_cache_ptr as *mut DispatchCache);
         let raw_count = arg_count as usize;
@@ -787,9 +826,8 @@ pub extern "C" fn runtime_specialize_and_call(
                 Some(fixed) => {
                     let fixed = fixed as usize;
                     if raw_count < fixed {
-                        set_runtime_error(format!(
+                        return fail(format!(
                             "variadic function (id {function_id}) takes at least {fixed} argument(s), got {raw_count}"));
-                        return alloc_nil();
                     }
                     // Build the rest list right-to-left. Empty rest ⇒ `()`,
                     // matching the build-time packing in `IrBuilder::emit_call`
@@ -862,12 +900,10 @@ pub extern "C" fn runtime_specialize_and_call(
         };
 
         if fn_ptr.is_null() {
-            set_runtime_error_if_unset(
-                format!("runtime_specialize_and_call: no function found for function_id={}", function_id));
             if !packed_rest.is_null() {
                 lisp_val_decref(packed_rest);
             }
-            return alloc_lisp_val();
+            return fail(format!("runtime_specialize_and_call: no function found for function_id={}", function_id));
         }
 
         // Build arg array: [closure_ptr, arg0, arg1, ...]
@@ -879,42 +915,13 @@ pub extern "C" fn runtime_specialize_and_call(
             call_args.push(*args.add(i));
         }
 
-        // Call the function pointer
-        // The function has signature: fn(ptr, ptr, ...) -> ptr (all-Any ABI with env)
-        // We use a trampoline approach based on arg count
-        let result = match count {
-            0 => {
-                let f: extern "C" fn(*mut LispValLayout) -> *mut LispValLayout =
-                    mem::transmute(fn_ptr);
-                f(call_args[0])
-            }
-            1 => {
-                let f: extern "C" fn(*mut LispValLayout, *mut LispValLayout) -> *mut LispValLayout =
-                    mem::transmute(fn_ptr);
-                f(call_args[0], call_args[1])
-            }
-            2 => {
-                let f: extern "C" fn(*mut LispValLayout, *mut LispValLayout, *mut LispValLayout) -> *mut LispValLayout =
-                    mem::transmute(fn_ptr);
-                f(call_args[0], call_args[1], call_args[2])
-            }
-            3 => {
-                let f: extern "C" fn(*mut LispValLayout, *mut LispValLayout, *mut LispValLayout, *mut LispValLayout) -> *mut LispValLayout =
-                    mem::transmute(fn_ptr);
-                f(call_args[0], call_args[1], call_args[2], call_args[3])
-            }
-            4 => {
-                let f: extern "C" fn(*mut LispValLayout, *mut LispValLayout, *mut LispValLayout, *mut LispValLayout, *mut LispValLayout) -> *mut LispValLayout =
-                    mem::transmute(fn_ptr);
-                f(call_args[0], call_args[1], call_args[2], call_args[3], call_args[4])
-            }
-            _ => {
-                use libffi::middle::{Arg, Cif, CodePtr, Type};
-                let cif = Cif::new((0..total_args).map(|_| Type::pointer()), Type::pointer());
-                let ffi_args: Vec<Arg> = call_args.iter().map(Arg::new).collect();
-                cif.call::<*mut LispValLayout>(CodePtr::from_ptr(fn_ptr as *const std::ffi::c_void), &ffi_args)
-            }
-        };
+        let ffi = (count > 4).then(|| {
+            use libffi::middle::{Arg, Cif, Type};
+            let cif = Cif::new((0..total_args).map(|_| Type::pointer()), Type::pointer());
+            let ffi_args: Vec<Arg> = call_args.iter().map(Arg::new).collect();
+            (cif, ffi_args)
+        });
+        let result = protected(|| call_all_ptr(fn_ptr, &call_args, ffi.as_ref()));
         if !packed_rest.is_null() {
             lisp_val_decref(packed_rest);
         }
@@ -1125,6 +1132,14 @@ pub extern "C" fn runtime_record_get_dyn(
     rec: *mut LispValLayout,
     field_name: *mut LispValLayout,
 ) -> *mut LispValLayout {
+    or_raise(unsafe { record_get_dyn(handle, rec, field_name) })
+}
+
+unsafe fn record_get_dyn(
+    handle: *mut JitCompilerHandle,
+    rec: *mut LispValLayout,
+    field_name: *mut LispValLayout,
+) -> Result<*mut LispValLayout, Trapped> {
     unsafe {
         let name = if field_name.is_null() {
             String::new()
@@ -1133,9 +1148,7 @@ pub extern "C" fn runtime_record_get_dyn(
         };
 
         if rec.is_null() || (*rec).tag != TAG_RECORD {
-            set_runtime_error_if_unset(format!(
-                "field access .{name} on a non-record value"));
-            return alloc_nil();
+            return fail(format!("field access .{name} on a non-record value"));
         }
 
         let layout = (*rec).data as *const RecordLayout;
@@ -1143,8 +1156,7 @@ pub extern "C" fn runtime_record_get_dyn(
 
         let tantalisp_ptr = if handle.is_null() { std::ptr::null_mut() } else { (*handle).tantalisp_ptr };
         if tantalisp_ptr.is_null() {
-            set_runtime_error("field access without Tantalisp context".into());
-            return alloc_nil();
+            return fail("field access without Tantalisp context".into());
         }
         let tantalisp = &*(tantalisp_ptr as *const Tantalisp<'_>);
 
@@ -1160,15 +1172,14 @@ pub extern "C" fn runtime_record_get_dyn(
             Some(i) if (i as u32) < (*layout).field_count => {
                 let field = *(*layout).fields.as_ptr().add(i);
                 lisp_val_incref(field);
-                field
+                Ok(field)
             }
             _ => {
                 let type_name = tantalisp.namespaces
                     .type_def(crate::ir::ir_types::TypeId(type_id))
                     .map(|d| d.name().to_string())
                     .unwrap_or_else(|| format!("#<record:{type_id}>"));
-                set_runtime_error(format!("no field :{name} on {type_name}"));
-                alloc_nil()
+                fail(format!("no field :{name} on {type_name}"))
             }
         }
     }
@@ -1235,6 +1246,10 @@ pub extern "C" fn runtime_vector_new(elements: *const *mut LispValLayout, count:
 
 #[unsafe(no_mangle)]
 pub extern "C" fn runtime_list_concat(lists: *const *mut LispValLayout, count: u64) -> *mut LispValLayout {
+    or_raise(list_concat(lists, count))
+}
+
+fn list_concat(lists: *const *mut LispValLayout, count: u64) -> Result<*mut LispValLayout, Trapped> {
     // Collect all elements from all lists into a flat vec, then build a single list
     let mut elements: Vec<*mut LispValLayout> = Vec::new();
     for i in 0..count as usize {
@@ -1250,8 +1265,7 @@ pub extern "C" fn runtime_list_concat(lists: *const *mut LispValLayout, count: u
                 break;
             }
             if tag != TAG_LIST {
-                set_runtime_error_if_unset(format!("concat: expected a list or vector, found {}", tag_name(tag)));
-                break;
+                return fail(format!("concat: expected a list or vector, found {}", tag_name(tag)));
             }
             let cons = unsafe { (*current).data as *mut ConsCellLayout };
             if cons.is_null() {
@@ -1279,7 +1293,7 @@ pub extern "C" fn runtime_list_concat(lists: *const *mut LispValLayout, count: u
         }
         tail = node;
     }
-    tail
+    Ok(tail)
 }
 
 #[unsafe(no_mangle)]
@@ -1887,7 +1901,7 @@ fn poly_first_opt(coll: *mut LispValLayout) -> Option<*mut LispValLayout> {
 pub extern "C" fn runtime_poly_first(coll: *mut LispValLayout) -> *mut LispValLayout {
     poly_first_opt(coll).unwrap_or_else(|| {
         let what = if coll.is_null() { "null" } else { tag_name(unsafe { (*coll).tag }) };
-        access_miss("first", format!("empty collection ({what}) has no first element"))
+        access_miss(format!("first: empty collection ({what}) has no first element"))
     })
 }
 
@@ -2147,8 +2161,8 @@ pub extern "C" fn runtime_poly_nth(coll: *mut LispValLayout, index: *mut LispVal
     poly_nth_opt(coll, index).unwrap_or_else(|| {
         let idx = if index.is_null() { 0 } else { unsafe { (*index).data } };
         let what = if coll.is_null() { "null" } else { tag_name(unsafe { (*coll).tag }) };
-        access_miss("nth", format!(
-            "index {idx} out of range for {what} of length {}", receiver_len(coll)))
+        access_miss(format!(
+            "nth: index {idx} out of range for {what} of length {}", receiver_len(coll)))
     })
 }
 
@@ -2309,12 +2323,14 @@ pub extern "C" fn runtime_poly_assoc(coll: *mut LispValLayout, key: *mut LispVal
                         runtime_record_new((*layout).type_id, count as u32, fields.as_ptr())
                     }
                     None => {
-                        let key_str = lisp_val_to_display_string(key);
-                        let type_id = (*((*coll).data as *const RecordLayout)).type_id;
-                        let type_name = record_def_info(type_id).map(|(n, _)| n)
-                            .unwrap_or_else(|| format!("#<record:{type_id}>"));
-                        set_runtime_error(format!(
-                            "cannot assoc {key_str} — records are closed, no such field on {type_name}"));
+                        let msg = {
+                            let key_str = lisp_val_to_display_string(key);
+                            let type_id = (*((*coll).data as *const RecordLayout)).type_id;
+                            let type_name = record_def_info(type_id).map(|(n, _)| n)
+                                .unwrap_or_else(|| format!("#<record:{type_id}>"));
+                            format!("cannot assoc {key_str} — records are closed, no such field on {type_name}")
+                        };
+                        trap(msg);
                         alloc_nil()
                     }
                 }
@@ -2576,8 +2592,8 @@ fn boxed_char(c: char) -> *mut LispValLayout {
 pub extern "C" fn runtime_char_at(s: *mut LispValLayout, index: *mut LispValLayout) -> *mut LispValLayout {
     char_at_opt(s, index).map(boxed_char).unwrap_or_else(|| {
         let idx = if index.is_null() { 0 } else { unsafe { (*index).data } };
-        access_miss("char-at", format!(
-            "byte offset {idx} is past the end of the string, or not a char boundary"))
+        access_miss(format!(
+            "char-at: byte offset {idx} is past the end of the string, or not a char boundary"))
     })
 }
 
@@ -2626,7 +2642,7 @@ fn array_buffer_layout(len: usize) -> Layout {
 #[unsafe(no_mangle)]
 pub extern "C" fn runtime_array_new(elem_tag: u8, len: i64) -> *mut LispValLayout {
     if len < 0 {
-        set_runtime_error_if_unset(format!("make-array: negative length {len}"));
+        trap(format!("make-array: negative length {len}"));
         return alloc_lisp_val();
     }
     let n = len as usize;
@@ -2651,13 +2667,12 @@ pub extern "C" fn runtime_array_new(elem_tag: u8, len: i64) -> *mut LispValLayou
 /// a dummy value and the REPL surfaces the error after the call.
 #[unsafe(no_mangle)]
 pub extern "C" fn array_bounds_error_handler(idx: i64, len: i64) {
-    set_runtime_error_if_unset(format!(
-        "array index out of bounds: index {idx}, length {len}"));
+    trap(format!("array index out of bounds: index {idx}, length {len}"));
 }
 
 pub extern "C" fn null_pointer_error_handler(op: *const std::os::raw::c_char) {
-    let op = unsafe { std::ffi::CStr::from_ptr(op) }.to_string_lossy();
-    set_runtime_error_if_unset(format!("{op}: NULL pointer"));
+    let msg = format!("{}: NULL pointer", unsafe { std::ffi::CStr::from_ptr(op) }.to_string_lossy());
+    trap(msg);
 }
 
 // ---- the import-native primitives (proposals/ffi-import-native.md) ----
@@ -2716,27 +2731,27 @@ fn lisp_map(pairs: &[(&str, *mut LispValLayout)]) -> *mut LispValLayout {
 /// library does not export is `:skipped` too — `:refer :all` must never fail
 /// two hundred bindings over one.
 pub extern "C" fn runtime_native_decls(handle: *mut JitCompilerHandle, lib: *mut LispValLayout, header: *mut LispValLayout, include_paths: *mut LispValLayout) -> *mut LispValLayout {
+    or_raise(native_decls(handle, lib, header, include_paths))
+}
+
+fn native_decls(handle: *mut JitCompilerHandle, lib: *mut LispValLayout, header: *mut LispValLayout, include_paths: *mut LispValLayout) -> Result<*mut LispValLayout, Trapped> {
     let tantalisp_ptr = unsafe { (*handle).tantalisp_ptr };
     if tantalisp_ptr.is_null() {
-        set_runtime_error("native-decls called without Tantalisp context".into());
-        return alloc_nil();
+        return fail("native-decls called without Tantalisp context".into());
     }
     let tantalisp = unsafe { &mut *(tantalisp_ptr as *mut Tantalisp<'_>) };
     let (Some(lib), Some(header), Some(include_paths)) = (text_of(lib), text_of(header), strings_of(include_paths)) else {
-        set_runtime_error("native-decls: expected (native-decls \"lib\" \"header.h\" [\"include-dir\" …])".into());
-        return alloc_nil();
+        return fail("native-decls: expected (native-decls \"lib\" \"header.h\" [\"include-dir\" …])".into());
     };
     let Some(libs) = tantalisp.native_libs_mut() else {
-        set_runtime_error("native-decls is JIT-only".into());
-        return alloc_nil();
+        return fail("native-decls is JIT-only".into());
     };
     if let Err(e) = libs.load(&lib) {
-        set_runtime_error(e.to_string());
-        return alloc_nil();
+        return fail(e.to_string());
     }
     let decls = match crate::ffi::header_decls::header_decls(&header, &include_paths) {
         Ok(d) => d,
-        Err(e) => { set_runtime_error(e.to_string()); return alloc_nil(); }
+        Err(e) => return fail(e.to_string()),
     };
     use crate::ffi::header_decls::{Decl, struct_deps};
     let skipped = |name: &str, reason: &str| lisp_map(&[
@@ -2772,7 +2787,7 @@ pub extern "C" fn runtime_native_decls(handle: *mut JitCompilerHandle, lib: *mut
             ])
         }
     }).collect();
-    build_list_from_elements(&items)
+    Ok(build_list_from_elements(&items))
 }
 
 fn decl_type(t: &crate::ffi::header_decls::DeclType) -> *mut LispValLayout {
@@ -2812,25 +2827,22 @@ fn symbol_vector(names: &[String]) -> *mut LispValLayout {
     runtime_vector_new(items.as_ptr(), items.len() as u64)
 }
 
-/// `(error msg)` — raise a graceful runtime error from Lisp. Execution keeps
-/// going until the form returns (the trap contract), so an error already
-/// pending is the FIRST and most specific one and must survive — a macro
-/// that keeps running on a failed `native-decls` must not paper over it.
+/// `(error msg)` — abandon the form with a runtime error.
 pub extern "C" fn runtime_error(msg: *mut LispValLayout) -> *mut LispValLayout {
-    set_runtime_error_if_unset(text_of(msg).unwrap_or_else(|| lisp_val_to_display_string(msg)));
+    trap(text_of(msg).unwrap_or_else(|| lisp_val_to_display_string(msg)));
     alloc_nil()
 }
 
 /// `(spit path content)` — write a file, overwriting.
 pub extern "C" fn runtime_spit(path: *mut LispValLayout, content: *mut LispValLayout) -> *mut LispValLayout {
-    match (text_of(path), text_of(content)) {
-        (Some(path), Some(content)) => {
-            if let Err(e) = std::fs::write(&path, content) {
-                set_runtime_error_if_unset(format!("spit: cannot write {path}: {e}"));
-            }
-        }
-        _ => set_runtime_error_if_unset("spit: expected (spit \"path\" \"content\")".into()),
-    }
+    let msg = match (text_of(path), text_of(content)) {
+        (Some(path), Some(content)) => match std::fs::write(&path, content) {
+            Ok(()) => return alloc_nil(),
+            Err(e) => format!("spit: cannot write {path}: {e}"),
+        },
+        _ => "spit: expected (spit \"path\" \"content\")".into(),
+    };
+    trap(msg);
     alloc_nil()
 }
 
@@ -2853,7 +2865,7 @@ unsafe fn array_elem_boxed(layout: *const ArrayLayout, i: usize) -> *mut LispVal
 pub extern "C" fn runtime_array_get(arr: *mut LispValLayout, idx: *mut LispValLayout) -> *mut LispValLayout {
     unsafe {
         if arr.is_null() || (*arr).tag != TAG_ARRAY {
-            set_runtime_error_if_unset("aget: not an array".to_string());
+            trap("aget: not an array".to_string());
             return alloc_lisp_val();
         }
         let layout = (*arr).data as *const ArrayLayout;
@@ -2888,7 +2900,7 @@ unsafe fn array_store_value(layout: *mut ArrayLayout, i: usize, val: *mut LispVa
 pub extern "C" fn runtime_array_set(arr: *mut LispValLayout, idx: *mut LispValLayout, val: *mut LispValLayout) -> *mut LispValLayout {
     unsafe {
         if arr.is_null() || (*arr).tag != TAG_ARRAY {
-            set_runtime_error_if_unset("aset!: not an array".to_string());
+            trap("aset!: not an array".to_string());
             return alloc_lisp_val();
         }
         let layout = (*arr).data as *mut ArrayLayout;
@@ -2898,7 +2910,7 @@ pub extern "C" fn runtime_array_set(arr: *mut LispValLayout, idx: *mut LispValLa
             return alloc_lisp_val();
         }
         if array_store_value(layout, i as usize, val).is_none() {
-            set_runtime_error_if_unset(format!(
+            trap(format!(
                 "aset!: cannot store {} into an array of {}",
                 tag_name((*val).tag), tag_name((*layout).elem_tag)));
             return alloc_lisp_val();
@@ -2913,7 +2925,7 @@ pub extern "C" fn runtime_array_set(arr: *mut LispValLayout, idx: *mut LispValLa
 pub extern "C" fn runtime_array_len(arr: *mut LispValLayout) -> i64 {
     unsafe {
         if arr.is_null() || (*arr).tag != TAG_ARRAY {
-            set_runtime_error_if_unset("alength: not an array".to_string());
+            trap("alength: not an array".to_string());
             return 0;
         }
         (*((*arr).data as *const ArrayLayout)).len as i64
@@ -3005,8 +3017,8 @@ pub extern "C" fn cstruct_type_error_handler(actual: u32, expected: u32) {
     let name = |raw: u32| raw.checked_sub(1)
         .and_then(|t| type_def_name(crate::ir::ir_types::TypeId(t)))
         .unwrap_or_else(|| format!("#<struct:{raw}>"));
-    set_runtime_error_if_unset(format!(
-        "Runtime type error: expected a {}, found a {}", name(expected), name(actual)));
+    let msg = format!("Runtime type error: expected a {}, found a {}", name(expected), name(actual));
+    trap(msg);
 }
 
 pub(crate) fn header_type_id(tid: crate::ir::ir_types::TypeId) -> u32 {
@@ -3047,6 +3059,10 @@ pub extern "C" fn runtime_cstruct_alloc(size: u64) -> *mut u8 {
 /// a single list/vector argument. Elements coerce widen-only.
 #[unsafe(no_mangle)]
 pub extern "C" fn runtime_array_from_values(elem_tag: u8, args: *const *mut LispValLayout, count: u64) -> *mut LispValLayout {
+    or_raise(unsafe { array_from_values(elem_tag, args, count) })
+}
+
+unsafe fn array_from_values(elem_tag: u8, args: *const *mut LispValLayout, count: u64) -> Result<*mut LispValLayout, Trapped> {
     unsafe {
         // Single collection argument ⇒ copy-convert (Clojure's into-array).
         if count == 1 {
@@ -3070,35 +3086,33 @@ pub extern "C" fn runtime_array_from_values(elem_tag: u8, args: *const *mut Lisp
                     _ => {} // nil ⇒ empty array
                 }
                 let arr = runtime_array_new(elem_tag, elems.len() as i64);
-                if (*arr).tag != TAG_ARRAY { return arr; }
+                if (*arr).tag != TAG_ARRAY { return Ok(arr); }
                 let layout = (*arr).data as *mut ArrayLayout;
                 for (i, e) in elems.iter().enumerate() {
                     if array_store_value(layout, i, *e).is_none() {
-                        set_runtime_error_if_unset(format!(
+                        lisp_val_decref(arr);
+                        return fail(format!(
                             "array: element {i} is {}, expected {}",
                             tag_name((**e).tag), tag_name(elem_tag)));
-                        lisp_val_decref(arr);
-                        return alloc_lisp_val();
                     }
                 }
-                return arr;
+                return Ok(arr);
             }
         }
         // Literal values.
         let arr = runtime_array_new(elem_tag, count as i64);
-        if (*arr).tag != TAG_ARRAY { return arr; }
+        if (*arr).tag != TAG_ARRAY { return Ok(arr); }
         let layout = (*arr).data as *mut ArrayLayout;
         for i in 0..count as usize {
             let v = *args.add(i);
             if array_store_value(layout, i, v).is_none() {
-                set_runtime_error_if_unset(format!(
+                lisp_val_decref(arr);
+                return fail(format!(
                     "array: element {i} is {}, expected {}",
                     tag_name((*v).tag), tag_name(elem_tag)));
-                lisp_val_decref(arr);
-                return alloc_lisp_val();
             }
         }
-        arr
+        Ok(arr)
     }
 }
 
@@ -3113,33 +3127,38 @@ pub extern "C" fn runtime_println(val: *mut LispValLayout) -> *mut LispValLayout
 
 
 pub extern "C" fn runtime_require(handle: *mut JitCompilerHandle, spec: *mut LispValLayout) -> *mut LispValLayout {
+    or_raise(require(handle, spec))
+}
+
+fn require(handle: *mut JitCompilerHandle, spec: *mut LispValLayout) -> Result<*mut LispValLayout, Trapped> {
     let tantalisp_ptr = unsafe { (*handle).tantalisp_ptr };
     if tantalisp_ptr.is_null() {
-        set_runtime_error("require called without Tantalisp context".into());
-        return alloc_nil();
+        return fail("require called without Tantalisp context".into());
     }
     let tantalisp = unsafe { &mut *(tantalisp_ptr as *mut Tantalisp<'_>) };
-
-
-    if let Ok(spec)= lisp_val_to_sexpr(spec) {
-        let req_res =  tantalisp.process_require(spec);
-        if req_res.is_err() {
-            set_runtime_error(
-                format!("require failed {}", req_res.unwrap_err())); //TODO print the spec
-        }
-
-    } else {
-        set_runtime_error(
-                format!("invalid require spec expr")); //TODO print the spec
+    let Ok(spec) = lisp_val_to_sexpr(spec) else {
+        return fail("invalid require spec expr".into());
+    };
+    match tantalisp.process_require(spec) {
+        Ok(_) => Ok(alloc_nil()),
+        Err(e) => fail(format!("require failed {e}")),
     }
-   
-    alloc_nil()
 }
 
 fn alloc_nil() -> *mut LispValLayout {
     let nil = alloc_lisp_val();
     unsafe { (*nil).tag = TAG_NIL; }
     nil
+}
+
+fn or_raise(result: Result<*mut LispValLayout, Trapped>) -> *mut LispValLayout {
+    match result {
+        Ok(v) => v,
+        Err(Trapped) => {
+            raise();
+            alloc_nil()
+        }
+    }
 }
 
 pub fn lisp_val_to_display_string(val: *mut LispValLayout) -> String {
