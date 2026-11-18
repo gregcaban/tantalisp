@@ -1283,10 +1283,15 @@ impl<'ctx> CodeGen<'ctx> {
         // every line.
         for fid in &new_functions {
             let f = &cs.functions[fid];
-            if f.variadic && !cs.clone_origins.contains_key(fid) {
-                unsafe {
+            if cs.clone_origins.contains_key(fid) {
+                continue;
+            }
+            unsafe {
+                if f.variadic {
                     (*self.dispatch_cache).register_vararg(
                         fid.0, f.params.len().saturating_sub(1) as u32);
+                } else {
+                    (*self.dispatch_cache).register_arity(fid.0, f.params.len() as u32);
                 }
             }
         }

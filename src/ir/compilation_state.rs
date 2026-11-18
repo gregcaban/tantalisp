@@ -411,10 +411,10 @@ impl SpecKey {
         abi: SpecAbi,
     ) -> Option<SpecKey> {
         let (arg_types, arg_fn_ids) = cs.call_arg_info(args);
-        arg_types
-            .iter()
-            .all(Type::is_concrete)
-            .then(|| SpecKey::new(cs.original_of(func), &arg_types, &arg_fn_ids, abi))
+        let original = cs.original_of(func);
+        let arity_ok = cs.functions.get(&original).is_none_or(|f| f.params.len() == args.len());
+        (arity_ok && arg_types.iter().all(Type::is_concrete))
+            .then(|| SpecKey::new(original, &arg_types, &arg_fn_ids, abi))
     }
 }
 

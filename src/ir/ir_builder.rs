@@ -797,15 +797,16 @@ impl<'n> IrLoweringContext<'n> {
         let method_hit = self.namespaces.resolve_method(ns, sym)
             .map(|(id, me)| (id, me.eta, me.fallback, me.intrinsic_only()));
         match method_hit {
-            Some((_, Some(fn_id), _, Some(_))) => {
-                return self.emit_primop_wrapper_closure(&fn_id, 2);
+            Some((_, Some(fn_id), _, Some(op))) => {
+                return self.emit_primop_wrapper_closure(&fn_id, eta_arity(op).unwrap_or(2));
             }
-            Some((id, None, _, Some(op))) if is_binary_primop(op) => {
-                let fn_id = intrinsic_wrapper(&mut self.compilation_state, &op, 2);
+            Some((id, None, _, Some(op))) if eta_arity(op).is_some() => {
+                let arity = eta_arity(op).unwrap_or(2);
+                let fn_id = intrinsic_wrapper(&mut self.compilation_state, &op, arity);
                 if let Some(entry) = self.namespaces.method_entry_mut(id) {
                     entry.eta = Some(fn_id);
                 }
-                return self.emit_primop_wrapper_closure(&fn_id, 2);
+                return self.emit_primop_wrapper_closure(&fn_id, arity);
             }
             Some((_, _, Some(fn_id), _)) => {
                 return self.emit_primop_wrapper_closure(&fn_id, 2);
@@ -2917,6 +2918,19 @@ impl<'n> IrLoweringContext<'n> {
                 }
                 _ => None,
             });
+        let fixed_arity = callee_fid
+            .and_then(|fid| self.compilation_state.functions.get(&fid))
+            .filter(|f| !f.variadic)
+            .map(|f| (f.params.len(), f.name.clone()));
+        if let Some((arity, fn_name)) = fixed_arity {
+            if arg_vals.len() != arity {
+                let name = match fun {
+                    SExpr::Symbol(_, sym) => sym.clone(),
+                    _ => fn_name,
+                };
+                bail!("{name} takes {arity} argument(s), got {}", arg_vals.len());
+            }
+        }
         let callee_shape = callee_fid
             .and_then(|fid| self.compilation_state.functions.get(&fid))
             .filter(|f| f.variadic)
@@ -3027,16 +3041,16 @@ impl<'n> IrLoweringContext<'n> {
 enum Callee { NativeFunction(SymbolId), ProtocolMethod(MethodId) }
   
 
-/// Which primops get eta-expanded when referenced as first-class values.
-/// Binary arithmetic and comparison only — unary (`not`, `count`, `println`) and
-/// variadic/collection primops (`list`, `concat`, `vec`, map/set ops) are excluded
-/// because their "canonical arity" isn't obvious; extend this list as needed.
-fn is_binary_primop(op: Operator) -> bool {
+/// The arity of the wrapper a primop gets when referenced as a first-class
+/// value. `None` for operators with no fixed arity (`list`, `str`, `concat`,
+/// `vec`, `hash-map`, `hash-set`, `nano-time`) and for the two that are
+/// compile-time forms (`require`, `native-decls`).
+fn eta_arity(op: Operator) -> Option<usize> {
     use Operator::*;
-    matches!(op,
-        Add | Sub | Mul | Div | Mod
-      | Lt  | Gt  | Eq  | Le  | Ge | Ne
-    )
+    match op {
+        Require | NativeDecls => None,
+        _ => Some(op.required_arg_types().len()).filter(|n| *n > 0),
+    }
 }
 
 /// Build a binary wrapper function for `op`. The caller caches the returned

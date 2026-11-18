@@ -589,15 +589,24 @@ pub struct DispatchCache {
     /// per-CompilationState, so a process-global table would go stale
     /// across Tantalisp instances (every test constructs its own).
     pub vararg_fixed: HashMap<u32, u32>,
+    pub fixed_arity: HashMap<u32, u32>,
 }
 
 impl DispatchCache {
     pub fn new() -> Self {
-        Self { cache: HashMap::new(), vararg_fixed: HashMap::new() }
+        Self { cache: HashMap::new(), vararg_fixed: HashMap::new(), fixed_arity: HashMap::new() }
     }
 
     pub fn register_vararg(&mut self, function_id: u32, fixed_arity: u32) {
         self.vararg_fixed.insert(function_id, fixed_arity);
+    }
+
+    pub fn register_arity(&mut self, function_id: u32, arity: u32) {
+        self.fixed_arity.insert(function_id, arity);
+    }
+
+    pub fn arity(&self, function_id: u32) -> Option<u32> {
+        self.fixed_arity.get(&function_id).copied()
     }
 
     pub fn vararg_fixed_arity(&self, function_id: u32) -> Option<u32> {
@@ -875,6 +884,12 @@ unsafe fn specialize_and_call(
         let fn_ptr = if let Some(cached) = dispatch_cache.lookup(function_id, &arg_tags) {
             cached
         } else {
+            if let Some(arity) = dispatch_cache.arity(function_id) {
+                if arity as usize != raw_count {
+                    return fail(format!(
+                        "function (id {function_id}) takes {arity} argument(s), got {raw_count}"));
+                }
+            }
             // Try to compile via JitCompilerHandle
             let handle = &*(compiler_handle_ptr as *const JitCompilerHandle);
             let new_fn_ptr = if let Some(specialize) = handle.specialize_fn {
