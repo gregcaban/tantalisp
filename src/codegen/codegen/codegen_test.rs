@@ -5002,6 +5002,47 @@ mod codegen_test {
     }
 
     #[test]
+    fn a_call_with_the_wrong_number_of_arguments_is_an_error() {
+        let mut lisp = new_bare();
+        lisp.eval("(def add2 (fn [a b] (+ a b)))").unwrap();
+        let err = |r: anyhow::Result<String>| r.unwrap_err().to_string();
+        assert!(err(lisp.eval("(add2 1 2 3)")).contains("add2 takes 2 argument(s), got 3"));
+        assert!(err(lisp.eval("(add2 1)")).contains("add2 takes 2 argument(s), got 1"));
+        assert!(err(lisp.eval("((fn [a b] a) 1)")).contains("takes 2 argument(s), got 1"));
+        assert!(err(lisp.eval("(let [f add2] (f 1 2 3))")).contains("takes 2 argument(s), got 3"));
+        assert!(err(lisp.eval("(let [f +] (f 1 2 3))")).contains("takes 2 argument(s), got 3"));
+        lisp.eval("(def ap3 (fn [f] (f 1 2 3)))").unwrap();
+        lisp.eval("(def ap1 (fn [f] (f 1)))").unwrap();
+        assert!(err(lisp.eval("(ap3 add2)")).contains("takes 2 argument(s), got 3"));
+        assert!(err(lisp.eval("(ap1 add2)")).contains("takes 2 argument(s), got 1"));
+        assert!(err(lisp.eval("(ap3 +)")).contains("takes 2 argument(s), got 3"));
+        assert_eq!(lisp.eval("(ap3 (fn [a & r] (count r)))").unwrap(), "2");
+        assert_eq!(lisp.eval("(add2 1 2)").unwrap(), "3");
+    }
+
+    #[test]
+    fn fixed_arity_primops_are_first_class_values() {
+        let mut lisp = new_bare();
+        lisp.eval("(def ap1 (fn [f x] (f x)))").unwrap();
+        lisp.eval("(def ap2 (fn [f x y] (f x y)))").unwrap();
+        lisp.eval("(def ap3 (fn [f x y z] (f x y z)))").unwrap();
+        assert_eq!(lisp.eval("(ap1 nil? nil)").unwrap(), "true");
+        assert_eq!(lisp.eval("(ap1 nil? 1)").unwrap(), "false");
+        assert_eq!(lisp.eval("(ap1 int? 1)").unwrap(), "true");
+        assert_eq!(lisp.eval("(ap1 string? 1)").unwrap(), "false");
+        assert_eq!(lisp.eval("(ap1 keys {:a 1})").unwrap(), "(:a)");
+        assert_eq!(lisp.eval("(ap1 char-int \\a)").unwrap(), "97");
+        assert_eq!(lisp.eval("(ap2 cons 1 (list 2))").unwrap(), "(1 2)");
+        assert_eq!(lisp.eval("(ap2 get {:a 1} :a)").unwrap(), "1");
+        assert_eq!(lisp.eval("(ap2 contains? {:a 1} :b)").unwrap(), "false");
+        assert_eq!(lisp.eval("(ap2 dissoc {:a 1 :b 2} :a)").unwrap(), "{:b 2}");
+        assert_eq!(lisp.eval("(ap2 mod 17 5)").unwrap(), "2");
+        assert_eq!(lisp.eval("(ap3 assoc {} :k 1)").unwrap(), "{:k 1}");
+        assert!(lisp.eval("(let [f nil?] (f 1 2))").unwrap_err().to_string()
+            .contains("takes 1 argument(s), got 2"));
+    }
+
+    #[test]
     fn a_global_defined_after_the_function_reading_it_is_unboxed_at_the_use() {
         let mut lisp = new_bare();
         lisp.eval("(def f (fn [n] (- n T0)))").unwrap();

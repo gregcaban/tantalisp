@@ -214,3 +214,19 @@ fn annotated_let_binding_shadows_a_capture_inside_a_lambda() {
         "(2 3)",
     );
 }
+
+#[test]
+fn predicate_primops_pass_to_prelude_hofs() {
+    assert_evals("(remove nil? (list 1 nil 2))", "(1 2)");
+    assert_evals("(filter int? (list 1 \"a\" 2.5 3))", "(1 3)");
+    assert_evals("(vals (reduce merge {} (list {:a 1} {:a 2})))", "(2)");
+}
+
+#[test]
+fn partial_with_too_many_arguments_for_a_binary_function_is_an_error() {
+    let (_, out, err) = common::run_with_stderr("((partial + 10 20) 5)");
+    let all = format!("{out}{err}");
+    assert!(all.contains("takes 2 argument(s), got 3"), "got: {all}");
+    assert!(!out.contains("30"), "got: {out}");
+    assert_evals("((partial + 10) 5)", "15");
+}

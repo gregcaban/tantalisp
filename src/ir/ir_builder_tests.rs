@@ -1326,18 +1326,30 @@ mod method_table_funnel_tests {
     }
 
     #[test]
-    fn a_non_binary_operator_as_a_value_is_not_eta_expanded() {
-        // `println` is unary — the binary wrapper doesn't apply to it, so it
-        // must fall through to the global-load path rather than build a
-        // wrapper with the wrong arity.
+    fn a_unary_operator_as_a_value_gets_a_unary_wrapper() {
         let expr = SExpr::list_of(&[SExpr::symbol("def"), SExpr::symbol("p"), SExpr::symbol("println")]);
+        let cs = lower_expr_to_namespace(&expr).expect("failed to lower");
+        let top = get_toplevel_function(&cs).expect("no toplevel");
+
+        let wrapper = top.blocks.iter().flat_map(|bb| &bb.instructions)
+            .find_map(|i| match i {
+                Instruction::MakeClosure { func, .. } => Some(*func),
+                _ => None,
+            })
+            .expect("a unary operator as a value must be eta-expanded");
+        assert_eq!(cs.functions[&wrapper].params.len(), 1);
+    }
+
+    #[test]
+    fn an_operator_with_no_fixed_arity_as_a_value_is_not_eta_expanded() {
+        let expr = SExpr::list_of(&[SExpr::symbol("def"), SExpr::symbol("p"), SExpr::symbol("str")]);
         let cs = lower_expr_to_namespace(&expr).expect("failed to lower");
         let top = get_toplevel_function(&cs).expect("no toplevel");
 
         assert!(
             !top.blocks.iter().flat_map(|bb| &bb.instructions)
                 .any(|i| matches!(i, Instruction::MakeClosure { .. })),
-            "a unary operator must not get a binary wrapper"
+            "an n-ary operator must not get a fixed-arity wrapper"
         );
         assert!(has_global_load(top));
     }
