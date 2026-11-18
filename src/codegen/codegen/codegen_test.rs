@@ -5002,6 +5002,23 @@ mod codegen_test {
     }
 
     #[test]
+    fn a_global_defined_after_the_function_reading_it_is_unboxed_at_the_use() {
+        let mut lisp = new_bare();
+        lisp.eval("(def f (fn [n] (- n T0)))").unwrap();
+        lisp.eval("(def g (fn [x] (* x F0)))").unwrap();
+        lisp.eval("(def h (fn [n] (if B0 (+ n T0) 0)))").unwrap();
+        lisp.eval("(def k (fn [n] (if (< n T0) T0 n)))").unwrap();
+        lisp.eval("(def T0 5)").unwrap();
+        lisp.eval("(def F0 2.5)").unwrap();
+        lisp.eval("(def B0 true)").unwrap();
+        assert_eq!(lisp.eval("(f 10)").unwrap(), "5");
+        assert_eq!(lisp.eval("(g 2.0)").unwrap(), "5.0");
+        assert_eq!(lisp.eval("(h 1)").unwrap(), "6");
+        assert_eq!(lisp.eval("(k 1)").unwrap(), "5");
+        assert_eq!(lisp.eval("(k 9)").unwrap(), "9");
+    }
+
+    #[test]
     fn test_def_of_a_native_call_result_boxes_at_the_store() {
         // `one-abi-source-of-truth.md` fix (b), first slice. A `DirectCall`
         // whose result is `Rep::Native` used to be handed straight to
