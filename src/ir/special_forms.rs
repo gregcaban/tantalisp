@@ -55,6 +55,11 @@ pub(crate) const ALENGTH: &str = "alength";
 /// shape, so explicit recursion and `recur` are one mechanism.
 pub(crate) const LOOP: &str = "loop";
 pub(crate) const RECUR: &str = "recur";
+/// Atoms: `(atom v)`, `(deref a)` (which the reader also spells `@a`) and
+/// `(reset! a v)`. `swap!` is a prelude macro over the last two.
+pub(crate) const ATOM: &str = "atom";
+pub(crate) const DEREF: &str = "deref";
+pub(crate) const RESET_BANG: &str = "reset!";
 pub(crate) const SPECIAL_FORMS: &[&str] = &[IF, FN, DEF, LET, DO, LOOP, RECUR, DEFMACRO, IN_NS, NIL, QUOTE, AT_OP, DEFTYPE, DEFSUM, MATCH, DEFPROTOCOL, EXTEND_TYPE, NEW, SATISFIES, INFERRED_TYPE, FN_TYPE, MAKE_ARRAY, ARRAY, AGET, ASET, ALENGTH, DEFNATIVE, DEFNATIVESTRUCT, NATIVE_LOAD, PTR_DEREF, PTR_SET, SET_BANG, NULL_PTR];
 pub(crate) fn is_special_form(s: &str) -> bool {SPECIAL_FORMS.contains(&s)}
 pub(crate) fn is_quote(e: &SExpr) -> bool { matches!(e, SExpr::Symbol(_, q) if q == QUOTE)}

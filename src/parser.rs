@@ -1,7 +1,7 @@
 
 use anyhow::{bail, anyhow, Result};
 
-use crate::ir::special_forms::{ QUOTE, is_prim_op, is_special_form};
+use crate::ir::special_forms::{ DEREF, QUOTE, is_prim_op, is_special_form};
 use crate::ir::namespaces::Namespaces;
 use crate::lexer::Token;
 
@@ -120,19 +120,13 @@ impl<'a> Parser<'a> {
     fn consume_with_type_annotation(&mut self) -> Option<Result<SExpr>> {
         match self.consume_expr() {
             Some(Ok(sexpr)) => {
-                if matches!(self.peek(), Some(Token::At)) {
-                    if let sexpr @ SExpr::Symbol(_, _) = sexpr {
-                        self.consume(); // consume '@'
-                        let ty_expr = self.consume_type_expr();
-                        match ty_expr {
-                            Ok(ty_expr) => Some(Ok(SExpr::list_of(&[SExpr::symbol("@"), sexpr, ty_expr]))),
-                            e => Some(e),
-                        }
-
-                    } else {
-                        Some(Err(anyhow!("@ Type annotations only allowed on symbols, found: {}", sexpr)))
+                if matches!(self.peek(), Some(Token::At { space_before: false, space_after: false })) {
+                    self.consume(); // consume '@'
+                    let ty_expr = self.consume_type_expr();
+                    match ty_expr {
+                        Ok(ty_expr) => Some(Ok(SExpr::list_of(&[SExpr::symbol("@"), sexpr, ty_expr]))),
+                        e => Some(e),
                     }
-
                 } else {
                     Some(Ok(sexpr))
                 }
@@ -160,6 +154,8 @@ impl<'a> Parser<'a> {
                     Token::QuasiQuote => self.consume_quasi_quote(),
                     Token::Unquote => self.consume_unquote(),
                     Token::UnquoteSplice => self.consume_unquote_splice(),
+                    Token::At { space_after: false, .. } => self.consume_deref(),
+                    Token::At { space_after: true, .. } => { self.consume(); Ok(SExpr::symbol("@")) }
                     c => Err(anyhow::anyhow!("Invalid Token stream, found: {:?}", c))
                 }
         })
@@ -183,6 +179,65 @@ impl<'a> Parser<'a> {
         &self.namespaces.current_name
     }
 
+    fn consume_deref(&mut self) -> Result<SExpr> {
+        self.consume(); // consume '@'
+        let target = self.consume_expr()
+            .ok_or(anyhow!("@ must be followed by the form to deref"))??;
+        Ok(SExpr::list_of(&[SExpr::symbol(DEREF), target]))
+    }
+
+    /// One template element as an expression that evaluates to it. An infix
+    /// `@` after the element annotates it, with the type read as a template
+    /// element too, so both sides may be unquoted.
+    fn qq_value(&mut self) -> Result<SExpr> {
+        let value = match self.peek() {
+            None => bail!("unexpected end of a quasiquoted form"),
+            Some(Token::UnquoteSplice) =>
+                bail!("unquote-splice (~@) is only supported directly inside a quasiquoted list"),
+            Some(Token::Unquote) => {
+                self.consume();
+                self.consume_expr().ok_or(anyhow!("expected expression after ~"))??
+            }
+            Some(Token::LeftParen) => {
+                self.consume();
+                self.consume_qq_list()?
+            }
+            Some(Token::LeftBracket) => {
+                self.consume();
+                self.consume_qq_vector()?
+            }
+            Some(Token::QuasiQuote) => {
+                let inner = self.consume_expr().ok_or(anyhow!("expected expression after `"))??;
+                SExpr::quoted(inner)
+            }
+            Some(Token::At { space_after: false, .. }) => {
+                self.consume();
+                let target = self.qq_value()?;
+                SExpr::list_of(&[
+                    SExpr::symbol("list"),
+                    SExpr::quoted(SExpr::symbol(DEREF)),
+                    target,
+                ])
+            }
+            Some(_) => {
+                let current_ns = self.current_ns().to_string();
+                let e = self.consume_expr().ok_or(anyhow!("unexpected end of a quasiquoted form"))??;
+                SExpr::quoted(qualify_template_sexpr(e, &current_ns))
+            }
+        };
+        if matches!(self.peek(), Some(Token::At { space_before: false, space_after: false })) {
+            self.consume();
+            let ty = self.qq_value()?;
+            return Ok(SExpr::list_of(&[
+                SExpr::symbol("list"),
+                SExpr::quoted(SExpr::symbol("@")),
+                value,
+                ty,
+            ]));
+        }
+        Ok(value)
+    }
+
     fn consume_qq_list(&mut self) -> Result<SExpr> {
         let mut parts = vec![SExpr::symbol("concat")];
         while self.peek() != Some(&Token::RightParen) {
@@ -204,27 +259,7 @@ impl<'a> Parser<'a> {
                 None => bail!("unclosed quasiquoted vector"),
                 Some(Token::UnquoteSplice) =>
                     bail!("unquote-splice (~@) is not supported inside a quasiquoted vector"),
-                Some(Token::Unquote) => {
-                    self.consume();
-                    parts.push(self.next().ok_or(anyhow!("expected expression after ~"))??);
-                }
-                Some(Token::LeftParen) => {
-                    self.consume();
-                    parts.push(self.consume_qq_list()?);
-                }
-                Some(Token::LeftBracket) => {
-                    self.consume();
-                    parts.push(self.consume_qq_vector()?);
-                }
-                Some(Token::QuasiQuote) => {
-                    let inner = self.next().ok_or(anyhow!("expected expression after `"))??;
-                    parts.push(SExpr::quoted(inner));
-                }
-                Some(_) => {
-                    let current_ns = self.current_ns().to_string();
-                    let e = self.next().ok_or(anyhow!("unexpected end in quasiquoted vector"))??;
-                    parts.push(SExpr::quoted(qualify_template_sexpr(e, &current_ns)));
-                }
+                Some(_) => parts.push(self.qq_value()?),
             }
         }
         self.consume(); // consume ]
@@ -233,37 +268,12 @@ impl<'a> Parser<'a> {
 
     fn next_quoted(&mut self) -> Option<Result<SExpr>> {
         Some(match self.peek()? {
-            Token::Unquote => {
-                self.consume();
-                self.next()?
-                    .map(|e| SExpr::list_of(&[SExpr::symbol("list"), e]))
-            },
             Token::UnquoteSplice => {
                 self.consume();
                 self.next()?
             },
-            Token::LeftParen => {
-                self.consume();
-                self.consume_qq_list()
-                    .map(|concat| SExpr::list_of(&[SExpr::symbol("list"), concat]))
-            }
-            Token::LeftBracket => {
-                self.consume();
-                self.consume_qq_vector()
-                    .map(|vec_form| SExpr::list_of(&[SExpr::symbol("list"), vec_form]))
-            }
-            Token::QuasiQuote => {
-                self.next()?.map(|inner|
-                    SExpr::list_of(&[SExpr::symbol("list"), SExpr::quoted(inner)])
-                )
-            }
-            _ => {
-                let current_ns = self.current_ns().to_string();
-                self.next()?.map(|e| {
-                    let qualified = qualify_template_sexpr(e, &current_ns);
-                    SExpr::list_of(&[SExpr::symbol("list"), SExpr::quoted(qualified)])
-                })
-            }
+            _ => self.qq_value()
+                .map(|value| SExpr::list_of(&[SExpr::symbol("list"), value])),
         })
     }
 
@@ -349,28 +359,8 @@ impl<'a> Parser<'a> {
     
     fn consume_list(&mut self) -> Result<SExpr> {
         self.consume(); // consume `(`
-        if matches!(self.peek(), Some(Token::At)) {
-            return self.consume_at_form();
-        }
         let vec_contents = self.consume_while(|t| t != &Token::RightParen);
         self.close_list_and_return(SExpr::List(vec_contents?))
-    }
-
-    fn consume_at_form(&mut self) -> Result<SExpr> {
-        self.consume(); // consume '@'
-
-        let expr = self.consume_expr()
-            .ok_or(anyhow!("(@ ...) form requires an expression before type form"))??;
-        let type_expr = self.consume_type_expr()?;
-        
-        match self.peek() {
-            Some(Token::RightParen) => {
-                self.consume();
-                Ok(SExpr::list_of(&[SExpr::symbol("@"), expr, type_expr]))
-            }
-            _ => bail!("(@ expr Type) takes exactly two forms, found extra input: {:?}", self.peek()),
-        }
-
     }
 
     fn consume_bool(&mut self) -> Result<SExpr> {
@@ -619,6 +609,9 @@ mod parser_tests {
 
     // Helper that calls parse() with the default namespace.
     // Use everywhere in tests so we don't repeat the Namespaces setup.
+    const AT: Token = Token::At { space_before: false, space_after: false };
+    const AT_HEAD: Token = Token::At { space_before: false, space_after: true };
+
     fn parse_default(tokens: &[Token]) -> Result<Vec<SExpr>> {
         let ns = Namespaces::new_default();
         parse(tokens, &ns)
@@ -704,27 +697,27 @@ mod parser_tests {
 
         // x@Int
         assert_eq!(
-            parse_one(&[Token::symbol("x"), Token::At, Token::symbol("Int")]),
+            parse_one(&[Token::symbol("x"), AT, Token::symbol("Int")]),
             SExpr::list_of(&[SExpr::symbol("@"), SExpr::symbol("x"), SExpr::symbol("Int")])
         );
 
         // x@core/Int — qualified type symbols must keep their namespace,
         // not get silently rebuilt as a bare symbol (regression test)
         assert_eq!(
-            parse_one(&[Token::symbol("x"), Token::At, Token::symbol("core/Int")]),
+            parse_one(&[Token::symbol("x"), AT, Token::symbol("core/Int")]),
             SExpr::list_of(&[SExpr::symbol("@"), SExpr::symbol("x"), SExpr::qualified_symbol("core", "Int")])
         );
 
         // x@[Int]
         assert_eq!(
-            parse_one(&[Token::symbol("x"), Token::At, Token::LeftBracket, Token::symbol("Int"), Token::RightBracket]),
+            parse_one(&[Token::symbol("x"), AT, Token::LeftBracket, Token::symbol("Int"), Token::RightBracket]),
             SExpr::list_of(&[SExpr::symbol("@"), SExpr::symbol("x"), SExpr::vector_of(&[SExpr::symbol("Int")])])
         );
 
         // x@(fn [Int] Int)
         assert_eq!(
             parse_one(&[
-                Token::symbol("x"), Token::At,
+                Token::symbol("x"), AT,
                 Token::LeftParen, Token::symbol("fn"),
                 Token::LeftBracket, Token::symbol("Int"), Token::RightBracket,
                 Token::symbol("Int"), Token::RightParen
@@ -739,7 +732,7 @@ mod parser_tests {
         // x@{String Int}
         assert_eq!(
             parse_one(&[
-                Token::symbol("x"), Token::At,
+                Token::symbol("x"), AT,
                 Token::LeftBrace, Token::symbol("String"), Token::symbol("Int"), Token::RightBrace
             ]),
             SExpr::list_of(&[
@@ -751,51 +744,125 @@ mod parser_tests {
 
         // x@#{String}
         assert_eq!(
-            parse_one(&[Token::symbol("x"), Token::At, Token::HashBrace, Token::symbol("String"), Token::RightBrace]),
+            parse_one(&[Token::symbol("x"), AT, Token::HashBrace, Token::symbol("String"), Token::RightBrace]),
             SExpr::list_of(&[SExpr::symbol("@"), SExpr::symbol("x"), SExpr::Set(vec![SExpr::symbol("String")])])
         );
 
         // x@'(Int)
         assert_eq!(
-            parse_one(&[Token::symbol("x"), Token::At, Token::Quote, Token::LeftParen, Token::symbol("Int"), Token::RightParen]),
+            parse_one(&[Token::symbol("x"), AT, Token::Quote, Token::LeftParen, Token::symbol("Int"), Token::RightParen]),
             SExpr::list_of(&[SExpr::symbol("@"), SExpr::symbol("x"), SExpr::quoted(SExpr::list_of(&[SExpr::symbol("Int")]))])
         );
 
         // trailing @ with no type form
-        assert!(parse_default(&[Token::symbol("x"), Token::At]).is_err());
+        assert!(parse_default(&[Token::symbol("x"), AT]).is_err());
 
         // @ followed by a scalar literal isn't a valid type form
-        assert!(parse_default(&[Token::symbol("x"), Token::At, Token::Int(1)]).is_err());
+        assert!(parse_default(&[Token::symbol("x"), AT, Token::Int(1)]).is_err());
 
         assert_eq!(
-            parse_one(&[Token::symbol("x"), Token::At, Token::symbol("Int")]),
+            parse_one(&[Token::symbol("x"), AT, Token::symbol("Int")]),
             SExpr::list_of(&[SExpr::symbol("@"), SExpr::symbol("x"), SExpr::symbol("Int")])
         );
 
         assert_eq!(
-            parse_one(&[Token::symbol("x"), Token::At, Token::LeftBracket, Token::symbol("Int"), Token::RightBracket]),
+            parse_one(&[Token::symbol("x"), AT, Token::LeftBracket, Token::symbol("Int"), Token::RightBracket]),
             SExpr::list_of(&[SExpr::symbol("@"), SExpr::symbol("x"), SExpr::vector_of(&[SExpr::symbol("Int")])])
         );
     }
 
-    #[test]
-    fn parse_fails_for_type_annotations_on_non_symbols() {
-        // 1@Int
-        assert!(
-            parse_default(&[Token::Int(1), Token::At, Token::symbol("Int")]).is_err(),
-        );
+    fn read(source: &str) -> Result<Vec<SExpr>> {
+        parse_default(&crate::lexer::tokenize(source)?)
+    }
 
-        // (+ (* 2 3) 4)@Int
-        assert!(parse_default(&[
-            Token::LeftParen,
-                Token::symbol("+"),
-                Token::LeftParen,
-                    Token::symbol("*"), Token::Int(2), Token::Int(3),
-                Token::RightParen,
-                Token::Int(4),
-            Token::RightParen,
-            Token::At, Token::symbol("Int")
-        ]).is_err())
+    fn read_one(source: &str) -> SExpr {
+        read(source).unwrap().into_iter().next().unwrap()
+    }
+
+    #[test]
+    fn infix_annotation_applies_to_any_form() {
+        assert_eq!(read_one("1@Int"), read_one("(@ 1 Int)"));
+        assert_eq!(read_one("\"s\"@String"), read_one("(@ \"s\" String)"));
+        assert_eq!(read_one("(+ (* 2 3) 4)@Int"), read_one("(@ (+ (* 2 3) 4) Int)"));
+        assert_eq!(read_one("[1 2]@[Int]"), read_one("(@ [1 2] [Int])"));
+        assert_eq!(read_one("(atom 0)@(Atom Int)"), read_one("(@ (atom 0) (Atom Int))"));
+    }
+
+    #[test]
+    fn whitespace_separates_an_annotation_from_a_deref() {
+        // `a @Int` is two forms; only `a@Int` annotates.
+        assert_eq!(
+            read_one("(f a @b)"),
+            SExpr::list_of(&[
+                SExpr::symbol("f"),
+                SExpr::symbol("a"),
+                SExpr::list_of(&[SExpr::symbol("deref"), SExpr::symbol("b")]),
+            ])
+        );
+        assert_eq!(read_one("(f a@b)"), read_one("(f (@ a b))"));
+        assert_eq!(
+            read_one("[x @a]"),
+            SExpr::vector_of(&[
+                SExpr::symbol("x"),
+                SExpr::list_of(&[SExpr::symbol("deref"), SExpr::symbol("a")]),
+            ])
+        );
+    }
+
+    #[test]
+    fn deref_sugar_takes_one_whole_form() {
+        let deref = |e: SExpr| SExpr::list_of(&[SExpr::symbol("deref"), e]);
+        assert_eq!(read_one("@a"), deref(SExpr::symbol("a")));
+        assert_eq!(read_one("@@a"), deref(deref(SExpr::symbol("a"))));
+        assert_eq!(read_one("@(f x)"), deref(read_one("(f x)")));
+        assert_eq!(read_one("'@a"), SExpr::quoted(deref(SExpr::symbol("a"))));
+        // `(@x Int)` calls what the atom holds; `(@ x Int)` annotates.
+        assert_eq!(
+            read_one("(@x 1)"),
+            SExpr::list_of(&[deref(SExpr::symbol("x")), SExpr::Int(1)])
+        );
+        // A deref can itself be annotated: the read is asserted, not the atom.
+        assert_eq!(read_one("@a@Int"), read_one("(@ (deref a) Int)"));
+    }
+
+    #[test]
+    fn an_at_sign_standing_alone_reads_as_the_symbol() {
+        let at = SExpr::symbol("@");
+        assert_eq!(read_one("@"), at);
+        assert_eq!(read_one("(f x @ Int)"),
+            SExpr::list_of(&[SExpr::symbol("f"), SExpr::symbol("x"), at.clone(), SExpr::symbol("Int")]));
+        assert_eq!(read("x@ Int").unwrap(), vec![SExpr::symbol("x"), at.clone(), SExpr::symbol("Int")]);
+        assert_eq!(read_one("(f x @)"),
+            SExpr::list_of(&[SExpr::symbol("f"), SExpr::symbol("x"), at.clone()]));
+        assert_eq!(read_one("(@ x)"), SExpr::list_of(&[at.clone(), SExpr::symbol("x")]));
+        assert_eq!(read_one("(@ x Int extra)"),
+            SExpr::list_of(&[at.clone(), SExpr::symbol("x"), SExpr::symbol("Int"), SExpr::symbol("extra")]));
+    }
+
+    #[test]
+    fn unquote_splice_is_not_a_deref() {
+        assert_eq!(
+            crate::lexer::tokenize("`(f ~@xs)").unwrap(),
+            vec![
+                Token::QuasiQuote, Token::LeftParen, Token::symbol("f"),
+                Token::UnquoteSplice, Token::symbol("xs"), Token::RightParen,
+            ]
+        );
+    }
+
+    #[test]
+    fn annotations_inside_a_quasiquote_template_read() {
+        // Each of these was a reader error, or read the unquote as a type name.
+        for source in [
+            "`(@ ~v Int)",
+            "`(@ ~v ~t)",
+            "`(let [x@~t ~v] x)",
+            "`(@ (atom ~v) (Atom ~t))",
+            "`(atom ~v)@(Atom ~t)",
+            "`(f @~a)",
+        ] {
+            assert!(read(source).is_ok(), "{source}: {:?}", read(source).err());
+        }
     }
 
     // ===== Prefix `(@ expr Type)` form =====
@@ -828,11 +895,11 @@ mod parser_tests {
 
         for (label, make_type) in type_forms {
             // x@T
-            let mut sugar = vec![Token::symbol("x"), Token::At];
+            let mut sugar = vec![Token::symbol("x"), AT];
             sugar.extend(make_type());
 
             // (@ x T)
-            let mut prefix = vec![Token::LeftParen, Token::At, Token::symbol("x")];
+            let mut prefix = vec![Token::LeftParen, AT_HEAD, Token::symbol("x")];
             prefix.extend(make_type());
             prefix.push(Token::RightParen);
 
@@ -849,7 +916,7 @@ mod parser_tests {
         let parsed = parse_one(&[
             Token::LeftParen, Token::symbol("fn"),
                 Token::LeftBracket,
-                    Token::LeftParen, Token::At, Token::symbol("x"), Token::symbol("Int"), Token::RightParen,
+                    Token::LeftParen, AT_HEAD, Token::symbol("x"), Token::symbol("Int"), Token::RightParen,
                 Token::RightBracket,
                 Token::symbol("x"),
             Token::RightParen,
@@ -869,7 +936,7 @@ mod parser_tests {
         // ...and is indistinguishable from the sugar spelling `(fn [x@Int] x)`
         assert_eq!(parsed, parse_one(&[
             Token::LeftParen, Token::symbol("fn"),
-                Token::LeftBracket, Token::symbol("x"), Token::At, Token::symbol("Int"), Token::RightBracket,
+                Token::LeftBracket, Token::symbol("x"), AT, Token::symbol("Int"), Token::RightBracket,
                 Token::symbol("x"),
             Token::RightParen,
         ]));
@@ -881,7 +948,7 @@ mod parser_tests {
         let parsed = parse_one(&[
             Token::LeftParen, Token::symbol("let"),
                 Token::LeftBracket,
-                    Token::LeftParen, Token::At, Token::symbol("x"), Token::symbol("Int"), Token::RightParen,
+                    Token::LeftParen, AT_HEAD, Token::symbol("x"), Token::symbol("Int"), Token::RightParen,
                     Token::Int(5),
                 Token::RightBracket,
                 Token::symbol("x"),
@@ -903,7 +970,7 @@ mod parser_tests {
         // ...and is indistinguishable from the sugar spelling `(let [x@Int 5] x)`
         assert_eq!(parsed, parse_one(&[
             Token::LeftParen, Token::symbol("let"),
-                Token::LeftBracket, Token::symbol("x"), Token::At, Token::symbol("Int"), Token::Int(5), Token::RightBracket,
+                Token::LeftBracket, Token::symbol("x"), AT, Token::symbol("Int"), Token::Int(5), Token::RightBracket,
                 Token::symbol("x"),
             Token::RightParen,
         ]));
@@ -917,14 +984,14 @@ mod parser_tests {
     fn parse_prefix_at_form_allows_non_symbol_expressions() {
         // (@ 5 Int) — `5@Int` is a parse error; this spelling is not
         assert_eq!(
-            parse_one(&[Token::LeftParen, Token::At, Token::Int(5), Token::symbol("Int"), Token::RightParen]),
+            parse_one(&[Token::LeftParen, AT_HEAD, Token::Int(5), Token::symbol("Int"), Token::RightParen]),
             SExpr::list_of(&[SExpr::symbol("@"), SExpr::Int(5), SExpr::symbol("Int")])
         );
 
         // (@ (foo) Int) — annotation on a call result
         assert_eq!(
             parse_one(&[
-                Token::LeftParen, Token::At,
+                Token::LeftParen, AT_HEAD,
                     Token::LeftParen, Token::symbol("foo"), Token::RightParen,
                     Token::symbol("Int"),
                 Token::RightParen,
@@ -938,39 +1005,14 @@ mod parser_tests {
     }
 
     #[test]
-    fn parse_prefix_at_form_rejects_malformed_forms() {
-        // (@ x) — no type form
-        assert!(parse_default(&[
-            Token::LeftParen, Token::At, Token::symbol("x"), Token::RightParen
-        ]).is_err());
-
-        // (@) — nothing at all
-        assert!(parse_default(&[Token::LeftParen, Token::At, Token::RightParen]).is_err());
-
-        // (@ x Int extra) — arity: exactly one expr + one type form
-        assert!(parse_default(&[
-            Token::LeftParen, Token::At, Token::symbol("x"), Token::symbol("Int"),
-            Token::symbol("extra"), Token::RightParen
-        ]).is_err());
-
-        // (@ x  — EOF mid-form
-        assert!(parse_default(&[Token::LeftParen, Token::At, Token::symbol("x")]).is_err());
-
-        // (@  — EOF right after the marker
-        assert!(parse_default(&[Token::LeftParen, Token::At]).is_err());
+    fn an_unclosed_prefix_at_form_is_a_reader_error() {
+        assert!(parse_default(&[Token::LeftParen, AT_HEAD, Token::symbol("x")]).is_err());
+        assert!(parse_default(&[Token::LeftParen, AT_HEAD]).is_err());
     }
 
-    /// Both surfaces route the type slot through `consume_type_expr`, so a bad
-    /// type form must be rejected identically whichever way it's spelled. This
-    /// shared validator is what makes the two surfaces actually converge.
     #[test]
-    fn parse_prefix_at_form_rejects_scalar_type_forms_like_the_sugar_does() {
-        // x@1
-        assert!(parse_default(&[Token::symbol("x"), Token::At, Token::Int(1)]).is_err());
-        // (@ x 1)
-        assert!(parse_default(&[
-            Token::LeftParen, Token::At, Token::symbol("x"), Token::Int(1), Token::RightParen
-        ]).is_err());
+    fn the_infix_sugar_rejects_a_scalar_type_form() {
+        assert!(parse_default(&[Token::symbol("x"), AT, Token::Int(1)]).is_err());
     }
 
     // ===== Lists =====

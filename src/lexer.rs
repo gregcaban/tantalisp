@@ -22,7 +22,7 @@ pub enum Token {
     QuasiQuote, // `
     Unquote,  // ~
     UnquoteSplice, // ~@
-    At, // @
+    At { space_before: bool, space_after: bool }, // @
 }
 
 impl Token {
@@ -36,7 +36,7 @@ impl Token {
 }
 
 pub struct Tokenizer<'a> {
-    chars: Peekable<Chars<'a>>
+    chars: Peekable<Chars<'a>>,
 }
 
 impl<'a> Tokenizer<'a> {
@@ -214,11 +214,14 @@ impl<'a> Tokenizer<'a> {
         }
     }
 
-    fn consume_at(&mut self) -> Result<Token> {
+    fn consume_at(&mut self, space_before: bool) -> Result<Token> {
         self.consume();
-        Ok(Token::At)
+        let space_after = match self.peek() {
+            None | Some(')') | Some(']') | Some('}') | Some(';') => true,
+            Some(c) => c.is_whitespace(),
+        };
+        Ok(Token::At { space_before, space_after })
     }
-
 
     fn consume_quote(&mut self) -> Result<Token> {
         self.consume();
@@ -255,10 +258,15 @@ impl<'a> Iterator for Tokenizer<'a> {
     fn next(&mut self) -> Option<Self::Item> {
         // consume whitespace and line comments (; to end of line — safe here:
         // a ; inside a string is consumed by consume_string, never seen here)
+        let mut space_before = false;
         loop {
             match self.peek() {
-                Some(' ') | Some('\t') | Some('\n') | Some('\r') => { self.consume(); }
+                Some(' ') | Some('\t') | Some('\n') | Some('\r') => {
+                    self.consume();
+                    space_before = true;
+                }
                 Some(';') => {
+                    space_before = true;
                     while !matches!(self.peek(), None | Some('\n')) {
                         self.consume();
                     }
@@ -267,12 +275,11 @@ impl<'a> Iterator for Tokenizer<'a> {
             }
         }
 
-        Some(
-        match self.peek()? {
+        Some(match self.peek()? {
             '\'' => self.consume_quote(),
             '`'  => self.consume_backtick(),
             '~' => self.consume_unquote(),
-            '@' => self.consume_at(),
+            '@' => self.consume_at(space_before),
             '(' | ')' => self.consume_paren(),
             '[' | ']' => self.consume_bracket(),
             '{' | '}' => self.consume_brace(),
@@ -340,17 +347,39 @@ mod lexer_tests {
             vec![Quote, Int(42)]);
     }
 
+    fn at(space_before: bool, space_after: bool) -> Token {
+        Token::At { space_before, space_after }
+    }
+
     #[test]
-    fn type_annotation_with_at() {
+    fn at_sign_is_one_token_that_records_the_space_around_it() {
         assert_eq!(tokenize("x@Int").unwrap(),
-            vec![Token::symbol("x"), At,  Token::symbol("Int")]);
+            vec![Token::symbol("x"), at(false, false), Token::symbol("Int")]);
+        assert_eq!(tokenize("(f)@[Int]").unwrap(),
+            vec![LeftParen, Token::symbol("f"), RightParen, at(false, false),
+                 LeftBracket, Token::symbol("Int"), RightBracket]);
+        assert_eq!(tokenize("(@ x Int)").unwrap(),
+            vec![LeftParen, at(false, true), Token::symbol("x"), Token::symbol("Int"), RightParen]);
+        assert_eq!(tokenize("(@a)").unwrap(),
+            vec![LeftParen, at(false, false), Token::symbol("a"), RightParen]);
+        assert_eq!(tokenize("x @a").unwrap(),
+            vec![Token::symbol("x"), at(true, false), Token::symbol("a")]);
         assert_eq!(tokenize("x @ Int").unwrap(),
-            vec![Token::symbol("x"), At,  Token::symbol("Int")]);
-        assert_eq!(tokenize("@Int").unwrap(),
-            vec![At,  Token::symbol("Int")]);
-        
-        assert_eq!(tokenize("x@[Int]").unwrap(),
-            vec![Token::symbol("x"), At,  LeftBracket, Token::symbol("Int"), RightBracket]);
+            vec![Token::symbol("x"), at(true, true), Token::symbol("Int")]);
+        assert_eq!(tokenize("x@ Int").unwrap(),
+            vec![Token::symbol("x"), at(false, true), Token::symbol("Int")]);
+        assert_eq!(tokenize("@@a").unwrap(),
+            vec![at(false, false), at(false, false), Token::symbol("a")]);
+    }
+
+    #[test]
+    fn a_comment_or_a_closing_delimiter_counts_as_space_around_an_at_sign() {
+        assert_eq!(tokenize("x ; note\n@a").unwrap(),
+            vec![Token::symbol("x"), at(true, false), Token::symbol("a")]);
+        assert_eq!(tokenize("(f x @)").unwrap(),
+            vec![LeftParen, Token::symbol("f"), Token::symbol("x"), at(true, true), RightParen]);
+        assert_eq!(tokenize("x@").unwrap(), vec![Token::symbol("x"), at(false, true)]);
+        assert_eq!(tokenize("@;c").unwrap(), vec![at(false, true)]);
     }
 
     #[test]

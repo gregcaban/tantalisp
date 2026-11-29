@@ -1798,6 +1798,20 @@ mod codegen_test {
     // ============================================================================
 
     #[test]
+    fn a_malformed_or_stray_at_sign_is_a_compile_error() {
+        for source in ["(@ 5)", "(@)", "(@ 5 Int 6)"] {
+            let err = new_bare().eval(source).unwrap_err().to_string();
+            assert!(err.contains("a type annotation takes a form and a type"), "{source}: {err}");
+        }
+        for source in ["(+ 1 @ Int)", "(let [x 5] x@ Int)", "@"] {
+            let err = new_bare().eval(source).unwrap_err().to_string();
+            assert!(err.contains("a stray `@`"), "{source}: {err}");
+        }
+        assert!(new_bare().eval("(@ 5 1)").is_err());
+        assert_result("(@ 5 Int)", "5");
+    }
+
+    #[test]
     fn test_annot_param_single() {
         // Annotated param on an inline lambda, called on the same form.
         assert_result("((fn [x@Int] (+ x 1)) 41)", "42");
