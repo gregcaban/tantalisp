@@ -1,6 +1,6 @@
 use std::{alloc::{Layout, alloc, dealloc}, cell::RefCell, collections::HashMap, mem, ptr};
 
-use crate::{Tantalisp, codegen::codegen::lisp_val_to_sexpr, parser::SExpr};
+use crate::{Tantalisp, codegen::codegen::lisp_val_to_sexpr, ir::{ir_types::{SymbolId, Type, TypeId}, namespaces::TypeDef}, parser::SExpr};
 pub mod garbage_collector;
 pub mod trap;
 use trap::{Trapped, fail, protected, raise, trap};
@@ -219,13 +219,80 @@ fn record_def_info(type_id: u32) -> Option<(String, Vec<String>)> {
         return None;
     }
     let tantalisp = unsafe { &*(ptr as *const Tantalisp<'_>) };
-    match tantalisp.namespaces.type_def(crate::ir::ir_types::TypeId(type_id))? {
-        crate::ir::namespaces::TypeDef::Record { name, fields, .. } => Some((
+    match tantalisp.namespaces.type_def(TypeId(type_id))? {
+        TypeDef::Record { name, fields, .. } => Some((
             name.clone(),
             fields.iter().map(|(n, _)| n.clone()).collect(),
         )),
         _ => None,
     }
+}
+
+/// The declared type of field `index` of a record type.
+fn record_field_type(type_id: u32, index: usize) -> Option<Type> {
+    let ptr = ACTIVE_TANTALISP.with(|slot| slot.get());
+    if ptr.is_null() {
+        return None;
+    }
+    let tantalisp = unsafe { &*(ptr as *const Tantalisp<'_>) };
+    match tantalisp.namespaces.type_def(TypeId(type_id))? {
+        TypeDef::Record { fields, .. } => fields.get(index).map(|(_, ty)| ty.clone()),
+        _ => None,
+    }
+}
+
+/// Whether a boxed value is an inhabitant of `ty`, judged by its runtime tag
+/// (and record type id). Types with no runtime witness accept anything.
+unsafe fn value_fits_type(val: *mut LispValLayout, ty: &Type) -> bool {
+    if val.is_null() {
+        return true;
+    }
+    let tag = unsafe { (*val).tag };
+    match ty {
+        Type::Int => tag == TAG_INT,
+        Type::Float => tag == TAG_FLOAT,
+        Type::Numeric => tag == TAG_INT || tag == TAG_FLOAT,
+        Type::Char => tag == TAG_CHAR,
+        Type::Bool => tag == TAG_BOOL,
+        Type::String => tag == TAG_STRING,
+        Type::Nil => tag == TAG_NIL,
+        Type::List(_) => tag == TAG_LIST,
+        Type::Vector(_) => tag == TAG_VECTOR,
+        Type::Map(_, _) => tag == TAG_MAP,
+        Type::Set(_) => tag == TAG_SET,
+        Type::Function { .. } => tag == TAG_LAMBDA,
+        Type::Array(elem) => tag == TAG_ARRAY && {
+            let elem_tag = unsafe { (*((*val).data as *const ArrayLayout)).elem_tag };
+            match elem.as_ref() {
+                Type::Int => elem_tag == TAG_INT,
+                Type::Float => elem_tag == TAG_FLOAT,
+                Type::Char => elem_tag == TAG_CHAR,
+                Type::Bool => elem_tag == TAG_BOOL,
+                _ => true,
+            }
+        },
+        Type::Record { tid, .. } => tag == TAG_RECORD
+            && unsafe { (*((*val).data as *const RecordLayout)).type_id } == tid.0,
+        Type::Union(members) => members.iter().any(|m| unsafe { value_fits_type(val, m) }),
+        _ => true,
+    }
+}
+
+unsafe fn assoc_field_type_error(type_id: u32, key: *mut LispValLayout, val: *mut LispValLayout, declared: &Type) -> String {
+    let key_str = lisp_val_to_display_string(key);
+    let type_name = record_def_info(type_id)
+        .map(|(n, _)| n)
+        .unwrap_or_else(|| format!("#<record:{type_id}>"));
+    let declared = match declared {
+        Type::Record { tid, .. } => type_def_name(*tid).unwrap_or_else(|| declared.to_string()),
+        _ => declared.to_string(),
+    };
+    let actual = match unsafe { (*val).tag } {
+        TAG_RECORD => record_type_name(val).unwrap_or_else(|| "Record".to_string()),
+        TAG_ARRAY => format!("(Array {})", tag_name(unsafe { (*((*val).data as *const ArrayLayout)).elem_tag })),
+        tag => tag_name(tag).to_string(),
+    };
+    format!("cannot assoc {key_str} on {type_name} — the field is declared {declared}, got {actual}")
 }
 
 /// The `ns/name` a SymbolId interns as, if a Tantalisp is active. `None`
@@ -237,7 +304,7 @@ fn symbol_display_name(symbol_id: u64) -> Option<String> {
     }
     let tantalisp = unsafe { &*(ptr as *const Tantalisp<'_>) };
     tantalisp.namespaces
-        .symbol_name(crate::ir::ir_types::SymbolId(symbol_id as u32))
+        .symbol_name(SymbolId(symbol_id as u32))
         .map(str::to_string)
 }
 
@@ -276,7 +343,7 @@ fn record_show_string(val: *mut LispValLayout) -> Option<String> {
         let t = unsafe { &mut *(ptr as *mut Tantalisp) };
         let mid = t.namespaces.resolve_or_intern("core", "show")?;
         let entry = t.namespaces.method_entry(mid)?;
-        let rec_type = t.namespaces.record_type(crate::ir::ir_types::TypeId(type_id));
+        let rec_type = t.namespaces.record_type(TypeId(type_id));
         // Only a registered Function row counts — no impl means the default
         // form, silently (Show has no catch-all row by design).
         match entry.resolve(&[rec_type]) {
@@ -361,7 +428,7 @@ pub extern "C" fn runtime_satisfies(protocol_id: u32, value: *mut LispValLayout)
     let tantalisp = unsafe { &*(ptr as *const Tantalisp<'_>) };
     let nss = &tantalisp.namespaces;
     let answer = match crate::codegen::CodeGen::type_from_method_key(nss, method_type_key(value)) {
-        Ok(ty) => nss.implements(&ty, crate::ir::ir_types::TypeId(protocol_id)).is_some(),
+        Ok(ty) => nss.implements(&ty, TypeId(protocol_id)).is_some(),
         Err(_) => false,
     };
     alloc_bool_lisp_val(answer)
@@ -1176,9 +1243,9 @@ unsafe fn record_get_dyn(
         let tantalisp = &*(tantalisp_ptr as *const Tantalisp<'_>);
 
         let index = tantalisp.namespaces
-            .type_def(crate::ir::ir_types::TypeId(type_id))
+            .type_def(TypeId(type_id))
             .and_then(|def| match def {
-                crate::ir::namespaces::TypeDef::Record { fields, .. } =>
+                TypeDef::Record { fields, .. } =>
                     fields.iter().position(|(n, _)| n == &name),
                 _ => None,
             });
@@ -1191,7 +1258,7 @@ unsafe fn record_get_dyn(
             }
             _ => {
                 let type_name = tantalisp.namespaces
-                    .type_def(crate::ir::ir_types::TypeId(type_id))
+                    .type_def(TypeId(type_id))
                     .map(|d| d.name().to_string())
                     .unwrap_or_else(|| format!("#<record:{type_id}>"));
                 fail(format!("no field :{name} on {type_name}"))
@@ -2331,6 +2398,13 @@ pub extern "C" fn runtime_poly_assoc(coll: *mut LispValLayout, key: *mut LispVal
                     Some(i) => {
                         let layout = (*coll).data as *const RecordLayout;
                         let count = (*layout).field_count as usize;
+                        if let Some(declared) = record_field_type((*layout).type_id, i)
+                            .filter(|ty| !value_fits_type(val, ty))
+                        {
+                            let msg = assoc_field_type_error((*layout).type_id, key, val, &declared);
+                            trap(msg);
+                            return alloc_nil();
+                        }
                         // Copy all fields (acquiring), replace index i with val.
                         let fields: Vec<*mut LispValLayout> = (0..count)
                             .map(|j| if j == i { val } else { *(*layout).fields.as_ptr().add(j) })
@@ -3011,12 +3085,12 @@ fn record_type_name(val: *mut LispValLayout) -> Option<String> {
         }
         (*layout).type_id
     };
-    type_def_name(crate::ir::ir_types::TypeId(type_id))
+    type_def_name(TypeId(type_id))
 }
 
 /// The def-table name of a `TypeId`, through `ACTIVE_TANTALISP`; `None`
 /// outside an execution window or for an unregistered id.
-fn type_def_name(tid: crate::ir::ir_types::TypeId) -> Option<String> {
+fn type_def_name(tid: TypeId) -> Option<String> {
     let ptr = ACTIVE_TANTALISP.with(|slot| slot.get());
     if ptr.is_null() {
         return None;
@@ -3030,19 +3104,19 @@ fn type_def_name(tid: crate::ir::ir_types::TypeId) -> Option<String> {
 #[unsafe(no_mangle)]
 pub extern "C" fn cstruct_type_error_handler(actual: u32, expected: u32) {
     let name = |raw: u32| raw.checked_sub(1)
-        .and_then(|t| type_def_name(crate::ir::ir_types::TypeId(t)))
+        .and_then(|t| type_def_name(TypeId(t)))
         .unwrap_or_else(|| format!("#<struct:{raw}>"));
     let msg = format!("Runtime type error: expected a {}, found a {}", name(expected), name(actual));
     trap(msg);
 }
 
-pub(crate) fn header_type_id(tid: crate::ir::ir_types::TypeId) -> u32 {
+pub(crate) fn header_type_id(tid: TypeId) -> u32 {
     tid.0 + 1
 }
 
 /// The struct a TAG_PTR value was stamped with, if any (see `LispValLayout::type_id`).
-pub(crate) fn lisp_val_type_id(val: *mut LispValLayout) -> Option<crate::ir::ir_types::TypeId> {
-    unsafe { (*val).type_id.checked_sub(1).map(crate::ir::ir_types::TypeId) }
+pub(crate) fn lisp_val_type_id(val: *mut LispValLayout) -> Option<TypeId> {
+    unsafe { (*val).type_id.checked_sub(1).map(TypeId) }
 }
 
 unsafe extern "C" {
