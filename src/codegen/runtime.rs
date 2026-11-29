@@ -289,7 +289,7 @@ unsafe fn assoc_field_type_error(type_id: u32, key: *mut LispValLayout, val: *mu
     };
     let actual = match unsafe { (*val).tag } {
         TAG_RECORD => record_type_name(val).unwrap_or_else(|| "Record".to_string()),
-        TAG_ARRAY => format!("(Array {})", tag_name(unsafe { (*((*val).data as *const ArrayLayout)).elem_tag })),
+        TAG_ARRAY => format!("Array<{}>", tag_name(unsafe { (*((*val).data as *const ArrayLayout)).elem_tag })),
         tag => tag_name(tag).to_string(),
     };
     format!("cannot assoc {key_str} on {type_name} — the field is declared {declared}, got {actual}")
