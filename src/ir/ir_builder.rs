@@ -310,6 +310,8 @@ impl<'n> IrLoweringContext<'n> {
                 let id = self.emit_type_assert(id, &ty)?;
                 Ok(id)
             }
+            [op, ..] if is_at_op(op) =>
+                bail!("a type annotation takes a form and a type: `x@T` or `(@ x T)`, found {}", SExpr::List(items.to_vec())),
             [e, sexpr] if is_quote(e)=> self.emit_quoted(sexpr),
             [e, pred, truthy_exprs, falsy_exprs] if is_if(e) => self.emit_if(pred, truthy_exprs, falsy_exprs),
             [e, SExpr::Vector(params), body @ ..] if is_fn(e) => self.emit_lambda(None, params, body),
@@ -729,6 +731,8 @@ impl<'n> IrLoweringContext<'n> {
             SExpr::Keyword(ns, k) => self.emit_constant(Type::Any, Constant::Keyword(self.keyword_fqn(ns, k))),
             e if is_nil(e) => self.emit_nil(),
             e if is_null_ptr(e) => self.emit_constant(Type::CPtr(None), Constant::NullPtr),
+            e if is_at_op(e) =>
+                bail!("a stray `@`: write a type annotation as `x@T` or `(@ x T)`, and a deref as `@x`"),
             SExpr::Symbol(ns, sym) => self.lower_get_var(ns,  sym),
             SExpr::List(args) => self.lower_list(args),
             SExpr::Vector(sexprs) => emit_collection!(self, vector, MakeVector, &sexprs),
