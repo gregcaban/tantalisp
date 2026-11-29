@@ -12,10 +12,9 @@
 //! leak fix that (1) had corrupted. The formerly-`#[ignore]`d tests now run
 //! un-ignored as regression guards — do not weaken their assertions.
 //!
-//! Still `#[ignore]`d, still open (neither is a refcount bug):
+//! Still `#[ignore]`d, still open (not a refcount bug):
 //! `an_annotation_can_widen_the_representation` (design problem —
-//! `proposals/annotation-widening-open-problem.md`) and
-//! `assoc_on_a_record_respects_the_field_type` (missing validation).
+//! `proposals/annotation-widening-open-problem.md`).
 //!
 //!        cargo test --test known_footguns -- --ignored --test-threads=1
 //!
@@ -200,12 +199,32 @@ fn map_only_operators_reject_a_wrong_receiver() {
 /// `core-stdlib.md` §6.3 originally asserted that a type-changing `assoc` was
 /// a runtime error. It is not; it is silently accepted. Corrected there.
 #[test]
-#[ignore = "known bug: assoc on a record ignores the declared field type"]
 fn assoc_on_a_record_respects_the_field_type() {
-    let (ok, out) = run("(deftype P [x@Int]) (println (assoc (P. 1) :x \"str\"))");
-    assert!(ok, "crashed: {out}");
-    assert!(!out.contains("#P{:x str}"),
-        "a type-changing assoc must not silently produce an ill-typed record: {out}");
+    let decls = "(deftype P [x@Int]) (deftype Q [f@Float p@P n]) ";
+    let (code, out, err) = common::run_with_stderr(&format!("{decls}(println (assoc (P. 1) :x \"str\"))"));
+    let all = format!("{out}{err}");
+    assert!(code.is_some(), "crashed: {all}");
+    assert!(!all.contains("#P{:x str}"),
+        "a type-changing assoc must not silently produce an ill-typed record: {all}");
+    assert!(all.contains("cannot assoc :x on P — the field is declared Int, got String"), "got: {all}");
+
+    let (_, out, err) = common::run_with_stderr(&format!("{decls}(println (assoc (Q. 1.5 (P. 1) 2) :f 3))"));
+    assert!(format!("{out}{err}").contains("the field is declared Float, got Int"));
+    let (_, out, err) = common::run_with_stderr(&format!("{decls}(println (assoc (Q. 1.5 (P. 1) 2) :p (Q. 1.5 (P. 1) 2)))"));
+    assert!(format!("{out}{err}").contains("the field is declared P, got Q"));
+
+    let arrs = "(deftype B [a@(Array Float)]) ";
+    let (_, out, err) = common::run_with_stderr(&format!("{arrs}(println (assoc (B. (make-array Float 2)) :a (make-array Int 2)))"));
+    assert!(format!("{out}{err}").contains("cannot assoc :a on B"), "got: {out}{err}");
+    assert!(format!("{out}{err}").contains("the field is declared Array<Float>, got Array<Int>"), "got: {out}{err}");
+    let (code, out, err) = common::run_with_stderr(&format!("{arrs}(println (alength (.a (assoc (B. (make-array Float 2)) :a (make-array Float 3)))))"));
+    assert!(code == Some(0) && out.contains('3') && !format!("{out}{err}").contains("cannot assoc"), "got: {out}{err}");
+
+    assert_survives(&format!("{decls}(println (assoc (P. 1) :x 7))"), "#P{:x 7}", "same-type assoc");
+    assert_survives(&format!("{decls}(println (assoc (Q. 1.5 (P. 1) 2) :p (P. 9)))"),
+        "#Q{:f 1.5 :p #P{:x 9} :n 2}", "record-typed field");
+    assert_survives(&format!("{decls}(println (assoc (Q. 1.5 (P. 1) 2) :n \"s\"))"),
+        "#Q{:f 1.5 :p #P{:x 1} :n s}", "unannotated field takes anything");
 }
 
 /// A type predicate does not NARROW, so an unreachable branch used to be
