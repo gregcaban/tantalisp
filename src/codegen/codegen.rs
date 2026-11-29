@@ -2747,10 +2747,7 @@ the function batch was discarded and the session continues", f.name);
         let boxed_lambda = self.box_lambda(f_id.0, captures.len())?;
         let closure_obj = self.lisp_val_data_as_ptr(boxed_lambda)?;
 
-        //closure owns captured variables, so we neet incref each 
         for (i, captured) in captures.iter().enumerate() {
-            self.emit_retain(captured)?;
-
             let captured_val = self.lookup_ssa_id(captured)?;
             let captured_val = captured_val.clone();
 
@@ -3307,7 +3304,7 @@ the function batch was discarded and the session continues", f.name);
                             match lst_ty {
                                 Type::List(..) | Type::Nil | Type::Any | Type::Union(_) => {
                                     // box_value checks if it needs to box or not
-                                    let new_elem_ptr = self.box_value(new_elem_val, &new_elem_ty, new_elem_rep, BoxOwnership::Owned)?;
+                                    let new_elem_ptr = self.box_value(new_elem_val, &new_elem_ty, new_elem_rep, BoxOwnership::Borrowed)?;
 
                                     // emit_cons returns a fresh rc-1 LispVal — already owned,
                                     // like ListNew's result. The RefCountOptimizer owns this
@@ -3335,8 +3332,8 @@ the function batch was discarded and the session continues", f.name);
                                 // while remaining reachable dynamically. Box
                                 // the tail exactly as the head is boxed.
                                 _ => {
-                                    let new_elem_ptr = self.box_value(new_elem_val, &new_elem_ty, new_elem_rep, BoxOwnership::Owned)?;
-                                    let tail_ptr = self.box_value(lst_val, &lst_ty, lst_rep, BoxOwnership::Owned)?;
+                                    let new_elem_ptr = self.box_value(new_elem_val, &new_elem_ty, new_elem_rep, BoxOwnership::Borrowed)?;
+                                    let tail_ptr = self.box_value(lst_val, &lst_ty, lst_rep, BoxOwnership::Borrowed)?;
                                     let new_lst_ptr = self.emit_cons(new_elem_ptr, tail_ptr)?;
                                     if dest.rep() == Rep::Native {
                                         Ok(self.unbox_list(new_lst_ptr)?.as_basic_value_enum())

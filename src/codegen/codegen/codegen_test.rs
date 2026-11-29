@@ -4656,6 +4656,101 @@ mod codegen_test {
         }
     }
 
+    #[test]
+    fn cons_does_not_keep_an_extra_reference_to_a_boxed_head_or_tail() {
+        let mut lisp = new_bare();
+        lisp.eval("(def xs (list 1 2))").unwrap();
+        lisp.eval("(def k (str \"a\" \"b\"))").unwrap();
+        let (xs0, k0) = (lisp.global_refcount("xs").unwrap(), lisp.global_refcount("k").unwrap());
+        lisp.eval("(def any-head (fn [v] (count (cons (first (list v 1)) (list 9)))))").unwrap();
+        for form in ["(count (cons xs (list 9)))", "(count (cons k (list)))", "(any-head k)",
+                     "(count (cons 1 k))", "(count (cons k k))", "(count (cons xs xs))"] {
+            lisp.eval(form).unwrap();
+            assert_eq!(lisp.global_refcount("xs").unwrap(), xs0, "{form} moved xs's refcount");
+            assert_eq!(lisp.global_refcount("k").unwrap(), k0, "{form} moved k's refcount");
+        }
+    }
+
+    #[test]
+    fn collection_operators_leave_their_operands_refcounts_unchanged() {
+        let mut lisp = new_bare();
+        for def in [
+            "(deftype R [a])",
+            "(def k (str \"a\" \"b\"))",
+            "(def xs (list 1 2))",
+            "(def v [1 2])",
+            "(def m {:a 1 :b 2})",
+            "(def st #{1 2})",
+            "(def r (R. 5))",
+            "(def any-of (fn [x] (first (list x 1))))",
+            "(def conj-any (fn [c e] (count (conj c e))))",
+            "(def assoc-any (fn [c a b] (count (assoc c a b))))",
+            "(def get-any (fn [c a] (get c a)))",
+        ] {
+            lisp.eval(def).unwrap();
+        }
+        let probes = ["k", "xs", "v", "m", "st", "r"];
+        let base: Vec<i32> = probes.iter().map(|p| lisp.global_refcount(p).unwrap()).collect();
+        let forms = [
+            "(count (list k xs v m st r))",
+            "(count (cons k xs))", "(count (cons xs xs))", "(count (cons v (list)))", "(count (cons (any-of k) xs))",
+            "(count (concat xs xs))", "(count (concat xs (list k)))", "(count (concat xs v))", "(count (concat (list k) [k]))",
+            "(count xs)", "(first xs)", "(first (list k))", "(count (first (list xs)))", "(count (rest xs))", "(count (rest (list k k)))",
+            "(count (seq xs))", "(nth xs 0)", "(nth (list k k) 1)", "(count (conj xs k))", "(count (conj xs v))", "(empty? xs)",
+            "(count [k xs v m st r])", "(count (vec k xs))", "(count v)", "(count (conj v k))", "(count (conj v xs))",
+            "(count (assoc v 0 k))", "(count (assoc v 0 xs))", "(nth v 0)", "(nth [k k] 1)", "(get v 0)", "(get [k] 0)",
+            "(count (get [xs] 0))", "(first v)", "(first [k])", "(count (rest v))", "(count (rest [k k]))", "(count (seq v))",
+            "(count (seq [k]))", "(empty? v)", "(contains? v 0)",
+            "(count {:a k :b xs :c v :d m :e st :f r})", "(count {k 1})", "(count (hash-map :a k :b xs))", "(count m)",
+            "(count (assoc m :z k))", "(count (assoc m :z xs))", "(count (assoc m k 1))", "(count (assoc m :a k))",
+            "(get m :a)", "(get {:a k} :a)", "(count (get {:a xs} :a))", "(get m k)", "(count (dissoc m :a))",
+            "(count (dissoc {:a k} :a))", "(count (dissoc {k 1} k))", "(count (keys m))", "(count (keys {k 1}))",
+            "(count (vals m))", "(count (vals {:a k :b xs}))", "(count (merge m m))", "(count (merge m {:q k}))",
+            "(count (merge {:q k} m))", "(contains? m :a)", "(contains? m k)", "(empty? m)",
+            "(count #{k})", "(count (hash-set k \"z\"))", "(count st)", "(count (conj st k))", "(count (conj #{k} k))",
+            "(count (disj st 1))", "(count (disj #{k} k))", "(contains? st 1)", "(contains? #{k} k)",
+            "(count (union st st))", "(count (union st #{k}))", "(count (intersection st st))",
+            "(count (intersection #{k} #{k}))", "(count (difference st #{1}))", "(count (difference #{k} st))", "(empty? st)",
+            "(count (R. k))", "(.a (R. k))", "(count (.a (R. xs)))", "(.a r)", "(get r :a)", "(get (R. k) :a)",
+            "(count (assoc r :a k))", "(count (assoc (R. k) :a xs))",
+            "(count (str k k))", "(count (str xs v m st))",
+            "(conj-any xs k)", "(conj-any v k)", "(conj-any st k)", "(conj-any v xs)",
+            "(assoc-any m :z k)", "(assoc-any v 0 k)", "(assoc-any m k xs)", "(assoc-any r :a k)",
+            "(get-any m :a)", "(get-any v 0)", "(get-any {:a k} :a)", "(count (get-any [xs] 0))",
+        ];
+        let mut moved = Vec::new();
+        for form in forms {
+            if let Err(e) = lisp.eval(form) {
+                moved.push(format!("{form} failed: {e}"));
+                continue;
+            }
+            for (p, b) in probes.iter().zip(&base) {
+                let now = lisp.global_refcount(p).unwrap();
+                if now != *b {
+                    moved.push(format!("{form} moved {p}: {b} -> {now}"));
+                }
+            }
+        }
+        let now: Vec<i32> = probes.iter().map(|p| lisp.global_refcount(p).unwrap()).collect();
+        assert!(moved.is_empty(), "base {base:?}, now {now:?}\n{}", moved.join("\n"));
+    }
+
+    #[test]
+    fn a_closure_does_not_keep_an_extra_reference_to_a_boxed_capture() {
+        let mut lisp = new_bare();
+        lisp.eval("(def k (str \"a\" \"b\"))").unwrap();
+        lisp.eval("(def xs (list 1 2))").unwrap();
+        let (k0, xs0) = (lisp.global_refcount("k").unwrap(), lisp.global_refcount("xs").unwrap());
+        lisp.eval("(def mk (fn [c] (fn [] (count c))))").unwrap();
+        lisp.eval("(def mk2 (fn [a b] (fn [] (+ (count a) (count b)))))").unwrap();
+        for form in ["((mk k))", "((mk xs))", "((mk2 k xs))", "((mk2 xs xs))",
+                     "(let [c xs] ((fn [] (count c))))", "(count (list (mk k) (mk xs)))"] {
+            lisp.eval(form).unwrap();
+            assert_eq!(lisp.global_refcount("k").unwrap(), k0, "{form} moved k's refcount");
+            assert_eq!(lisp.global_refcount("xs").unwrap(), xs0, "{form} moved xs's refcount");
+        }
+    }
+
     /// An owned value flowing into a phi while still live after the merge
     /// keeps its own reference, so the phi gets a retained one. `(or a 5)`
     /// is `(let [v a] (if v v 5))`: `a` used to be released at its last use
