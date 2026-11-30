@@ -5,7 +5,7 @@ use std::{
 
 use crate::{
     Backend, Tantalisp, codegen::{orc_jit::LLJit, runtime::{
-        self, DispatchCache, JitCompilerHandle, TAG_FLOAT, TAG_KEYWORD, TAG_LIST, TAG_PTR, TAG_RECORD, TAG_SYMBOL, alloc_closure, alloc_cons_cell, alloc_lisp_val, alloc_string, lisp_val_decref, lisp_val_incref, lisp_val_print_refcount, cstruct_type_error_handler, null_pointer_error_handler, runtime_atom_deref, runtime_atom_new, runtime_atom_reset, runtime_cstr_dup, runtime_cstruct_alloc, runtime_equals, runtime_error, runtime_native_decls, runtime_spit, runtime_get_var, runtime_list_concat, runtime_lookup_fn, runtime_map_assoc, runtime_map_contains, runtime_map_dissoc, runtime_map_get, runtime_map_keys, runtime_map_len, runtime_map_merge, runtime_map_new, runtime_map_vals, runtime_nano_time, runtime_poly_assoc, runtime_poly_conj, runtime_poly_contains, runtime_poly_count, runtime_poly_empty_q, runtime_poly_first, runtime_poly_get, runtime_poly_get_default, runtime_poly_nth, runtime_poly_nth_default, runtime_poly_rest, runtime_poly_seq, runtime_println, runtime_register_fn, runtime_require, runtime_set_add, runtime_set_contains, runtime_set_difference, runtime_set_intersection, runtime_set_len, runtime_set_new, runtime_set_remove, runtime_set_union, runtime_set_var, runtime_specialize_and_call, runtime_str, runtime_string_from_cstr, runtime_type_keyword, runtime_vector_get, runtime_vector_len, runtime_vector_new, runtime_vector_push, runtime_vector_set, type_assert_error_handler, value_not_a_function_error_handler
+        self, DispatchCache, JitCompilerHandle, TAG_FLOAT, TAG_KEYWORD, TAG_LIST, TAG_PTR, TAG_RECORD, TAG_SYMBOL, alloc_closure, alloc_cons_cell, alloc_lisp_val, alloc_string, lisp_val_decref, lisp_val_incref, lisp_val_print_refcount, cstruct_type_error_handler, null_pointer_error_handler, runtime_atom_deref, runtime_atom_deref_as, runtime_atom_new, runtime_atom_reset, runtime_cstr_dup, runtime_cstruct_alloc, runtime_equals, runtime_error, runtime_native_decls, runtime_spit, runtime_get_var, runtime_list_concat, runtime_lookup_fn, runtime_map_assoc, runtime_map_contains, runtime_map_dissoc, runtime_map_get, runtime_map_keys, runtime_map_len, runtime_map_merge, runtime_map_new, runtime_map_vals, runtime_nano_time, runtime_poly_assoc, runtime_poly_conj, runtime_poly_contains, runtime_poly_count, runtime_poly_empty_q, runtime_poly_first, runtime_poly_get, runtime_poly_get_default, runtime_poly_nth, runtime_poly_nth_default, runtime_poly_rest, runtime_poly_seq, runtime_println, runtime_register_fn, runtime_require, runtime_set_add, runtime_set_contains, runtime_set_difference, runtime_set_intersection, runtime_set_len, runtime_set_new, runtime_set_remove, runtime_set_union, runtime_set_var, runtime_specialize_and_call, runtime_str, runtime_string_from_cstr, runtime_type_keyword, runtime_vector_get, runtime_vector_len, runtime_vector_new, runtime_vector_push, runtime_vector_set, type_assert_error_handler, value_not_a_function_error_handler
     }}, ffi::{ffi_types::CType, layout::FieldSlot}, ir::{
         abstract_interpreter::AbstractInterpreter, compilation_state::{CompilationState, NativeFunction, SpecKey}, instructions::{self, Function, Instruction, Terminator}, ir_types::{BlockId, Constant, FunctionId, FunctionSpecializationInterner, Operator, Rep, SpecAbi, SpecializationKey, SsaId, SymbolId, Type, TypeId as IrTypeId, TypeRep, TypedValue}, lower_to_ir, ref_count_optimizer::RefCountOptimizer, type_applicator::{CoerceAction, TypeApplicator, coerce}
     }, parser::SExpr
@@ -188,6 +188,7 @@ pub(crate) struct RuntimeFns<'ctx> {
     runtime_map_keys_fn: FunctionValue<'ctx>,
     runtime_atom_new_fn: FunctionValue<'ctx>,
     runtime_atom_deref_fn: FunctionValue<'ctx>,
+    runtime_atom_deref_as_fn: FunctionValue<'ctx>,
     runtime_atom_reset_fn: FunctionValue<'ctx>,
     runtime_map_vals_fn: FunctionValue<'ctx>,
     runtime_map_merge_fn: FunctionValue<'ctx>,
@@ -400,6 +401,8 @@ impl<'ctx> RuntimeFns<'ctx> {
             ptr_type.fn_type(&[ptr_type.into(), ctx.i32_type().into()], false), None);
         let runtime_atom_deref_fn = module.add_function("runtime_atom_deref",
             ptr_type.fn_type(&[ptr_type.into()], false), None);
+        let runtime_atom_deref_as_fn = module.add_function("runtime_atom_deref_as",
+            ptr_type.fn_type(&[ptr_type.into(), ctx.i32_type().into()], false), None);
         let runtime_atom_reset_fn = module.add_function("runtime_atom_reset",
             ptr_type.fn_type(&[ptr_type.into(), ptr_type.into()], false), None);
         let runtime_map_vals_fn = module.add_function("runtime_map_vals",
@@ -501,6 +504,7 @@ impl<'ctx> RuntimeFns<'ctx> {
             runtime_map_keys_fn,
             runtime_atom_new_fn,
             runtime_atom_deref_fn,
+            runtime_atom_deref_as_fn,
             runtime_atom_reset_fn,
             runtime_map_vals_fn,
             runtime_map_merge_fn,
@@ -1249,6 +1253,7 @@ impl<'ctx> CodeGen<'ctx> {
             sym!(runtime_map_keys),
             sym!(runtime_atom_new),
             sym!(runtime_atom_deref),
+            sym!(runtime_atom_deref_as),
             sym!(runtime_atom_reset),
             sym!(runtime_map_vals),
             sym!(runtime_map_merge),
@@ -3439,7 +3444,11 @@ the function batch was discarded and the session continues", f.name);
             },
             Operator::AtomNew => {
                 if args.len() != 1 { bail!("atom takes 1 argument, got {}", args.len()); }
-                let witness = self.ctx.i32_type().const_zero();
+                let witness = match &dest.ty.ty {
+                    Type::Atom(elem) => runtime::atom_witness(elem),
+                    _ => 0,
+                };
+                let witness = self.ctx.i32_type().const_int(witness as u64, false);
                 let mut temps = Vec::new();
                 let val = self.borrowed_box(&args[0], &mut temps)?;
                 let cell = self.builder.build_call(self.rt.runtime_atom_new_fn,
@@ -3451,13 +3460,49 @@ the function batch was discarded and the session continues", f.name);
             }
             Operator::AtomDeref => {
                 if args.len() != 1 { bail!("deref takes 1 argument, got {}", args.len()); }
-                Ok(self.call_borrowing(self.rt.runtime_atom_deref_fn, &[], &[&args[0]], "deref")?
-                    .ok_or(anyhow!("runtime_atom_deref returned void"))?)
+                let witness = match &self.lookup_ssa_id_with_type(&args[0])?.0.ty {
+                    Type::Atom(elem) => runtime::atom_witness(elem),
+                    _ => 0,
+                };
+                if witness == 0 {
+                    return Ok(self.call_borrowing(self.rt.runtime_atom_deref_fn, &[], &[&args[0]], "deref")?
+                        .ok_or(anyhow!("runtime_atom_deref returned void"))?);
+                }
+                let mut temps = Vec::new();
+                let atom = self.borrowed_box(&args[0], &mut temps)?;
+                let witness = self.ctx.i32_type().const_int(witness as u64, false);
+                let val = self.builder.build_call(self.rt.runtime_atom_deref_as_fn,
+                        &[atom.into(), witness.into()], "deref")?
+                    .try_as_basic_value().basic()
+                    .ok_or(anyhow!("runtime_atom_deref_as returned void"))?;
+                self.release_temps(temps)?;
+                Ok(val)
             }
             Operator::AtomReset => {
                 if args.len() != 2 { bail!("reset! takes 2 arguments, got {}", args.len()); }
-                Ok(self.call_borrowing(self.rt.runtime_atom_reset_fn, &[], &[&args[0], &args[1]], "reset")?
-                    .ok_or(anyhow!("runtime_atom_reset returned void"))?)
+                let (atom_ty, stored_ty) = (
+                    self.lookup_ssa_id_with_type(&args[0])?.0.ty.clone(),
+                    self.lookup_ssa_id_with_type(&args[1])?.0.ty.clone(),
+                );
+                let widens = matches!((&atom_ty, &stored_ty),
+                    (Type::Atom(elem), Type::Int) if **elem == Type::Float);
+                if !widens {
+                    return Ok(self.call_borrowing(self.rt.runtime_atom_reset_fn, &[], &[&args[0], &args[1]], "reset")?
+                        .ok_or(anyhow!("runtime_atom_reset returned void"))?);
+                }
+                let mut temps = Vec::new();
+                let atom = self.borrowed_box(&args[0], &mut temps)?;
+                let as_int = self.get_int_operand(args[1])?;
+                let as_float = self.builder.build_signed_int_to_float(
+                    as_int, self.ctx.f64_type(), "atom_widen")?;
+                let widened = self.box_float(as_float)?;
+                temps.push(widened);
+                let stored = self.builder.build_call(self.rt.runtime_atom_reset_fn,
+                        &[atom.into(), widened.into()], "reset")?
+                    .try_as_basic_value().basic()
+                    .ok_or(anyhow!("runtime_atom_reset returned void"))?;
+                self.release_temps(temps)?;
+                Ok(stored)
             }
             Operator::MapKeys => {
                 if args.len() != 1 { bail!("MapKeys expects 1 arg (map)"); }

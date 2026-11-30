@@ -523,6 +523,7 @@ impl Type {
             | (Type::Set(a), Type::Set(b)) => elements_contradict(a, b),
             (Type::Map(k1, v1), Type::Map(k2, v2)) =>
                 elements_contradict(k1, k2) || elements_contradict(v1, v2),
+            (Type::Atom(a), Type::Atom(b)) => elements_contradict(a, b),
             _ => false,
         }
     }
@@ -1847,7 +1848,12 @@ impl Operator {
                 Some(Type::Atom(elem)) => (**elem).clone(),
                 _ => Type::Any,
             },
-            AtomReset => arg_or_any(1).clone(),
+            // The stored value comes back. An Int stored into a Float cell
+            // was widened on the way in.
+            AtomReset => match (arg(0), arg_or_any(1)) {
+                (Some(Type::Atom(elem)), Type::Int) if **elem == Type::Float => Type::Float,
+                (_, stored) => stored.clone(),
+            },
 
             Count => Type::Int, 
             EmptyQ | ContainsQ => Type::Bool,

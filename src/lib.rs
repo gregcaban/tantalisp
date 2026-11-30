@@ -38,7 +38,7 @@ use crate::{macro_expander::MacroExpander, parser::SExpr};
 /// "Undefined variable" naming it — add the name (and its helpers) here.
 pub const MINIMAL_PRELUDE: &[&str] = &[
     // S0 — the base seq walk
-    "defn", "swap!",
+    "defn", "swap!", "typed-atom",
     "map-helper", "map",
     "filter-helper", "filter",
     "reduce", "length", "sum",

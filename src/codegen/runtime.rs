@@ -282,6 +282,54 @@ unsafe fn value_fits_type(val: *mut LispValLayout, ty: &Type) -> bool {
     }
 }
 
+/// A type as an error message names it: a record by its `deftype` name.
+fn type_display_name(ty: &Type) -> String {
+    match ty {
+        Type::Record { tid, .. } => type_def_name(*tid).unwrap_or_else(|| ty.to_string()),
+        Type::Atom(elem) => format!("(Atom {})", type_display_name(elem)),
+        _ => ty.to_string(),
+    }
+}
+
+/// What a value is, for an error message: its record name or runtime tag.
+unsafe fn value_type_name(val: *mut LispValLayout) -> String {
+    if val.is_null() {
+        return "Nil".to_string();
+    }
+    match unsafe { (*val).tag } {
+        TAG_RECORD => record_type_name(val).unwrap_or_else(|| "Record".to_string()),
+        TAG_ARRAY => format!("Array<{}>", tag_name(unsafe { (*((*val).data as *const ArrayLayout)).elem_tag })),
+        tag => tag_name(tag).to_string(),
+    }
+}
+
+// The element types of typed atoms. A typed cell's header carries
+// `index + 1` into this table (zero is a dynamic cell), and a typed deref
+// names the type it expects the same way.
+thread_local! {
+    static ATOM_TYPES: RefCell<Vec<Type>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The header word for an atom of `elem`: zero for `Any`.
+pub(crate) fn atom_witness(elem: &Type) -> u32 {
+    if *elem == Type::Any {
+        return 0;
+    }
+    ATOM_TYPES.with(|types| {
+        let mut types = types.borrow_mut();
+        let index = types.iter().position(|t| t == elem).unwrap_or_else(|| {
+            types.push(elem.clone());
+            types.len() - 1
+        });
+        index as u32 + 1
+    })
+}
+
+fn atom_witness_type(witness: u32) -> Option<Type> {
+    let index = witness.checked_sub(1)? as usize;
+    ATOM_TYPES.with(|types| types.borrow().get(index).cloned())
+}
+
 unsafe fn assoc_field_type_error(type_id: u32, key: *mut LispValLayout, val: *mut LispValLayout, declared: &Type) -> String {
     let key_str = lisp_val_to_display_string(key);
     let type_name = record_def_info(type_id)
@@ -3062,6 +3110,13 @@ fn atom_value(val: *mut LispValLayout) -> *mut LispValLayout {
 /// `(atom v)`: a new cell holding `v`. Borrows `v`; the result is owned.
 #[unsafe(no_mangle)]
 pub extern "C" fn runtime_atom_new(val: *mut LispValLayout, witness: u32) -> *mut LispValLayout {
+    if let Some(elem) = atom_witness_type(witness) {
+        if !unsafe { value_fits_type(val, &elem) } {
+            trap(format!("atom: cannot create an (Atom {}) holding a {}",
+                type_display_name(&elem), unsafe { value_type_name(val) }));
+            return alloc_lisp_val();
+        }
+    }
     let cell = alloc_lisp_val();
     unsafe {
         (*cell).tag = TAG_ATOM;
@@ -3081,10 +3136,36 @@ pub extern "C" fn runtime_atom_deref(atom: *mut LispValLayout) -> *mut LispValLa
     val
 }
 
+/// `(deref a)` through an `(Atom T)` view: the code that follows was compiled
+/// for a `T`, so the value is checked before it is handed over. The cell's own
+/// type is not consulted — a dynamic cell holding a `T` is as good as a typed
+/// one.
+#[unsafe(no_mangle)]
+pub extern "C" fn runtime_atom_deref_as(atom: *mut LispValLayout, witness: u32) -> *mut LispValLayout {
+    if !receiver_tag_ok("deref", atom, TAG_ATOM) { return alloc_lisp_val(); }
+    let val = unsafe { (*atom).data } as *mut LispValLayout;
+    if let Some(elem) = atom_witness_type(witness) {
+        if !unsafe { value_fits_type(val, &elem) } {
+            trap(format!("deref: this code reads the atom as an (Atom {}), but it holds a {}",
+                type_display_name(&elem), unsafe { value_type_name(val) }));
+            return alloc_lisp_val();
+        }
+    }
+    lisp_val_incref(val);
+    val
+}
+
 /// `(reset! a v)`: store `v` and answer it. Borrows both; the result is owned.
 #[unsafe(no_mangle)]
 pub extern "C" fn runtime_atom_reset(atom: *mut LispValLayout, val: *mut LispValLayout) -> *mut LispValLayout {
     if !receiver_tag_ok("reset!", atom, TAG_ATOM) { return alloc_lisp_val(); }
+    if let Some(elem) = atom_witness_type(unsafe { (*atom).type_id }) {
+        if !unsafe { value_fits_type(val, &elem) } {
+            trap(format!("cannot reset! an (Atom {}) to a {}",
+                type_display_name(&elem), unsafe { value_type_name(val) }));
+            return alloc_lisp_val();
+        }
+    }
     let stored = atom_value(val);
     unsafe {
         let old = (*atom).data as *mut LispValLayout;
