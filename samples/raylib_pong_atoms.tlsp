@@ -1,0 +1,99 @@
+;; Pong on raylib, with the game state in an atom. `raylib_pong.tlsp` is the
+;; same game threading eight values through a recursive frame function; here
+;; the state is one record in a typed atom, `step` is a pure function of it,
+;; and the frame loop is `(swap! state step)`.
+;;
+;;   DYLD_FALLBACK_LIBRARY_PATH=$(brew --prefix)/lib tantalisp --file samples/raylib_pong_atoms.tlsp
+;;
+;; W / S moves the left paddle, the right paddle follows the ball, ESC quits.
+
+(ns samples.raylib_pong_atoms
+  (:import-native ["raylib" :include-path ["/usr/local/include"]
+                   :refer [InitWindow CloseWindow WindowShouldClose SetTargetFPS
+                           BeginDrawing EndDrawing ClearBackground DrawLine DrawRectangleRec
+                           DrawCircleV DrawText MeasureText CheckCollisionRecs IsKeyDown
+                           KEY_W KEY_S]]))
+
+(def WIDTH 800)
+(def HEIGHT 450)
+(def PADDLE_W 12)
+(def PADDLE_H 80)
+(def RADIUS 8)
+(def SPEED 6)
+
+(def BG (Color. 20 20 30 255))
+(def FG (Color. 235 235 235 255))
+(def DIM (Color. 90 90 110 255))
+
+(defn clamp [v lo hi] (if (< v lo) lo (if (> v hi) hi v)))
+
+(defn left-paddle [y] (Rectangle. 24 y PADDLE_W PADDLE_H))
+(defn right-paddle [y] (Rectangle. (- WIDTH 36) y PADDLE_W PADDLE_H))
+(defn ball-rect [x y] (Rectangle. (- x RADIUS) (- y RADIUS) (* 2 RADIUS) (* 2 RADIUS)))
+
+(defn move-player [y]
+  (clamp (- (+ y (if (IsKeyDown KEY_S) SPEED 0)) (if (IsKeyDown KEY_W) SPEED 0))
+         0 (- HEIGHT PADDLE_H)))
+
+(defn move-ai [y by]
+  (let [center (+ y (/ PADDLE_H 2))]
+    (clamp (cond (< center (- by 10)) (+ y 4)
+                 (> center (+ by 10)) (- y 4)
+                 :else y)
+           0 (- HEIGHT PADDLE_H))))
+
+(defn bounce-y [y vy]
+  (if (or (< y RADIUS) (> y (- HEIGHT RADIUS))) (- 0 vy) vy))
+
+(defn bounce-x [bx by vx ly ry]
+  (let [ball (ball-rect bx by)]
+    (if (or (and (< vx 0) (CheckCollisionRecs ball (left-paddle ly)))
+            (and (> vx 0) (CheckCollisionRecs ball (right-paddle ry))))
+      (- 0 vx)
+      vx)))
+
+(deftype Game [ly@Int ry@Int bx@Int by@Int vx@Int vy@Int ls@Int rs@Int])
+
+(defn new-game [] (Game. 185 185 400 225 5 3 0 0))
+
+;; Typed, so every reader of `@state` gets a Game without annotating and a
+;; store of anything else is an error.
+(def state (typed-atom (new-game) Game))
+
+(defn serve [g@Game vx ls rs]
+  (Game. (.ly g) (.ry g) (/ WIDTH 2) (/ HEIGHT 2) vx 3 ls rs))
+
+(defn step [g@Game]
+  (let [ly (move-player (.ly g))
+        ry (move-ai (.ry g) (.by g))
+        bx (+ (.bx g) (.vx g))
+        by (+ (.by g) (.vy g))
+        vy (bounce-y by (.vy g))
+        vx (bounce-x bx by (.vx g) ly ry)
+        moved (Game. ly ry bx by vx vy (.ls g) (.rs g))]
+    (cond (< bx 0)     (serve moved 5 (.ls g) (+ (.rs g) 1))
+          (> bx WIDTH) (serve moved (- 0 5) (+ (.ls g) 1) (.rs g))
+          :else        moved)))
+
+(defn draw [g@Game]
+  (BeginDrawing)
+  (ClearBackground BG)
+  (DrawLine (/ WIDTH 2) 0 (/ WIDTH 2) HEIGHT DIM)
+  (DrawRectangleRec (left-paddle (.ly g)) FG)
+  (DrawRectangleRec (right-paddle (.ry g)) FG)
+  (DrawCircleV (Vector2. (.bx g) (.by g)) RADIUS FG)
+  (DrawText (str (.ls g)) (- (/ WIDTH 2) 60 (MeasureText (str (.ls g)) 40)) 20 40 FG)
+  (DrawText (str (.rs g)) (+ (/ WIDTH 2) 60) 20 40 FG)
+  (EndDrawing))
+
+(defn run []
+  (if (WindowShouldClose)
+    nil
+    (do (swap! state step)
+        (draw @state)
+        (run))))
+
+(InitWindow WIDTH HEIGHT "tantalisp pong (atoms)")
+(SetTargetFPS 60)
+(run)
+(CloseWindow)
