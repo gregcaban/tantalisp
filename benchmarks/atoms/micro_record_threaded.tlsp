@@ -1,0 +1,17 @@
+;; State-access micro-benchmark: a record threaded through recursion.
+;; Two million read-modify-write steps on a ten-field game state, nothing else.
+;;
+;;   tantalisp --file benchmarks/atoms/micro_record_threaded.tlsp
+
+(deftype GameState [board@[Any] ptype@Int rot@Int px@Int py@Int ntype@Int
+                     score@Int lines@Int drop-timer@Int game-over@Bool])
+(defn new-game [] (GameState. [] 1 0 3 0 2 0 0 0 false))
+(defn bump [s]
+  (GameState. (.board s) (.ptype s) (.rot s) (mod (+ (.px s) 1) 10) (.py s) (.ntype s)
+              (+ (.score s) (.px s)) (.lines s) (.drop-timer s) (.game-over s)))
+(defn play [s i n] (if (>= i n) s (play (bump s) (+ i 1) n)))
+(play (new-game) 0 2000)
+(def T0 (nano-time))
+(def END (play (new-game) 0 2000000))
+(def MS (quot (- (nano-time) T0) 1000000))
+(println (str "RESULT score=" (.score END) " ms=" MS))
