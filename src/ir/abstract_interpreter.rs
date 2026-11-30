@@ -712,13 +712,15 @@ impl<'n> AbstractInterpreter<'n> {
                     // annotation: the cell is a `T` cell from birth.
                     (Operator::AtomNew, Type::Atom(elem), [held]) if **elem != Type::Any => {
                         if !held.coerces_to(elem) && held.contradicts(elem) {
-                            bail!("atom: cannot create an (Atom {elem}) holding a {held}");
+                            bail!("atom: cannot create an (Atom {}) holding {}",
+                                self.nss.display_type(elem), self.nss.display_type_with_article(held));
                         }
                         return Ok(dest.ty.ty.clone());
                     }
                     (Operator::AtomReset, _, [Type::Atom(elem), stored]) if **elem != Type::Any => {
                         if !stored.coerces_to(elem) && stored.contradicts(elem) {
-                            bail!("reset!: cannot store a {stored} into an (Atom {elem})");
+                            bail!("reset!: cannot store {} into an (Atom {})",
+                                self.nss.display_type_with_article(stored), self.nss.display_type(elem));
                         }
                     }
                     _ => {}

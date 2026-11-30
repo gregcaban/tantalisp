@@ -7202,6 +7202,8 @@ mod codegen_test {
         lisp.eval("(defn tick [] (swap! tp step))").unwrap();
         lisp.eval("(tick)").unwrap();
         assert_eq!(lisp.eval("(.x @tp)").unwrap(), "2");
+        let err = lisp.eval("(reset! tp 5)").unwrap_err().to_string();
+        assert!(err.contains("cannot store an Int into an (Atom P)"), "{err}");
         assert_eq!(lisp.eval("(get (get (first (get (fn-type tick) :specializations)) :calls) :indirect)").unwrap(), "0");
         // The same loop over a dynamic atom calls `step` through runtime
         // dispatch — the difference the annotation buys.
