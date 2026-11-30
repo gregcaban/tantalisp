@@ -759,6 +759,7 @@ impl<'n> IrLoweringContext<'n> {
             },
             SExpr::Set(elems) => emit_collection!(self, set, MakeSet, &elems),
             SExpr::BuiltinFn(_, _) => bail!("BuiltinFn is only used in Interpreted mode!"),
+            SExpr::Atom(_) => bail!("an atom value is only used in Interpreted mode!"),
         }
     }
 

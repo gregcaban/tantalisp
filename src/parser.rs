@@ -53,6 +53,9 @@ pub enum SExpr {
     Map(Vec<(SExpr, SExpr)>),
     Set(Vec<SExpr>),
     BuiltinFn(String, fn(&[SExpr]) -> anyhow::Result<SExpr>),
+    /// An atom in the tree-walking interpreter, where values are `SExpr`s.
+    /// The reader never produces one and the JIT never sees one.
+    Atom(std::rc::Rc<std::cell::RefCell<SExpr>>),
 }
 
 impl SExpr {
@@ -507,6 +510,7 @@ impl std::fmt::Debug for SExpr {
             SExpr::Map(pairs) => write!(f, "Map({:?})", pairs),
             SExpr::Set(elems) => write!(f, "Set({:?})", elems),
             SExpr::BuiltinFn(name, _) => write!(f, "BuiltinFn({})", name),
+            SExpr::Atom(cell) => write!(f, "Atom({:?})", cell.borrow()),
             SExpr::Keyword(ns, k) => if ns.is_empty() { write!(f, "Keyword({})", k) } else { write!(f, "Keyword({}/{})", ns, k)}
             SExpr::Float(v) => write!(f, "Float({})", v),
             SExpr::Char(c) => write!(f, "Char({:?})", c),
@@ -534,6 +538,7 @@ impl PartialEq for SExpr {
             (SExpr::Set(a), SExpr::Set(b)) =>
                 a.len() == b.len() && a.iter().all(|e| b.contains(e)),
             (SExpr::BuiltinFn(n1, _), SExpr::BuiltinFn(n2, _)) => n1 == n2,
+            (SExpr::Atom(a), SExpr::Atom(b)) => std::rc::Rc::ptr_eq(a, b),
             _ => false,
         }
     }
@@ -597,6 +602,11 @@ impl std::fmt::Display for SExpr {
                         write!(f, "}}")
                     }
             SExpr::BuiltinFn(name, _) => write!(f, "#<builtin:{}>", name),
+            SExpr::Atom(cell) => match &*cell.borrow() {
+                // The interpreter's nil is the `nil` symbol, which prints as itself.
+                SExpr::String(s) => write!(f, "#<atom {}>", s),
+                held => write!(f, "#<atom {}>", held),
+            },
             
         }
     }
