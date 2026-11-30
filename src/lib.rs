@@ -348,6 +348,14 @@ impl<'l> Tantalisp<'l> {
         }
     }
 
+    /// The element type behind a typed atom's header word.
+    pub(crate) fn atom_type(&self, witness: u32) -> Option<ir::ir_types::Type> {
+        match &self.backend {
+            Backend::Jit { cs, .. } => cs.atom_type(witness).cloned(),
+            Backend::Interpreted(_) => None,
+        }
+    }
+
     pub fn take_warnings(&mut self) -> Vec<String> {
         match &mut self.backend {
             Backend::Jit { codegen, cs, .. } => {

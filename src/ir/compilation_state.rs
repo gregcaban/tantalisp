@@ -30,6 +30,11 @@ pub struct CompilationState {
     /// recurse into dispatch forever.
     pub intrinsic_wrappers: HashMap<(crate::ir::ir_types::Operator, u8), FunctionId>,
 
+    /// The element types of typed atoms. A typed cell's header carries
+    /// `index + 1` into this table (zero is a dynamic cell), and a typed
+    /// deref names the type it expects the same way.
+    pub atom_types: Vec<Type>,
+
     pub next_function_id: u32,
     pub next_ssa_id: u32,  // Global SSA ID counter (unique across all functions)
     /// Debug dumps show only what the current form minted: the function and
@@ -55,6 +60,41 @@ pub struct CompilationState {
 
 impl CompilationState {
 
+    /// The header word for an atom of `elem`, if it has one yet: zero for
+    /// `Any`, `None` for a type `intern_atom_types` has not seen.
+    pub(crate) fn atom_witness(&self, elem: &Type) -> Option<u32> {
+        if *elem == Type::Any {
+            return Some(0);
+        }
+        self.atom_types.iter().position(|t| t == elem).map(|i| i as u32 + 1)
+    }
+
+    pub(crate) fn atom_type(&self, witness: u32) -> Option<&Type> {
+        self.atom_types.get(witness.checked_sub(1)? as usize)
+    }
+
+    /// Give every atom element type these functions mention a header word,
+    /// so emission only has to look one up.
+    pub(crate) fn intern_atom_types(&mut self, functions: &[FunctionId]) {
+        let mut seen = Vec::new();
+        for fid in functions {
+            let Some(f) = self.functions.get(fid) else { continue };
+            let dests = f.blocks.iter()
+                .flat_map(|bb| bb.instructions.iter())
+                .filter_map(|i| i.dest());
+            for tv in f.params.iter().chain(dests) {
+                if let Type::Atom(elem) = &tv.ty.ty {
+                    seen.push((**elem).clone());
+                }
+            }
+        }
+        for elem in seen {
+            if self.atom_witness(&elem).is_none() {
+                self.atom_types.push(elem);
+            }
+        }
+    }
+
     pub(crate) fn new() -> Self {
         Self {
             functions: HashMap::new(),
@@ -68,6 +108,7 @@ impl CompilationState {
             next_function_id: 0,
             next_ssa_id: 0,
             debug_scope: None,
+            atom_types: Vec::new(),
             eval_counter: 0,
             entry_fn_id: None,
             native_libs: NativeLibs::new(),

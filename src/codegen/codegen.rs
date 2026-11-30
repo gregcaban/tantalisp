@@ -1365,6 +1365,7 @@ impl<'ctx> CodeGen<'ctx> {
     /// when these didn't exist), and intra-batch references die together.
     fn emit_function_batch(&mut self, jit: &mut LLJit, cs: &mut CompilationState, batch: &[FunctionId]) -> Result<()> {
         self.begin_batch_module();
+        cs.intern_atom_types(batch);
 
         let result = (|| -> Result<()> {
             for fid in batch {
@@ -1596,7 +1597,7 @@ the function batch was discarded and the session continues", f.name);
                         Ok(())
                     },
             Instruction::PrimOp { dest, op, args } => { 
-                        let val = self.emit_prim_op(op, args, dest)?;
+                        let val = self.emit_prim_op(ns, op, args, dest)?;
                         self.bind_ssa(dest, val);
                         Ok(())
                     },
@@ -1684,7 +1685,7 @@ the function batch was discarded and the session continues", f.name);
                 Ok(())
             },
             Instruction::MakeList { dest, elements } => {
-                let list_val = self.emit_prim_op(&Operator::ListNew, &elements, dest)?;
+                let list_val = self.emit_prim_op(ns, &Operator::ListNew, &elements, dest)?;
                 self.bind_ssa(dest, list_val);
                 Ok(())
             },
@@ -3153,7 +3154,16 @@ the function batch was discarded and the session continues", f.name);
         }
     }
 
-    fn emit_prim_op(&mut self, op: &Operator, args: &[SsaId], dest: &TypedValue) -> Result<BasicValueEnum<'ctx>> {
+    /// The header word naming an `(Atom elem)` to the runtime.
+    fn atom_witness(cs: &CompilationState, ty: &Type) -> Result<u32> {
+        match ty {
+            Type::Atom(elem) => cs.atom_witness(elem).ok_or_else(|| anyhow!(
+                "atom element type {elem} was not interned before emission — a compiler bug")),
+            _ => Ok(0),
+        }
+    }
+
+    fn emit_prim_op(&mut self, cs: &CompilationState, op: &Operator, args: &[SsaId], dest: &TypedValue) -> Result<BasicValueEnum<'ctx>> {
         if self.is_binop(op) && args.len() != 2 {
             bail!("{:?} required exactly 2 arguments, got: {}", op, args.len());
         }
@@ -3449,10 +3459,7 @@ the function batch was discarded and the session continues", f.name);
             },
             Operator::AtomNew => {
                 if args.len() != 1 { bail!("atom takes 1 argument, got {}", args.len()); }
-                let witness = match &dest.ty.ty {
-                    Type::Atom(elem) => runtime::atom_witness(elem),
-                    _ => 0,
-                };
+                let witness = Self::atom_witness(cs, &dest.ty.ty)?;
                 let witness = self.ctx.i32_type().const_int(witness as u64, false);
                 let mut temps = Vec::new();
                 let val = self.borrowed_box(&args[0], &mut temps)?;
@@ -3465,10 +3472,7 @@ the function batch was discarded and the session continues", f.name);
             }
             Operator::AtomDeref => {
                 if args.len() != 1 { bail!("deref takes 1 argument, got {}", args.len()); }
-                let witness = match &self.lookup_ssa_id_with_type(&args[0])?.0.ty {
-                    Type::Atom(elem) => runtime::atom_witness(elem),
-                    _ => 0,
-                };
+                let witness = Self::atom_witness(cs, &self.lookup_ssa_id_with_type(&args[0])?.0.ty)?;
                 if witness == 0 {
                     return Ok(self.call_borrowing(self.rt.runtime_atom_deref_fn, &[], &[&args[0]], "deref")?
                         .ok_or(anyhow!("runtime_atom_deref returned void"))?);
