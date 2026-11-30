@@ -303,31 +303,18 @@ unsafe fn value_type_name(val: *mut LispValLayout) -> String {
     }
 }
 
-// The element types of typed atoms. A typed cell's header carries
-// `index + 1` into this table (zero is a dynamic cell), and a typed deref
-// names the type it expects the same way.
-thread_local! {
-    static ATOM_TYPES: RefCell<Vec<Type>> = const { RefCell::new(Vec::new()) };
-}
-
-/// The header word for an atom of `elem`: zero for `Any`.
-pub(crate) fn atom_witness(elem: &Type) -> u32 {
-    if *elem == Type::Any {
-        return 0;
-    }
-    ATOM_TYPES.with(|types| {
-        let mut types = types.borrow_mut();
-        let index = types.iter().position(|t| t == elem).unwrap_or_else(|| {
-            types.push(elem.clone());
-            types.len() - 1
-        });
-        index as u32 + 1
-    })
-}
-
+/// The element type a typed atom's header word stands for. `None` for a
+/// dynamic cell, and outside an execution window.
 fn atom_witness_type(witness: u32) -> Option<Type> {
-    let index = witness.checked_sub(1)? as usize;
-    ATOM_TYPES.with(|types| types.borrow().get(index).cloned())
+    if witness == 0 {
+        return None;
+    }
+    let ptr = ACTIVE_TANTALISP.with(|slot| slot.get());
+    if ptr.is_null() {
+        return None;
+    }
+    let tantalisp = unsafe { &*(ptr as *const Tantalisp<'_>) };
+    tantalisp.atom_type(witness)
 }
 
 unsafe fn assoc_field_type_error(type_id: u32, key: *mut LispValLayout, val: *mut LispValLayout, declared: &Type) -> String {
