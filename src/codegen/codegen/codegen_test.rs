@@ -7321,4 +7321,53 @@ mod codegen_test {
         lisp.eval(r#"(reset! s "x")"#).unwrap();
         assert!(lisp.eval("(+ @s@Int 1)").is_err());
     }
+    // ===== Atom diagnostics and protocol dispatch =====
+
+    #[test]
+    fn an_atom_used_as_a_condition_warns_that_it_is_always_truthy() {
+        let mut lisp = new_bare();
+        lisp.eval("(def a (atom nil))").unwrap();
+        lisp.take_warnings();
+        assert_eq!(lisp.eval("(if a 1 2)").unwrap(), "1");
+        let warns = lisp.take_warnings();
+        assert!(warns.iter().any(|w| w.contains("always truthy") && w.contains("@a")), "{warns:?}");
+        // The deref'd spelling asks the question the author meant, quietly.
+        assert_eq!(lisp.eval("(if @a 1 2)").unwrap(), "2");
+        assert_eq!(lisp.take_warnings(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn an_atom_used_as_an_operand_is_told_to_deref() {
+        let mut lisp = new_lisp();
+        lisp.eval("(def a (atom 1))").unwrap();
+        let err = lisp.eval("(+ a 1)").unwrap_err().to_string();
+        assert!(err.contains("no method") && err.contains("deref it with `@`"), "{err}");
+        let err = lisp.eval("(count a)").unwrap_err().to_string();
+        assert!(err.contains("deref it with `@`"), "{err}");
+        // No hint where no atom is involved.
+        let err = lisp.eval(r#"(+ "s" 1)"#).unwrap_err().to_string();
+        assert!(!err.contains("deref"), "{err}");
+    }
+
+    #[test]
+    fn an_atom_returned_from_a_macro_is_a_clean_error() {
+        let mut lisp = new_bare();
+        lisp.eval("(defmacro leak [] (atom 1))").unwrap();
+        let err = lisp.eval("(leak)").unwrap_err().to_string();
+        assert!(err.contains("a macro returned an atom"), "{err}");
+        assert_eq!(lisp.eval("(+ 1 2)").unwrap(), "3");
+    }
+
+    #[test]
+    fn a_protocol_can_be_extended_to_atoms() {
+        let mut lisp = new_lisp();
+        lisp.eval("(defprotocol Peek (peek [x]))").unwrap();
+        lisp.eval("(extend-type Atom Peek (peek [x] (deref x)))").unwrap();
+        lisp.eval("(def a (atom 1))").unwrap();
+        assert_eq!(lisp.eval("(peek a)").unwrap(), "1");
+        assert_eq!(lisp.eval("(peek (typed-atom 4 Int))").unwrap(), "4");
+        assert_eq!(lisp.eval("(satisfies? Peek a)").unwrap(), "true");
+        assert_eq!(lisp.eval("(satisfies? Peek 5)").unwrap(), "false");
+        assert_eq!(lisp.eval("(map peek (list (atom 7) (atom 8)))").unwrap(), "(7 8)");
+    }
 }

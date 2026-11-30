@@ -326,6 +326,7 @@ pub(crate) fn ground_types() -> Vec<(&'static str, Type)>  {
         ("Vector", Type::Vector(Box::new(Type::Any))),
         ("Map", Type::Map(Box::new(Type::Any), Box::new(Type::Any))),
         ("Set", Type::Set(Box::new(Type::Any))),
+        ("Atom", Type::Atom(Box::new(Type::Any))),
         ("Any", Type::Any),
         // Writable so core.tlsp can DECLARE the arithmetic signature it has
         // always had implicitly (Phase O): `(+ [a@Numeric b@Numeric] Numeric)`.

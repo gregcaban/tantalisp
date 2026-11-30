@@ -572,7 +572,9 @@ fn receiver_tag_ok(op: &str, ptr: *mut LispValLayout, expected: u8) -> bool {
     let found = actual.map_or("null", tag_name);
     // No "Error: " prefix — the REPL adds one, and `68dccda` shipped these
     // reading "Error: Error: keys: …".
-    trap(format!("{op}: expected a {}, found {found}", tag_name(expected)));
+    let expected = tag_name(expected);
+    let article = if expected.starts_with(['A', 'E', 'I', 'O', 'U']) { "an" } else { "a" };
+    trap(format!("{op}: expected {article} {expected}, found {found}"));
     false
 }
 
