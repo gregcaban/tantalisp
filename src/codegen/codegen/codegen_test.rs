@@ -6968,4 +6968,151 @@ mod codegen_test {
         assert!(lisp.eval("(spin 100000000)").is_err());
         assert_eq!(lisp.eval("(aget hits 0)").unwrap(), "0");
     }
+
+    // ===== Atoms =====
+
+    #[test]
+    fn an_atom_holds_a_value_across_repl_lines() {
+        let mut lisp = new_bare();
+        lisp.eval("(def a (atom 1))").unwrap();
+        assert_eq!(lisp.eval("@a").unwrap(), "1");
+        assert_eq!(lisp.eval("(reset! a 2)").unwrap(), "2");
+        assert_eq!(lisp.eval("(deref a)").unwrap(), "2");
+        assert_eq!(lisp.eval("a").unwrap(), "#<atom 2>");
+    }
+
+    #[test]
+    fn an_unannotated_atom_takes_any_value() {
+        let mut lisp = new_bare();
+        lisp.eval("(deftype P [x@Int])").unwrap();
+        lisp.eval("(def a (atom nil))").unwrap();
+        assert_eq!(lisp.eval("@a").unwrap(), "nil");
+        assert_eq!(lisp.eval("(do (reset! a 1) @a)").unwrap(), "1");
+        assert_eq!(lisp.eval("(+ @a 1)").unwrap(), "2");
+        assert_eq!(lisp.eval(r#"(do (reset! a "s") @a)"#).unwrap(), "s");
+        assert_eq!(lisp.eval("(do (reset! a (P. 7)) (.x @a))").unwrap(), "7");
+        assert_eq!(lisp.eval("(do (reset! a [1 2]) (count @a))").unwrap(), "2");
+    }
+
+    #[test]
+    fn an_atom_is_compared_by_identity_and_is_truthy() {
+        let mut lisp = new_bare();
+        lisp.eval("(def a (atom 1))").unwrap();
+        assert_eq!(lisp.eval("(= a a)").unwrap(), "true");
+        assert_eq!(lisp.eval("(= (atom 1) (atom 1))").unwrap(), "false");
+        assert_eq!(lisp.eval("(type a)").unwrap(), ":Atom");
+        assert_eq!(lisp.eval("(if (atom nil) 1 2)").unwrap(), "1");
+        assert_eq!(lisp.eval("(let [b a] (reset! b 5) @a)").unwrap(), "5");
+    }
+
+    #[test]
+    fn a_deref_survives_a_later_reset() {
+        let mut lisp = new_bare();
+        lisp.eval(r#"(def a (atom (str "a" "b")))"#).unwrap();
+        assert_eq!(lisp.eval(r#"(let [v @a] (reset! a "x") v)"#).unwrap(), "ab");
+        assert_eq!(lisp.eval("@a").unwrap(), "x");
+    }
+
+    #[test]
+    fn swap_applies_a_function_to_the_current_value() {
+        let mut lisp = new_lisp();
+        lisp.eval("(def a (atom 1))").unwrap();
+        assert_eq!(lisp.eval("(swap! a inc)").unwrap(), "2");
+        assert_eq!(lisp.eval("(swap! a + 10 20)").unwrap(), "32");
+        lisp.eval("(def m (atom {:score 0}))").unwrap();
+        lisp.eval("(swap! m assoc :score 10)").unwrap();
+        assert_eq!(lisp.eval("(get @m :score)").unwrap(), "10");
+    }
+
+    #[test]
+    fn swap_evaluates_its_atom_expression_once() {
+        let mut lisp = new_lisp();
+        lisp.eval("(def a (atom 0))").unwrap();
+        lisp.eval("(def picks (atom 0))").unwrap();
+        lisp.eval("(defn pick [] (do (reset! picks (+ @picks 1)) a))").unwrap();
+        lisp.eval("(swap! (pick) inc)").unwrap();
+        assert_eq!(lisp.eval("@picks").unwrap(), "1");
+        assert_eq!(lisp.eval("@a").unwrap(), "1");
+    }
+
+    #[test]
+    fn an_atom_captured_by_a_closure_is_shared_with_it() {
+        let mut lisp = new_lisp();
+        lisp.eval("(def counter (let [n (atom 0)] (fn [] (swap! n inc))))").unwrap();
+        lisp.eval("(counter)").unwrap();
+        lisp.eval("(counter)").unwrap();
+        assert_eq!(lisp.eval("(counter)").unwrap(), "3");
+        lisp.eval("(def a (atom 1))").unwrap();
+        lisp.eval("(def bump (fn [] (reset! a (+ @a 1))))").unwrap();
+        lisp.eval("(bump)").unwrap();
+        assert_eq!(lisp.eval("@a").unwrap(), "2");
+    }
+
+    #[test]
+    fn atoms_work_through_functions_loops_and_hofs() {
+        let mut lisp = new_lisp();
+        lisp.eval("(defn lp [c n] (if (> n 0) (do (swap! c + n) (lp c (- n 1))) @c))").unwrap();
+        assert_eq!(lisp.eval("(lp (atom 0) 100000)").unwrap(), "5000050000");
+        assert_eq!(lisp.eval("(map deref (list (atom 1) (atom 2)))").unwrap(), "(1 2)");
+        assert_eq!(lisp.eval("(map (fn [a] (reset! a 9)) (list (atom 1)))").unwrap(), "(9)");
+        assert_eq!(lisp.eval("(deref (first (map atom (list 4))))").unwrap(), "4");
+        assert_eq!(lisp.eval("(loop [i 0 a (atom 0)] (if (< i 10) (do (swap! a + i) (recur (+ i 1) a)) @a))").unwrap(), "45");
+    }
+
+    #[test]
+    fn swap_steps_a_record_held_in_an_atom() {
+        let mut lisp = new_lisp();
+        lisp.eval("(deftype P [x@Int])").unwrap();
+        lisp.eval("(def s (atom (P. 1)))").unwrap();
+        lisp.eval("(defn step [p@P] (P. (+ (.x p) 1)))").unwrap();
+        lisp.eval("(swap! s step)").unwrap();
+        lisp.eval("(swap! s step)").unwrap();
+        assert_eq!(lisp.eval("(.x @s)").unwrap(), "3");
+    }
+
+    #[test]
+    fn deref_and_reset_reject_a_non_atom() {
+        let mut lisp = new_bare();
+        let err = lisp.eval("(deref 5)").unwrap_err().to_string();
+        assert!(err.contains("deref") && err.contains("Atom"), "{err}");
+        let err = lisp.eval("(reset! [1] 2)").unwrap_err().to_string();
+        assert!(err.contains("reset!") && err.contains("Atom"), "{err}");
+        assert_eq!(lisp.eval("(+ 1 2)").unwrap(), "3");
+    }
+
+    #[test]
+    fn a_trap_leaves_an_atom_at_its_last_completed_store() {
+        let mut lisp = new_lisp();
+        lisp.eval("(def a (atom 1))").unwrap();
+        assert!(lisp.eval("(do (reset! a 2) (first '()) (reset! a 3))").is_err());
+        assert_eq!(lisp.eval("@a").unwrap(), "2");
+        assert!(lisp.eval("(swap! a (fn [v] (first '())))").is_err());
+        assert_eq!(lisp.eval("@a").unwrap(), "2");
+    }
+
+    #[test]
+    fn atom_operations_do_not_leak_or_drop_a_reference() {
+        let mut lisp = new_lisp();
+        lisp.eval(r#"(def s (str "a" "b"))"#).unwrap();
+        lisp.eval(r#"(def t (str "c" "d"))"#).unwrap();
+        let s0 = lisp.global_refcount("s").unwrap();
+        let t0 = lisp.global_refcount("t").unwrap();
+        lisp.eval("(def a (atom s))").unwrap();
+        assert_eq!(lisp.global_refcount("s").unwrap(), s0 + 1, "the cell holds one reference");
+        for form in ["@a", "(deref a)", "(reset! a s)", "(count @a)", "(= @a s)",
+                     "(let [v @a] (reset! a s) v)", "(swap! a (fn [v] v))",
+                     "(do (reset! a t) (reset! a s))", "(str a)", "(println a)", "(type a)",
+                     "(deref (atom s))", "(reset! (atom t) s)"] {
+            for _ in 0..3 {
+                lisp.eval(form).unwrap();
+            }
+            assert_eq!(lisp.global_refcount("s").unwrap(), s0 + 1, "{form} moved s's refcount");
+            assert_eq!(lisp.global_refcount("t").unwrap(), t0, "{form} moved t's refcount");
+        }
+        lisp.eval("(reset! a t)").unwrap();
+        assert_eq!(lisp.global_refcount("s").unwrap(), s0, "the old value is released on reset!");
+        assert_eq!(lisp.global_refcount("t").unwrap(), t0 + 1);
+        lisp.eval("(def a nil)").unwrap();
+        assert_eq!(lisp.global_refcount("t").unwrap(), t0, "freeing the cell releases what it held");
+    }
 }
