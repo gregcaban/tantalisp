@@ -33,6 +33,11 @@
 (defmacro unless [test & body]
   `(if ~test nil (do ~@body)))
 
+;; Read-modify-write on an atom. `f` must be free of side effects: under a
+;; concurrent runtime it may be called more than once.
+(defmacro swap! [a f & args]
+  `(let [a# ~a] (reset! a# (~f (deref a#) ~@args))))
+
 
 ;; ===========================================================================
 ;; S0 — the base sequence walk

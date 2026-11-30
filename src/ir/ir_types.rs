@@ -177,6 +177,11 @@ pub enum Type {
     /// types goes straight to Any. Concrete when the element is — that's
     /// what lets a loop over `(Array Float)` monomorphize to f64 loads.
     Array(Box<Type>),
+    /// A mutable cell (`(Atom T)`). `Atom<Any>` is a dynamic cell: it holds
+    /// anything and a deref answers `Any`. `Atom<T>` says how the code
+    /// holding this value treats the cell — a deref answers `T` after
+    /// checking the value it loaded, a store must be a `T`.
+    Atom(Box<Type>),
 
     CPtr(Option<TypeId>),
 }
@@ -225,7 +230,7 @@ impl Rep {
             | Type::Protocol(..) | Type::Var(_)
             // The array HANDLE is a heap LispVal like any collection —
             // only its elements are unboxed, and they turn Native on load.
-            | Type::Array(_) | Type::CPtr(_) => Rep::Boxed,
+            | Type::Array(_) | Type::Atom(_) | Type::CPtr(_) => Rep::Boxed,
         }
     }
 }
@@ -350,6 +355,7 @@ impl Type {
     pub fn vector_of_any() -> Type { Type::vector(Type::Any) }
     pub fn set_of_any() -> Type { Type::set(Type::Any) }
     pub fn map_of_any() -> Type { Type::map(Type::Any, Type::Any) }
+    pub fn atom_of_any() -> Type { Type::Atom(Box::new(Type::Any)) }
 
     /// Concreteness is a property of the container, not its element: `List<Any>`
     /// has a fully determined tag and ABI
@@ -379,6 +385,7 @@ impl Type {
             Type::List(elem) => Type::list(elem.sanitize_abstract()),
             Type::Vector(elem) => Type::vector(elem.sanitize_abstract()),
             Type::Set(elem) => Type::set(elem.sanitize_abstract()),
+            Type::Atom(elem) => Type::Atom(Box::new(elem.sanitize_abstract())),
             Type::Map(k_ty, v_ty) => Type::map(k_ty.sanitize_abstract(), v_ty.sanitize_abstract()),
             Type::Function { params, return_type } => Type::Function {
                 params: params.iter().map(Type::sanitize_abstract).collect(),
@@ -431,6 +438,7 @@ impl Type {
             Type::List(elem) => Type::list(elem.substitute(bindings)),
             Type::Vector(elem) => Type::vector(elem.substitute(bindings)),
             Type::Set(elem) => Type::set(elem.substitute(bindings)),
+            Type::Atom(elem) => Type::Atom(Box::new(elem.substitute(bindings))),
             Type::Map(k_ty, v_ty) =>
                 Type::map(k_ty.substitute(bindings), v_ty.substitute(bindings)),
             Type::Function { params, return_type } => Type::Function {
@@ -622,6 +630,7 @@ impl Type {
                     // generic clones real Protocol-typed SSAs).
                     | Type::Protocol(..)
                     | Type::Array(_) 
+                    | Type::Atom(_)
                     | Type::CPtr(_) => true, // the handle is RC'd; elements never are
                 Type::Bottom | Type::Numeric | Type::Var(_) => false,
             }
@@ -665,6 +674,10 @@ impl Type {
             // are immutable (nobody can store a String into your List<Int>).
             (List(a), List(b)) | (Vector(a), Vector(b)) | (Set(a), Set(b)) =>
                 a.is_subtype_of(b),
+            // A cell is mutable, so this is not sound by construction the way
+            // it is for a collection. It is sound because a typed deref checks
+            // the value it loads and every store checks the cell's own type.
+            (Atom(a), Atom(b)) => a.is_subtype_of(b),
             (Map(k1, v1), Map(k2, v2)) =>
                 k1.is_subtype_of(k2) && v1.is_subtype_of(v2),
             //function subtyping (contravariant in params, covariant in return_type) 
@@ -760,6 +773,7 @@ impl Type {
             (List(ty1), List(ty2)) => List(Box::new(ty1.join(ty2))),
             (Vector(ty1), Vector(ty2)) => Vector(Box::new(ty1.join(ty2))),
             (Set(ty1), Set(ty2)) => Set(Box::new(ty1.join(ty2))),
+            (Atom(ty1), Atom(ty2)) => Atom(Box::new(ty1.join(ty2))),
             (Map(k_ty1, v_ty1), Map(k_ty2, v_ty2)) => 
                 Map(Box::new(k_ty1.join(k_ty2)), Box::new(v_ty1.join(v_ty2))),
             // Simplify unions
@@ -855,6 +869,7 @@ impl Type {
             (List(ty1), List(ty2)) => List(Box::new(ty1.meet(ty2))),
             (Vector(ty1), Vector(ty2)) => Vector(Box::new(ty1.meet(ty2))),
             (Set(ty1), Set(ty2)) => Set(Box::new(ty1.meet(ty2))),
+            (Atom(ty1), Atom(ty2)) => Atom(Box::new(ty1.meet(ty2))),
             (Map(k_ty1, v_ty1), Map(k_ty2, v_ty2)) => 
                 Map(Box::new(k_ty1.meet(k_ty2)), Box::new(v_ty1.meet(v_ty2))),
             // Function types - contravariant params, covariant return
@@ -1005,6 +1020,7 @@ impl fmt::Display for Type {
             Type::Map(k_ty, v_ty) => write!(f, "Map<{k_ty},{v_ty}>"),
             Type::Set(ty) => write!(f, "Set<{ty}>"),
             Type::Array(ty) => write!(f, "Array<{ty}>"),
+            Type::Atom(ty) => write!(f, "Atom<{ty}>"),
             Type::Function { params, return_type } => {
                 write!(f, "(")?;
                 for (i, param) in params.iter().enumerate() {
@@ -1063,7 +1079,7 @@ impl Ord for Type {
             (String, String) => Ordering::Equal,
             (Nil, Nil) => Ordering::Equal,
             (List(a), List(b)) | (Vector(a), Vector(b)) | (Set(a), Set(b))
-            | (Array(a), Array(b)) => a.cmp(b),
+            | (Array(a), Array(b)) | (Atom(a), Atom(b)) => a.cmp(b),
             (Map(k1, v1), Map(k2, v2)) => k1.cmp(k2).then_with(|| v1.cmp(v2)),
             (Any, Any) => Ordering::Equal,
             (Bottom, Bottom) => Ordering::Equal,
@@ -1124,6 +1140,9 @@ impl Ord for Type {
 
             (Array(..), _) => Ordering::Less,
             (_, Array(..)) => Ordering::Greater,
+
+            (Atom(..), _) => Ordering::Less,
+            (_, Atom(..)) => Ordering::Greater,
 
             (CPtr(_), _) => Ordering::Less,
             (_, CPtr(_)) => Ordering::Greater,
@@ -1187,6 +1206,10 @@ pub enum Operator {
         MapKeys,
         MapVals,
         MapMerge,
+        // Atoms: one mutable cell
+        AtomNew,
+        AtomDeref,
+        AtomReset,
         // Set operations
         SetNew,
         SetRemove,
@@ -1331,6 +1354,9 @@ pub(crate) const PRIMOP_NAMES: &[(&str, Operator)] = &[
     ("keys", Operator::MapKeys),
     ("vals", Operator::MapVals),
     ("merge", Operator::MapMerge),
+    ("atom", Operator::AtomNew),
+    ("deref", Operator::AtomDeref),
+    ("reset!", Operator::AtomReset),
     // Set-only operations
     ("disj", Operator::SetRemove),
     ("union", Operator::SetUnion),
@@ -1339,7 +1365,7 @@ pub(crate) const PRIMOP_NAMES: &[(&str, Operator)] = &[
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum RuntimeTag { Int, Float, Char, Bool, String, Nil, List, Vector, Map, Set, Function, Record, Array, Ptr, Symbol, Keyword }
+enum RuntimeTag { Int, Float, Char, Bool, String, Nil, List, Vector, Map, Set, Function, Record, Array, Ptr, Symbol, Keyword, Atom }
 
 impl Type {
     fn possible_tags(&self) -> Option<Vec<RuntimeTag>> {
@@ -1360,6 +1386,7 @@ impl Type {
             Type::Record { .. } | Type::SumT(_) => vec![T::Record],
             Type::Array(_) => vec![T::Array],
             Type::CPtr(_) => vec![T::Ptr],
+            Type::Atom(_) => vec![T::Atom],
             Type::Union(members) => {
                 let mut tags = Vec::new();
                 for m in members {
@@ -1452,6 +1479,9 @@ impl Operator {
             MapDissoc => vec![Type::map_of_any(), Type::Any],
             MapKeys => vec![Type::map_of_any()],
             MapVals => vec![Type::map_of_any()],
+            AtomNew => vec![Type::Any],
+            AtomDeref => vec![Type::atom_of_any()],
+            AtomReset => vec![Type::atom_of_any(), Type::Any],
             MapMerge => vec![Type::map_of_any(), Type::map_of_any()],
             SetNew => vec![],
             SetRemove => vec![Type::set_of_any(), Type::Any],
@@ -1634,6 +1664,9 @@ impl Operator {
             "keys" => Some(Operator::MapKeys),
             "vals" => Some(Operator::MapVals),
             "merge" => Some(Operator::MapMerge),
+            "atom" => Some(Operator::AtomNew),
+            "deref" => Some(Operator::AtomDeref),
+            "reset!" => Some(Operator::AtomReset),
             // Set-only operations
             "disj" => Some(Operator::SetRemove),
             "union" => Some(Operator::SetUnion),
@@ -1808,6 +1841,14 @@ impl Operator {
             MapVals => arg(0).and_then(Type::map_value).cloned().map(Type::list)
                 .unwrap_or(Type::list_of_any()),
 
+            // A fresh cell is dynamic whatever it is created with.
+            AtomNew => Type::atom_of_any(),
+            AtomDeref => match arg(0) {
+                Some(Type::Atom(elem)) => (**elem).clone(),
+                _ => Type::Any,
+            },
+            AtomReset => arg_or_any(1).clone(),
+
             Count => Type::Int, 
             EmptyQ | ContainsQ => Type::Bool,
             IsSymbol | IsKeyword | IsString | IsList | IsNil | IsNumber | IsInt
@@ -1844,7 +1885,8 @@ impl Operator {
         match self {
             // -> *mut LispValLayout
             Count | First | Rest | Seq | Get | Nth | Conj | ContainsQ
-            | ListHead | RecordGetDyn | CharAt | TypeName => Rep::Boxed,
+            | ListHead | RecordGetDyn | CharAt | TypeName
+            | AtomNew | AtomDeref | AtomReset => Rep::Boxed,
             // everything else: rep follows the type
             _ => Rep::canonical(ty),
         }

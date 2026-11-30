@@ -5,7 +5,7 @@ use std::{
 
 use crate::{
     Backend, Tantalisp, codegen::{orc_jit::LLJit, runtime::{
-        self, DispatchCache, JitCompilerHandle, TAG_FLOAT, TAG_KEYWORD, TAG_LIST, TAG_PTR, TAG_RECORD, TAG_SYMBOL, alloc_closure, alloc_cons_cell, alloc_lisp_val, alloc_string, lisp_val_decref, lisp_val_incref, lisp_val_print_refcount, cstruct_type_error_handler, null_pointer_error_handler, runtime_cstr_dup, runtime_cstruct_alloc, runtime_equals, runtime_error, runtime_native_decls, runtime_spit, runtime_get_var, runtime_list_concat, runtime_lookup_fn, runtime_map_assoc, runtime_map_contains, runtime_map_dissoc, runtime_map_get, runtime_map_keys, runtime_map_len, runtime_map_merge, runtime_map_new, runtime_map_vals, runtime_nano_time, runtime_poly_assoc, runtime_poly_conj, runtime_poly_contains, runtime_poly_count, runtime_poly_empty_q, runtime_poly_first, runtime_poly_get, runtime_poly_get_default, runtime_poly_nth, runtime_poly_nth_default, runtime_poly_rest, runtime_poly_seq, runtime_println, runtime_register_fn, runtime_require, runtime_set_add, runtime_set_contains, runtime_set_difference, runtime_set_intersection, runtime_set_len, runtime_set_new, runtime_set_remove, runtime_set_union, runtime_set_var, runtime_specialize_and_call, runtime_str, runtime_string_from_cstr, runtime_type_keyword, runtime_vector_get, runtime_vector_len, runtime_vector_new, runtime_vector_push, runtime_vector_set, type_assert_error_handler, value_not_a_function_error_handler
+        self, DispatchCache, JitCompilerHandle, TAG_FLOAT, TAG_KEYWORD, TAG_LIST, TAG_PTR, TAG_RECORD, TAG_SYMBOL, alloc_closure, alloc_cons_cell, alloc_lisp_val, alloc_string, lisp_val_decref, lisp_val_incref, lisp_val_print_refcount, cstruct_type_error_handler, null_pointer_error_handler, runtime_atom_deref, runtime_atom_new, runtime_atom_reset, runtime_cstr_dup, runtime_cstruct_alloc, runtime_equals, runtime_error, runtime_native_decls, runtime_spit, runtime_get_var, runtime_list_concat, runtime_lookup_fn, runtime_map_assoc, runtime_map_contains, runtime_map_dissoc, runtime_map_get, runtime_map_keys, runtime_map_len, runtime_map_merge, runtime_map_new, runtime_map_vals, runtime_nano_time, runtime_poly_assoc, runtime_poly_conj, runtime_poly_contains, runtime_poly_count, runtime_poly_empty_q, runtime_poly_first, runtime_poly_get, runtime_poly_get_default, runtime_poly_nth, runtime_poly_nth_default, runtime_poly_rest, runtime_poly_seq, runtime_println, runtime_register_fn, runtime_require, runtime_set_add, runtime_set_contains, runtime_set_difference, runtime_set_intersection, runtime_set_len, runtime_set_new, runtime_set_remove, runtime_set_union, runtime_set_var, runtime_specialize_and_call, runtime_str, runtime_string_from_cstr, runtime_type_keyword, runtime_vector_get, runtime_vector_len, runtime_vector_new, runtime_vector_push, runtime_vector_set, type_assert_error_handler, value_not_a_function_error_handler
     }}, ffi::{ffi_types::CType, layout::FieldSlot}, ir::{
         abstract_interpreter::AbstractInterpreter, compilation_state::{CompilationState, NativeFunction, SpecKey}, instructions::{self, Function, Instruction, Terminator}, ir_types::{BlockId, Constant, FunctionId, FunctionSpecializationInterner, Operator, Rep, SpecAbi, SpecializationKey, SsaId, SymbolId, Type, TypeId as IrTypeId, TypeRep, TypedValue}, lower_to_ir, ref_count_optimizer::RefCountOptimizer, type_applicator::{CoerceAction, TypeApplicator, coerce}
     }, parser::SExpr
@@ -18,7 +18,7 @@ use inkwell::{
 
 #[cfg(target_pointer_width = "64")]
 use super::runtime::ConsCellLayout;
-use super::runtime::{LispValLayout, TAG_BOOL, TAG_CHAR, TAG_INT, TAG_LAMBDA, TAG_MAP, TAG_NIL, TAG_SET, TAG_STRING, TAG_VECTOR};
+use super::runtime::{LispValLayout, TAG_ARRAY, TAG_ARRAY_DISPATCH_BASE, TAG_ATOM, TAG_BOOL, TAG_CHAR, TAG_INT, TAG_LAMBDA, TAG_MAP, TAG_NIL, TAG_SET, TAG_STRING, TAG_VECTOR};
 mod codegen_test;
 
 /// FFI callback for runtime specialization. Cast compiler_ptr back to CodeGen and delegate.
@@ -186,6 +186,9 @@ pub(crate) struct RuntimeFns<'ctx> {
     runtime_map_new_fn: FunctionValue<'ctx>,
     runtime_map_dissoc_fn: FunctionValue<'ctx>,
     runtime_map_keys_fn: FunctionValue<'ctx>,
+    runtime_atom_new_fn: FunctionValue<'ctx>,
+    runtime_atom_deref_fn: FunctionValue<'ctx>,
+    runtime_atom_reset_fn: FunctionValue<'ctx>,
     runtime_map_vals_fn: FunctionValue<'ctx>,
     runtime_map_merge_fn: FunctionValue<'ctx>,
     runtime_set_new_fn: FunctionValue<'ctx>,
@@ -393,6 +396,12 @@ impl<'ctx> RuntimeFns<'ctx> {
             ptr_type.fn_type(&[ptr_type.into(), ptr_type.into()], false), None);
         let runtime_map_keys_fn = module.add_function("runtime_map_keys",
             ptr_type.fn_type(&[ptr_type.into()], false), None);
+        let runtime_atom_new_fn = module.add_function("runtime_atom_new",
+            ptr_type.fn_type(&[ptr_type.into(), ctx.i32_type().into()], false), None);
+        let runtime_atom_deref_fn = module.add_function("runtime_atom_deref",
+            ptr_type.fn_type(&[ptr_type.into()], false), None);
+        let runtime_atom_reset_fn = module.add_function("runtime_atom_reset",
+            ptr_type.fn_type(&[ptr_type.into(), ptr_type.into()], false), None);
         let runtime_map_vals_fn = module.add_function("runtime_map_vals",
             ptr_type.fn_type(&[ptr_type.into()], false), None);
         let runtime_map_merge_fn = module.add_function("runtime_map_merge",
@@ -490,6 +499,9 @@ impl<'ctx> RuntimeFns<'ctx> {
             runtime_map_new_fn,
             runtime_map_dissoc_fn,
             runtime_map_keys_fn,
+            runtime_atom_new_fn,
+            runtime_atom_deref_fn,
+            runtime_atom_reset_fn,
             runtime_map_vals_fn,
             runtime_map_merge_fn,
             runtime_set_new_fn,
@@ -778,6 +790,7 @@ impl<'ctx> CodeGen<'ctx> {
             TAG_MAP => Ok(Type::map_of_any()),
             TAG_SET => Ok(Type::set_of_any()),
             TAG_PTR => Ok(Type::CPtr(None)),
+            TAG_ATOM => Ok(Type::atom_of_any()),
             // The tag byte alone cannot name a specific Record(tid) — the id
             // lives in the payload. `Any` is correct-but-unspecialized for the
             // function-dispatch cache; the method-dispatch cache (Phase P)
@@ -785,8 +798,8 @@ impl<'ctx> CodeGen<'ctx> {
             TAG_RECORD => Ok(Type::Any),
             // Arrays DON'T settle for Any: the composite dispatch byte
             // (200 + elem_tag) carries the element, which is the whole point.
-            t if t >= runtime::TAG_ARRAY_DISPATCH_BASE => {
-                Self::array_elem_tag_to_type(t - runtime::TAG_ARRAY_DISPATCH_BASE)
+            t if t >= TAG_ARRAY_DISPATCH_BASE => {
+                Self::array_elem_tag_to_type(t - TAG_ARRAY_DISPATCH_BASE)
                     .map(|e| Type::Array(Box::new(e)))
             }
             _ => Ok(Type::Any),
@@ -909,7 +922,7 @@ impl<'ctx> CodeGen<'ctx> {
             Ok(nss.record_type(IrTypeId((key >> 8) as u32)))
         } else if tag == TAG_PTR {
             Ok(Type::CPtr(((key >> 8) as u32).checked_sub(1).map(IrTypeId)))
-        } else if tag == runtime::TAG_ARRAY {
+        } else if tag == TAG_ARRAY {
             CodeGen::array_elem_tag_to_type((key >> 8) as u8)
                 .map(|e| Type::Array(Box::new(e)))
         } else {
@@ -1234,6 +1247,9 @@ impl<'ctx> CodeGen<'ctx> {
             sym!(runtime_map_contains),
             sym!(runtime_map_len),
             sym!(runtime_map_keys),
+            sym!(runtime_atom_new),
+            sym!(runtime_atom_deref),
+            sym!(runtime_atom_reset),
             sym!(runtime_map_vals),
             sym!(runtime_map_merge),
             sym!(runtime_set_new),
@@ -1876,7 +1892,7 @@ the function batch was discarded and the session continues", f.name);
 
     /// (payload ptr, len) of a statically-array receiver, tag-checked.
     fn array_payload_and_len(&mut self, arr_ptr: PointerValue<'ctx>) -> Result<(PointerValue<'ctx>, IntValue<'ctx>)> {
-        self.lisp_val_check_tag(arr_ptr, runtime::TAG_ARRAY)?;
+        self.lisp_val_check_tag(arr_ptr, TAG_ARRAY)?;
         let payload = self.lisp_val_data_as_ptr(arr_ptr)?;
         let len_ptr = self.builder.build_struct_gep(self.array_val_type, payload, 2, "array_len_ptr")?;
         let len = self.builder.build_load(self.ctx.i64_type(), len_ptr, "array_len")?.into_int_value();
@@ -3421,6 +3437,28 @@ the function batch was discarded and the session continues", f.name);
                 Ok(self.call_borrowing(self.rt.runtime_map_dissoc_fn, &[map_val.into()], &[&args[1]], "map_dissoc")?
                     .ok_or(anyhow!("map_dissoc void"))?)
             },
+            Operator::AtomNew => {
+                if args.len() != 1 { bail!("atom takes 1 argument, got {}", args.len()); }
+                let witness = self.ctx.i32_type().const_zero();
+                let mut temps = Vec::new();
+                let val = self.borrowed_box(&args[0], &mut temps)?;
+                let cell = self.builder.build_call(self.rt.runtime_atom_new_fn,
+                        &[val.into(), witness.into()], "atom")?
+                    .try_as_basic_value().basic()
+                    .ok_or(anyhow!("runtime_atom_new returned void"))?;
+                self.release_temps(temps)?;
+                Ok(cell)
+            }
+            Operator::AtomDeref => {
+                if args.len() != 1 { bail!("deref takes 1 argument, got {}", args.len()); }
+                Ok(self.call_borrowing(self.rt.runtime_atom_deref_fn, &[], &[&args[0]], "deref")?
+                    .ok_or(anyhow!("runtime_atom_deref returned void"))?)
+            }
+            Operator::AtomReset => {
+                if args.len() != 2 { bail!("reset! takes 2 arguments, got {}", args.len()); }
+                Ok(self.call_borrowing(self.rt.runtime_atom_reset_fn, &[], &[&args[0], &args[1]], "reset")?
+                    .ok_or(anyhow!("runtime_atom_reset returned void"))?)
+            }
             Operator::MapKeys => {
                 if args.len() != 1 { bail!("MapKeys expects 1 arg (map)"); }
                 let map_val = self.ir_boxed_arg(&args[0], "keys", 0)?;
@@ -3963,7 +4001,7 @@ the function batch was discarded and the session continues", f.name);
 
         self.builder.position_at_end(tail_bb);
         let tag = self.lisp_val_tag(tail)?;
-        let nil_tag = self.ctx.i8_type().const_int(runtime::TAG_NIL as u64, false);
+        let nil_tag = self.ctx.i8_type().const_int(TAG_NIL as u64, false);
         let is_nil = self.builder.build_int_compare(IntPredicate::EQ, tag, nil_tag, "rest_tail_nil")?;
         self.builder.build_conditional_branch(is_nil, empty_bb, live_bb)?;
 
@@ -4235,7 +4273,7 @@ the function batch was discarded and the session continues", f.name);
             Type::Int | Type::Float | Type::Char | Type::String | Type::Function { .. }
             // A SumT value is some record variant — records are never
             // nil/false, so a sum-typed value is statically truthy too.
-            | Type::Record { .. } | Type::SumT(_) | Type::Array(_) =>
+            | Type::Record { .. } | Type::SumT(_) | Type::Array(_) | Type::Atom(_) =>
                 Ok(self.ctx.bool_type().const_int(1, false)),
             Type::Bool if rep == Rep::Native => Ok(pred_val.into_int_value()),
             // Statically falsy: nil is the one always-false value.
@@ -4717,7 +4755,8 @@ fn lisp_val_to_string(lisp_val_ptr: *mut LispValLayout) -> Result<String> {
         // when the def table is reachable (the REPL always runs inside an
         // execution window), positional otherwise.
         TAG_RECORD => Ok(runtime::lisp_val_to_display_string(lisp_val_ptr)),
-        runtime::TAG_ARRAY => Ok(runtime::lisp_val_to_display_string(lisp_val_ptr)),
+        TAG_ARRAY => Ok(runtime::lisp_val_to_display_string(lisp_val_ptr)),
+        TAG_ATOM => Ok(runtime::lisp_val_to_display_string(lisp_val_ptr)),
         TAG_PTR => Ok(runtime::lisp_val_to_display_string(lisp_val_ptr)),
         _ => bail!(
             "Returning other LispVal types not implemented yet, found: {}",
@@ -4809,7 +4848,7 @@ pub fn lisp_val_to_sexpr(lisp_val_ptr: *mut LispValLayout) -> Result<SExpr> {
         // macros silently when Float landed (fixed 2026-07-29).
         TAG_RECORD => Ok(SExpr::symbol(&format!(
             "#<record:{}>", runtime::runtime_record_type_id(lisp_val_ptr)))),
-        runtime::TAG_ARRAY => Ok(SExpr::symbol("#<array>")),
+        TAG_ARRAY => Ok(SExpr::symbol("#<array>")),
         TAG_PTR => Ok(SExpr::symbol("#<ptr>")),
         TAG_VECTOR => {
             let tl_vec = unsafe { &*(lisp_val.data as *const runtime::TlVector) };
