@@ -66,6 +66,10 @@ impl FunctionIrBuilder {
         self.current_block
     }
 
+    pub fn blocks_mut(&mut self) -> &mut [BasicBlock] {
+        &mut self.blocks
+    }
+
     pub fn current_block_mut(&mut self) -> Option<&mut BasicBlock> {
         self.blocks
             .iter_mut()
@@ -2245,7 +2249,38 @@ impl<'n> IrLoweringContext<'n> {
         self.emit_constant(Type::list(Type::Bottom), Constant::EmptyList)
     }
 
+    /// An `(Atom T)` annotation on an atom this function creates types the
+    /// cell itself: the `atom` instruction's declared dest becomes `Atom<T>`
+    /// and the annotated value IS that instruction's value, so every use of
+    /// the atom in this function, before or after the annotation, sees a
+    /// typed cell. Answers false for an atom the function was handed.
+    fn type_atom_creation(&mut self, value: SsaId, ty: &Type) -> Result<bool> {
+        let Type::Atom(elem) = ty else { return Ok(false) };
+        if **elem == Type::Any {
+            return Ok(false);
+        }
+        for bb in self.builder.blocks_mut() {
+            for instr in bb.instructions.iter_mut() {
+                if let Instruction::PrimOp { dest, op: Operator::AtomNew, .. } = instr {
+                    if dest.id != value {
+                        continue;
+                    }
+                    match &dest.ty.ty {
+                        Type::Atom(declared) if **declared != Type::Any && declared != elem =>
+                            bail!("atom: this cell is annotated both (Atom {declared}) and (Atom {elem})"),
+                        _ => dest.ty.ty = ty.clone(),
+                    }
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
     fn emit_type_assert(&mut self, value: SsaId, ty: &Type) -> Result<SsaId> {
+        if self.type_atom_creation(value, ty)? {
+            return Ok(value);
+        }
         let dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, ty.clone());
         let dest_id = dest.id;
         let bb = self.current_block()?;

@@ -38,6 +38,11 @@
 (defmacro swap! [a f & args]
   `(let [a# ~a] (reset! a# (~f (deref a#) ~@args))))
 
+;; An atom whose cell is typed from creation: every store must be a `t`, and
+;; every reader gets a `t` without annotating.
+(defmacro typed-atom [v t]
+  `(@ (atom ~v) (Atom ~t)))
+
 
 ;; ===========================================================================
 ;; S0 — the base sequence walk

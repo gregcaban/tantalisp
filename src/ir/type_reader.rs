@@ -66,6 +66,9 @@ pub(crate) fn read_type_in_scope(nss: &Namespaces, type_vars: &[String], e: &SEx
                     other => bail!("(Array T): element must be an unboxed scalar (Int/Float/Char/Bool), found {other}"),
                 }
             },
+            // (Atom T) — a mutable cell. `(Atom Any)` is the dynamic cell.
+            [SExpr::Symbol(_, s), elem] if s == "Atom" =>
+                Ok(Type::Atom(Box::new(read_type(elem)?))),
             // (Seq Int) — a parametric protocol applied to type arguments.
             // Arity is checked against the protocol's declared parameters.
             [SExpr::Symbol(_, head), args @ ..]

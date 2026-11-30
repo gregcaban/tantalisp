@@ -701,12 +701,28 @@ impl<'n> AbstractInterpreter<'n> {
     fn infer_instruction_type(&mut self, f: &Function, i: &Instruction, bb: &BasicBlock) -> Result<Type> {
         match i {
             Instruction::Const { value, .. } => Ok(Self::const_type(value)),
-            Instruction::PrimOp { op, args , ..} => {
+            Instruction::PrimOp { op, args, dest } => {
                 let arg_types: Vec<_> = args
                                             .iter()
                                             .map(|a| self.cs.lookup_ssa_type(a).unwrap_or(&Type::Any))
                                             .cloned()
                                             .collect();
+                match (op, &dest.ty.ty, arg_types.as_slice()) {
+                    // A creation the builder typed from an `(Atom T)`
+                    // annotation: the cell is a `T` cell from birth.
+                    (Operator::AtomNew, Type::Atom(elem), [held]) if **elem != Type::Any => {
+                        if !held.coerces_to(elem) && held.contradicts(elem) {
+                            bail!("atom: cannot create an (Atom {elem}) holding a {held}");
+                        }
+                        return Ok(dest.ty.ty.clone());
+                    }
+                    (Operator::AtomReset, _, [Type::Atom(elem), stored]) if **elem != Type::Any => {
+                        if !stored.coerces_to(elem) && stored.contradicts(elem) {
+                            bail!("reset!: cannot store a {stored} into an (Atom {elem})");
+                        }
+                    }
+                    _ => {}
+                }
                 Ok(self.method_result_type(op, &arg_types))
             },
             Instruction::LoadGlobal { dest, sym_id, expected_type } => {
