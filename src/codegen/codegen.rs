@@ -985,8 +985,13 @@ impl<'ctx> CodeGen<'ctx> {
             _ => match entry.intrinsic_fallback(&arg_types) {
                 Some(op) => crate::ir::ir_builder::intrinsic_wrapper(cs, &op, arg_types.len()),
                 None => {
+                    let deref_hint = if arg_types.iter().any(|t| matches!(t, Type::Atom(_))) {
+                        " — an atom is not the value it holds; deref it with `@`"
+                    } else {
+                        ""
+                    };
                     runtime::set_runtime_error_if_unset(format!(
-                        "no method '{}' for ({})",
+                        "no method '{}' for ({}){deref_hint}",
                         method_name,
                         arg_types.iter().map(|t| nss.display_type(t)).collect::<Vec<_>>().join(", ")));
                     return std::ptr::null();
@@ -4318,8 +4323,17 @@ the function batch was discarded and the session continues", f.name);
             Type::Int | Type::Float | Type::Char | Type::String | Type::Function { .. }
             // A SumT value is some record variant — records are never
             // nil/false, so a sum-typed value is statically truthy too.
-            | Type::Record { .. } | Type::SumT(_) | Type::Array(_) | Type::Atom(_) =>
+            | Type::Record { .. } | Type::SumT(_) | Type::Array(_) =>
                 Ok(self.ctx.bool_type().const_int(1, false)),
+            // An atom is truthy whatever it holds, so a bare atom in
+            // condition position is almost always a missing deref.
+            Type::Atom(_) => {
+                let msg = format!(
+                    "condition of type {ty} is always truthy — an atom is never \
+                     nil/false, whatever it holds. To test the value, deref it: `@a`.");
+                self.warn(msg);
+                Ok(self.ctx.bool_type().const_int(1, false))
+            }
             Type::Bool if rep == Rep::Native => Ok(pred_val.into_int_value()),
             // Statically falsy: nil is the one always-false value.
             Type::Nil => Ok(self.ctx.bool_type().const_int(0, false)),
@@ -4916,6 +4930,8 @@ pub fn lisp_val_to_sexpr(lisp_val_ptr: *mut LispValLayout) -> Result<SExpr> {
             let elems = tl_set.0.iter().map(runtime::map_key_to_sexpr).collect();
             Ok(SExpr::Set(elems))
         }
+        TAG_ATOM => bail!("a macro returned an atom: an atom is a runtime \
+            value and has no form to expand to — return code that creates it instead"),
         _ => bail!("lisp_val_to_sexpr: unsupported tag {}", lisp_val.tag),
     }
 }
