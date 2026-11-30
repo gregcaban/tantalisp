@@ -1,0 +1,162 @@
+;; Headless Tetris benchmark: a GameState record in a typed atom.
+;; Generated from samples/raylib_tetris_atoms.tlsp; the game logic is that file's, with a seeded
+;; generator in place of raylib's and a scripted player in place of the keyboard.
+;;
+;;   tantalisp --file benchmarks/atoms/tetris_record_typed_atom.tlsp
+
+(def BOARD_W 10)
+(def BOARD_H 20)
+
+;; PIECES[type][rotation] = 4 [dx dy] cells within a 4x4 box
+(def PIECES
+  [[[[0 1] [1 1] [2 1] [3 1]] [[2 0] [2 1] [2 2] [2 3]] [[0 2] [1 2] [2 2] [3 2]] [[1 0] [1 1] [1 2] [1 3]]]
+   [[[1 0] [2 0] [1 1] [2 1]] [[1 0] [2 0] [1 1] [2 1]] [[1 0] [2 0] [1 1] [2 1]] [[1 0] [2 0] [1 1] [2 1]]]
+   [[[1 0] [0 1] [1 1] [2 1]] [[1 0] [1 1] [2 1] [1 2]] [[0 1] [1 1] [2 1] [1 2]] [[1 0] [0 1] [1 1] [1 2]]]
+   [[[1 0] [2 0] [0 1] [1 1]] [[1 0] [1 1] [2 1] [2 2]] [[1 1] [2 1] [0 2] [1 2]] [[0 0] [0 1] [1 1] [1 2]]]
+   [[[0 0] [1 0] [1 1] [2 1]] [[2 0] [1 1] [2 1] [1 2]] [[0 1] [1 1] [1 2] [2 2]] [[1 0] [0 1] [1 1] [0 2]]]
+   [[[0 0] [0 1] [1 1] [2 1]] [[1 0] [2 0] [1 1] [1 2]] [[0 1] [1 1] [2 1] [2 2]] [[1 0] [1 1] [0 2] [1 2]]]
+   [[[2 0] [0 1] [1 1] [2 1]] [[1 0] [1 1] [1 2] [2 2]] [[0 1] [1 1] [2 1] [0 2]] [[0 0] [1 0] [1 1] [1 2]]]])
+
+(defn piece-cells [ptype rot] (nth (nth PIECES ptype) rot))
+
+(defn empty-row [] (into [] (repeat BOARD_W 0)))
+(defn empty-board [] (into [] (repeat BOARD_H (empty-row))))
+
+(defn cell-at [board x y]
+  (if (or (< x 0) (>= x BOARD_W) (< y 0) (>= y BOARD_H)) -1 (nth (nth board y) x)))
+
+(defn check-cell-fit [board px py c]
+  (let [x (+ px (nth c 0)) y (+ py (nth c 1))]
+    (and (>= x 0) (< x BOARD_W) (< y BOARD_H) (= (cell-at board x y) 0))))
+
+(defn fits? [board ptype rot px py]
+  (every? (fn [c] (check-cell-fit board px py c)) (piece-cells ptype rot)))
+
+(defn lock-cell [board px py c color]
+  (let [x (+ px (nth c 0)) y (+ py (nth c 1))]
+    (assoc board y (assoc (nth board y) x color))))
+
+(defn lock-piece [board ptype rot px py]
+  (reduce (fn [b c] (lock-cell b px py c (+ ptype 1))) board (piece-cells ptype rot)))
+
+(defn row-full? [row] (every? (fn [v] (> v 0)) row))
+(defn kept-rows [board] (filter (fn [row] (not (row-full? row))) board))
+(defn cleared-count [board] (- BOARD_H (count (kept-rows board))))
+(defn cleared-board [board]
+  (let [kept (kept-rows board)
+        cleared (- BOARD_H (count kept))
+        fresh (into [] (repeat cleared (empty-row)))]
+    (into [] (append fresh kept))))
+
+(def SPAWN_X 3)
+(def SPAWN_Y 0)
+
+(defn line-score [n] (nth [0 100 300 500 800] n))
+(defn fall-frames [lines] (max2 6 (- 24 (* (quot lines 5) 2))))
+(def seed (typed-atom 12345 Int))
+(defn rand-piece []
+  (mod (quot (reset! seed (mod (+ (* @seed 1103515245) 12345) 2147483648)) 65536) 7))
+
+(defn drop-y [board ptype rot px py]
+  (if (fits? board ptype rot px (+ py 1)) (drop-y board ptype rot px (+ py 1)) py))
+
+;; ---- state ----
+
+(deftype GameState [board@[Any] ptype@Int rot@Int px@Int py@Int ntype@Int
+                     score@Int lines@Int drop-timer@Int game-over@Bool])
+
+(defn new-game []
+  (GameState. (empty-board) (rand-piece) 0 SPAWN_X SPAWN_Y (rand-piece) 0 0 0 false))
+
+;; Typed, so `@state` is a GameState to every reader and the calls on it stay
+;; static; storing anything else is an error.
+(def state (typed-atom (new-game) GameState))
+
+;; ---- pure transitions: each takes and returns a GameState ----
+
+(defn apply-rotate [s]
+  (let [board (.board s) ptype (.ptype s) rot (.rot s) px (.px s) py (.py s)
+        nrot (mod (+ rot 1) 4)]
+    (cond
+      (fits? board ptype nrot px py)
+        (GameState. board ptype nrot px py (.ntype s) (.score s) (.lines s) (.drop-timer s) (.game-over s))
+      (fits? board ptype nrot (- px 1) py)
+        (GameState. board ptype nrot (- px 1) py (.ntype s) (.score s) (.lines s) (.drop-timer s) (.game-over s))
+      (fits? board ptype nrot (+ px 1) py)
+        (GameState. board ptype nrot (+ px 1) py (.ntype s) (.score s) (.lines s) (.drop-timer s) (.game-over s))
+      :else s)))
+
+(defn apply-move [s dx]
+  (let [board (.board s) ptype (.ptype s) rot (.rot s) px (.px s) py (.py s)]
+    (if (fits? board ptype rot (+ px dx) py)
+      (GameState. board ptype rot (+ px dx) py (.ntype s) (.score s) (.lines s) (.drop-timer s) (.game-over s))
+      s)))
+
+(defn spawn-after-lock [board ntype score lines cleared]
+  (let [nb (cleared-board board)
+        c (cleared-count board)
+        ok (fits? nb ntype 0 SPAWN_X SPAWN_Y)]
+    (GameState. nb ntype 0 SPAWN_X SPAWN_Y (rand-piece)
+                (+ score (line-score c)) (+ lines c) 0 (not ok))))
+
+(defn hard-drop [s]
+  (let [board (.board s) ptype (.ptype s) rot (.rot s) px (.px s) py (.py s)
+        fy (drop-y board ptype rot px py)
+        locked (lock-piece board ptype rot px fy)]
+    (spawn-after-lock locked (.ntype s) (.score s) (.lines s) 0)))
+
+(defn tick-gravity [s]
+  (let [board (.board s) ptype (.ptype s) rot (.rot s) px (.px s) py (.py s)]
+    (if (fits? board ptype rot px (+ py 1))
+      (GameState. board ptype rot px (+ py 1) (.ntype s) (.score s) (.lines s) 0 (.game-over s))
+      (let [locked (lock-piece board ptype rot px py)]
+        (spawn-after-lock locked (.ntype s) (.score s) (.lines s) 0)))))
+
+(defn idle-state [s dt]
+  (GameState. (.board s) (.ptype s) (.rot s) (.px s) (.py s) (.ntype s) (.score s) (.lines s) dt (.game-over s)))
+
+(defn maybe-tick [s dt threshold]
+  (if (>= dt threshold) (tick-gravity s) (idle-state s dt)))
+
+;; One frame of falling: soft-drop shortens the wait.
+(defn fall [s soft]
+  (maybe-tick s (+ (.drop-timer s) 1) (if soft 3 (fall-frames (.lines s)))))
+
+;; ---- input: each key is one change to the atom ----
+
+(defn update! []
+  (if (.game-over @state)
+    (when (IsKeyPressed KEY_R) (reset! state (new-game)))
+    (do (when (IsKeyPressed KEY_UP) (swap! state apply-rotate))
+        (when (IsKeyPressed KEY_LEFT) (swap! state apply-move -1))
+        (when (IsKeyPressed KEY_RIGHT) (swap! state apply-move 1))
+        (if (IsKeyPressed KEY_SPACE)
+          (swap! state hard-drop)
+          (swap! state fall (IsKeyDown KEY_DOWN))))))
+
+
+;; ---- scripted player ----
+
+(defn tick! [i]
+  (if (.game-over @state)
+    (reset! state (new-game))
+    (do (when (= (mod i 11) 0) (swap! state apply-rotate))
+        (when (= (mod i 7) 0) (swap! state apply-move -1))
+        (when (= (mod i 5) 0) (swap! state apply-move 1))
+        (if (= (mod i 40) 0)
+          (swap! state hard-drop)
+          (swap! state fall false)))))
+
+(defn play [i n]
+  (if (>= i n) nil (do (tick! i) (play (+ i 1) n))))
+
+(defn restart! []
+  (reset! seed 12345)
+  (reset! state (new-game)))
+
+(play 0 2000)
+(restart!)
+(def T0 (nano-time))
+(play 0 200000)
+(def MS (quot (- (nano-time) T0) 1000000))
+(println (str "RESULT score=" (.score @state) " lines=" (.lines @state) " px=" (.px @state) " cells=" (reduce + 0 (map (fn [row] (count (filter (fn [v] (> v 0)) row))) (.board @state))) " ms=" MS))

@@ -1,0 +1,17 @@
+;; State-access micro-benchmark: a plain map in an untyped atom.
+;; Two million read-modify-write steps on a ten-field game state, nothing else.
+;;
+;;   tantalisp --file benchmarks/atoms/micro_map_untyped_atom.tlsp
+
+(defn new-game []
+  {:board [] :ptype 1 :rot 0 :px 3 :py 0 :ntype 2 :score 0 :lines 0 :drop-timer 0 :game-over false})
+(defn bump [s]
+  (-> s (assoc :px (mod (+ (get s :px) 1) 10)) (assoc :score (+ (get s :score) (get s :px)))))
+(def state (atom (new-game)))
+(defn play [i n] (if (>= i n) nil (do (swap! state bump) (play (+ i 1) n))))
+(play 0 2000)
+(reset! state (new-game))
+(def T0 (nano-time))
+(play 0 2000000)
+(def MS (quot (- (nano-time) T0) 1000000))
+(println (str "RESULT score=" (get @state :score) " ms=" MS))
