@@ -49,7 +49,7 @@ impl MacroExpander {
             SExpr::List(sexprs) => {
                 self.expand_list(ns, evaluator, sexprs)
             },
-            SExpr::BuiltinFn(_, _) => Ok(expr.clone()),
+            SExpr::BuiltinFn(_, _) | SExpr::Atom(_) => Ok(expr.clone()),
         }
     }
 
@@ -139,7 +139,7 @@ impl MacroExpander {
             SExpr::Bool(_) |
             SExpr::String(_) |
             SExpr::Keyword(_, _) |
-            SExpr::BuiltinFn(_, _) => expr.clone(),
+            SExpr::BuiltinFn(_, _) | SExpr::Atom(_) => expr.clone(),
             SExpr::Symbol(ns, s) => {
                 if let Some(i) = params.iter().position(|p| ns.is_empty() && p == s) {
                     SExpr::quoted(args[i].clone())
