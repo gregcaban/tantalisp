@@ -282,6 +282,11 @@ unsafe fn value_fits_type(val: *mut LispValLayout, ty: &Type) -> bool {
     }
 }
 
+fn with_article(name: &str) -> String {
+    let article = if name.starts_with(['A', 'E', 'I', 'O', 'U']) { "an" } else { "a" };
+    format!("{article} {name}")
+}
+
 /// A type as an error message names it: a record by its `deftype` name.
 fn type_display_name(ty: &Type) -> String {
     match ty {
@@ -559,9 +564,7 @@ fn receiver_tag_ok(op: &str, ptr: *mut LispValLayout, expected: u8) -> bool {
     let found = actual.map_or("null", tag_name);
     // No "Error: " prefix — the REPL adds one, and `68dccda` shipped these
     // reading "Error: Error: keys: …".
-    let expected = tag_name(expected);
-    let article = if expected.starts_with(['A', 'E', 'I', 'O', 'U']) { "an" } else { "a" };
-    trap(format!("{op}: expected {article} {expected}, found {found}"));
+    trap(format!("{op}: expected {}, found {found}", with_article(tag_name(expected))));
     false
 }
 
@@ -3101,8 +3104,8 @@ fn atom_value(val: *mut LispValLayout) -> *mut LispValLayout {
 pub extern "C" fn runtime_atom_new(val: *mut LispValLayout, witness: u32) -> *mut LispValLayout {
     if let Some(elem) = atom_witness_type(witness) {
         if !unsafe { value_fits_type(val, &elem) } {
-            trap(format!("atom: cannot create an (Atom {}) holding a {}",
-                type_display_name(&elem), unsafe { value_type_name(val) }));
+            trap(format!("atom: cannot create an (Atom {}) holding {}",
+                type_display_name(&elem), with_article(&unsafe { value_type_name(val) })));
             return alloc_lisp_val();
         }
     }
@@ -3135,8 +3138,8 @@ pub extern "C" fn runtime_atom_deref_as(atom: *mut LispValLayout, witness: u32) 
     let val = unsafe { (*atom).data } as *mut LispValLayout;
     if let Some(elem) = atom_witness_type(witness) {
         if !unsafe { value_fits_type(val, &elem) } {
-            trap(format!("deref: this code reads the atom as an (Atom {}), but it holds a {}",
-                type_display_name(&elem), unsafe { value_type_name(val) }));
+            trap(format!("deref: this code reads the atom as an (Atom {}), but it holds {}",
+                type_display_name(&elem), with_article(&unsafe { value_type_name(val) })));
             return alloc_lisp_val();
         }
     }
@@ -3150,8 +3153,8 @@ pub extern "C" fn runtime_atom_reset(atom: *mut LispValLayout, val: *mut LispVal
     if !receiver_tag_ok("reset!", atom, TAG_ATOM) { return alloc_lisp_val(); }
     if let Some(elem) = atom_witness_type(unsafe { (*atom).type_id }) {
         if !unsafe { value_fits_type(val, &elem) } {
-            trap(format!("cannot reset! an (Atom {}) to a {}",
-                type_display_name(&elem), unsafe { value_type_name(val) }));
+            trap(format!("cannot reset! an (Atom {}) to {}",
+                type_display_name(&elem), with_article(&unsafe { value_type_name(val) })));
             return alloc_lisp_val();
         }
     }
