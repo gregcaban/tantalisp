@@ -4215,6 +4215,7 @@ the function batch was discarded and the session continues", f.name);
             Type::Bool if rep == Rep::Native => Ok(pred_val.into_int_value()),
             // Statically falsy: nil is the one always-false value.
             Type::Nil => Ok(self.ctx.bool_type().const_int(0, false)),
+            Type::BoolConst(_) => bail!("to_truthy: {ty} survived to codegen for SsaId {id}"),
             // A statically-known COLLECTION is truthy too since phase 2 —
             // `{}`/`[]`/`#{}`/`()` have no falsy value — but unlike the
             // scalar fold above this one gets a WARNING: a bare collection

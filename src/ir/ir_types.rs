@@ -103,6 +103,10 @@ pub enum Type {
     Char,
     // Boolean (i1)
     Bool,
+    // A Bool whose value inference has proved (Julia's `Const`). Exists only
+    // during inference: `TypeApplicator::widen_bool_consts` turns it back
+    // into `Bool` before anything downstream reads a type.
+    BoolConst(bool),
     // String (heap-allocated)
     String,
     // The type of nil — a singleton, concrete, always-falsy boxed value
@@ -206,7 +210,7 @@ impl Rep {
     /// guarantees no `Numeric` survives to rep assignment.
     pub fn canonical(ty: &Type) -> Rep {
         match ty {
-            Type::Int | Type::Float | Type::Char | Type::Bool | Type::Numeric => Rep::Native,
+            Type::Int | Type::Float | Type::Char | Type::Bool | Type::BoolConst(_) | Type::Numeric => Rep::Native,
             Type::String | Type::List(..) | Type::Vector(..) | Type::Map(..) | Type::Set(..)
             | Type::Function { .. }
             | Type::Any | Type::Union(_)
@@ -371,6 +375,7 @@ impl Type {
     pub fn sanitize_abstract(&self) -> Type {
         match self {
             Type::Bottom | Type::Numeric | Type::Protocol(..) | Type::Var(_) => Type::Any,
+            Type::BoolConst(_) => Type::Bool,
             Type::List(elem) => Type::list(elem.sanitize_abstract()),
             Type::Vector(elem) => Type::vector(elem.sanitize_abstract()),
             Type::Set(elem) => Type::set(elem.sanitize_abstract()),
@@ -389,6 +394,28 @@ impl Type {
                     .collect::<Vec<_>>().iter()),
             ty => ty.clone(),
         }
+    }
+
+    pub fn widen_consts(&self) -> Type {
+        match self {
+            Type::BoolConst(_) => Type::Bool,
+            Type::List(elem) => Type::List(Box::new(elem.widen_consts())),
+            Type::Vector(elem) => Type::Vector(Box::new(elem.widen_consts())),
+            Type::Set(elem) => Type::Set(Box::new(elem.widen_consts())),
+            Type::Array(elem) => Type::Array(Box::new(elem.widen_consts())),
+            Type::Map(k_ty, v_ty) => Type::Map(Box::new(k_ty.widen_consts()), Box::new(v_ty.widen_consts())),
+            Type::Function { params, return_type } => Type::Function {
+                params: params.iter().map(Type::widen_consts).collect(),
+                return_type: Box::new(return_type.widen_consts()),
+            },
+            Type::Union(members) =>
+                Type::join_all(members.iter().map(Type::widen_consts).collect::<Vec<_>>().iter()),
+            ty => ty.clone(),
+        }
+    }
+
+    pub fn has_consts(&self) -> bool {
+        *self != self.widen_consts()
     }
 
     /// Substitute protocol type variables by name — `extend-type`'s binding
@@ -572,7 +599,7 @@ impl Type {
             Rep::Boxed => match self {
                 Type::String | Type::List(..) | Type::Vector(..) | Type::Function { .. }
                     | Type::Union(_)
-                    | Type::Int | Type::Float | Type::Char | Type::Bool // boxed scalars are heap values
+                    | Type::Int | Type::Float | Type::Char | Type::Bool | Type::BoolConst(_) // boxed scalars are heap values
                     | Type::Any
                     | Type::Nil // nil boxes are alloc_lisp_val'd like any other
                     | Type::Record { .. }
@@ -612,6 +639,7 @@ impl Type {
             (_, Any) => true, // everything is a subtype of Any, it's the Top type like Object in Java
             (Bottom, _) => true, // Bottom is a subtype of every type
             (Int | Float, Numeric) => true, // Numeric is super type of numeric types
+            (BoolConst(_), Bool) => true,
             // NOT `(Nil, List(_)) => true` any more. Phase 2 gave the empty
             // list its own value (`()`, a TAG_LIST with no cons cell), so nil
             // no longer inhabits list types and a `List`-typed value is
@@ -672,13 +700,22 @@ impl Type {
 
     // The phi node needs a type that can represent *either* value, so you compute `join(Int, Float)`.
 
-    // ## Typical Type Lattice Structure
+    // ## The Type Lattice
 
-    //               Any/Top (⊤)
-    //              /    |    \
-    //           Int   Float  String
-    //            \     |     /
-    //               Bottom (⊥)
+    //                              Any (⊤)
+    //                                 |
+    //                 Union[..]  (any two unrelated types below)
+    //        /           |            |          |          \
+    //    Numeric        Bool        SumT       CPtr     String, Char, Nil,
+    //     /    \       /    \         |          |       List<T>, Vector<T>,
+    //   Int   Float  Bool   Bool   Record     CPtr<T>    Map<K,V>, Set<T>,
+    //               (true) (false) (variant)             Function, Record
+    //        \           |            |          |          /
+    //                             Bottom (⊥)
+    //
+    // Bool(true)/Bool(false) are `BoolConst`: they exist only during
+    // inference and join to `Bool` with each other, with `Bool`, and before
+    // entering a union.
     pub fn join(&self, other: &Type) -> Type {
         use Type::*;
 
@@ -695,6 +732,9 @@ impl Type {
             (ty1, ty2) if ty1 == ty2 => ty1.clone(),
             (Numeric, Int | Float) => Numeric,
             (Int|Float, Numeric) => Numeric,
+            // Two different constants, or a constant and anything else: the
+            // constant is forgotten, so no union or container ever holds one.
+            (BoolConst(_), ty) | (ty, BoolConst(_)) => Bool.join(&ty.widen_consts()),
             // "A possibly-nil list" IS a distinct type now — `(? List(T))`,
             // which is exactly what `(seq xs)` returns. It falls through to
             // the concrete-concrete arm and becomes a real Union, like every
@@ -785,6 +825,7 @@ impl Type {
             (Any, ty) | (ty, Any) => ty.clone(),  // Intersection not Union of types like for .join
             (Numeric, ty @ (Int | Float | Numeric)) => ty.clone(),
             (ty @ (Int | Float), Numeric) => ty.clone(),
+            (c @ BoolConst(_), Bool) | (Bool, c @ BoolConst(_)) => c.clone(),
             // Numeric vs a union falls through to the union arms below
             // (keeps the numeric members); vs anything else it's inconsistent.
             (Numeric, ty) | (ty, Numeric) if !matches!(ty, Union(_)) => Bottom,
@@ -931,6 +972,7 @@ impl Type {
         match self {
             Type::Nil => Some(Type::Nil),
             Type::Bool => Some(Type::Bool),
+            Type::BoolConst(false) => Some(self.clone()),
             Type::CPtr(_) => Some(self.clone()),
             // A List has NO falsy inhabitant since phase 2: `()` is truthy,
             // and nil is not a list. The else branch of `(if some-list …)` is
@@ -955,6 +997,7 @@ impl fmt::Display for Type {
             Type::Float => write!(f, "Float"),
             Type::Char => write!(f, "Char"),
             Type::Bool => write!(f, "Bool"),
+            Type::BoolConst(b) => write!(f, "Bool({b})"),
             Type::String => write!(f, "String"),
             Type::Nil => write!(f, "Nil"),
             Type::List(ty) => write!(f, "List<{ty}>"),
@@ -1016,6 +1059,7 @@ impl Ord for Type {
             (Char, Char) => Ordering::Equal,
             (Numeric, Numeric) => Ordering::Equal,
             (Bool, Bool) => Ordering::Equal,
+            (BoolConst(a), BoolConst(b)) => a.cmp(b),
             (String, String) => Ordering::Equal,
             (Nil, Nil) => Ordering::Equal,
             (List(a), List(b)) | (Vector(a), Vector(b)) | (Set(a), Set(b))
@@ -1056,6 +1100,9 @@ impl Ord for Type {
 
             (Bool, _) => Ordering::Less,
             (_, Bool) => Ordering::Greater,
+
+            (BoolConst(_), _) => Ordering::Less,
+            (_, BoolConst(_)) => Ordering::Greater,
             
             (String, _) => Ordering::Less,
             (_, String) => Ordering::Greater,
@@ -1290,6 +1337,71 @@ pub(crate) const PRIMOP_NAMES: &[(&str, Operator)] = &[
     ("intersection", Operator::SetIntersection),
     ("difference", Operator::SetDifference),
 ];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RuntimeTag { Int, Float, Char, Bool, String, Nil, List, Vector, Map, Set, Function, Record, Array, Ptr, Symbol, Keyword }
+
+impl Type {
+    fn possible_tags(&self) -> Option<Vec<RuntimeTag>> {
+        use RuntimeTag as T;
+        Some(match self {
+            Type::Int => vec![T::Int],
+            Type::Float => vec![T::Float],
+            Type::Numeric => vec![T::Int, T::Float],
+            Type::Char => vec![T::Char],
+            Type::Bool | Type::BoolConst(_) => vec![T::Bool],
+            Type::String => vec![T::String],
+            Type::Nil => vec![T::Nil],
+            Type::List(_) => vec![T::List, T::Nil],
+            Type::Vector(_) => vec![T::Vector],
+            Type::Map(_, _) => vec![T::Map],
+            Type::Set(_) => vec![T::Set],
+            Type::Function { .. } => vec![T::Function],
+            Type::Record { .. } | Type::SumT(_) => vec![T::Record],
+            Type::Array(_) => vec![T::Array],
+            Type::CPtr(_) => vec![T::Ptr],
+            Type::Union(members) => {
+                let mut tags = Vec::new();
+                for m in members {
+                    tags.extend(m.possible_tags()?);
+                }
+                tags
+            }
+            Type::Any | Type::Bottom | Type::Protocol(..) | Type::Var(_) => return None,
+        })
+    }
+}
+
+impl Operator {
+    pub fn static_type_pred(&self, ty: &Type) -> Option<bool> {
+        use RuntimeTag as T;
+        let accepted: &[RuntimeTag] = match self {
+            Operator::IsSymbol => &[T::Symbol],
+            Operator::IsKeyword => &[T::Keyword],
+            Operator::IsString => &[T::String],
+            Operator::IsList => &[T::List],
+            Operator::IsNil => &[T::Nil],
+            Operator::IsNumber => &[T::Int, T::Float],
+            Operator::IsInt => &[T::Int],
+            Operator::IsFloat => &[T::Float],
+            Operator::IsChar => &[T::Char],
+            Operator::IsBool => &[T::Bool],
+            Operator::IsFn => &[T::Function],
+            Operator::IsMap => &[T::Map],
+            Operator::IsVector => &[T::Vector],
+            Operator::IsSet => &[T::Set],
+            _ => return None,
+        };
+        let tags = ty.possible_tags()?;
+        if tags.iter().all(|t| accepted.contains(t)) {
+            Some(true)
+        } else if tags.iter().all(|t| !accepted.contains(t)) {
+            Some(false)
+        } else {
+            None
+        }
+    }
+}
 
 impl Operator {
     /// Returns the types required for each argument by this operator.
@@ -1551,9 +1663,6 @@ impl Operator {
 
     pub(crate) fn result_type(&self, arg_types: &[Type]) -> Type { 
         use Operator::*;
-        // arg_type access helpers 
-        let arg = |i: usize| arg_types.get(i);
-        let arg_or_any = |i: usize| arg_types.get(i).unwrap_or(&Type::Any);
         // The type of a NOT-FOUND default.
         //
         // NOTE the spelling: a `nil` LITERAL is typed `List(Bottom)`, not
@@ -1566,6 +1675,17 @@ impl Operator {
         // papered over here — phase 2 disentangles `nil` from `'()` and fixes
         // `Constant::Nil::ty()` at the source, which fixes every spelling of
         // it at once.
+        if *self == Truthy {
+            return match arg_types.first() {
+                Some(c @ Type::BoolConst(_)) => c.clone(),
+                Some(Type::Nil) => Type::BoolConst(false),
+                _ => Type::Bool,
+            };
+        }
+        let widened: Vec<Type> = arg_types.iter().map(Type::widen_consts).collect();
+        let arg_types = widened.as_slice();
+        let arg = |i: usize| arg_types.get(i);
+        let arg_or_any = |i: usize| arg_types.get(i).unwrap_or(&Type::Any);
         let default_ty = |i: usize| arg_types.get(i).cloned();
         match self {
             Add | Sub | Mul | Div | Mod => Operator::numeric_flavor(arg_types),
@@ -1691,7 +1811,8 @@ impl Operator {
             Count => Type::Int, 
             EmptyQ | ContainsQ => Type::Bool,
             IsSymbol | IsKeyword | IsString | IsList | IsNil | IsNumber | IsInt
-            | IsFloat | IsChar | IsBool | IsFn | IsMap | IsVector | IsSet => Type::Bool,
+            | IsFloat | IsChar | IsBool | IsFn | IsMap | IsVector | IsSet =>
+                arg(0).and_then(|ty| self.static_type_pred(ty)).map_or(Type::Bool, Type::BoolConst),
             Println => Type::Any, // returns nil
             // A keyword. There is no `Type::Keyword` — keywords are `Any`
             // everywhere (`Constant::Keyword::ty()` says so too).
@@ -2065,6 +2186,68 @@ use super::*;
         assert_eq!(cptr().join(&Type::Bottom), cptr());
         // A handle still sorts against other members — the Ord arms' consumer.
         assert_eq!(cptr_to(1).join(&Type::Int), Type::Union(vec![Type::Int, cptr_to(1)]));
+    }
+
+    #[test]
+    fn a_proved_bool_sits_below_bool_and_never_enters_a_union_or_container() {
+        let (t, f) = (Type::BoolConst(true), Type::BoolConst(false));
+        assert_eq!(t.join(&t), t);
+        assert_eq!(t.join(&f), Type::Bool);
+        assert_eq!(t.join(&Type::Bool), Type::Bool);
+        assert_eq!(Type::Bottom.join(&f), f);
+        assert_eq!(t.join(&Type::Nil), Type::Union(vec![Type::Bool, Type::Nil]));
+        assert_eq!(Type::Int.join(&f), Type::Union(vec![Type::Int, Type::Bool]));
+        assert_eq!(t.join(&Type::Any), Type::Any);
+        assert!(t.is_subtype_of(&Type::Bool) && t.is_subtype_of(&Type::Any));
+        assert!(!Type::Bool.is_subtype_of(&t) && !t.is_subtype_of(&f));
+        assert_eq!(t.meet(&Type::Bool), t);
+        assert_eq!(t.meet(&f), Type::Bottom);
+        assert_eq!(t.sanitize_abstract(), Type::Bool);
+        assert_eq!(Type::List(Box::new(f.clone())).widen_consts(), Type::list(Type::Bool));
+        assert!(t.is_concrete());
+        assert_eq!(Rep::canonical(&t), Rep::Native);
+    }
+
+    #[test]
+    fn predicates_and_truthiness_answer_a_proved_bool_when_the_type_decides() {
+        assert_eq!(Operator::IsFn.result_type(&[Type::Int]), Type::BoolConst(false));
+        assert_eq!(Operator::IsInt.result_type(&[Type::Int]), Type::BoolConst(true));
+        assert_eq!(Operator::IsInt.result_type(&[Type::Any]), Type::Bool);
+        assert_eq!(Operator::IsBool.result_type(&[Type::BoolConst(true)]), Type::BoolConst(true));
+        assert_eq!(Operator::Truthy.result_type(&[Type::BoolConst(false)]), Type::BoolConst(false));
+        assert_eq!(Operator::Truthy.result_type(&[Type::Nil]), Type::BoolConst(false));
+        assert_eq!(Operator::Truthy.result_type(&[Type::Bool]), Type::Bool);
+        assert_eq!(Operator::Truthy.result_type(&[Type::Int]), Type::Bool);
+        assert_eq!(Operator::Eq.result_type(&[Type::BoolConst(true), Type::BoolConst(true)]), Type::Bool);
+        assert_eq!(Operator::ListCons.result_type(&[Type::BoolConst(true), Type::list(Type::Bottom)]),
+            Type::list(Type::Bool));
+    }
+
+    #[test]
+    fn a_type_predicate_is_decided_only_when_every_inhabitant_agrees() {
+        let nilable_int = Type::Union(vec![Type::Int, Type::Nil]);
+        for (op, ty, want) in [
+            (Operator::IsInt, Type::Int, Some(true)),
+            (Operator::IsFn, Type::Int, Some(false)),
+            (Operator::IsFn, Type::Function { params: vec![], return_type: Box::new(Type::Any) }, Some(true)),
+            (Operator::IsMap, Type::String, Some(false)),
+            (Operator::IsNumber, Type::Numeric, Some(true)),
+            (Operator::IsInt, Type::Numeric, None),
+            (Operator::IsString, Type::Numeric, Some(false)),
+            (Operator::IsNil, Type::Nil, Some(true)),
+            (Operator::IsNil, Type::list(Type::Int), None),
+            (Operator::IsList, Type::list(Type::Int), None),
+            (Operator::IsVector, Type::list(Type::Int), Some(false)),
+            (Operator::IsNil, nilable_int.clone(), None),
+            (Operator::IsString, nilable_int.clone(), Some(false)),
+            (Operator::IsInt, Type::Union(vec![Type::Int, Type::Any]), None),
+            (Operator::IsInt, Type::Any, None),
+            (Operator::IsInt, Type::Bottom, None),
+            (Operator::IsKeyword, Type::String, Some(false)),
+            (Operator::Add, Type::Int, None),
+        ] {
+            assert_eq!(op.static_type_pred(&ty), want, "{op:?} on {ty}");
+        }
     }
 
     #[test]
