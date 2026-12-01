@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use anyhow::{anyhow, bail, Result};
 use crate::ffi::ffi_types::CType;
 use crate::ir::compilation_state::{CompilationState, SpecKey};
-use crate::ir::ir_types::{Operator, SpecAbi, TypeRep};
+use crate::ir::ir_types::{Constant, Operator, SpecAbi, TypeRep};
 use crate::ir::method_table::Resolution;
 use crate::ir::namespaces::{CORE_NAMESPACE_NAME, Namespaces, TypeDef};
 
@@ -56,12 +56,40 @@ pub(crate) struct AbstractInterpreter<'n> {
     /// Read-only: the method table (site 1 of the funnel) lives here.
     pub(crate) nss: &'n Namespaces,
     specs: HashMap<SpecKey, AnalysisState>,
-    /// SSAs typed so far by the `process_function` in progress. A phi input
-    /// not yet in it — a loop back-edge on the header's first visit — reads
-    /// as `Bottom`, not as the build-time seed its instruction still carries:
-    /// `(- n 1)` is seeded `Numeric`, and `Int ⊔ Numeric` would never come
-    /// back down to the `Int` the loop actually computes.
+    scope: FunctionScope,
+}
+
+/// What the analysis of ONE function knows mid-flight. Analyses nest (a call
+/// analyzes its callee mid-block), so `process_function` swaps a fresh one in
+/// and the caller's back out.
+#[derive(Default)]
+struct FunctionScope {
+    /// SSAs typed so far. A phi input not yet in it — a loop back-edge on
+    /// the header's first visit — reads as `Bottom`, not as the build-time
+    /// seed its instruction still carries: `(- n 1)` is seeded `Numeric`, and
+    /// `Int ⊔ Numeric` would never come back down to the `Int` the loop
+    /// actually computes.
     typed: HashSet<SsaId>,
+    /// Blocks visited so far. A phi joins only the inputs arriving from a
+    /// reached block along an edge its branch has not ruled out.
+    reached: HashSet<BlockId>,
+    /// `LoadGlobal` dests of a function that is compiled once and called
+    /// later: the global can be redefined to another type, so nothing is
+    /// decided from its current one. Empty for a top-level form.
+    redefinable: HashSet<SsaId>,
+}
+
+impl FunctionScope {
+    fn of(f: &Function) -> FunctionScope {
+        let redefinable = f.blocks.iter()
+            .flat_map(|bb| bb.instructions.iter())
+            .filter_map(|i| match i {
+                Instruction::LoadGlobal { dest, .. } if !f.is_entry_point() => Some(dest.id),
+                _ => None,
+            })
+            .collect();
+        FunctionScope { redefinable, ..FunctionScope::default() }
+    }
 }
 
 impl<'n> AbstractInterpreter<'n> {
@@ -70,7 +98,7 @@ impl<'n> AbstractInterpreter<'n> {
             cs,
             nss,
             specs: HashMap::new(),
-            typed: HashSet::new(),
+            scope: FunctionScope::default(),
         }
     }
 
@@ -413,22 +441,19 @@ impl<'n> AbstractInterpreter<'n> {
             .clone();
 
         function.compute_predecessors();
-        // Analyses nest (a call analyzes its callee mid-block), so the set is
-        // per invocation: the caller's is parked and restored.
-        let outer_typed = std::mem::take(&mut self.typed);
+        let outer = std::mem::replace(&mut self.scope, FunctionScope::of(&function));
         self.initialize_types(&function);
-
         let result = self.run_worklist(&function);
-        self.typed = outer_typed;
+        self.scope = outer;
         result?;
 
         Ok(self.compute_return_type(&function, abi))
     }
 
     fn run_worklist(&mut self, function: &Function) -> Result<()> {
+        let users = Self::using_blocks(function);
         let mut worklist = VecDeque::new();
         let mut queued = HashSet::new();
-        let mut visited = HashSet::new();
         let mut iterations = 0;
         worklist.push_back(function.entry_block);
         queued.insert(function.entry_block);
@@ -439,16 +464,21 @@ impl<'n> AbstractInterpreter<'n> {
             // successor's phi that ran earlier read this block's values as
             // `Bottom` (not yet in `typed`), even if the values' types match
             // their seeds and nothing here "changed".
-            let first_visit = visited.insert(bb_id);
-            let type_changed = self.process_block(function, bb_id)?;
+            let first_visit = self.scope.reached.insert(bb_id);
+            let changed = self.process_block(function, bb_id)?;
 
             if let Some(bb) = function.find_bloc(bb_id) {
-                for successor_id in bb.terminator.successors() {
-                    if (first_visit || type_changed || !visited.contains(&successor_id))
+                for successor_id in self.cs.live_successors(bb) {
+                    if (first_visit || !changed.is_empty() || !self.scope.reached.contains(&successor_id))
                         && queued.insert(successor_id)
                     {
                         worklist.push_back(successor_id);
                     }
+                }
+            }
+            for user in changed.iter().filter_map(|id| users.get(id)).flatten() {
+                if self.scope.reached.contains(user) && queued.insert(*user) {
+                    worklist.push_back(*user);
                 }
             }
 
@@ -458,6 +488,45 @@ impl<'n> AbstractInterpreter<'n> {
             }
         }
         Ok(())
+    }
+
+    /// The blocks that read each value from OUTSIDE the instruction sequence
+    /// that defined it: a use in another block, a phi, or a branch condition.
+    /// A change to the value requeues them; a use later in the defining block
+    /// is already covered by processing that block in order.
+    fn using_blocks(f: &Function) -> HashMap<SsaId, Vec<BlockId>> {
+        let mut users: HashMap<SsaId, Vec<BlockId>> = HashMap::new();
+        for bb in &f.blocks {
+            let mut defined_here = HashSet::new();
+            let mut record = |id: SsaId| {
+                let blocks = users.entry(id).or_default();
+                if !blocks.contains(&bb.id) {
+                    blocks.push(bb.id);
+                }
+            };
+            for i in &bb.instructions {
+                let is_phi = matches!(i, Instruction::Phi { .. });
+                for used in i.uses() {
+                    if is_phi || !defined_here.contains(&used) {
+                        record(used);
+                    }
+                }
+                if let Some(dest) = i.dest() {
+                    defined_here.insert(dest.id);
+                }
+            }
+            if let Terminator::Branch { condition, .. } = &bb.terminator {
+                if !defined_here.contains(condition) {
+                    record(*condition);
+                }
+            }
+        }
+        users
+    }
+
+    fn edge_is_live(&self, f: &Function, from: BlockId, to: BlockId) -> bool {
+        self.scope.reached.contains(&from)
+            && f.find_bloc(from).is_some_and(|bb| self.cs.live_successors(bb).contains(&to))
     }
 
     /// Predict the return type after box removal, without mutating IR.
@@ -476,8 +545,9 @@ impl<'n> AbstractInterpreter<'n> {
 
         let has_any_params = f.params.iter().any(|p| *p.ty() == Type::Any);
         let mut return_type = Type::Bottom;
+        let live = self.cs.live_blocks(f);
 
-        for bb in &f.blocks {
+        for bb in f.blocks.iter().filter(|bb| live.contains(&bb.id)) {
             if let Terminator::Return { value: return_value } = &bb.terminator {
                 let mut effective_type = self.cs.lookup_ssa_type(return_value)
                     .cloned().unwrap_or(Type::Any);
@@ -515,7 +585,7 @@ impl<'n> AbstractInterpreter<'n> {
             // Preserve the param's declared rep — set_ssa_type would stamp the
             // canonical one, wiping an AllBoxed clone's (T, Boxed) params.
             self.cs.set_ssa_type_and_rep(param.id, param.ty.clone());
-            self.typed.insert(param.id);
+            self.scope.typed.insert(param.id);
         }
 
         for bb in &f.blocks {
@@ -523,23 +593,30 @@ impl<'n> AbstractInterpreter<'n> {
                 .iter()
                 .filter_map(|i| match i {
                     Instruction::Const { dest, value } =>
-                        Some((dest.id, value.ty())),
+                        Some((dest.id, Self::const_type(value))),
                     _ => None
                 }).for_each(|(id, ty)| {
                     self.cs.set_ssa_type(id, ty);
-                    self.typed.insert(id);
+                    self.scope.typed.insert(id);
                 });
         }
     }
 
     /// Process a single basic block, returning whether any SSA types changed.
-    fn process_block(&mut self, f: &Function, bb_id: BlockId) -> Result<bool> {
+    fn const_type(value: &Constant) -> Type {
+        match value {
+            Constant::Bool(b) => Type::BoolConst(*b),
+            _ => value.ty(),
+        }
+    }
+
+    fn process_block(&mut self, f: &Function, bb_id: BlockId) -> Result<Vec<SsaId>> {
         let bb = f.find_bloc(bb_id)
                                 .ok_or(anyhow!("Unknown blockId: {} in FunctionId: {:?}", bb_id, f.id))?;
 
-        let mut type_changed = false;
+        let mut changed = Vec::new();
         for i in &bb.instructions {
-            let new_tr = self.infer_instruction(i, bb)?;
+            let new_tr = self.infer_instruction(f, i, bb)?;
             if let Some(dest) = i.dest() {
                 // Compare the PAIR, not just the type. A dest seeded with the
                 // canonical rep (a clone's copied SSA info) whose inferred type
@@ -551,13 +628,13 @@ impl<'n> AbstractInterpreter<'n> {
 
                 if old_tr.as_ref() != Some(&(new_tr.ty.clone(), new_tr.rep)) {
                     self.cs.set_ssa_type_and_rep(dest.id, new_tr);
-                    type_changed = true;
+                    changed.push(dest.id);
                 }
-                self.typed.insert(dest.id);
+                self.scope.typed.insert(dest.id);
             }
         }
 
-        Ok(type_changed)
+        Ok(changed)
     }
 
     /// Site 1 of the method-table funnel: "what does this operator do with
@@ -575,15 +652,26 @@ impl<'n> AbstractInterpreter<'n> {
             .and_then(|n| self.nss.resolve_fqs(CORE_NAMESPACE_NAME, n))
             .and_then(|id| self.nss.method_entry(id))
         {
-            if let Resolution::One(mi) = entry.resolve(arg_types) {
-                return mi.result_type_rep(arg_types).ty;
+            let widened: Vec<Type> = arg_types.iter().map(Type::widen_consts).collect();
+            if let Resolution::One(mi) = entry.resolve(&widened) {
+                return mi.result_type_rep(&widened).ty;
             }
         }
         op.result_type(arg_types)
     }
 
-    fn infer_instruction(&mut self, i: &Instruction, _bb: &BasicBlock) -> Result<TypeRep> {
-        let ty = self.infer_instruction_type(i, _bb)?;
+    fn infer_instruction(&mut self, f: &Function, i: &Instruction, bb: &BasicBlock) -> Result<TypeRep> {
+        let ty = self.infer_instruction_type(f, i, bb)?;
+        // A proved Bool is a fact about ONE value. Only a value that is that
+        // Bool — a constant, a predicate, a merge, a call result — keeps it;
+        // anything built from it (a list, a closure, a global) forgets it.
+        let ty = match i {
+            Instruction::Const { .. } | Instruction::Phi { .. } | Instruction::Narrow { .. }
+            | Instruction::TypeAssert { .. } | Instruction::DirectCall { .. }
+            | Instruction::Call { .. } | Instruction::MethodCall { .. } => ty,
+            Instruction::PrimOp { args, .. } if !args.iter().any(|a| self.scope.redefinable.contains(a)) => ty,
+            _ => ty.widen_consts(),
+        };
         let rep = match i {
             // A MethodCall resolving to an Intrinsic row IS that operator —
             // the applicator rewrites it to the PrimOp — so the dest rep must
@@ -610,9 +698,9 @@ impl<'n> AbstractInterpreter<'n> {
         Ok(TypeRep {ty, rep})
     }
 
-    fn infer_instruction_type(&mut self, i: &Instruction, _bb: &BasicBlock) -> Result<Type> {
+    fn infer_instruction_type(&mut self, f: &Function, i: &Instruction, bb: &BasicBlock) -> Result<Type> {
         match i {
-            Instruction::Const { value, .. } => Ok(value.ty()),
+            Instruction::Const { value, .. } => Ok(Self::const_type(value)),
             Instruction::PrimOp { op, args , ..} => {
                 let arg_types: Vec<_> = args
                                             .iter()
@@ -623,8 +711,9 @@ impl<'n> AbstractInterpreter<'n> {
             },
             Instruction::LoadGlobal { dest, sym_id, expected_type } => {
                 if let Some(bnd) = self.cs.lookup_global_binding(sym_id).cloned() {
-                    self.cs.add_ssa_info(dest.id, bnd.ty.clone(), bnd.function_id);
-                    Ok(bnd.ty)
+                    let ty = bnd.ty.widen_consts();
+                    self.cs.add_ssa_info(dest.id, ty.clone(), bnd.function_id);
+                    Ok(ty)
                 } else {
                     Ok(expected_type.clone().unwrap_or(Type::Any))
                 }
@@ -804,7 +893,7 @@ impl<'n> AbstractInterpreter<'n> {
                         Ok(Type::Any)
                     }
                 } else if let Some(Type::Function { return_type, .. }) = self.cs.lookup_ssa_type(func) {
-                    Ok((**return_type).clone())
+                    Ok(return_type.widen_consts())
                 } else {
                     Ok(Type::Any)
                 }
@@ -844,7 +933,9 @@ impl<'n> AbstractInterpreter<'n> {
             Instruction::Phi { dest, incoming } => {
                 let inputs: Vec<SsaId> = incoming
                     .iter()
-                    .filter(|(id, _)| *id != dest.id && self.typed.contains(id))
+                    .filter(|(id, pred)| *id != dest.id
+                        && self.scope.typed.contains(id)
+                        && self.edge_is_live(f, *pred, bb.id))
                     .map(|(id, _)| *id)
                     .collect();
                 let joined_type = inputs

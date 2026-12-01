@@ -1240,20 +1240,76 @@ impl TypeApplicator {
         ns.functions.insert(*func_id, f);
     }
 
-    /// **The applicator pass pipeline — one list, one order, one place.**
+    fn prune_decided_branches(ns: &CompilationState, f: &mut Function) {
+        let decided: Vec<(BlockId, BlockId)> = f.blocks.iter()
+            .filter_map(|bb| ns.decided_branch(bb).map(|target| (bb.id, target)))
+            .collect();
+        if decided.is_empty() {
+            return;
+        }
+        let live = ns.live_blocks(f);
+        let mut cut: Vec<(BlockId, BlockId)> = Vec::new();
+        for (id, target) in decided {
+            if let Some(bb) = f.find_block_mut(id) {
+                cut.extend(bb.terminator
+                    .successors()
+                    .into_iter().filter(|s| *s != target)
+                    .map(|s| (id, s)));
+                bb.terminator = Terminator::Jump { target };
+            }
+        }
+        f.blocks.retain(|bb| live.contains(&bb.id));
+        for bb in &mut f.blocks {
+            let id = bb.id;
+            for i in &mut bb.instructions {
+                if let Instruction::Phi { incoming, .. } = i {
+                    incoming.retain(|(_, pred)| live.contains(pred) && !cut.contains(&(*pred, id)));
+                }
+            }
+        }
+    }
+
+    /// A proved Bool (`Type::BoolConst`) has done its job once the branches
+    /// it decides are pruned. Every type of this function goes back to plain
+    /// `Bool` here, so no later pass and no codegen arm ever meets one.
+    fn widen_bool_consts(ns: &mut CompilationState, f: &mut Function) {
+        let widen = |ns: &mut CompilationState, tv: &mut TypedValue| {
+            if tv.ty.ty.has_consts() {
+                tv.ty.ty = tv.ty.ty.widen_consts();
+            }
+            if let Some(info) = ns.ssa_types.get_mut(&tv.id) {
+                if info.ty.has_consts() {
+                    info.ty = info.ty.widen_consts();
+                }
+            }
+        };
+        for param in &mut f.params {
+            widen(ns, param);
+        }
+        for bb in &mut f.blocks {
+            for i in &mut bb.instructions {
+                if let Some(dest) = i.dest_mut() {
+                    widen(ns, dest);
+                }
+            }
+        }
+        f.return_type = f.return_type.widen_consts();
+    }
+
+    fn surviving_bool_const(ns: &CompilationState, f: &Function) -> Option<SsaId> {
+        let leaked = |tv: &TypedValue| tv.ty.ty.has_consts()
+            || ns.lookup_ssa_type(&tv.id).is_some_and(Type::has_consts);
+        f.params.iter()
+            .chain(f.blocks.iter().flat_map(|bb| bb.instructions.iter()).filter_map(|i| i.dest()))
+            .find(|tv| leaked(tv))
+            .map(|tv| tv.id)
+    }
+
+    /// **The applicator pass pipeline.**
     ///
-    /// This used to be written out twice: here (build time) and in
-    /// `CodeGen::runtime_specialize` (for clones minted during EXECUTION). The
-    /// two drifted three times — `Narrow` in SP1 c1, `lower_inferred_type` in
-    /// phase 1, and `normalize_operand_reps` would have been the third — and a
-    /// pass missing from the runtime copy is not a compile error but a silent
-    /// miscompile confined to runtime-minted clones, which is the hardest kind
-    /// to attribute. `one-abi-source-of-truth.md` §4.3 asked for this as PART
-    /// of fix (b) rather than after it; this is that.
-    ///
-    /// `abi` is the only thing the two paths ever legitimately disagreed
-    /// about: an `AllBoxed` clone needs a boxed return even when its body now
-    /// computes a native scalar, and no build-time function is `AllBoxed`.
+    /// Used by two call chains: 
+    ///  - here (build time) and in
+    ///  - `CodeGen::runtime_specialize` (for clones minted during EXECUTION). 
     pub fn run_pipeline(
         ns: &mut CompilationState,
         nss: &Namespaces,
@@ -1261,6 +1317,8 @@ impl TypeApplicator {
         abi: SpecAbi,
         spec_cache: &HashMap<SpecKey, FunctionId>,
     ) -> Result<()> {
+        Self::prune_decided_branches(ns, f);
+        Self::widen_bool_consts(ns, f);
         Self::rewrite_calls(ns, nss, f, spec_cache);
         Self::apply_types(ns, nss, f, abi);
         // Right after apply_types, which finalizes the types it reports: an
@@ -1279,6 +1337,9 @@ impl TypeApplicator {
         // The rep reconciliation does NOT belong here — see `finalize_reps`,
         // which must run as a second sweep once EVERY function has been
         // through this one.
+        if let Some(id) = Self::surviving_bool_const(ns, f) {
+            bail!("{}: a proved Bool survived the applicator on {id}", f.name);
+        }
         Ok(())
     }
 
