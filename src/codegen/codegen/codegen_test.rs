@@ -1874,8 +1874,8 @@ mod codegen_test {
         // Int branch runs; the String branch traps gracefully at runtime.
         let mut lisp = new_bare();
         lisp.eval(r#"(def gimme (fn [b] (if b 7 "nope")))"#).unwrap();
-        assert_eq!(lisp.eval("(let [x@Int (gimme true)] (+ x 1))").unwrap(), "8");
-        let err = lisp.eval("(let [x@Int (gimme false)] (+ x 1))").unwrap_err().to_string();
+        assert_eq!(lisp.eval("(let [x@Int (gimme (= 1 1))] (+ x 1))").unwrap(), "8");
+        let err = lisp.eval("(let [x@Int (gimme (= 1 2))] (+ x 1))").unwrap_err().to_string();
         assert!(err.contains("type assertion failed"), "unexpected error: {err}");
     }
 
@@ -4728,6 +4728,37 @@ mod codegen_test {
     }
 
     #[test]
+    fn a_proved_bool_argument_specializes_the_callee_on_its_value() {
+        let mut lisp = new_bare();
+        lisp.eval("(def my-not (fn [b] (if b false true)))").unwrap();
+        lisp.eval("(def guard (fn [x] (if (my-not (int? x)) x (+ x 1))))").unwrap();
+        assert_eq!(lisp.eval("(list (guard 5) (guard \"a\"))").unwrap(), "(6 a)");
+        assert_eq!(itype(&mut lisp, "(guard 5)"), "Int^Native");
+        assert_eq!(itype(&mut lisp, "(guard \"a\")"), "String^Boxed");
+        assert_eq!(itype(&mut lisp, "(my-not (int? 5))"), "Bool^Native");
+
+        lisp.eval("(def pick (fn [flag a b] (if flag a b)))").unwrap();
+        assert_eq!(itype(&mut lisp, "(pick true 1 \"a\")"), "Int^Native");
+        assert_eq!(itype(&mut lisp, "(pick false 1 \"a\")"), "String^Boxed");
+        assert_eq!(lisp.eval("(list (pick true 1 \"a\") (pick false 1 \"a\") (pick (= 1 1) 1 \"a\") (pick (= 1 2) 1 \"a\"))").unwrap(),
+            "(1 a 1 a)");
+
+        lisp.eval("(def call-if (fn [flag f] (if flag (f) f)))").unwrap();
+        assert_eq!(lisp.eval("(call-if (fn? 5) 5)").unwrap(), "5");
+        assert_eq!(lisp.eval("(call-if (my-not (int? 5)) 5)").unwrap(), "5");
+        assert_eq!(lisp.eval("(call-if true (fn [] 7))").unwrap(), "7");
+
+        lisp.eval("(def flip (fn [flag n] (if (= n 0) flag (flip (my-not flag) (- n 1)))))").unwrap();
+        assert_eq!(lisp.eval("(list (flip true 3) (flip true 4) (flip false 1))").unwrap(), "(false true true)");
+        lisp.eval("(def both (fn [a b] (if a (if b 1 2) (if b 3 4))))").unwrap();
+        assert_eq!(lisp.eval("(list (both true true) (both true false) (both false true) (both false false) (both (= 1 1) false))").unwrap(),
+            "(1 2 3 4 2)");
+
+        lisp.eval("(def apply1 (fn [f x] (f x)))").unwrap();
+        assert_eq!(lisp.eval("(list (apply1 my-not true) (apply1 my-not false) (apply1 my-not nil))").unwrap(), "(false true true)");
+    }
+
+    #[test]
     fn a_type_predicate_that_is_not_statically_decided_keeps_both_arms() {
         let mut lisp = new_bare();
         lisp.eval("(def kind (fn [x] (if (int? x) :int (if (string? x) :str (if (nil? x) :nil (if (list? x) :list :other))))))").unwrap();
@@ -6507,10 +6538,10 @@ mod codegen_test {
         let err = lisp.eval("(n-of (Point. 1 2))").unwrap_err().to_string();
         assert!(err.contains("(Ptr Other)") && err.contains("(Ptr Point)"), "{err}");
         lisp.eval("(def pick (fn [c] (if c (Point. 1 2) (Other. 5))))").unwrap();
-        assert_eq!(itype(&mut lisp, "(pick true)"), "CPtr^Boxed");
+        assert_eq!(itype(&mut lisp, "(pick (= 1 1))"), "CPtr^Boxed");
         lisp.eval("(def relay (fn [x] (n-of x)))").unwrap();
-        assert_eq!(lisp.eval("(relay (pick false))").unwrap(), "5");
-        let err = lisp.eval("(relay (pick true))").unwrap_err().to_string();
+        assert_eq!(lisp.eval("(relay (pick (= 1 2)))").unwrap(), "5");
+        let err = lisp.eval("(relay (pick (= 1 1)))").unwrap_err().to_string();
         assert!(err.contains("expected a Other") && err.contains("found a Point"), "{err}");
         // An unstamped void* is the programmer's word, and passes.
         lisp.eval("(defnative malloc [n@USize] Ptr)").unwrap();
@@ -6574,8 +6605,8 @@ mod codegen_test {
         lisp.eval("(def bump (fn [o@Other] (set! (.n o) 1)))").unwrap();
         lisp.eval("(def pick (fn [c] (if c (Point. 1 2) (Other. 5))))").unwrap();
         lisp.eval("(def relay (fn [x] (bump x)))").unwrap();
-        assert_eq!(lisp.eval("(relay (pick false))").unwrap(), "1");
-        let err = lisp.eval("(relay (pick true))").unwrap_err().to_string();
+        assert_eq!(lisp.eval("(relay (pick (= 1 2)))").unwrap(), "1");
+        let err = lisp.eval("(relay (pick (= 1 1)))").unwrap_err().to_string();
         assert!(err.contains("expected a Other") && err.contains("found a Point"), "{err}");
         let err = lisp.eval("(bump NULL)").unwrap_err().to_string();
         assert!(err.contains("NULL"), "{err}");

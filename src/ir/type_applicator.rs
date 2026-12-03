@@ -572,19 +572,20 @@ impl TypeApplicator {
             new_args: Vec<SsaId>,
         }
         let mut fixups: Vec<CallFixup> = Vec::new();
+        let declared_param = |p: &TypedValue| TypeRep { ty: p.ty.ty.widen_consts(), rep: p.ty.rep };
 
         for (block_idx, bb) in f.blocks.iter().enumerate() {
             for (instr_idx, instr) in bb.instructions.iter().enumerate() {
                 let (param_types, args): (Vec<TypeRep>, &Vec<SsaId>) = match instr {
                     Instruction::DirectCall { func, args, .. } => match cs.functions.get(func) {
-                        Some(target_fn) => (target_fn.params.iter().map(|p| p.ty.clone()).collect(), args),
+                        Some(target_fn) => (target_fn.params.iter().map(declared_param).collect(), args),
                         None => continue,
                     },
                     Instruction::Call { func, args, .. } => {
                         let Some(SsaInfo { function_id: Some(f_id), .. }) = cs.lookup_ssa_info(func).cloned()
                             else { continue };
                         match cs.functions.get(&f_id) {
-                            Some(target_fn) => (target_fn.params.iter().map(|p| p.ty.clone()).collect(), args),
+                            Some(target_fn) => (target_fn.params.iter().map(declared_param).collect(), args),
                             None => continue,
                         }
                     }
@@ -1318,8 +1319,8 @@ impl TypeApplicator {
         spec_cache: &HashMap<SpecKey, FunctionId>,
     ) -> Result<()> {
         Self::prune_decided_branches(ns, f);
-        Self::widen_bool_consts(ns, f);
         Self::rewrite_calls(ns, nss, f, spec_cache);
+        Self::widen_bool_consts(ns, f);
         Self::apply_types(ns, nss, f, abi);
         // Right after apply_types, which finalizes the types it reports: an
         // `(inferred-type e)` inside a lambda reached only through runtime
