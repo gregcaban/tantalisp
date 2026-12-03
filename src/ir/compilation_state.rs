@@ -385,9 +385,16 @@ impl SpecKey {
     ) -> Self {
         Self {
             func,
-            param_types: param_types.iter().map(Type::sanitize_abstract).collect(),
+            param_types: param_types.iter().map(Self::key_type).collect(),
             param_fn_ids: param_fn_ids.to_vec(),
             abi,
+        }
+    }
+
+    fn key_type(ty: &Type) -> Type {
+        match ty {
+            Type::BoolConst(_) => ty.clone(),
+            _ => ty.sanitize_abstract(),
         }
     }
 
