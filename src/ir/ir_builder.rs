@@ -2895,9 +2895,7 @@ impl<'n> IrLoweringContext<'n> {
         // Extract return type from function signature
         let return_type = match &func_type.ty {
             Type::Function { return_type, .. } => return_type.as_ref().clone(),
-            // Unknown/mixed callee (runtime tag dispatch), unknown boxed return
-            Type::Any | Type::Union(_) => Type::Any,
-            _ => bail!("Cannot call non-function type: {}", func_type)
+            _ => Type::Any,
         };
 
         // Variadic callee with a known identity: pack rest args into one list

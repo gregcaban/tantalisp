@@ -458,7 +458,7 @@ pub(crate) fn set_runtime_error_if_unset(msg: String) {
 /// error via `take_runtime_error` once control returns to the REPL.
 #[unsafe(no_mangle)]
 pub extern "C" fn value_not_a_function_error_handler(tag: u8) -> *mut LispValLayout {
-    trap(format!("Error: value is not a function (tag {}), cannot call it", tag));
+    trap(format!("Error: cannot call a value of type {} — it is not a function", tag_name(tag)));
     alloc_lisp_val()
 }
 
