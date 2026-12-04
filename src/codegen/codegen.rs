@@ -548,6 +548,8 @@ pub struct CodeGen<'ctx> {
     ctx: &'ctx Context,
     module: Module<'ctx>,
     batch_counter: u64,
+    #[cfg(test)]
+    pub(crate) fail_next_emission: bool,
     builder: Builder<'ctx>,
     // Middle-end pass target — LLVM runs no IR passes without one (the engine's
     // OptimizationLevel only tunes backend codegen).
@@ -1100,6 +1102,8 @@ impl<'ctx> CodeGen<'ctx> {
             ctx,
             module,
             batch_counter: 0,
+            #[cfg(test)]
+            fail_next_emission: false,
             builder,
             ptr_type,
             lisp_val_type,
@@ -1486,6 +1490,11 @@ the function batch was discarded and the session continues", f.name);
         for bb in &f.blocks {
             let llvm_bb = self.ctx.append_basic_block(fn_val, &bb.id.to_string());
             self.basic_blocks.insert(bb.id, llvm_bb);  // Register block for phi node lookups
+        }
+
+        #[cfg(test)]
+        if std::mem::take(&mut self.fail_next_emission) {
+            bail!("forced emission failure in {}", f.name);
         }
 
         for bb in &f.blocks {
@@ -2366,7 +2375,23 @@ the function batch was discarded and the session continues", f.name);
                 Ok(())
             }
 
-            _ => bail!("Invalid type for SsaId: {}, only Type::Function allowed in call position, found: {}", func, lambda_type)
+            _ => {
+                let callee = *self.lookup_ssa_id(func)?;
+                let tag = if callee.is_pointer_value() {
+                    self.lisp_val_tag(callee.into_pointer_value())?
+                } else {
+                    self.ctx.i8_type().const_int(Self::scalar_elem_tag(&lambda_type)? as u64, false)
+                };
+                let nil = self.builder.build_call(
+                    self.rt.value_not_a_function_error_handler_fn,
+                    &[tag.into()],
+                    "not_a_function")?
+                    .try_as_basic_value()
+                    .basic()
+                    .ok_or(anyhow!("value_not_a_function_error_handler returned void"))?;
+                self.bind_ssa(dest, nil);
+                Ok(())
+            }
         }
     }
 

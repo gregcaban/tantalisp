@@ -3974,28 +3974,19 @@ mod codegen_test {
 
     #[test]
     fn test_failed_specialization_does_not_poison_the_module() {
-        // The boyer/Nil abort class, pinned structurally: an Err mid-emission
-        // must delete the half-built batch from the LLVM module. Without
-        // emit_function_batch's cleanup the NEXT eval aborts the whole
-        // process (inkwell Module::clone panics, non-unwinding, on a module
-        // holding an unterminated block) — so the assertions after the forced
-        // failure ARE the test.
+        // An Err mid-emission must leave no trace of the failed batch: the
+        // clones are evicted from the emitted set, `cs.functions` and the
+        // spec cache, so the same specialization can be requested again and
+        // the session keeps working. Without the eviction in
+        // `emit_function_batch` the retry below answers "Symbols not found".
+        // The failure is forced by `fail_next_emission`, which bails inside
+        // `emit_fn_body` once the function's blocks exist.
         let mut lisp = new_bare();
-        // The body keeps a ListCons so the finder below is unchanged, but the
-        // FAILURE now comes from the call position: consing onto a non-list
-        // tail became legal on 2026-08-11 (improper lists are representable at
-        // runtime and were already reachable through `Any`), so it no longer
-        // fails emission and cannot serve as the vehicle.
         lisp.eval("(def brk (fn [f] (cons 1 (f))))").unwrap();
 
         {
             let Tantalisp { namespaces, backend, .. } = &mut lisp;
             let Backend::Jit { codegen, cs, jit } = backend else { panic!("JIT expected") };
-            // The lambda ORIGINAL (what runtime_specialize is called with):
-            // not an entry point, not itself a clone — and specifically brk's
-            // body (the one with a ListCons): since core.tlsp, cs also holds
-            // the protocol method stubs, which the old shape-only predicate
-            // could pick out of HashMap order.
             let fid = *cs.functions.iter()
                 .find(|(id, f)| !f.is_entry_point()
                     && !cs.clone_origins.contains_key(id)
@@ -4005,18 +3996,47 @@ mod codegen_test {
                                 op: crate::ir::ir_types::Operator::ListCons, .. })))
                 .map(|(id, _)| id)
                 .expect("brk's function must exist");
-            // An Int is not callable — inference tolerates the shape but the
-            // call-position gate bails mid-emission, exactly boyer's shape.
-            let err = codegen.specialize_for_types(jit, cs, namespaces, fid, vec![Type::Int])
-                .expect_err("calling an Int-typed param must fail emission");
-            assert!(err.to_string().contains("only Type::Function allowed in call position"),
-                    "got: {err}");
+            let fn_ty = Type::Function { params: vec![], return_type: Box::new(Type::Any) };
+            codegen.fail_next_emission = true;
+            let err = codegen.specialize_for_types(jit, cs, namespaces, fid, vec![fn_ty.clone()])
+                .expect_err("the forced failure must surface");
+            assert!(err.to_string().contains("forced emission failure"), "got: {err}");
+            assert!(!codegen.fail_next_emission);
+            codegen.specialize_for_types(jit, cs, namespaces, fid, vec![fn_ty])
+                .expect("the same specialization compiles once nothing forces a failure");
         }
 
         // Module survived the failed batch: the session keeps working…
         assert_eq!(lisp.eval("(+ 1 2)").unwrap(), "3");
         // …including the function whose specialization just failed.
         assert_eq!(lisp.eval("(brk (fn [] (list 5)))").unwrap(), "(1 5)");
+    }
+
+    #[test]
+    fn calling_a_non_function_is_a_runtime_trap_not_a_compile_error() {
+        let mut lisp = new_bare();
+        assert_eq!(lisp.eval("(let [x 5] (if (fn? x) (x) x))").unwrap(), "5");
+        assert_eq!(lisp.eval("(let [x \"a\"] (if (fn? x) (x 1 2) x))").unwrap(), "a");
+        assert_eq!(lisp.eval("(let [x (fn [] 7)] (if (fn? x) (x) x))").unwrap(), "7");
+
+        lisp.eval("(def call (fn [f] (f)))").unwrap();
+        assert_eq!(lisp.eval("(call (fn [] 7))").unwrap(), "7");
+        for (form, ty) in [
+            ("(let [x 5] (x))", "Int"), ("(5 1 2)", "Int"), ("(let [x 2.5] (x))", "Float"),
+            ("(let [x true] (x))", "Bool"), ("(\"a\")", "String"), ("((list 1 2) 0)", "List"),
+            ("([1 2] 0)", "Vector"), ("({:a 1} :a)", "Map"), ("(:a {:a 1})", "Keyword"),
+            ("(call 5)", "Int"), ("(call 2.5)", "Float"), ("(call \"a\")", "String"), ("(call (list 1))", "List"),
+            ("(+ 1 (let [x 5] (x)))", "Int"), ("(if (= 1 1) (let [x 5] (x)) 0)", "Int"),
+        ] {
+            let err = lisp.eval(form).unwrap_err().to_string();
+            assert!(err.contains(&format!("cannot call a value of type {ty}")), "{form}: {err}");
+        }
+        assert_eq!(lisp.eval("(if (= 1 2) (let [x 5] (x)) 0)").unwrap(), "0");
+
+        lisp.eval("(def flag 0)").unwrap();
+        lisp.eval("(do (def flag 1) (let [x 5] (x)) (def flag 2))").unwrap_err();
+        assert_eq!(lisp.eval("flag").unwrap(), "1");
+        assert_eq!(lisp.eval("(call (fn [] 8))").unwrap(), "8");
     }
 
     #[test]
