@@ -3851,6 +3851,17 @@ mod codegen_test {
     }
 
     #[test]
+    fn a_self_call_whose_any_argument_is_not_a_self_call_result_stays_dynamic() {
+        let mut lisp = new_bare();
+        lisp.eval("(deftype Link [head tail])").unwrap();
+        lisp.eval("(extend-type Link (Seq Any) (first [c] (.head c)) (rest [c] (.tail c)) (empty? [c] false))").unwrap();
+        lisp.eval("(def walk-list (fn [s] (if (empty? s) '() (cons (first s) (walk-list (rest s))))))").unwrap();
+        assert_eq!(lisp.eval("(walk-list (Link. 1 (Link. 2 (list 3 4))))").unwrap(), "(1 2 3 4)");
+        lisp.eval("(def tak (fn [x y z] (if (< y x) (tak (tak (- x 1) y z) (tak (- y 1) z x) (tak (- z 1) x y)) z)))").unwrap();
+        assert_eq!(lisp.eval("(tak 6 4 2)").unwrap(), "3");
+    }
+
+    #[test]
     fn test_self_recursive_call_with_widened_arg_stays_dynamic() {
         // Regression (found by the flip, pre-existing): a record-monomorphized
         // clone's SELF-recursive call whose arg widened to `(? Record)` was
