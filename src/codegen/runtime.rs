@@ -1258,6 +1258,72 @@ pub extern "C" fn runtime_record_new(
     lisp_val
 }
 
+/// `cons` onto a tail whose static type is not a list. A record tail is
+/// taken to be a sequence, so the answer is a `core/Cons` record and a
+/// list cell's tail stays a list; any other tail builds the list cell
+/// (`(cons 1 2)` is the dotted pair). Owns the reference the caller holds on
+/// `head` and on `tail`, as the inline cell does.
+#[unsafe(no_mangle)]
+pub extern "C" fn runtime_cons_onto(head: *mut LispValLayout, tail: *mut LispValLayout) -> *mut LispValLayout {
+    let seq_tail = !tail.is_null()
+        && unsafe { (*tail).tag } == TAG_RECORD;
+    if seq_tail {
+        if let Some(tid) = cons_record_type_id() {
+            let fields = [head, tail];
+            let rec = runtime_record_new(tid, 2, fields.as_ptr());
+            lisp_val_decref(head);
+            lisp_val_decref(tail);
+            return rec;
+        }
+    }
+    let cell = alloc_cons_cell();
+    let val = alloc_lisp_val();
+    unsafe {
+        (*cell).head = head;
+        (*cell).tail = tail;
+        (*val).tag = TAG_LIST;
+        (*val).data = cell as i64;
+    }
+    val
+}
+
+/// `concat` with a seq record among its arguments: nothing is walked, the
+/// answer is a chain of `core/ConcatView` records over the arguments.
+fn lazy_concat(args: &[*mut LispValLayout], view_tid: u32) -> *mut LispValLayout {
+    let mut acc: *mut LispValLayout = ptr::null_mut();
+    for &arg in args.iter().rev() {
+        if unsafe { (*arg).tag } == TAG_NIL {
+            continue;
+        }
+        if acc.is_null() {
+            lisp_val_incref(arg);
+            acc = arg;
+        } else {
+            let fields = [arg, acc];
+            let view = runtime_record_new(view_tid, 2, fields.as_ptr());
+            lisp_val_decref(acc);
+            acc = view;
+        }
+    }
+    if acc.is_null() { runtime_empty_list() } else { acc }
+}
+
+fn cons_record_type_id() -> Option<u32> {
+    core_record_type_id("Cons")
+}
+
+fn core_record_type_id(name: &str) -> Option<u32> {
+    let ptr = ACTIVE_TANTALISP.with(|slot| slot.get());
+    if ptr.is_null() {
+        return None;
+    }
+    let t = unsafe { &*(ptr as *const Tantalisp) };
+    match t.namespaces.resolve_type_fqn("core", name) {
+        Some(Type::Record { tid, .. }) => Some(tid.0),
+        _ => None,
+    }
+}
+
 /// The nominal identity, for `match` and dynamic dispatch. `u32::MAX` on a
 /// non-record — callers that can receive one must tag-check first.
 #[unsafe(no_mangle)]
@@ -1400,6 +1466,12 @@ pub extern "C" fn runtime_list_concat(lists: *const *mut LispValLayout, count: u
 }
 
 fn list_concat(lists: *const *mut LispValLayout, count: u64) -> Result<*mut LispValLayout, Trapped> {
+    let args: Vec<*mut LispValLayout> = (0..count as usize).map(|i| unsafe { *lists.add(i) }).collect();
+    if args.iter().any(|a| unsafe { (**a).tag } == TAG_RECORD) {
+        if let Some(tid) = core_record_type_id("ConcatView") {
+            return Ok(lazy_concat(&args, tid));
+        }
+    }
     // Collect all elements from all lists into a flat vec, then build a single list
     let mut elements: Vec<*mut LispValLayout> = Vec::new();
     for i in 0..count as usize {

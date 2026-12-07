@@ -1853,7 +1853,10 @@ impl Operator {
                     _ => Type::map_of_any(),
             },
             // WIDEN — note `cons`'s container is arg 1; every other op's is arg 0.
-            ListCons => arg(1).map(|c| c.with_elem(arg_or_any(0))).unwrap_or(Type::Any),
+            ListCons => match arg(1) {
+                Some(c @ (Type::List(_) | Type::Nil | Type::Bottom)) => c.with_elem(arg_or_any(0)),
+                _ => Type::Any,
+            },
 
             // WIDEN, Map explicit 
             Conj => match arg(0) {
@@ -1877,7 +1880,9 @@ impl Operator {
             SetNew => Type::set(Type::join_all(arg_types.iter())),
             // concat/union take COLLECTIONS, so they fold their args' elements
             // rather than the args themselves. Erased inputs fold to `Any`, 
-            ListConcat => Type::list(Type::join_all(arg_types.iter().filter_map(Type::elem))),
+            ListConcat if arg_types.iter().all(|t| matches!(t, Type::List(_) | Type::Vector(_) | Type::Nil | Type::Bottom)) =>
+                Type::list(Type::join_all(arg_types.iter().filter_map(Type::elem))),
+            ListConcat => Type::Any,
             SetUnion | SetIntersection => Type::set(Type::join_all(arg_types.iter().filter_map(Type::elem))),
             MapNew => Type::map_type_from_elems(arg_types),
             MapKeys => arg(0).and_then(Type::map_key).cloned().map(Type::list)

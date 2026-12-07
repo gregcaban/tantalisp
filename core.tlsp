@@ -335,3 +335,26 @@
   (reduce-internal [c f init] (arr-reduce-loop c f init 0 (alength c))))
 (extend-type (Array Bool) (Reducible Bool)
   (reduce-internal [c f init] (arr-reduce-loop c f init 0 (alength c))))
+
+(deftype Cons [head tail])
+
+(extend-type Cons (Seq Any)
+  (first  [c] (.head c))
+  (rest   [c] (.tail c))
+  (empty? [c] false))
+
+(extend-type Cons (Seqable Any)
+  (seq [c] c))
+
+;; A seq record prints as its elements, capped at 100.
+(def seq-show-loop (fn [s n@Int acc]
+  (if (empty? s)
+    (str acc ")")
+    (if (>= n 100)
+      (str acc " ...)")
+      (seq-show-loop (rest s) (+ n 1) (if (= n 0) (str acc (first s)) (str acc " " (first s))))))))
+
+(def seq-show (fn [s] (seq-show-loop s 0 "(")))
+
+(extend-type Cons Show
+  (show [c] (seq-show c)))

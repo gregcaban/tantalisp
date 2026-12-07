@@ -167,6 +167,7 @@ pub(crate) struct RuntimeFns<'ctx> {
 
     // runtime equals
     runtime_equals_fn: FunctionValue<'ctx>,
+    runtime_cons_onto_fn: FunctionValue<'ctx>,
 
     // runtime require
     runtime_require_fn: FunctionValue<'ctx>,
@@ -322,6 +323,7 @@ impl<'ctx> RuntimeFns<'ctx> {
         // declare fn: runtime_equals(ptr lisp_val, ptr lisp_val)
         let runtime_equals_fn_type = ptr_type.fn_type(&[ptr_type.into(), ptr_type.into()], false);
         let runtime_equals_fn = module.add_function("runtime_equals", runtime_equals_fn_type, None);
+        let runtime_cons_onto_fn = module.add_function("runtime_cons_onto", runtime_equals_fn_type, None);
 
         // runtime_specialize_and_call(dispatch_cache, fn_table, compiler_handle, closure_ptr,
         //                             function_id, args_ptr, arg_count) -> ptr
@@ -489,6 +491,7 @@ impl<'ctx> RuntimeFns<'ctx> {
             runtime_println_fn,
             runtime_nano_time_fn,
             runtime_equals_fn,
+            runtime_cons_onto_fn,
             runtime_require_fn,
             runtime_list_concat_fn,
             runtime_str_fn,
@@ -1357,6 +1360,7 @@ impl<'ctx> CodeGen<'ctx> {
             sym!(runtime_println),
             sym!(runtime_nano_time),
             sym!(runtime_equals),
+            sym!(runtime_cons_onto, runtime::runtime_cons_onto),
             sym!(runtime_require),
             sym!(runtime_list_concat),
             sym!(runtime_str),
@@ -3541,7 +3545,7 @@ the function batch was discarded and the session continues", f.name);
                         let lst_val = *lst_val;
                         let lst_ty = lst_ty.clone();
                             match lst_ty {
-                                Type::List(..) | Type::Nil | Type::Any | Type::Union(_) => {
+                                Type::List(..) | Type::Nil => {
                                     // box_value checks if it needs to box or not
                                     let new_elem_ptr = self.box_value(new_elem_val, &new_elem_ty, new_elem_rep, BoxOwnership::Borrowed)?;
 
@@ -3560,20 +3564,18 @@ the function batch was discarded and the session continues", f.name);
                                     }
 
                                 },
-                                // An IMPROPER tail. The runtime cons cell holds
-                                // a plain boxed LispVal and has never required
-                                // a list, so `(cons a b)` with a non-list `b`
-                                // already worked whenever the tail's type was
-                                // Any — rejecting it only when inference
-                                // happened to produce a CONCRETE type was an
-                                // inconsistency, not a safety property, and it
-                                // made improper pairs unwritable as literals
-                                // while remaining reachable dynamically. Box
-                                // the tail exactly as the head is boxed.
+                                // The tail is not statically a list: the
+                                // runtime picks a `Cons` record for a seq
+                                // tail and the list cell (a dotted pair for
+                                // a scalar) for anything else.
                                 _ => {
                                     let new_elem_ptr = self.box_value(new_elem_val, &new_elem_ty, new_elem_rep, BoxOwnership::Borrowed)?;
                                     let tail_ptr = self.box_value(lst_val, &lst_ty, lst_rep, BoxOwnership::Borrowed)?;
-                                    let new_lst_ptr = self.emit_cons(new_elem_ptr, tail_ptr)?;
+                                    let new_lst_ptr = self.builder
+                                        .build_call(self.rt.runtime_cons_onto_fn, &[new_elem_ptr.into(), tail_ptr.into()], "cons_onto")?
+                                        .try_as_basic_value().basic()
+                                        .ok_or(anyhow!("runtime_cons_onto returned void"))?
+                                        .into_pointer_value();
                                     if dest.rep() == Rep::Native {
                                         Ok(self.unbox_list(new_lst_ptr)?.as_basic_value_enum())
                                     } else {
