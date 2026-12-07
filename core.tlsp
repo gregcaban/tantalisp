@@ -340,7 +340,7 @@
 
 (extend-type Cons (Seq Any)
   (first  [c] (.head c))
-  (rest   [c] (.tail c))
+  (rest   [c] (seq (.tail c)))
   (empty? [c] false))
 
 (extend-type Cons (Seqable Any)

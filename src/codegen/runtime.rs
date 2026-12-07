@@ -1258,15 +1258,15 @@ pub extern "C" fn runtime_record_new(
     lisp_val
 }
 
-/// `cons` onto a tail whose static type is not a list. A record tail is
-/// taken to be a sequence, so the answer is a `core/Cons` record and a
+/// `cons` onto a tail whose static type is not a list. A record, vector or
+/// string tail is a sequence, so the answer is a `core/Cons` record and a
 /// list cell's tail stays a list; any other tail builds the list cell
 /// (`(cons 1 2)` is the dotted pair). Owns the reference the caller holds on
 /// `head` and on `tail`, as the inline cell does.
 #[unsafe(no_mangle)]
 pub extern "C" fn runtime_cons_onto(head: *mut LispValLayout, tail: *mut LispValLayout) -> *mut LispValLayout {
     let seq_tail = !tail.is_null()
-        && unsafe { (*tail).tag } == TAG_RECORD;
+        && matches!(unsafe { (*tail).tag }, TAG_RECORD | TAG_VECTOR | TAG_STRING);
     if seq_tail {
         if let Some(tid) = cons_record_type_id() {
             let fields = [head, tail];
