@@ -1071,10 +1071,45 @@ pub extern "C" fn lisp_val_decref(val: *mut LispValLayout) {
         }
         (*val).refcount -= 1;
         if (*val).refcount <= 0 {
+            // A value that holds no other value is freed on the spot.
+            if matches!((*val).tag, TAG_INT | TAG_BOOL | TAG_NIL | TAG_FLOAT | TAG_CHAR | TAG_STRING | TAG_SYMBOL | TAG_KEYWORD) {
+                free_lisp_val(val);
+                drop(Box::from_raw(val));
+                return;
+            }
+            // Freeing a value releases what it holds, which may free in
+            // turn. That nests a bounded number of frames; past the bound a
+            // value is queued, and the outermost call frees the queue in a
+            // loop, so a chain of any length is released in constant stack.
+            let state = FREE_STATE.with(|s| s.get());
+            if (*state).depth >= FREE_NESTING_LIMIT {
+                (*state).pending.push(val);
+                return;
+            }
+            (*state).depth += 1;
             free_lisp_val(val); // let the val free it's resources
             drop(Box::from_raw(val)); // free the val itself
+            if (*state).depth == 1 {
+                while let Some(v) = (*state).pending.pop() {
+                    free_lisp_val(v);
+                    drop(Box::from_raw(v));
+                }
+            }
+            (*state).depth -= 1;
         }
     }
+}
+
+const FREE_NESTING_LIMIT: u32 = 32;
+
+struct FreeState {
+    depth: u32,
+    pending: Vec<*mut LispValLayout>,
+}
+
+thread_local! {
+    static FREE_STATE: std::cell::UnsafeCell<FreeState> =
+        const { std::cell::UnsafeCell::new(FreeState { depth: 0, pending: Vec::new() }) };
 }
 
 #[unsafe(no_mangle)]
