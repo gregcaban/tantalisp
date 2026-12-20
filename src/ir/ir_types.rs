@@ -1273,6 +1273,8 @@ pub enum Operator {
         // The three import-native primitives (proposals/ffi-import-native.md):
         // everything above them is prelude Lisp.
         NativeDecls,
+        // (gensym "t") — a fresh symbol `t__N`
+        Gensym,
         Error,
         Spit,
         // require ns
@@ -1344,6 +1346,7 @@ pub(crate) const PRIMOP_NAMES: &[(&str, Operator)] = &[
     ("ptr+", Operator::PtrAdd),
     ("native-decls", Operator::NativeDecls),
     ("error", Operator::Error),
+    ("gensym", Operator::Gensym),
     ("spit", Operator::Spit),
     // require ns
     ("require", Operator::Require),
@@ -1510,6 +1513,7 @@ impl Operator {
             NativeDecls => vec![Type::Any, Type::Any, Type::Any],
             Spit => vec![Type::Any, Type::Any],
             Error => vec![Type::Any],
+            Gensym => vec![Type::String],
             Require => vec![Type::Any],
             RecordGetDyn => vec![Type::Any, Type::String],
         }
@@ -1654,6 +1658,7 @@ impl Operator {
             "ptr+" => Some(Operator::PtrAdd),
             "native-decls" => Some(Operator::NativeDecls),
             "error" => Some(Operator::Error),
+            "gensym" => Some(Operator::Gensym),
             "spit" => Some(Operator::Spit),
             // require ns
             "require" => Some(Operator::Require),
@@ -1881,7 +1886,7 @@ impl Operator {
             IsNull => Type::Bool,
             Truthy => Type::Bool,
             PtrAdd => Type::CPtr(None),
-            NativeDecls | Error | Spit => Type::Any,
+            NativeDecls | Error | Spit | Gensym => Type::Any,
             Require => Type::Any, // returns nil
             RecordGetDyn => Type::Any, // unknown field of an unknown record
         }

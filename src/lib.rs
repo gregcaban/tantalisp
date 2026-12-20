@@ -10,7 +10,7 @@ use std::{fs, path::Path};
 
 use anyhow::{Result, anyhow, bail};
 use inkwell::context::Context;
-use ir::lower_to_ir;
+use ir::{lower_macro_fn_to_ir, lower_to_ir};
 use rustyline::error::ReadlineError;
 use rustyline::DefaultEditor;
 use lexer::tokenize;
@@ -28,7 +28,7 @@ use crate::ir::compilation_state::CompilationState;
 use crate::ir::ir_builder::IrLoweringContext;
 use crate::ir::namespaces::{DEFAULT_NAMESPACE_NAME, Namespaces};
 use crate::ir::special_forms::is_defmacro;
-use crate::{macro_expander::MacroExpander, parser::SExpr};
+use crate::{macro_expander::{MacroExpander, MacroFunction}, parser::SExpr};
 
 /// The prelude subset [`Tantalisp::new_minimal_prelude`] loads: the measured
 /// transitive closure of every prelude name the lib test suite's
@@ -88,8 +88,16 @@ pub enum Backend<'l> {
     Interpreted(Interpreter),
 }
 
-pub trait MacroEvaluator { 
-    fn eval(&mut self, ns: &mut Namespaces,  expr: &SExpr) -> Result<SExpr>;
+/// What the macro expander needs from a backend: a macro is a function from
+/// forms to a form, and the backend builds and calls it.
+pub trait MacroEvaluator {
+    /// Make a macro's function, `(fn [params…] body…)`, callable. Called
+    /// once per macro, at its first expansion, with the macro's own
+    /// namespace current.
+    fn define_macro_fn(&mut self, ns: &mut Namespaces, fn_form: &SExpr) -> Result<MacroFunction>;
+    /// Call it with the argument forms of one macro call, as data, and
+    /// answer the form it returns.
+    fn call_macro_fn(&mut self, ns: &mut Namespaces, function: &MacroFunction, args: &[SExpr]) -> Result<SExpr>;
 }
 
 struct JitEvaluator<'a, 'l> {
@@ -100,8 +108,17 @@ struct JitEvaluator<'a, 'l> {
 }
 
 impl MacroEvaluator for JitEvaluator<'_, '_> {
-    fn eval(&mut self, ns: &mut Namespaces,  expr: &SExpr) -> Result<SExpr> {
-        self.codegen.eval_to_sexpr(self.jit, self.cs, ns, expr, self.tantalisp_ptr)
+    fn define_macro_fn(&mut self, ns: &mut Namespaces, fn_form: &SExpr) -> Result<MacroFunction> {
+        let function_id = lower_macro_fn_to_ir(self.cs, ns, fn_form, self.codegen.debug())?;
+        self.codegen.register_callables(self.cs);
+        Ok(MacroFunction::Compiled(function_id))
+    }
+
+    fn call_macro_fn(&mut self, ns: &mut Namespaces, function: &MacroFunction, args: &[SExpr]) -> Result<SExpr> {
+        let MacroFunction::Compiled(function_id) = function else {
+            bail!("this macro was defined for the interpreter");
+        };
+        self.codegen.call_macro_fn(self.jit, self.cs, ns, *function_id, args, self.tantalisp_ptr)
     }
 }
 

@@ -93,6 +93,20 @@ mod new_behaviour {
         s.is("(pick 1)", ":atom");
     }
 
+    #[test]
+    fn a_macro_reaches_a_nested_variadic_lambda_before_any_form_was_compiled() {
+        // Nothing here builds an entry function before the macro runs, so
+        // the variadic lambda inside `helper` must already be known to the
+        // runtime as one that packs its arguments.
+        let mut s = minimal();
+        s.run("(def apply2 (fn [f] (f 1 2)))");
+        s.run("(def helper (fn [] (apply2 (fn [& xs] (count xs)))))");
+        s.run("(defmacro m [] (helper))");
+        s.is("(m)", "2");
+        s.run("(defmacro inline [] ((fn [f] (f 1 2 3)) (fn [a & more] (count more))))");
+        s.is("(inline)", "2");
+    }
+
     // ---- arity ---------------------------------------------------------
 
     #[test]
@@ -832,7 +846,6 @@ mod known_gaps {
     }
 
     #[test]
-    #[ignore = "pre-existing: a macro call inside a quoted list is expanded"]
     fn a_quoted_macro_call_is_not_expanded() {
         // Clojure: (my-or 1 2).
         let mut s = minimal();
@@ -843,7 +856,6 @@ mod known_gaps {
     }
 
     #[test]
-    #[ignore = "pre-existing: unquote inside a quasiquoted map literal is not evaluated"]
     fn unquote_inside_a_template_map() {
         // Clojure: {:a 2}. The proposal's `{:tmp t# :val ~v} example needs this.
         let mut s = minimal();

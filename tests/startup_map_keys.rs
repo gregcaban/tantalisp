@@ -79,6 +79,33 @@ mod new_behaviour {
     }
 
     #[test]
+    fn the_error_names_the_operation_the_type_and_the_role() {
+        let mut s = minimal();
+        assert_eq!(s.err("{[1 2] 3}"), "map: a Vector cannot be a map key");
+        assert_eq!(s.err("#{'(1) 2}"), "set: a List cannot be a set element");
+        assert_eq!(s.err("(assoc {} 1.5 2)"), "assoc: a Float cannot be a map key");
+        assert_eq!(s.err("(conj #{} [1])"), "conj: a Vector cannot be a set element");
+        s.run(SHOW);
+        assert_eq!(s.err("(show {a 1})"), "macro show: a Symbol cannot be a map key: a");
+        assert_eq!(s.err("(show #{[1 2] 3})"), "macro show: a Vector cannot be a set element: [1 2]");
+        assert_eq!(s.err("(show {:outer {(f x) 1}})"), "macro show: a List cannot be a map key: (f x)");
+    }
+
+    #[test]
+    fn a_gensym_as_a_set_element_or_a_map_key_in_a_template_is_an_error() {
+        // A symbol cannot be a set element or a map key yet, so such a
+        // template cannot be built. As a map value it is fine.
+        let mut s = minimal();
+        s.run("(defmacro in-set [] `#{t# 1})");
+        s.err_has("(in-set)", &["in-set", "Symbol", "set element"]);
+        s.run("(defmacro as-key [] `{t# 1})");
+        s.err_has("(as-key)", &["as-key", "Symbol", "map key"]);
+        s.run("(defmacro as-value [] `(quote {:k t#}))");
+        s.is("(symbol? (get (as-value) :k))", "true");
+        s.alive();
+    }
+
+    #[test]
     fn a_symbol_key_or_element_is_an_error() {
         // A symbol used to be stored as the string of its name, so 'a and
         // "a" were one key and the symbol came back as a string.

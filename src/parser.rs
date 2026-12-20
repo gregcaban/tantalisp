@@ -209,6 +209,14 @@ impl<'a> Parser<'a> {
                 self.consume();
                 self.consume_qq_vector()?
             }
+            Some(Token::LeftBrace) => {
+                self.consume();
+                self.consume_qq_map()?
+            }
+            Some(Token::HashBrace) => {
+                self.consume();
+                self.consume_qq_set()?
+            }
             Some(Token::QuasiQuote) => {
                 let inner = self.consume_expr().ok_or(anyhow!("expected expression after `"))??;
                 SExpr::quoted(inner)
@@ -267,6 +275,36 @@ impl<'a> Parser<'a> {
         }
         self.consume(); // consume ]
         Ok(SExpr::List(parts))
+    }
+
+    /// The elements of a quasiquoted map or set, up to the closing brace.
+    fn consume_qq_braced(&mut self, what: &str) -> Result<Vec<SExpr>> {
+        let mut parts = vec![];
+        loop {
+            match self.peek() {
+                Some(Token::RightBrace) => break,
+                None => bail!("unclosed quasiquoted {what}"),
+                Some(Token::UnquoteSplice) =>
+                    bail!("unquote-splice (~@) is not supported inside a quasiquoted {what}"),
+                Some(_) => parts.push(self.qq_value()?),
+            }
+        }
+        self.consume(); // consume }
+        Ok(parts)
+    }
+
+    /// `{:a ~b} => {(quote :a) b}`: a map literal whose keys and values are
+    /// template elements, so an unquote inside it is evaluated.
+    fn consume_qq_map(&mut self) -> Result<SExpr> {
+        let parts = self.consume_qq_braced("map")?;
+        if parts.len() % 2 != 0 {
+            bail!("Map literal requires even number of forms (key-value pairs), got {}", parts.len());
+        }
+        Ok(SExpr::Map(parts.chunks(2).map(|kv| (kv[0].clone(), kv[1].clone())).collect()))
+    }
+
+    fn consume_qq_set(&mut self) -> Result<SExpr> {
+        Ok(SExpr::Set(self.consume_qq_braced("set")?))
     }
 
     fn next_quoted(&mut self) -> Option<Result<SExpr>> {
@@ -468,6 +506,16 @@ impl<'a> Parser<'a> {
             Some(Token::LeftBracket) => {
                 self.consume();
                 self.consume_qq_vector()
+            }
+            // `{:a ~b} => {:a b}
+            Some(Token::LeftBrace) => {
+                self.consume();
+                self.consume_qq_map()
+            }
+            // `#{a ~b} => #{'a b}
+            Some(Token::HashBrace) => {
+                self.consume();
+                self.consume_qq_set()
             }
             // `x => 'x
             _ => self.next()
@@ -1157,6 +1205,30 @@ mod parser_tests {
             parse_one(&[Token::UnquoteSplice, Token::symbol("xs")]),
             SExpr::symbol("xs")
         );
+    }
+
+    #[test]
+    fn parse_quasiquoted_map_and_set_evaluate_their_unquotes() {
+        // `{:a ~x} => {(quote :a) x}
+        let tokens = crate::lexer::tokenize("`{:a ~x b 1}").unwrap();
+        assert_eq!(
+            parse_one(&tokens),
+            SExpr::Map(vec![
+                (SExpr::quoted(SExpr::keyword("a")), SExpr::symbol("x")),
+                (SExpr::quoted(SExpr::qualified_symbol("user", "b")), SExpr::quoted(SExpr::Int(1))),
+            ])
+        );
+        // `#{~x 2} => #{x (quote 2)}, also nested in a quasiquoted list
+        let tokens = crate::lexer::tokenize("`(f #{~x 2})").unwrap();
+        assert_eq!(
+            parse_one(&tokens),
+            qq_concat(&[
+                SExpr::list_of(&[SExpr::symbol("list"), SExpr::quoted(SExpr::qualified_symbol("user", "f"))]),
+                SExpr::list_of(&[SExpr::symbol("list"), SExpr::Set(vec![SExpr::symbol("x"), SExpr::quoted(SExpr::Int(2))])]),
+            ])
+        );
+        let tokens = crate::lexer::tokenize("`{:a}").unwrap();
+        assert!(parse_default(&tokens).is_err(), "an odd number of forms is not a map");
     }
 
     #[test]

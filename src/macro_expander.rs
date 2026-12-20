@@ -1,25 +1,45 @@
-use std::collections::HashMap;
+use std::collections::HashSet;
 
+use crate::ir::ir_types::FunctionId;
 use crate::ir::special_forms::{ is_defmacro, is_quote};
 use crate::{MacroEvaluator, ir::namespaces::Namespaces, parser::SExpr};
 use anyhow::{Result, bail, anyhow};
 
 pub struct MacroExpander {
-    pub gensyms: HashMap<String, String>,
-    pub gensym_counter: u64,
+    /// Macros whose function is being built right now, as (namespace, name):
+    /// building one expands its body, and a body that uses the macro itself
+    /// would never finish.
+    defining: HashSet<(String, String)>,
 }
 
+/// A macro is a function from forms to a form. Its parameters are bound to
+/// the argument forms of a call, as data, and what it returns is expanded in
+/// the call's place.
 pub struct MacroDef {
     pub name: String,
     pub params: Vec<String>,
     pub rest_param: Option<String>,
+    /// The namespace the macro is defined in; its function is built there.
     pub ns: String,
-    pub body: SExpr
+    pub body: SExpr,
+    /// Built at the first expansion, not at `defmacro`: the body may use
+    /// functions and macros defined between the two. The macro's name stays
+    /// out of the global environment, so this is the only way to reach the
+    /// function.
+    pub function: Option<MacroFunction>,
+}
+
+#[derive(Clone)]
+pub enum MacroFunction {
+    /// An uncompiled original in the JIT's `CompilationState`.
+    Compiled(FunctionId),
+    /// The `(fn [params…] body…)` form, for the tree-walking interpreter.
+    Interpreted(SExpr),
 }
 
 impl MacroExpander {
     pub fn new() -> MacroExpander {
-        MacroExpander { gensyms: HashMap::new(), gensym_counter: 0 }
+        MacroExpander { defining: HashSet::new() }
     }
 
     pub fn expand(&mut self, ns: &mut Namespaces,  evaluator: &mut dyn MacroEvaluator, expr: SExpr) -> Result<SExpr> {
@@ -56,26 +76,56 @@ impl MacroExpander {
     fn expand_macro(&mut self, n: &mut Namespaces, evaluator: &mut dyn MacroEvaluator, macro_ns: &str, name: &str, args: &[SExpr]) -> Result<SExpr> {
         let macro_ns = if macro_ns.is_empty() { n.current_name.clone() } else { macro_ns.to_string() };
 
-        let MacroDef { params, rest_param, body, .. } = n.resolve_macro_fqs(&macro_ns, name)
+        let def = n.resolve_macro_fqs(&macro_ns, name)
           .ok_or_else(|| anyhow!("Failed to find macro definition for symbol: {}", name))?;
-        let params = params.clone();
-        let rest_param = rest_param.clone();
-        let body = body.clone();
+        let (fixed, variadic) = (def.params.len(), def.rest_param.is_some());
+        if args.len() < fixed || (!variadic && args.len() > fixed) {
+            bail!("macro {name} takes {}{fixed} argument(s), got {}",
+                if variadic { "at least " } else { "" }, args.len());
+        }
+        let def_ns = def.ns.clone();
+
+        let function = match &def.function {
+            Some(function) => function.clone(),
+            None => {
+                let fn_form = macro_fn_form(def);
+                let function = self.build_macro_fn(n, evaluator, &def_ns, name, fn_form)
+                    .map_err(|e| anyhow!("macro {name}: {e}"))?;
+                if let Some(def) = n.macro_def_mut(&def_ns, name) {
+                    def.function = Some(function.clone());
+                }
+                function
+            }
+        };
 
         // Hygiene is handled at parse time by the parser's quasiquote desugaring,
         // which qualifies bare template symbols to the macro's defining ns.
-        // Args come in bare and are embedded as-is by `substitude` — no tagging
-        // or post-eval qualification needed.
-        self.gensyms.clear();
-        let gensymed_body = self.replace_gensyms(&body);
-        let expanded_macro = self.substitude(&gensymed_body, &params, &rest_param, args);
-        let expr = evaluator.eval(n, &expanded_macro)?;
+        // Args come in bare, as data, and are never inspected here.
+        let expr = evaluator.call_macro_fn(n, &function, args)
+            .map_err(|e| anyhow!("macro {name}: {e}"))?;
         self.expand(n, evaluator, expr)
+    }
+
+    /// Build a macro's function in the macro's own namespace: its code is
+    /// macro-expanded like any function body, then handed to the backend.
+    fn build_macro_fn(&mut self, n: &mut Namespaces, evaluator: &mut dyn MacroEvaluator, def_ns: &str, name: &str, fn_form: SExpr) -> Result<MacroFunction> {
+        let key = (def_ns.to_string(), name.to_string());
+        if !self.defining.insert(key.clone()) {
+            bail!("its own code uses the macro before it is defined");
+        }
+        let caller_ns = n.current_name.clone();
+        n.set_current(def_ns);
+        let built = self.expand(n, evaluator, fn_form)
+            .and_then(|fn_form| evaluator.define_macro_fn(n, &fn_form));
+        n.set_current(&caller_ns);
+        self.defining.remove(&key);
+        built
     }
 
     fn expand_list(&mut self, ns: &mut Namespaces, evaluator: &mut dyn MacroEvaluator, exprs: Vec<SExpr>) -> Result<SExpr> {
         match &exprs[..] {
-            [e] if is_quote(e) => Ok(SExpr::List(exprs)),
+            // Quoted data is not code: a macro call inside it stays as written.
+            [e, _] if is_quote(e) => Ok(SExpr::List(exprs)),
             [e, SExpr::Symbol(macro_ns, macro_name), SExpr::Vector(params), body]
                 if is_defmacro(e) => self.define_macro(ns, macro_ns,
                         macro_name.to_string(), params.to_owned(), body.to_owned() ),
@@ -124,65 +174,110 @@ impl MacroExpander {
             }
         }
 
-        let def = MacroDef { name, params, rest_param, body, ns: macro_ns.to_string() };
         let macro_ns = if macro_ns.is_empty() { ns.current_name.clone() } else { macro_ns.to_string() };
+        let def = MacroDef { name, params, rest_param, body, ns: macro_ns.clone(), function: None };
         ns.define_qualified_macro(&macro_ns, &macro_name, def);
        
         Ok(SExpr::quoted(SExpr::empty()))
     }
+}
 
-    fn substitude(&mut self, expr: &SExpr, params: &[String], rest_param: &Option<String>, args: &[SExpr]) -> SExpr {
-        match expr {
-            SExpr::Int(_) |
-            SExpr::Float(_) |
-            SExpr::Char(_) |
-            SExpr::Bool(_) |
-            SExpr::String(_) |
-            SExpr::Keyword(_, _) |
-            SExpr::BuiltinFn(_, _) | SExpr::Atom(_) => expr.clone(),
-            SExpr::Symbol(ns, s) => {
-                if let Some(i) = params.iter().position(|p| ns.is_empty() && p == s) {
-                    SExpr::quoted(args[i].clone())
-                } else if rest_param.as_deref() == Some(s.as_str()) && ns.is_empty() {
-                    // &rest_param — bind rest of args to rest_param
-                    let rest_args = &args[params.len()..];
-                    SExpr::quoted(SExpr::list_of(rest_args))
-                } else {
-                    expr.clone()
-                }
-            }
-            SExpr::List(sexprs) => SExpr::List(sexprs.iter().map(|e| self.substitude(e, params, rest_param, args)).collect()),
-            SExpr::Vector(sexprs) => SExpr::Vector(sexprs.iter().map(|e| self.substitude(e, params, rest_param, args)).collect()),
-            SExpr::Map(items) => SExpr::Map(items.into_iter()
-                .map(|(k, v)| (self.substitude(k, params, rest_param, args), self.substitude(v, params, rest_param, args)))
-                .collect()),
-            SExpr::Set(sexprs) => SExpr::Set(sexprs.iter().map(|e| self.substitude(e, params, rest_param, args)).collect()),
-        }
+/// The function a macro is: `(fn [params… & rest] body)`.
+///
+/// `name#` keeps its meaning, a fresh symbol per expansion and the same one
+/// for every `name#` in it, by one mechanism: each distinct `name#` the body
+/// mentions as DATA becomes a local of the function, bound to
+/// `(gensym "name")` once per call. Every place the symbol occurred refers
+/// to that local:
+///
+/// - a template symbol, `(quote name#)`, becomes the local;
+/// - a quoted datum that contains one is built by code instead, with the
+///   local in the symbol's place.
+///
+/// A bare `name#` in the macro's own code is not data. It is an ordinary
+/// variable of the function and is left alone; the local that holds the
+/// generated symbol has a different name, so the two never meet.
+fn macro_fn_form(def: &MacroDef) -> SExpr {
+    let mut generated: Vec<String> = Vec::new();
+    let body = gensyms_to_locals(&def.body, &mut generated);
+    let body = if generated.is_empty() {
+        body
+    } else {
+        let bindings = generated.iter()
+            .flat_map(|name| [
+                gensym_local(name),
+                SExpr::list_of(&[SExpr::symbol("gensym"), SExpr::String(name[..name.len() - 1].to_string())]),
+            ])
+            .collect();
+        SExpr::list_of(&[SExpr::symbol("let"), SExpr::Vector(bindings), body])
+    };
+
+    let mut params: Vec<SExpr> = def.params.iter().map(|p| SExpr::symbol(p)).collect();
+    if let Some(rest) = &def.rest_param {
+        params.push(SExpr::symbol("&"));
+        params.push(SExpr::symbol(rest));
     }
+    SExpr::list_of(&[SExpr::symbol("fn"), SExpr::Vector(params), body])
+}
 
-    fn replace_gensyms(&mut self, expr: &SExpr) -> SExpr {
-        match expr {
-            SExpr::Symbol(_ns, s) if s.ends_with('#') => {
-                let unique = self.gensyms.entry(s.clone()).or_insert_with(|| {
-                    self.gensym_counter += 1;
-                    format!("{}__{}", &s[..s.len()-1], self.gensym_counter)
-                });
-                // A gensym is a unique local introduced by the macro — it never
-                // resolves through namespaces, so emit it UNQUALIFIED (drop the
-                // ns that parse-time hygiene incidentally stamped onto the `t#`
-                // template symbol). Keeping the defining-ns qualification broke
-                // `(let [t# ...] ...)`: `emit_let` rejects qualified binding
-                // names, and a defining-ns-qualified body reference fails to
-                // resolve at a call site in a different namespace.
-                SExpr::Symbol(String::new(), unique.clone())
+fn is_gensym_name(name: &str) -> bool {
+    name.len() > 1 && name.ends_with('#')
+}
+
+/// The local that holds the symbol generated for `name#`. `@` cannot appear
+/// in a symbol the reader produces, so no name in the body collides with it.
+fn gensym_local(name: &str) -> SExpr {
+    SExpr::symbol(&format!("{name}@gensym"))
+}
+
+fn mentions_gensym(datum: &SExpr) -> bool {
+    match datum {
+        SExpr::Symbol(_, s) => is_gensym_name(s),
+        SExpr::List(xs) | SExpr::Vector(xs) | SExpr::Set(xs) => xs.iter().any(mentions_gensym),
+        SExpr::Map(pairs) => pairs.iter().any(|(k, v)| mentions_gensym(k) || mentions_gensym(v)),
+        _ => false,
+    }
+}
+
+fn gensyms_to_locals(code: &SExpr, generated: &mut Vec<String>) -> SExpr {
+    match code {
+        SExpr::List(xs) => match xs.as_slice() {
+            [q, datum] if is_quote(q) => {
+                if mentions_gensym(datum) { datum_as_code(datum, generated) } else { code.clone() }
             }
-            SExpr::List(xs) => SExpr::List(xs.iter().map(|e| self.replace_gensyms(e)).collect()),
-            SExpr::Vector(xs) => SExpr::Vector(xs.iter().map(|e| self.replace_gensyms(e)).collect()),
-            SExpr::Map(pairs) => SExpr::Map(pairs.iter()
-                .map(|(k, v)| (self.replace_gensyms(k), self.replace_gensyms(v))).collect()),
-            SExpr::Set(xs) => SExpr::Set(xs.iter().map(|e| self.replace_gensyms(e)).collect()),
-            _ => expr.clone(),
+            _ => SExpr::List(xs.iter().map(|e| gensyms_to_locals(e, generated)).collect()),
+        },
+        SExpr::Vector(xs) => SExpr::Vector(xs.iter().map(|e| gensyms_to_locals(e, generated)).collect()),
+        SExpr::Set(xs) => SExpr::Set(xs.iter().map(|e| gensyms_to_locals(e, generated)).collect()),
+        SExpr::Map(pairs) => SExpr::Map(pairs.iter()
+            .map(|(k, v)| (gensyms_to_locals(k, generated), gensyms_to_locals(v, generated)))
+            .collect()),
+        _ => code.clone(),
+    }
+}
+
+/// Code that builds `datum`, with the local of each `name#` where the symbol
+/// was.
+fn datum_as_code(datum: &SExpr, generated: &mut Vec<String>) -> SExpr {
+    match datum {
+        SExpr::Symbol(_, s) if is_gensym_name(s) => {
+            if !generated.contains(s) {
+                generated.push(s.clone());
+            }
+            gensym_local(s)
         }
+        SExpr::List(xs) if !xs.is_empty() && mentions_gensym(datum) => SExpr::List(
+            std::iter::once(SExpr::symbol("list"))
+                .chain(xs.iter().map(|e| datum_as_code(e, generated)))
+                .collect()),
+        SExpr::Vector(xs) if mentions_gensym(datum) =>
+            SExpr::Vector(xs.iter().map(|e| datum_as_code(e, generated)).collect()),
+        SExpr::Set(xs) if mentions_gensym(datum) =>
+            SExpr::Set(xs.iter().map(|e| datum_as_code(e, generated)).collect()),
+        SExpr::Map(pairs) if mentions_gensym(datum) => SExpr::Map(pairs.iter()
+            .map(|(k, v)| (datum_as_code(k, generated), datum_as_code(v, generated)))
+            .collect()),
+        _ => SExpr::quoted(datum.clone()),
     }
 }
 
@@ -467,13 +562,97 @@ mod macro_expander_tests {
 
         let err = e.expand(&mut ns, &mut jit, source_to_ast("(idm {a b})").unwrap())
             .expect_err("a symbol key must be refused");
-        assert!(err.to_string().contains("Symbol") && err.to_string().contains("map key"), "got: {err}");
+        assert_eq!(err.to_string(), "macro idm: a Symbol cannot be a map key: a");
 
         let kept = e.expand(&mut ns, &mut jit, source_to_ast("(idm {:a b})").unwrap()).unwrap();
         assert_eq!(kept, SExpr::list_of(&[
             SExpr::symbol(QUOTE),
             SExpr::Map(vec![(SExpr::Keyword(String::new(), "a".into()), SExpr::symbol("b"))]),
         ]));
+    }
+
+    #[test]
+    fn a_gensym_in_a_template_map_is_the_template_symbol() {
+        // One t# as a binding symbol, as a map value and inside a quoted
+        // datum: one generated symbol.
+        let result = expand_with_macro(
+            "(defmacro tm [v] `(let [t# ~v] {:tmp t# :val ~v :quoted '(t# x)}))",
+            "(tm 5)",
+        );
+        let SExpr::List(items) = &result else { panic!("expected a let form, got {result}") };
+        let [_, SExpr::Vector(bindings), SExpr::Map(pairs)] = items.as_slice() else {
+            panic!("expected (let [t v] {{…}}), got {result}");
+        };
+        let SExpr::Symbol(sym_ns, sym) = &bindings[0] else { panic!("expected a symbol, got {}", bindings[0]) };
+        assert_eq!(sym_ns, "", "a generated symbol is unqualified");
+        assert!(sym.starts_with("t__"), "expected t__N, got {sym}");
+        assert_eq!(bindings[1], SExpr::Int(5));
+
+        let value_of = |key: &str| pairs.iter()
+            .find(|(k, _)| *k == SExpr::keyword(key))
+            .map(|(_, v)| v.clone())
+            .unwrap_or_else(|| panic!("no :{key} in {result}"));
+        assert_eq!(value_of("tmp"), bindings[0]);
+        assert_eq!(value_of("val"), SExpr::Int(5));
+        assert_eq!(value_of("quoted"), SExpr::quoted(SExpr::list_of(&[
+            bindings[0].clone(), SExpr::qualified_symbol("user", "x")])));
+    }
+
+    #[test]
+    fn a_gensym_as_a_set_element_or_a_map_key_is_a_reported_error() {
+        // A symbol cannot be a set element or a map key until MapKey is
+        // total, so such a template cannot be built.
+        let mut e = MacroExpander::new();
+        let mut t = new_lisp();
+        let mut jit = new_jit(&mut t);
+        let mut ns = Namespaces::new_default();
+        for def in ["(defmacro in-set [] `#{t# 1})", "(defmacro as-key [] `{t# 1})"] {
+            e.expand(&mut ns, &mut jit, source_to_ast(def).unwrap()).expect("macro definition");
+        }
+        let err = e.expand(&mut ns, &mut jit, source_to_ast("(in-set)").unwrap()).unwrap_err().to_string();
+        assert!(err.contains("macro in-set") && err.contains("a Symbol cannot be a set element"), "got: {err}");
+        let err = e.expand(&mut ns, &mut jit, source_to_ast("(as-key)").unwrap()).unwrap_err().to_string();
+        assert!(err.contains("macro as-key") && err.contains("a Symbol cannot be a map key"), "got: {err}");
+    }
+
+    #[test]
+    fn a_code_variable_and_a_template_symbol_of_one_name_are_kept_apart() {
+        let result = expand_with_macro(
+            "(defmacro both [a] (let [t# (first a)] `(let [t# ~t#] t#)))",
+            "(both (7 8))",
+        );
+        let SExpr::List(items) = &result else { panic!("expected a let form, got {result}") };
+        let [_, SExpr::Vector(bindings), body] = items.as_slice() else { panic!("got {result}") };
+        assert_eq!(bindings[1], SExpr::Int(7), "~t# is the macro's own variable");
+        assert_eq!(&bindings[0], body, "t# in the template is the generated symbol");
+        assert!(matches!(body, SExpr::Symbol(_, s) if s.starts_with("t__")), "got {body}");
+    }
+
+    #[test]
+    fn a_macro_function_is_built_at_the_first_expansion() {
+        let mut e = MacroExpander::new();
+        let mut t = new_lisp();
+        let mut jit = new_jit(&mut t);
+        let mut ns = Namespaces::new_default();
+        e.expand(&mut ns, &mut jit, source_to_ast("(defmacro two [a b] (list '+ a b))").unwrap()).unwrap();
+        assert!(ns.resolve_macro("two").unwrap().function.is_none());
+        e.expand(&mut ns, &mut jit, source_to_ast("(two 1 2)").unwrap()).unwrap();
+        assert!(matches!(ns.resolve_macro("two").unwrap().function, Some(MacroFunction::Compiled(_))));
+    }
+
+    #[test]
+    fn a_wrong_argument_count_is_an_error_naming_the_macro() {
+        let mut e = MacroExpander::new();
+        let mut t = new_lisp();
+        let mut jit = new_jit(&mut t);
+        let mut ns = Namespaces::new_default();
+        e.expand(&mut ns, &mut jit, source_to_ast("(defmacro two [a b] (list '+ a b))").unwrap()).unwrap();
+        e.expand(&mut ns, &mut jit, source_to_ast("(defmacro some [a & more] a)").unwrap()).unwrap();
+        let err = |e: &mut MacroExpander, ns: &mut Namespaces, jit: &mut JitEvaluator, src: &str|
+            e.expand(ns, jit, source_to_ast(src).unwrap()).unwrap_err().to_string();
+        assert_eq!(err(&mut e, &mut ns, &mut jit, "(two 1)"), "macro two takes 2 argument(s), got 1");
+        assert_eq!(err(&mut e, &mut ns, &mut jit, "(two 1 2 3)"), "macro two takes 2 argument(s), got 3");
+        assert_eq!(err(&mut e, &mut ns, &mut jit, "(some)"), "macro some takes at least 1 argument(s), got 0");
     }
 
     #[test]

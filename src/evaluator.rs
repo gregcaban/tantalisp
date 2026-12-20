@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use crate::ir::special_forms::{ AT_OP, DEF, DEFMACRO, DEFNATIVE, DEFNATIVESTRUCT, DO, FN, IF, IN_NS, LET, LOOP, NATIVE_LOAD, NIL, PTR_DEREF, PTR_SET, RECUR, SET_BANG, is_quote};
 use crate::ir::namespaces::{CORE_NAMESPACE_NAME, Namespaces};
-use crate::{MacroEvaluator, ir::{ir_types::SymbolId}, parser::SExpr};
+use crate::{MacroEvaluator, ir::{ir_types::SymbolId}, macro_expander::MacroFunction, parser::SExpr};
 use anyhow::{anyhow, bail, Result};
 
 // ===== Builtin Functions =====
@@ -116,6 +116,12 @@ fn builtin_concat(args: &[SExpr]) -> Result<SExpr> {
 /// prelude's map/filter/take/drop/reverse/append family; the PROTOCOL seq
 /// (core.tlsp's VecSeq/StrSeq/Range3 world) stays JIT-only — core.tlsp
 /// doesn't load here.
+/// `(gensym "t")` — a fresh symbol `t__N`, from the counter the JIT draws on.
+fn builtin_gensym(args: &[SExpr]) -> Result<SExpr> {
+    let [SExpr::String(prefix)] = args else { bail!("gensym: expected a string prefix, as in (gensym \"t\")") };
+    Ok(SExpr::symbol(&crate::codegen::runtime::next_gensym(prefix)))
+}
+
 fn builtin_seq(args: &[SExpr]) -> Result<SExpr> {
     let [coll] = args else { bail!("seq requires exactly 1 argument") };
     let elems: Vec<SExpr> = match coll {
@@ -465,6 +471,7 @@ impl Interpreter {
             ("vec", builtin_vec),
             ("cons", builtin_cons),
             ("concat", builtin_concat),
+            ("gensym", builtin_gensym),
             ("seq", builtin_seq),
             ("empty?", builtin_empty_q),
             ("first", builtin_first),
@@ -803,9 +810,20 @@ impl Interpreter {
 }
 
 impl MacroEvaluator for Interpreter {
-    fn eval(&mut self, ns: &mut Namespaces, expr: &SExpr) -> Result<SExpr> {
+    fn define_macro_fn(&mut self, _ns: &mut Namespaces, fn_form: &SExpr) -> Result<MacroFunction> {
+        Ok(MacroFunction::Interpreted(fn_form.clone()))
+    }
+
+    /// A call of the macro's function with every argument form quoted.
+    fn call_macro_fn(&mut self, ns: &mut Namespaces, function: &MacroFunction, args: &[SExpr]) -> Result<SExpr> {
+        let MacroFunction::Interpreted(fn_form) = function else {
+            bail!("this macro was defined for the JIT");
+        };
+        let call = std::iter::once(fn_form.clone())
+            .chain(args.iter().cloned().map(SExpr::quoted))
+            .collect();
         let mut locals = Locals::new();
-        self.eval_expr(ns, &mut locals, expr.clone())
+        self.eval_expr(ns, &mut locals, SExpr::List(call))
     }
 }
 
@@ -990,6 +1008,23 @@ mod evaluator_tests {
         lisp.eval("(def a (atom 1))").unwrap();
         assert_eq!(lisp.eval("(swap! a + 10 20)").unwrap(), "31");
         assert_eq!(lisp.eval("@a").unwrap(), "31");
+    }
+
+    #[test]
+    fn interpreter_mode_calls_a_macro_as_a_function_of_forms() {
+        let mut lisp = crate::Tantalisp::new_without_prelude(false, true, false).unwrap();
+        lisp.eval("(defmacro shadow [x] (let [x (list 'quote x)] x))").unwrap();
+        assert_eq!(lisp.eval("(shadow hello)").unwrap(), "hello");
+        lisp.eval("(defmacro my-or [a b] `(let [t# ~a] (if t# t# ~b)))").unwrap();
+        assert_eq!(lisp.eval("(my-or false 7)").unwrap(), "7");
+        assert_eq!(lisp.eval("(let [t 9] (my-or false t))").unwrap(), "9");
+        lisp.eval("(defmacro rest-of [a & more] (list 'quote more))").unwrap();
+        assert_eq!(lisp.eval("(rest-of 1 b (c d))").unwrap(), "(b (c d))");
+        let err = lisp.eval("(rest-of)").unwrap_err().to_string();
+        assert_eq!(err, "macro rest-of takes at least 1 argument(s), got 0");
+        let g1 = lisp.eval("(gensym \"t\")").unwrap();
+        let g2 = lisp.eval("(gensym \"t\")").unwrap();
+        assert!(g1.starts_with("t__") && g1 != g2, "{g1} {g2}");
     }
 
     #[test]
