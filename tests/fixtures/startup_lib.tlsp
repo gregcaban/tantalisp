@@ -1,0 +1,36 @@
+;; Fixture for tests/startup_load_order.rs: every kind of top-level form the
+;; startup-cost proposal treats differently, each depending on the ones above
+;; it having been EVALUATED (not just parsed) by the time it is reached.
+(in-ns tests.fixtures.startup_lib)
+
+;; a declaration
+(def scale (fn [x] (* x 10)))
+
+;; a computed value that calls the declaration above
+(def base (scale 4))
+
+;; a function used by a macro body at expansion time
+(def build-add (fn [form n] (list 'core/+ form n)))
+
+;; a macro whose body calls it, and one with a template and a gensym
+(defmacro plus-base [form] (build-add form base))
+(defmacro twice-once [form] `(let [v# ~form] (core/+ v# v#)))
+
+;; uses of both macros, further down the same file
+(def from-macro (plus-base 2))
+(def use-twice (fn [x] (twice-once (scale x))))
+
+;; a type, a protocol, an implementation, and a function over them
+(deftype Box [v@Int])
+(defprotocol Opened (open [b]))
+(extend-type Box Opened (open [b] (.v b)))
+(def unbox (fn [b] (open b)))
+(def boxed (unbox (Box. 7)))
+
+;; redefinition inside the file: the later one wins
+(def version (fn [] 1))
+(def version (fn [] 2))
+
+;; mutual recursion across two declarations
+(def even-n? (fn [n] (if (= n 0) true (odd-n? (- n 1)))))
+(def odd-n? (fn [n] (if (= n 0) false (even-n? (- n 1)))))
