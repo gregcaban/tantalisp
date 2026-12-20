@@ -246,6 +246,11 @@ pub struct IrLoweringContext<'n> {
     /// Protocol type variables in scope while reading `defprotocol` method
     /// signatures (`T` in `(defprotocol (Seq T) …)`); empty everywhere else.
     type_var_scope: Vec<String>,
+    /// Set while a macro function is lowered: every global it reads is read
+    /// late (`LoadGlobal::late_bound`) and every global it calls is called
+    /// dynamically, so nothing about a helper or a global is fixed when the
+    /// macro is compiled.
+    late_bound: bool,
     pub namespaces: &'n mut Namespaces
 }
 
@@ -283,6 +288,7 @@ impl<'n> IrLoweringContext<'n> {
             compilation_state: compilation_state,
             namespaces,
             type_var_scope: Vec::new(),
+            late_bound: false,
         }
     }
 
@@ -460,6 +466,28 @@ impl<'n> IrLoweringContext<'n> {
         let bb = self.current_block()?;
         bb.emit(Instruction::StoreGlobal { dest: store_dest, sym_id, val_id: closure_id, expected_type: Some(func_type) });
         Ok(Lowered::Value(store_id))
+    }
+
+    /// Lower a macro's function, `(fn [params…] body…)`, and nothing else:
+    /// no entry function, no global name. The caller holds the returned id
+    /// and is the only way to reach the function.
+    pub fn lower_macro_function(mut self, fn_form: &SExpr) -> Result<FunctionId> {
+        let Some((params, body)) = fn_literal(fn_form) else {
+            bail!("a macro function must be a fn form, found {fn_form}");
+        };
+        if self.compilation_state.next_function_id == 0 {
+            self.compilation_state.next_function_id += 1;
+        }
+        self.scope = FnScope::default();
+        self.compilation_state.pending_binds.clear();
+        self.compilation_state.declared_answer = None;
+        self.compilation_state.functions.remove(&FunctionId(0));
+        self.compilation_state.entry_fn_id = None;
+
+        self.late_bound = true;
+        let lambda = self.lower_lambda(None, params, body)?;
+        self.compilation_state.closure_targets.insert(lambda.fun_id);
+        Ok(lambda.fun_id)
     }
 
     fn extract_type(&mut self, e: &SExpr) -> Result<Type> {
@@ -894,6 +922,18 @@ impl<'n> IrLoweringContext<'n> {
             }
         }
 
+        // A macro's name exists only in the macro table: in call position it
+        // expands, and it has no value. A global of the same name does.
+        let macro_ns = self.namespaces.resolve_alias(ns).unwrap_or(ns).to_string();
+        if self.namespaces.is_macro_sym(&macro_ns, sym) {
+            let home = if macro_ns.is_empty() { self.namespaces.current_name.clone() } else { macro_ns };
+            let is_global = self.namespaces.resolve_fqs(&home, sym)
+                .is_some_and(|id| self.compilation_state.lookup_global_binding(&id).is_some());
+            if !is_global {
+                bail!("cannot take the value of a macro: {sym}");
+            }
+        }
+
         let sym_id = self.resolve_symbol(ns, sym)?;
 
         // A native referenced as a value gets the same eta treatment, and
@@ -946,6 +986,14 @@ impl<'n> IrLoweringContext<'n> {
         }
 
 
+        if self.late_bound {
+            let dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, Type::Any);
+            let dest_id = dest.id;
+            let bb = self.current_block()?;
+            bb.emit(Instruction::LoadGlobal { dest, sym_id, expected_type: None, late_bound: true });
+            return Ok(dest_id);
+        }
+
         // try to to find type of this global in the global_env
         let dest_type = self.compilation_state
             .lookup_global(&sym_id)
@@ -956,7 +1004,7 @@ impl<'n> IrLoweringContext<'n> {
         let dest_id = dest.id;
 
         let bb = self.current_block()?;
-        bb.emit(Instruction::LoadGlobal { dest, sym_id, expected_type:  Some(dest_type.clone())});
+        bb.emit(Instruction::LoadGlobal { dest, sym_id, expected_type:  Some(dest_type.clone()), late_bound: false });
 
         // Global slots always hold boxed LispVals; unbox scalars into their
         // canonical (native) local rep.
@@ -3088,7 +3136,7 @@ impl<'n> IrLoweringContext<'n> {
         let callee_fid = self.compilation_state.lookup_ssa_info(&func_val)
             .and_then(|i| i.function_id)
             .or_else(|| match fun {
-                SExpr::Symbol(ns, sym) if !self.env.contains_key(sym) => {
+                SExpr::Symbol(ns, sym) if !self.late_bound && !self.env.contains_key(sym) => {
                     self.resolve_symbol(ns, sym).ok()
                         .and_then(|sid| self.compilation_state.lookup_global_binding(&sid))
                         .and_then(|b| b.function_id)

@@ -727,7 +727,8 @@ impl<'n> AbstractInterpreter<'n> {
                 }
                 Ok(self.method_result_type(op, &arg_types))
             },
-            Instruction::LoadGlobal { dest, sym_id, expected_type } => {
+            Instruction::LoadGlobal { late_bound: true, .. } => Ok(Type::Any),
+            Instruction::LoadGlobal { dest, sym_id, expected_type, .. } => {
                 if let Some(bnd) = self.cs.lookup_global_binding(sym_id).cloned() {
                     let ty = bnd.ty.widen_consts();
                     self.cs.add_ssa_info(dest.id, ty.clone(), bnd.function_id);

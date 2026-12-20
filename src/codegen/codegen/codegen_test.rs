@@ -4207,6 +4207,86 @@ mod codegen_test {
         assert_eq!(lisp.eval("(f 0)").unwrap(), "3");
     }
 
+    fn macros_compiled(lisp: &Tantalisp<'_>) -> u64 {
+        let Backend::Jit { codegen, .. } = &lisp.backend else { panic!("JIT expected") };
+        codegen.macro_entries.len() as u64
+    }
+
+    #[test]
+    fn a_prelude_load_builds_a_module_only_for_each_macro_it_uses() {
+        let mut lisp = new_full_lisp();
+        let (modules, macros) = (modules_built(&lisp), macros_compiled(&lisp));
+        assert_eq!(modules, macros, "a prelude form went through LLVM");
+        assert!(macros >= 1, "defn is used while the prelude loads");
+        assert!(macros <= 35, "more macro functions than the prelude has macros");
+
+        assert_eq!(lisp.eval("(+ 1 2)").unwrap(), "3");
+        assert_eq!(modules_built(&lisp), modules + 1);
+    }
+
+    #[test]
+    fn a_macro_is_compiled_once_whatever_it_is_called_with() {
+        let mut lisp = new_bare();
+        lisp.eval("(defmacro show [x] `(quote ~x))").unwrap();
+        let before = modules_built(&lisp);
+        assert_eq!(macros_compiled(&lisp), 0, "nothing is compiled at defmacro");
+        let calls = ["(show 1)", "(show sym)", "(show (a b))", "(show [1 2])", "(show \"s\")",
+                     "(show :k)", "(show {:a 1})", "(show 1.5)", "(show 1)", "(show (c))"];
+        for call in calls {
+            lisp.eval(call).unwrap();
+        }
+        assert_eq!(macros_compiled(&lisp), 1);
+        assert_eq!(modules_built(&lisp), before + 1 + calls.len() as u64,
+            "one module for the macro and one for each form evaluated");
+    }
+
+    #[test]
+    fn a_macro_call_releases_its_arguments() {
+        let mut lisp = new_bare();
+        lisp.eval("(defmacro stash [x] (do (def held x) nil))").unwrap();
+        lisp.eval("(defmacro stash-rest [& xs] (do (def held-rest xs) nil))").unwrap();
+        lisp.eval("(defmacro stash-first [a & xs] (do (def held-first (first xs)) (def held-a a) nil))").unwrap();
+        for _ in 0..5 {
+            lisp.eval("(stash (a [b {:k c}] \"s\"))").unwrap();
+            assert_eq!(lisp.global_refcount("held"), Some(1), "the argument value is held by the global alone");
+            lisp.eval("(stash-rest (p q) r 3)").unwrap();
+            assert_eq!(lisp.global_refcount("held-rest"), Some(1), "the rest list is held by the global alone");
+            lisp.eval("(stash-first (z) (p q) r)").unwrap();
+            assert_eq!(lisp.global_refcount("held-first"), Some(1), "the rest list was released, its element lives on");
+            assert_eq!(lisp.global_refcount("held-a"), Some(1));
+        }
+        assert_eq!(lisp.eval("held").unwrap(), "(a [b {:k c}] s)");
+        assert_eq!(lisp.eval("held-rest").unwrap(), "((p q) r 3)");
+        assert_eq!(lisp.eval("held-first").unwrap(), "(p q)");
+    }
+
+    #[test]
+    fn a_macro_call_releases_its_result() {
+        let mut lisp = new_bare();
+        lisp.eval("(def form (list '+ 1 2))").unwrap();
+        lisp.eval("(defmacro ret [] form)").unwrap();
+        lisp.eval("(defmacro ret-arg [x] x)").unwrap();
+        lisp.eval("(defmacro keep [x] (do (def kept x) x))").unwrap();
+        for _ in 0..10 {
+            assert_eq!(lisp.eval("(ret)").unwrap(), "3");
+            assert_eq!(lisp.global_refcount("form"), Some(1), "the returned value was released after conversion");
+            assert_eq!(lisp.eval("(ret-arg (+ 2 2))").unwrap(), "4");
+            assert_eq!(lisp.eval("(keep (+ 3 3))").unwrap(), "6");
+            assert_eq!(lisp.global_refcount("kept"), Some(1), "argument and result are one value, released twice");
+        }
+    }
+
+    #[test]
+    fn a_failing_macro_call_releases_its_arguments() {
+        let mut lisp = new_bare();
+        lisp.eval("(defmacro boom [x] (do (def seen x) (first 5)))").unwrap();
+        for _ in 0..5 {
+            let err = lisp.eval("(boom (a b))").expect_err("the body traps").to_string();
+            assert!(err.contains("boom"), "the error names the macro: {err}");
+            assert_eq!(lisp.global_refcount("seen"), Some(1));
+        }
+    }
+
     #[test]
     fn calling_a_non_function_is_a_runtime_trap_not_a_compile_error() {
         let mut lisp = new_bare();

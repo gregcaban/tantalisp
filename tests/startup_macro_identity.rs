@@ -7,7 +7,7 @@ mod startup_support;
 use startup_support::minimal;
 
 const MY_OR: &str = "(defmacro my-or [a b] `(let [t# ~a] (if t# t# ~b)))";
-const VALUE_OF_MACRO: &str = "value of a macro";
+const VALUE_OF_MACRO: &str = "cannot take the value of a macro";
 
 /// What the proposal introduces. Every test here fails on `feat/atoms`.
 mod new_behaviour {
@@ -52,6 +52,53 @@ mod new_behaviour {
         s.err_has("defn", &[VALUE_OF_MACRO]);
         s.err_has("(map cond '(1 2))", &[VALUE_OF_MACRO]);
         s.alive();
+    }
+
+    #[test]
+    fn the_error_names_the_macro_and_nothing_else() {
+        let mut s = minimal();
+        s.run(MY_OR);
+        assert_eq!(s.err("my-or"), "cannot take the value of a macro: my-or");
+        assert_eq!(s.err("(map cond '(1 2))"), "cannot take the value of a macro: cond");
+    }
+
+    #[test]
+    fn a_global_named_like_a_macro_still_has_a_value() {
+        let mut s = minimal();
+        s.run(MY_OR);
+        s.run("(def my-or 5)");
+        s.is("my-or", "5");
+        s.is("(+ my-or 1)", "6");
+    }
+
+    #[test]
+    fn a_macro_defined_into_another_namespace_runs_its_body_there() {
+        // (defmacro lib.a/late …) typed in app.b: the macro belongs to
+        // lib.a, and its function is lowered there.
+        let mut s = minimal();
+        s.run("(in-ns lib.a)");
+        s.run("(defn build [x] (list 'core/+ x 1000))");
+        s.run("(in-ns app.b)");
+        s.run("(defn build [x] :wrong)");
+        s.run("(defmacro lib.a/late [x] (build x))");
+        s.is("(lib.a/late 1)", "1001");
+        s.run("(in-ns lib.a)");
+        s.is("(late 2)", "1002");
+    }
+
+    #[test]
+    fn a_macro_defined_into_another_namespace_keeps_its_template_symbols_where_it_was_typed() {
+        // The reader qualifies template symbols when it reads the defmacro,
+        // so they belong to the namespace the form was typed in, not to the
+        // macro's (test plan, open question Q4).
+        let mut s = minimal();
+        s.run("(in-ns lib.a)");
+        s.run("(defn helper [x] :lib-a)");
+        s.run("(in-ns app.b)");
+        s.run("(defn helper [x] :app-b)");
+        s.run("(defmacro lib.a/tm [x] `(helper ~x))");
+        s.is("(macroexpand '(lib.a/tm 1))", "(app.b/helper 1)");
+        s.is("(lib.a/tm 1)", ":app-b");
     }
 
     #[test]

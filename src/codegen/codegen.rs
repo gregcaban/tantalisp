@@ -5,9 +5,9 @@ use std::{
 
 use crate::{
     Backend, Tantalisp, codegen::{orc_jit::LLJit, runtime::{
-        self, DispatchCache, JitCompilerHandle, TAG_FLOAT, TAG_KEYWORD, TAG_LIST, TAG_PTR, TAG_RECORD, TAG_SYMBOL, alloc_closure, alloc_cons_cell, alloc_lisp_val, alloc_string, lisp_val_decref, lisp_val_incref, lisp_val_print_refcount, cstruct_type_error_handler, null_pointer_error_handler, runtime_atom_deref, runtime_atom_deref_as, runtime_atom_new, runtime_atom_reset, runtime_cstr_dup, runtime_cstruct_alloc, runtime_equals, runtime_error, runtime_native_decls, runtime_spit, runtime_get_var, runtime_list_concat, runtime_lookup_fn, runtime_map_assoc, runtime_map_contains, runtime_map_dissoc, runtime_map_get, runtime_map_keys, runtime_map_len, runtime_map_merge, runtime_map_new, runtime_map_vals, runtime_nano_time, runtime_poly_assoc, runtime_poly_conj, runtime_poly_contains, runtime_poly_count, runtime_poly_empty_q, runtime_poly_first, runtime_poly_get, runtime_poly_get_default, runtime_poly_nth, runtime_poly_nth_default, runtime_poly_rest, runtime_poly_seq, runtime_println, runtime_register_fn, runtime_require, runtime_set_add, runtime_set_contains, runtime_set_difference, runtime_set_intersection, runtime_set_len, runtime_set_new, runtime_set_remove, runtime_set_union, runtime_set_var, runtime_specialize_and_call, runtime_str, runtime_string_from_cstr, runtime_type_keyword, runtime_vector_get, runtime_vector_len, runtime_vector_new, runtime_vector_push, runtime_vector_set, type_assert_error_handler, value_not_a_function_error_handler
+        self, DispatchCache, JitCompilerHandle, TAG_FLOAT, TAG_KEYWORD, TAG_LIST, TAG_PTR, TAG_RECORD, TAG_SYMBOL, alloc_closure, alloc_cons_cell, alloc_lisp_val, alloc_string, lisp_val_decref, lisp_val_incref, lisp_val_print_refcount, cstruct_type_error_handler, null_pointer_error_handler, runtime_atom_deref, runtime_atom_deref_as, runtime_atom_new, runtime_atom_reset, runtime_cstr_dup, runtime_cstruct_alloc, runtime_equals, runtime_error, runtime_gensym, runtime_native_decls, runtime_spit, runtime_get_var, runtime_list_concat, runtime_lookup_fn, runtime_map_assoc, runtime_map_contains, runtime_map_dissoc, runtime_map_get, runtime_map_keys, runtime_map_len, runtime_map_merge, runtime_map_new, runtime_map_vals, runtime_nano_time, runtime_poly_assoc, runtime_poly_conj, runtime_poly_contains, runtime_poly_count, runtime_poly_empty_q, runtime_poly_first, runtime_poly_get, runtime_poly_get_default, runtime_poly_nth, runtime_poly_nth_default, runtime_poly_rest, runtime_poly_seq, runtime_println, runtime_register_fn, runtime_require, runtime_set_add, runtime_set_contains, runtime_set_difference, runtime_set_intersection, runtime_set_len, runtime_set_new, runtime_set_remove, runtime_set_union, runtime_set_var, runtime_specialize_and_call, runtime_str, runtime_string_from_cstr, runtime_type_keyword, runtime_vector_get, runtime_vector_len, runtime_vector_new, runtime_vector_push, runtime_vector_set, type_assert_error_handler, value_not_a_function_error_handler
     }}, ffi::{ffi_types::CType, layout::FieldSlot}, ir::{
-        abstract_interpreter::AbstractInterpreter, compilation_state::{CompilationState, NativeFunction, SpecKey}, instructions::{self, Function, Instruction, Terminator}, ir_types::{BlockId, Constant, FunctionId, FunctionSpecializationInterner, Operator, Rep, SpecAbi, SpecializationKey, SsaId, SymbolId, Type, TypeId as IrTypeId, TypeRep, TypedValue}, lower_to_ir, ref_count_optimizer::RefCountOptimizer, type_applicator::{CoerceAction, TypeApplicator, coerce}
+        abstract_interpreter::AbstractInterpreter, compilation_state::{CompilationState, NativeFunction, SpecKey}, instructions::{self, Function, Instruction, Terminator}, ir_types::{BlockId, Constant, FunctionId, FunctionSpecializationInterner, Operator, Rep, SpecAbi, SpecializationKey, SsaId, SymbolId, Type, TypeId as IrTypeId, TypeRep, TypedValue}, ref_count_optimizer::RefCountOptimizer, type_applicator::{CoerceAction, TypeApplicator, coerce}
     }, parser::SExpr
 };
 use crate::ir::namespaces::Namespaces;
@@ -180,6 +180,7 @@ pub(crate) struct RuntimeFns<'ctx> {
     runtime_cstr_dup_fn: FunctionValue<'ctx>,
     runtime_native_decls_fn: FunctionValue<'ctx>,
     runtime_error_fn: FunctionValue<'ctx>,
+    runtime_gensym_fn: FunctionValue<'ctx>,
     runtime_spit_fn: FunctionValue<'ctx>,
     ffi_call_fn: FunctionValue<'ctx>,
     runtime_vector_new_fn: FunctionValue<'ctx>,
@@ -380,6 +381,8 @@ impl<'ctx> RuntimeFns<'ctx> {
             ptr_type.fn_type(&[ptr_type.into()], false), None);
         let runtime_native_decls_fn = module.add_function("runtime_native_decls",
             ptr_type.fn_type(&[ptr_type.into(), ptr_type.into(), ptr_type.into(), ptr_type.into()], false), None);
+        let runtime_gensym_fn = module.add_function("runtime_gensym",
+            ptr_type.fn_type(&[ptr_type.into()], false), None);
         let runtime_error_fn = module.add_function("runtime_error",
             ptr_type.fn_type(&[ptr_type.into()], false), None);
         let runtime_spit_fn = module.add_function("runtime_spit",
@@ -496,6 +499,7 @@ impl<'ctx> RuntimeFns<'ctx> {
             runtime_cstr_dup_fn,
             runtime_native_decls_fn,
             runtime_error_fn,
+            runtime_gensym_fn,
             runtime_spit_fn,
             ffi_call_fn,
             runtime_vector_new_fn,
@@ -564,6 +568,11 @@ pub struct CodeGen<'ctx> {
     ctx: &'ctx Context,
     module: Module<'ctx>,
     batch_counter: u64,
+    /// The compiled entry point of each macro function that has been called.
+    macro_entries: HashMap<FunctionId, usize>,
+    /// Every original with a smaller id has its arity or variadic packing
+    /// registered with the runtime (`register_callables`).
+    callables_registered_below: u32,
     #[cfg(test)]
     pub(crate) fail_next_emission: bool,
     builder: Builder<'ctx>,
@@ -686,19 +695,29 @@ macro_rules! numeric_binop {
 
 
 impl<'ctx> CodeGen<'ctx> {
-    /// Tell the runtime how many arguments an original takes, and whether
-    /// its last parameter packs the rest. `emit_ns` does this for every
-    /// original it sees; a function that becomes callable without passing
-    /// through `emit_ns` has to be registered here.
-    pub(crate) fn register_callable(&mut self, cs: &CompilationState, fid: FunctionId) {
-        let Some(f) = cs.functions.get(&fid) else { return };
-        unsafe {
-            if f.variadic {
-                (*self.dispatch_cache).register_vararg(fid.0, f.params.len().saturating_sub(1) as u32);
-            } else {
-                (*self.dispatch_cache).register_arity(fid.0, f.params.len() as u32);
+    /// Tell the runtime how many arguments each new original takes, and
+    /// whether its last parameter packs the rest: a dynamic call checks the
+    /// one and does the other. Every path that can make a function callable
+    /// comes through here first — emission, the bind step of a declaration,
+    /// the definition of a macro function — so a function is known to the
+    /// runtime before anything can call it, whether or not a module is ever
+    /// emitted in between. Function ids only grow, so one mark covers it.
+    pub(crate) fn register_callables(&mut self, cs: &CompilationState) {
+        for id in self.callables_registered_below..cs.next_function_id {
+            let fid = FunctionId(id);
+            let Some(f) = cs.functions.get(&fid) else { continue };
+            if f.is_entry_point() || cs.clone_origins.contains_key(&fid) {
+                continue;
+            }
+            unsafe {
+                if f.variadic {
+                    (*self.dispatch_cache).register_vararg(id, f.params.len().saturating_sub(1) as u32);
+                } else {
+                    (*self.dispatch_cache).register_arity(id, f.params.len() as u32);
+                }
             }
         }
+        self.callables_registered_below = cs.next_function_id;
     }
 
     /// Apply the binds the form just lowered declared: for each, a closure
@@ -713,8 +732,8 @@ impl<'ctx> CodeGen<'ctx> {
     fn bind_declarations(&mut self, cs: &mut CompilationState) -> Option<*mut LispValLayout> {
         let binds = std::mem::take(&mut cs.pending_binds);
         let mut last_bound: Option<*mut LispValLayout> = None;
+        self.register_callables(cs);
         for (sym_id, fid) in binds {
-            self.register_callable(cs, fid);
             let closure = alloc_closure(fid.0, 0);
             let stored = runtime_set_var(self.runtime_env as *mut std::ffi::c_void, sym_id.0 as u64, closure);
             lisp_val_decref(closure);
@@ -794,55 +813,93 @@ impl<'ctx> CodeGen<'ctx> {
         }
     }
 
-    pub fn eval_to_sexpr(&mut self, jit: &mut LLJit, cs: &mut CompilationState, ns: &mut Namespaces, expr: &SExpr, tantalisp_ptr: *mut std::ffi::c_void) -> Result<SExpr> {
+    pub fn debug(&self) -> bool {
+        self.debug
+    }
 
-        lower_to_ir(
-                cs,
-                ns,
-            &[expr.clone()],
-            self.debug
-        )?;      
-
-        if let Some(entry_fn) = cs.get_entry_fn() {
-            self.emitted_functions.remove(&entry_fn.id);
+    /// Call a macro's function with the argument forms of one macro call and
+    /// answer the form it returns.
+    ///
+    /// The function has one specialization, compiled at the first call: all
+    /// parameters `Any`, whatever kinds of form the calls pass. Each
+    /// argument form is converted to the value a `quote` of it would build;
+    /// the arguments and the result are released here once the result has
+    /// been converted back.
+    pub fn call_macro_fn(&mut self, jit: &mut LLJit, cs: &mut CompilationState, nss: &Namespaces, function_id: FunctionId, args: &[SExpr], tantalisp_ptr: *mut std::ffi::c_void) -> Result<SExpr> {
+        let (param_count, variadic) = cs.functions.get(&function_id)
+            .map(|f| (f.params.len(), f.variadic))
+            .ok_or_else(|| anyhow!("the macro's function {function_id} is gone"))?;
+        let fixed = if variadic { param_count - 1 } else { param_count };
+        if args.len() < fixed || (!variadic && args.len() > fixed) {
+            bail!("takes {}{fixed} argument(s), got {}", if variadic { "at least " } else { "" }, args.len());
         }
 
-        if self.debug {
-            println!("-------- SSA IR ----------");
-            println!("{}", cs.to_string());
-            println!("--------------------------\n");
+        let entry = match self.macro_entries.get(&function_id) {
+            Some(entry) => *entry,
+            None => {
+                let mut param_types = vec![Type::Any; param_count];
+                if variadic {
+                    param_types[fixed] = Type::list_of_any();
+                }
+                let entry = self.specialize_for_types(jit, cs, nss, function_id, param_types)?;
+                self.macro_entries.insert(function_id, entry);
+                entry
+            }
+        };
+
+        let mut values: Vec<*mut LispValLayout> = Vec::with_capacity(args.len());
+        for arg in args {
+            match runtime::sexpr_to_lisp_val(arg) {
+                Ok(value) => values.push(value),
+                Err(e) => {
+                    for value in values {
+                        lisp_val_decref(value);
+                    }
+                    bail!(e);
+                }
+            }
+        }
+        if variadic {
+            // The rest list takes over the references of the values it holds.
+            let mut rest = runtime::runtime_empty_list();
+            for value in values.split_off(fixed).into_iter().rev() {
+                let cell = alloc_cons_cell();
+                let node = alloc_lisp_val();
+                unsafe {
+                    (*cell).head = value;
+                    (*cell).tail = rest;
+                    (*node).tag = TAG_LIST;
+                    (*node).data = cell as i64;
+                }
+                rest = node;
+            }
+            values.push(rest);
         }
 
-        if let Some(declared) = self.bind_declarations(cs) {
-            let expanded = lisp_val_to_sexpr(declared);
-            lisp_val_decref(declared);
-            return expanded;
-        }
-
-        let entry_fn_name = self.emit_ns(jit, cs)?;
-
-        unsafe {
-            type MainFunc = unsafe extern "C" fn() -> *mut LispValLayout;
-            let addr: u64 = jit.lookup(&entry_fn_name)?;
-            let main_fn: MainFunc = std::mem::transmute(addr as usize);
-
-            // Guard restores the previous handle on drop (success, `?`, or panic).
+        let closure = alloc_closure(function_id.0, 0);
+        let result = {
             let _handle_scope = self.setup_compiler_handle(tantalisp_ptr);
-            let lisp_val_ptr = runtime::trap::protected(|| main_fn());
-
-            if let Some(err) = runtime::take_runtime_error() {
-                bail!(err);
-            }
-            let Ok(lisp_val_ptr) = lisp_val_ptr else {
-                bail!("runtime trap without a recorded error");
-            };
-            if lisp_val_ptr.is_null() {
-                bail!("JIT returned null pointer");
-            }
-            let expanded = lisp_val_to_sexpr(lisp_val_ptr);
-            lisp_val_decref(lisp_val_ptr);
-            expanded
+            unsafe { (*self.dispatch_cache).purge_failures(); }
+            let env = unsafe { (*closure).data as *mut LispValLayout };
+            runtime::call_boxed(entry as *const u8, env, &values)
+        };
+        for value in values {
+            lisp_val_decref(value);
         }
+        lisp_val_decref(closure);
+
+        if let Some(err) = runtime::take_runtime_error() {
+            bail!(err);
+        }
+        let Ok(result) = result else {
+            bail!("runtime trap without a recorded error");
+        };
+        if result.is_null() {
+            bail!("the macro's function returned a null pointer");
+        }
+        let form = lisp_val_to_sexpr(result);
+        lisp_val_decref(result);
+        form
     }
 
     fn lisp_val_tag_to_type(tag: u8) -> Result<Type> {
@@ -1190,6 +1247,8 @@ impl<'ctx> CodeGen<'ctx> {
             ctx,
             module,
             batch_counter: 0,
+            macro_entries: HashMap::new(),
+            callables_registered_below: 0,
             #[cfg(test)]
             fail_next_emission: false,
             builder,
@@ -1308,6 +1367,7 @@ impl<'ctx> CodeGen<'ctx> {
             sym!(runtime_cstr_dup),
             sym!(runtime_native_decls),
             sym!(runtime_error),
+            sym!(runtime_gensym),
             sym!(runtime_spit),
             sym!(ffi_call, libffi::raw::ffi_call),
             sym!(runtime_vector_new),
@@ -1372,25 +1432,7 @@ impl<'ctx> CodeGen<'ctx> {
                 new_functions.len(), cs.functions.len());
         }
 
-        // Register variadic ORIGINALS in the runtime vararg table so
-        // runtime_specialize_and_call packs rest args for indirect calls
-        // (the fid a closure carries is always the original's). Idempotent —
-        // originals stay un-emitted, so they reappear in new_functions on
-        // every line.
-        for fid in &new_functions {
-            let f = &cs.functions[fid];
-            if cs.clone_origins.contains_key(fid) {
-                continue;
-            }
-            unsafe {
-                if f.variadic {
-                    (*self.dispatch_cache).register_vararg(
-                        fid.0, f.params.len().saturating_sub(1) as u32);
-                } else {
-                    (*self.dispatch_cache).register_arity(fid.0, f.params.len() as u32);
-                }
-            }
-        }
+        self.register_callables(cs);
 
         // Declare-then-emit through the guarded batch emitter (originals are
         // skipped — they're IR templates only).
@@ -1665,7 +1707,7 @@ the function batch was discarded and the session continues", f.name);
                         self.bind_ssa(dest, val);
                         Ok(())
                     },
-            Instruction::LoadGlobal { dest, sym_id, expected_type } => self.emit_load_global(dest, sym_id, expected_type),
+            Instruction::LoadGlobal { dest, sym_id, expected_type, .. } => self.emit_load_global(dest, sym_id, expected_type),
             Instruction::LoadCapture { dest, index } => self.emit_load_capture(dest, *index),
             Instruction::StoreGlobal { dest, sym_id, val_id, expected_type } => self.emit_store_global(dest, sym_id, val_id, expected_type),
     
@@ -3731,6 +3773,11 @@ the function batch was discarded and the session continues", f.name);
                 Ok(self.call_borrowing(self.rt.runtime_native_decls_fn, &[handle.into()],
                         &[&args[0], &args[1], &args[2]], "native_decls")?
                     .ok_or(anyhow!("runtime_native_decls returned void"))?)
+            }
+            Operator::Gensym => {
+                if args.len() != 1 { bail!("gensym expects 1 argument"); }
+                Ok(self.call_borrowing(self.rt.runtime_gensym_fn, &[], &[&args[0]], "gensym")?
+                    .ok_or(anyhow!("runtime_gensym returned void"))?)
             }
             Operator::Error => {
                 if args.len() != 1 { bail!("error expects 1 argument"); }
