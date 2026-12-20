@@ -4,7 +4,7 @@ use anyhow::{anyhow, bail, Result};
 use crate::ffi::ffi_types::{CType, read_cbinding, read_cparam, read_ctype};
 use crate::ffi::layout::{FieldSlot, size_align, struct_layout};
 use crate::ffi::call_interface::by_value_cif;
-use crate::ir::compilation_state::CompilationState;
+use crate::ir::compilation_state::{CompilationState, DeclaredAnswer};
 use crate::ir::special_forms::{is_aget, is_alength, is_array, is_aset, is_at_op, is_def, is_defmacro, is_defnative, is_defnativestruct, is_defprotocol, is_defsum, is_deftype, is_do, is_extend_type, is_fn, is_fn_type, is_if, is_in_ns, is_inferred_type, is_let, is_loop, is_make_array, is_match, is_native_load, is_new, is_nil, is_null_ptr, is_prim_op, is_ptr_deref, is_ptr_set, is_quote, is_recur, is_satisfies, is_set_bang, is_special_form};
 use crate::ir::type_applicator::{coerce, CoerceAction};
 use crate::ir::type_reader::read_type_in_scope;
@@ -60,6 +60,10 @@ impl FunctionIrBuilder {
         self.next_block_id += 1;
         self.blocks.push(empty_block(id));
         id
+    }
+
+    pub fn has_instructions(&self) -> bool {
+        self.blocks.iter().any(|bb| !bb.instructions.is_empty())
     }
 
     pub fn current_block_id(&self) -> BlockId {
@@ -197,6 +201,43 @@ struct FnScope {
     loops: Vec<LoopCtx>,
 }
 
+/// A `fn` lowered to its function: what a closure over it needs.
+struct LoweredLambda {
+    fun_id: FunctionId,
+    func_type: Type,
+    captures: Vec<SsaId>,
+}
+
+/// `(fn [params…] body…)` taken apart, or `None` for any other form.
+fn fn_literal(expr: &SExpr) -> Option<(&[SExpr], &[SExpr])> {
+    let SExpr::List(items) = expr else { return None };
+    match items.as_slice() {
+        [e, SExpr::Vector(params), body @ ..] if is_fn(e) => Some((params, body)),
+        _ => None,
+    }
+}
+
+/// What a definition form lowered to. At top level, with nothing computed
+/// before it, a definition is a declaration: it registers what it defines,
+/// pushes the functions to bind onto `CompilationState::pending_binds` and
+/// emits no instruction, so there is no SSA value to hand back.
+enum Lowered {
+    Value(SsaId),
+    /// Declared; the form answers the function it bound last.
+    Bound,
+    /// Declared; the form answers nil.
+    Nil,
+}
+
+impl Lowered {
+    fn value(self) -> Result<SsaId> {
+        match self {
+            Lowered::Value(id) => Ok(id),
+            Lowered::Bound | Lowered::Nil => bail!("a declaration was lowered where a value is needed"),
+        }
+    }
+}
+
 pub struct IrLoweringContext<'n> {
     builder: FunctionIrBuilder,
     env: HashMap<String, SsaId>,
@@ -255,11 +296,30 @@ impl<'n> IrLoweringContext<'n> {
         self.compilation_state.eval_counter += 1;
 
         self.scope = FnScope::default();
+        self.compilation_state.pending_binds.clear();
+        self.compilation_state.declared_answer = None;
 
         // Lower all expressions
         let mut last_val = None;
+        let mut declared = None;
         for expr in exprs {
-            last_val = Some(self.lower_expr(expr)?);
+            match self.lower_toplevel(expr)? {
+                Lowered::Value(id) => {
+                    last_val = Some(id);
+                    declared = None;
+                }
+                Lowered::Bound => declared = Some(DeclaredAnswer::LastBound),
+                Lowered::Nil => declared = Some(DeclaredAnswer::Nil),
+            }
+        }
+
+        // Nothing was computed: the program only declared, and there is no
+        // entry function to build.
+        if let (Some(answer), false) = (declared, self.builder.has_instructions()) {
+            self.compilation_state.functions.remove(&toplevel_id);
+            self.compilation_state.entry_fn_id = None;
+            self.compilation_state.declared_answer = Some(answer);
+            return Ok(());
         }
 
         // return last value or Nil
@@ -300,14 +360,118 @@ impl<'n> IrLoweringContext<'n> {
 
     }
 
+    /// A top-level form. A definition met before anything was computed is
+    /// lowered as a declaration; once the entry function holds an
+    /// instruction, later definitions emit theirs too, so the program's
+    /// effects keep their order.
+    fn lower_toplevel(&mut self, expr: &SExpr) -> Result<Lowered> {
+        if let SExpr::List(items) = expr {
+            let declaring = !self.builder.has_instructions();
+            if let Some(lowered) = self.lower_definition(items, declaring) {
+                return lowered;
+            }
+        }
+        self.lower_expr(expr).map(Lowered::Value)
+    }
+
+    /// The forms that define: `in-ns`, `def`, `deftype`, `defnativestruct`,
+    /// `defsum`, `defprotocol`, `extend-type`. `None` for anything else.
+    fn lower_definition(&mut self, items: &[SExpr], declaring: bool) -> Option<Result<Lowered>> {
+        Some(match items {
+            [e, SExpr::Symbol(_, ns_name)] if is_in_ns(e) => self.emit_in_ns(ns_name, declaring),
+            [e, SExpr::Symbol(_, var_sym), val] if is_def(e) => self.lower_def(var_sym, val, declaring),
+            [e, SExpr::Symbol(_, ty_name), SExpr::Vector(fields)] if is_deftype(e) =>
+                self.lower_deftype(ty_name, fields, declaring),
+            [e, SExpr::Symbol(_, name), SExpr::Vector(fields)] if is_defnativestruct(e) =>
+                self.lower_native_struct_def(name, fields, declaring),
+            [e, SExpr::Symbol(_, name)] if is_defnativestruct(e) =>
+                self.lower_native_struct_def(name, &[], declaring),
+            [e, ..] if is_defnativestruct(e) =>
+                Err(anyhow!("defnativestruct: expected (defnativestruct Name [field@CType …]) or the opaque (defnativestruct Name), found {}",
+                    SExpr::List(items.to_vec()))),
+            [e, SExpr::Symbol(_, sum_name), variant_forms @ ..] if is_defsum(e) => {
+                let sum_name = sum_name.clone();
+                self.lower_defsum(&sum_name, variant_forms, declaring)
+            }
+            [e, ..] if is_defsum(e) =>
+                Err(anyhow!("defsum: expected (defsum Name (Variant [field@Type …]) …), found {}",
+                    SExpr::List(items.to_vec()))),
+            [e, SExpr::Symbol(_, proto_name), method_decls @ ..] if is_defprotocol(e) =>
+                self.lower_defprotocol(proto_name, &[], method_decls, declaring),
+            // Parametric form: (defprotocol (Seq T) (first [s] (? T)) …)
+            [e, SExpr::List(name_form), method_decls @ ..] if is_defprotocol(e) =>
+                self.lower_parametric_defprotocol(name_form, method_decls, declaring),
+            // Target is a type FORM: a bare name (`Point`, `Vector`, `Any` —
+            // the Top-type catch-all) or a parametric form (`(Array Float)`).
+            [e, ty_form, groups @ ..] if is_extend_type(e) =>
+                self.lower_extend_type(ty_form, groups, declaring),
+            _ => return None,
+        })
+    }
+
+    fn lower_parametric_defprotocol(&mut self, name_form: &[SExpr], method_decls: &[SExpr], declaring: bool) -> Result<Lowered> {
+        let [SExpr::Symbol(_, proto_name), var_forms @ ..] = name_form else {
+            bail!("defprotocol: parametric name must be (Name TypeVar …), found ({})",
+                name_form.iter().map(|f| f.to_string()).collect::<Vec<_>>().join(" "));
+        };
+        if var_forms.is_empty() {
+            bail!("defprotocol {proto_name}: parametric form needs at least one type variable — write a bare name instead");
+        }
+        let mut type_params: Vec<String> = Vec::with_capacity(var_forms.len());
+        for vf in var_forms {
+            let SExpr::Symbol(_, v) = vf else {
+                bail!("defprotocol {proto_name}: type parameter must be a bare symbol, found {vf}");
+            };
+            if type_params.contains(v) {
+                bail!("defprotocol {proto_name}: duplicate type parameter '{v}'");
+            }
+            type_params.push(v.clone());
+        }
+        let proto_name = proto_name.clone();
+        self.lower_defprotocol(&proto_name, &type_params, method_decls, declaring)
+    }
+
+    /// The value of a definition that answers nil.
+    fn nil_answer(&mut self, declaring: bool) -> Result<Lowered> {
+        if declaring {
+            return Ok(Lowered::Nil);
+        }
+        self.emit_nil().map(Lowered::Value)
+    }
+
+    /// Bind a capture-free function to a global. Declaring, the bind is left
+    /// for the driver (`CodeGen::bind_declarations`) and nothing is emitted;
+    /// otherwise it is a `MakeClosure` and a `StoreGlobal`.
+    fn bind_function(&mut self, sym_id: SymbolId, name: &str, func_type: Type, fun_id: FunctionId, declaring: bool) -> Result<Lowered> {
+        self.compilation_state.add_fn_def(sym_id, name, &func_type, fun_id);
+        if declaring {
+            self.compilation_state.closure_targets.insert(fun_id);
+            self.compilation_state.pending_binds.push((sym_id, fun_id));
+            return Ok(Lowered::Bound);
+        }
+        let closure_dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, func_type.clone());
+        let closure_id = closure_dest.id;
+        let bb = self.current_block()?;
+        bb.emit(Instruction::MakeClosure { dest: closure_dest, func: fun_id, captures: vec![] });
+        self.compilation_state.add_ssa_info(closure_id, func_type.clone(), Some(fun_id));
+
+        let store_dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, Type::Any);
+        let store_id = store_dest.id;
+        let bb = self.current_block()?;
+        bb.emit(Instruction::StoreGlobal { dest: store_dest, sym_id, val_id: closure_id, expected_type: Some(func_type) });
+        Ok(Lowered::Value(store_id))
+    }
+
     fn extract_type(&mut self, e: &SExpr) -> Result<Type> {
         read_type_in_scope(self.namespaces, &self.type_var_scope, e)
     }
 
     fn lower_list(&mut self, items:&[SExpr]) -> Result<SsaId> {
+        if let Some(lowered) = self.lower_definition(items, false) {
+            return lowered?.value();
+        }
         match items {
             [] => self.emit_empty_list(),
-            [e, SExpr::Symbol(_, ns_name)] if is_in_ns(e) => self.emit_in_ns(ns_name),
             [op, e, ty] if is_at_op(op) => {
                 let id = self.lower_expr(e)?;
                 let ty = self.extract_type(ty)?;
@@ -319,23 +483,6 @@ impl<'n> IrLoweringContext<'n> {
             [e, sexpr] if is_quote(e)=> self.emit_quoted(sexpr),
             [e, pred, truthy_exprs, falsy_exprs] if is_if(e) => self.emit_if(pred, truthy_exprs, falsy_exprs),
             [e, SExpr::Vector(params), body @ ..] if is_fn(e) => self.emit_lambda(None, params, body),
-            [e, SExpr::Symbol(_, var_sym), val] if is_def(e) => self.lower_def(var_sym, val),
-            [e, SExpr::Symbol(_, ty_name), SExpr::Vector(fields)] if is_deftype(e) =>
-                self.lower_deftype(ty_name, fields),
-            [e, SExpr::Symbol(_, name), SExpr::Vector(fields)] if is_defnativestruct(e) =>
-                self.lower_native_struct_def(name, fields),
-            [e, SExpr::Symbol(_, name)] if is_defnativestruct(e) =>
-                self.lower_native_struct_def(name, &[]),
-            [e, ..] if is_defnativestruct(e) =>
-                bail!("defnativestruct: expected (defnativestruct Name [field@CType …]) or the opaque (defnativestruct Name), found {}",
-                    SExpr::List(items.to_vec())),
-            [e, SExpr::Symbol(_, sum_name), variant_forms @ ..] if is_defsum(e) => {
-                let sum_name = sum_name.clone();
-                self.lower_defsum(&sum_name, variant_forms)
-            }
-            [e, ..] if is_defsum(e) =>
-                bail!("defsum: expected (defsum Name (Variant [field@Type …]) …), found {}",
-                    SExpr::List(items.to_vec())),
             // (match s (Circle [r] e1) (Rect [w h] e2) (_ e3)) — §11.2.
             // Guarded: unlike the other special forms, `match` collides with
             // a classic Lisp identifier (Gabriel's browse defines its own
@@ -346,34 +493,6 @@ impl<'n> IrLoweringContext<'n> {
             [e, ..] if is_match(e) && !self.match_is_shadowed(e) =>
                 bail!("match: expected (match scrutinee (Variant [binds…] body) … (_ body)), found {}",
                     SExpr::List(items.to_vec())),
-            [e, SExpr::Symbol(_, proto_name), method_decls @ ..] if is_defprotocol(e) =>
-                self.lower_defprotocol(proto_name, &[], method_decls),
-            // Parametric form: (defprotocol (Seq T) (first [s] (? T)) …)
-            [e, SExpr::List(name_form), method_decls @ ..] if is_defprotocol(e) => {
-                let [SExpr::Symbol(_, proto_name), var_forms @ ..] = name_form.as_slice() else {
-                    bail!("defprotocol: parametric name must be (Name TypeVar …), found ({})",
-                        name_form.iter().map(|f| f.to_string()).collect::<Vec<_>>().join(" "));
-                };
-                if var_forms.is_empty() {
-                    bail!("defprotocol {proto_name}: parametric form needs at least one type variable — write a bare name instead");
-                }
-                let mut type_params: Vec<String> = Vec::with_capacity(var_forms.len());
-                for vf in var_forms {
-                    let SExpr::Symbol(_, v) = vf else {
-                        bail!("defprotocol {proto_name}: type parameter must be a bare symbol, found {vf}");
-                    };
-                    if type_params.contains(v) {
-                        bail!("defprotocol {proto_name}: duplicate type parameter '{v}'");
-                    }
-                    type_params.push(v.clone());
-                }
-                let proto_name = proto_name.clone();
-                self.lower_defprotocol(&proto_name, &type_params, method_decls)
-            }
-            // Target is a type FORM: a bare name (`Point`, `Vector`, `Any` —
-            // the Top-type catch-all) or a parametric form (`(Array Float)`).
-            [e, ty_form, groups @ ..] if is_extend_type(e) =>
-                self.lower_extend_type(ty_form, groups),
             // (.x p) — record field access; `..` etc. are not field syntax.
             [SExpr::Symbol(_, dot), receiver]
                 if dot.len() > 1 && dot.starts_with('.') && !dot.starts_with("..") =>
@@ -572,10 +691,10 @@ impl<'n> IrLoweringContext<'n> {
         }
     }
 
-    fn emit_in_ns(&mut self, name: &str) -> Result<SsaId> {
+    fn emit_in_ns(&mut self, name: &str, declaring: bool) -> Result<Lowered> {
         self.namespaces.create_namespace(name);
         self.namespaces.set_current(name);
-        self.emit_nil()
+        self.nil_answer(declaring)
     }
 
     fn extract_type_annotation(&mut self, e: &SExpr) -> Result<(String, Option<Type>)> {
@@ -906,7 +1025,7 @@ impl<'n> IrLoweringContext<'n> {
     ///
     /// Phase P commit 4 adds the all-Any dynamic-dispatch fallback stub; until
     /// then a protocol method is callable only where static dispatch resolves.
-    fn lower_defprotocol(&mut self, name: &str, type_params: &[String], method_decls: &[SExpr]) -> Result<SsaId> {
+    fn lower_defprotocol(&mut self, name: &str, type_params: &[String], method_decls: &[SExpr], declaring: bool) -> Result<Lowered> {
         let tid = self.namespaces.add_type_def(TypeDef::Protocol {
             name: name.to_string(),
             params: type_params.to_vec(),
@@ -918,7 +1037,7 @@ impl<'n> IrLoweringContext<'n> {
         // and nothing else. Reset even on error so a failed declaration
         // cannot leak `T` into later annotations of the same program.
         self.type_var_scope = type_params.to_vec();
-        let methods = self.lower_defprotocol_methods(tid, name, method_decls);
+        let methods = self.lower_defprotocol_methods(tid, name, method_decls, declaring);
         self.type_var_scope.clear();
         let methods = methods?;
 
@@ -926,10 +1045,10 @@ impl<'n> IrLoweringContext<'n> {
             Some(TypeDef::Protocol { methods: m, .. }) => *m = methods,
             _ => bail!("defprotocol {name}: type def vanished during registration"),
         }
-        self.emit_nil()
+        self.nil_answer(declaring)
     }
 
-    fn lower_defprotocol_methods(&mut self, tid: TypeId, name: &str, method_decls: &[SExpr])
+    fn lower_defprotocol_methods(&mut self, tid: TypeId, name: &str, method_decls: &[SExpr], declaring: bool)
         -> Result<Vec<(String, crate::ir::method_table::MethodId)>>
     {
         let mut methods: Vec<(String, crate::ir::method_table::MethodId)> = vec![];
@@ -974,7 +1093,7 @@ impl<'n> IrLoweringContext<'n> {
                     // The stub sits at a dynamic-dispatch boundary, so an
                     // unbound type var / protocol in the declared return is
                     // sanitized (it never keys anything here anyway).
-                    self.synthesize_method_stub(mid, mname, param_types.len(), &return_type.sanitize_abstract())?;
+                    self.synthesize_method_stub(mid, mname, param_types.len(), &return_type.sanitize_abstract(), declaring)?;
                 }
                 _ => bail!("defprotocol {name}: method declaration must be (name [params] ReturnType?), found {decl}"),
             }
@@ -984,7 +1103,7 @@ impl<'n> IrLoweringContext<'n> {
 
     /// The callable value form of a protocol method: `fn (Any…) -> Any
     /// { methodcall }`, mirroring the deftype-constructor binding shape.
-    fn synthesize_method_stub(&mut self, mid: crate::ir::method_table::MethodId, mname: &str, arity: usize, declared_ret: &Type) -> Result<()> {
+    fn synthesize_method_stub(&mut self, mid: crate::ir::method_table::MethodId, mname: &str, arity: usize, declared_ret: &Type, declaring: bool) -> Result<()> {
         let old_builder = std::mem::replace(&mut self.builder, FunctionIrBuilder::new());
         let old_env = std::mem::replace(&mut self.env, HashMap::new());
         let old_scope = std::mem::take(&mut self.scope);
@@ -1030,16 +1149,7 @@ impl<'n> IrLoweringContext<'n> {
             params: vec![Type::Any; arity],
             return_type: Box::new(Type::Any),
         };
-        let closure_dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, func_type.clone());
-        let closure_id = closure_dest.id;
-        let bb = self.current_block()?;
-        bb.emit(Instruction::MakeClosure { dest: closure_dest, func: fun_id, captures: vec![] });
-        self.compilation_state.add_ssa_info(closure_id, func_type.clone(), Some(fun_id));
-        self.compilation_state.add_fn_def(mid, mname, &func_type, fun_id);
-
-        let store_dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, Type::Any);
-        let bb = self.current_block()?;
-        bb.emit(Instruction::StoreGlobal { dest: store_dest, sym_id: mid, val_id: closure_id, expected_type: Some(func_type) });
+        self.bind_function(mid, mname, func_type, fun_id, declaring)?;
         Ok(())
     }
 
@@ -1076,7 +1186,7 @@ impl<'n> IrLoweringContext<'n> {
         }
     }
 
-    fn lower_extend_type(&mut self, ty_form: &SExpr, groups: &[SExpr]) -> Result<SsaId> {
+    fn lower_extend_type(&mut self, ty_form: &SExpr, groups: &[SExpr], declaring: bool) -> Result<Lowered> {
         let ty_name = format!("{ty_form}");
         let ty_name = ty_name.as_str();
         let impl_ty = self.extract_type(ty_form)
@@ -1182,10 +1292,19 @@ impl<'n> IrLoweringContext<'n> {
                     }
                 }
 
-                let closure_ssa = self.emit_lambda(None, &impl_params, mbody)?;
-                let fn_id = self.compilation_state.lookup_ssa_info(&closure_ssa)
-                    .and_then(|info| info.function_id)
-                    .ok_or_else(|| anyhow!("extend-type: impl lambda produced no function id"))?;
+                // An impl is reached through the method table, never through
+                // a global, so a declaration has nothing to bind: the function
+                // only has to be known as one that is called with an env.
+                let fn_id = if declaring {
+                    let lambda = self.lower_lambda(None, &impl_params, mbody)?;
+                    self.compilation_state.closure_targets.insert(lambda.fun_id);
+                    lambda.fun_id
+                } else {
+                    let closure_ssa = self.emit_lambda(None, &impl_params, mbody)?;
+                    self.compilation_state.lookup_ssa_info(&closure_ssa)
+                        .and_then(|info| info.function_id)
+                        .ok_or_else(|| anyhow!("extend-type: impl lambda produced no function id"))?
+                };
 
                 let method_display = format!("{proto_name}/{mname}");
                 let entry = self.namespaces.method_entry_mut(mid)
@@ -1246,7 +1365,7 @@ impl<'n> IrLoweringContext<'n> {
         // MethodCall resolves to — evict those from the compile-time cache
         // (the static sibling of the per-line MethodDispatchCache clear).
         self.compilation_state.purge_method_call_specializations();
-        self.emit_nil()
+        self.nil_answer(declaring)
     }
 
     /// `(satisfies? Seq x)` / `(satisfies? (Seq Int) x)` — does `x`'s runtime
@@ -1531,8 +1650,8 @@ impl<'n> IrLoweringContext<'n> {
     /// position — annotations, later `extend-type`) and, via the constructor
     /// binding, `defs` (value position). A later `(def Point …)` shadows the
     /// value; the type-position meaning is unaffected.
-    fn lower_deftype(&mut self, name: &str, fields: &[SExpr]) -> Result<SsaId> {
-        self.lower_record_def(name, fields, None).map(|(_, store_id)| store_id)
+    fn lower_deftype(&mut self, name: &str, fields: &[SExpr], declaring: bool) -> Result<Lowered> {
+        self.lower_record_def(name, fields, None, declaring).map(|(_, bound)| bound)
     }
 
     /// `(defnativestruct Point [x@F64 y@F64])` — a nominal C struct. Unlike
@@ -1542,7 +1661,7 @@ impl<'n> IrLoweringContext<'n> {
     /// Lisp value can only ever hold a handle; the C-side reader spells the
     /// same thing `(Ptr Point)` and reserves bare `Point` for by-value.
     /// `(defnativestruct sqlite3)` with no fields is the opaque handle form.
-    fn lower_native_struct_def(&mut self, name: &str, fields: &[SExpr]) -> Result<SsaId> {
+    fn lower_native_struct_def(&mut self, name: &str, fields: &[SExpr], declaring: bool) -> Result<Lowered> {
         let form = format!("defnativestruct {name}");
         let mut seen = HashSet::new();
         let field_defs = fields.iter().map(|f| {
@@ -1555,7 +1674,7 @@ impl<'n> IrLoweringContext<'n> {
         if let Some(Type::CPtr(Some(existing))) = self.namespaces.resolve_type(name) {
             if let Some(TypeDef::CStruct { fields, .. }) = self.namespaces.type_def(existing) {
                 if *fields == field_defs {
-                    return self.emit_nil();
+                    return self.nil_answer(declaring);
                 }
             }
         }
@@ -1581,18 +1700,18 @@ impl<'n> IrLoweringContext<'n> {
         let struct_ty = Type::CPtr(Some(tid));
         self.namespaces.define_type(name, struct_ty.clone());
         if slots.is_empty() || has_array_field {
-            return self.emit_nil();
+            return self.nil_answer(declaring);
         }
         let size = layout.size;
-        self.synthesize_constructor(name, param_types, struct_ty,
+        self.synthesize_constructor(name, param_types, struct_ty, declaring,
             move |dest, args| Instruction::MakeCStruct { dest, type_id: tid, size, slots, args })
     }
 
     /// The shared registration/constructor machinery behind `deftype` and each
     /// `defsum` variant — the only difference is the owning sum recorded on
     /// the `TypeDef` (from which `record_type` derives `Type::Record.sum`).
-    fn lower_record_def(&mut self, name: &str, fields: &[SExpr], sum: Option<TypeId>)
-        -> Result<(TypeId, SsaId)> {
+    fn lower_record_def(&mut self, name: &str, fields: &[SExpr], sum: Option<TypeId>, declaring: bool)
+        -> Result<(TypeId, Lowered)> {
         // Register-then-patch so a field type can name the type being defined
         // (`(deftype Tree [value@Int kids@(list Tree)])`).
         let tid = self.namespaces.add_type_def(TypeDef::Record { name: name.to_string(), fields: vec![], sum });
@@ -1640,9 +1759,9 @@ impl<'n> IrLoweringContext<'n> {
         }
 
         let param_types: Vec<TypeRep> = field_defs.iter().map(|(_, t)| TypeRep::of(t.clone())).collect();
-        let store_id = self.synthesize_constructor(name, param_types, record_ty,
+        let bound = self.synthesize_constructor(name, param_types, record_ty, declaring,
             |dest, args| Instruction::MakeRecord { dest, type_id: tid, args })?;
-        Ok((tid, store_id))
+        Ok((tid, bound))
     }
 
     /// Synthesize a constructor: a real IR function with the DECLARED
@@ -1651,8 +1770,8 @@ impl<'n> IrLoweringContext<'n> {
     /// constructor). It participates in analyze_function/clone-on-refine
     /// like any function, and the declared param types give backward
     /// inference its constructor-argument constraints without a call site.
-    fn synthesize_constructor(&mut self, name: &str, param_types: Vec<TypeRep>, ret_ty: Type,
-                              make: impl FnOnce(TypedValue, Vec<SsaId>) -> Instruction) -> Result<SsaId> {
+    fn synthesize_constructor(&mut self, name: &str, param_types: Vec<TypeRep>, ret_ty: Type, declaring: bool,
+                              make: impl FnOnce(TypedValue, Vec<SsaId>) -> Instruction) -> Result<Lowered> {
         let old_builder = std::mem::replace(&mut self.builder, FunctionIrBuilder::new());
         let old_env = std::mem::replace(&mut self.env, HashMap::new());
         let old_scope = std::mem::take(&mut self.scope);
@@ -1693,18 +1812,7 @@ impl<'n> IrLoweringContext<'n> {
             params: param_types.into_iter().map(|tr| tr.ty).collect(),
             return_type: Box::new(ret_ty),
         };
-        let closure_dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, func_type.clone());
-        let closure_id = closure_dest.id;
-        let bb = self.current_block()?;
-        bb.emit(Instruction::MakeClosure { dest: closure_dest, func: fun_id, captures: vec![] });
-        self.compilation_state.add_ssa_info(closure_id, func_type.clone(), Some(fun_id));
-        self.compilation_state.add_fn_def(sym_id, name, &func_type, fun_id);
-
-        let store_dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, Type::Any);
-        let store_id = store_dest.id;
-        let bb = self.current_block()?;
-        bb.emit(Instruction::StoreGlobal { dest: store_dest, sym_id, val_id: closure_id, expected_type: Some(func_type) });
-        Ok(store_id)
+        self.bind_function(sym_id, name, func_type, fun_id, declaring)
     }
 
     /// `(defsum Shape (Circle [r@Float]) (Rect [w@Float h@Float]))` — a
@@ -1716,7 +1824,7 @@ impl<'n> IrLoweringContext<'n> {
     /// The sum name registers BEFORE the variants so a recursive sum
     /// (`(defsum Tree (Leaf [v@Int]) (Node [l@Tree r@Tree]))`) can name
     /// itself in variant fields — same two-step as recursive `deftype`.
-    fn lower_defsum(&mut self, name: &str, variant_forms: &[SExpr]) -> Result<SsaId> {
+    fn lower_defsum(&mut self, name: &str, variant_forms: &[SExpr], declaring: bool) -> Result<Lowered> {
         if variant_forms.is_empty() {
             bail!("defsum {name}: at least one variant required");
         }
@@ -1739,9 +1847,9 @@ impl<'n> IrLoweringContext<'n> {
             if !seen.insert(vname.clone()) {
                 bail!("defsum {name}: duplicate variant '{vname}'");
             }
-            let (vtid, store_id) = self.lower_record_def(vname, vfields, Some(sum_tid))?;
+            let (vtid, bound) = self.lower_record_def(vname, vfields, Some(sum_tid), declaring)?;
             variant_tids.push(vtid);
-            last_store = Some(store_id);
+            last_store = Some(bound);
         }
 
         match self.namespaces.type_def_mut(sum_tid) {
@@ -2079,12 +2187,27 @@ impl<'n> IrLoweringContext<'n> {
         Ok(FieldSlot { offset: offsets[i], size, ctype })
     }
 
-    fn lower_def(&mut self,  sym: &str,  val_expr: &SExpr) -> Result<SsaId> {
+    fn lower_def(&mut self,  sym: &str,  val_expr: &SExpr, declaring: bool) -> Result<Lowered> {
         let sym_id = self.namespaces
             .resolve_or_intern("", sym)  // "" = current namespace
             .ok_or_else(|| anyhow!("lower_def: current namespace missing for '{}'", sym))?;
 
+        // A `fn` literal at top level has no enclosing locals to capture, so
+        // the whole form says "bind this symbol to that function".
+        if let (true, Some((params, body))) = (declaring, fn_literal(val_expr)) {
+            let lambda = self.lower_lambda(Some(sym_id), params, body)?;
+            if lambda.captures.is_empty() {
+                return self.bind_function(sym_id, sym, lambda.func_type, lambda.fun_id, true);
+            }
+            let val_id = self.emit_closure(lambda)?;
+            return self.store_def(sym_id, sym, val_id).map(Lowered::Value);
+        }
+
         let val_id = self.lower_def_value(sym_id, val_expr)?;
+        self.store_def(sym_id, sym, val_id).map(Lowered::Value)
+    }
+
+    fn store_def(&mut self, sym_id: SymbolId, sym: &str, val_id: SsaId) -> Result<SsaId> {
 
         // try to find the type of this value
         let val_type = self.get_ssa_type(val_id)?;
@@ -2130,14 +2253,10 @@ impl<'n> IrLoweringContext<'n> {
     /// The value of a `def`. A `(def name (fn …))` tells the fn its own
     /// symbol, so a direct self-call in tail position can lower as a `recur`.
     fn lower_def_value(&mut self, sym_id: SymbolId, val_expr: &SExpr) -> Result<SsaId> {
-        if let SExpr::List(items) = val_expr {
-            if let [e, SExpr::Vector(params), body @ ..] = items.as_slice() {
-                if is_fn(e) {
-                    return self.emit_lambda(Some(sym_id), params, body);
-                }
-            }
+        match fn_literal(val_expr) {
+            Some((params, body)) => self.emit_lambda(Some(sym_id), params, body),
+            None => self.lower_expr(val_expr),
         }
-        self.lower_expr(val_expr)
     }
 
     fn current_block(&mut self) -> Result<&mut BasicBlock>  {
@@ -2621,6 +2740,22 @@ impl<'n> IrLoweringContext<'n> {
     /// `self_sym` names the global a `(def name (fn …))` binds this lambda to;
     /// a direct call to it in tail position becomes a `recur`.
     fn emit_lambda(&mut self, self_sym: Option<SymbolId>, params: &[SExpr], body: &[SExpr]) -> Result<SsaId> {
+        let lambda = self.lower_lambda(self_sym, params, body)?;
+        self.emit_closure(lambda)
+    }
+
+    fn emit_closure(&mut self, lambda: LoweredLambda) -> Result<SsaId> {
+        let dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, lambda.func_type.clone());
+        let dest_id = dest.id;
+        let bb = self.current_block()?;
+        bb.emit(Instruction::MakeClosure { dest, func: lambda.fun_id, captures: lambda.captures });
+
+        self.compilation_state.add_ssa_info(dest_id, lambda.func_type, Some(lambda.fun_id));
+        Ok(dest_id)
+    }
+
+    /// Lower a `fn` to its function, without the closure that would hold it.
+    fn lower_lambda(&mut self, self_sym: Option<SymbolId>, params: &[SExpr], body: &[SExpr]) -> Result<LoweredLambda> {
         // Variadic form `[x & xs]`: strip the `&`, remember the shape. The
         // compiled function's LAST param IS the rest-list; packing happens at
         // call boundaries (emit_call for known callees, the runtime vararg
@@ -2722,7 +2857,6 @@ impl<'n> IrLoweringContext<'n> {
              false,
          );
          func.variadic = variadic;
-         let func_id = func.id;
          self.compilation_state.add_function(func);
 
          // we only want to capture those free_vars that are present in current env
@@ -2737,14 +2871,7 @@ impl<'n> IrLoweringContext<'n> {
              return_type: Box::new(return_type)
          };
 
-         let dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, func_type.clone());
-         let dest_id = dest.id;
-         let bb = self.current_block()?;
-         bb.emit(Instruction::MakeClosure { dest, func: fun_id, captures: captured_env });
-
-         self.compilation_state.add_ssa_info(dest_id, func_type, Some(func_id));
-         Ok(dest_id)
-
+         Ok(LoweredLambda { fun_id, func_type, captures: captured_env })
     }
 
     /// Lower a fn body, as a loop when some tail position recurs — explicitly

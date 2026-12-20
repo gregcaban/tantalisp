@@ -686,6 +686,59 @@ macro_rules! numeric_binop {
 
 
 impl<'ctx> CodeGen<'ctx> {
+    /// Tell the runtime how many arguments an original takes, and whether
+    /// its last parameter packs the rest. `emit_ns` does this for every
+    /// original it sees; a function that becomes callable without passing
+    /// through `emit_ns` has to be registered here.
+    pub(crate) fn register_callable(&mut self, cs: &CompilationState, fid: FunctionId) {
+        let Some(f) = cs.functions.get(&fid) else { return };
+        unsafe {
+            if f.variadic {
+                (*self.dispatch_cache).register_vararg(fid.0, f.params.len().saturating_sub(1) as u32);
+            } else {
+                (*self.dispatch_cache).register_arity(fid.0, f.params.len() as u32);
+            }
+        }
+    }
+
+    /// Apply the binds the form just lowered declared: for each, a closure
+    /// over the function goes into the symbol's global slot. Returns the
+    /// form's result when it only declared, so there is no entry function to
+    /// run; `None` when one exists.
+    ///
+    /// The ownership rule lives here and nowhere else: `runtime_set_var`
+    /// borrows the closure and hands back an owned reference to the stored
+    /// value, so the fresh closure's own reference is dropped at once, and
+    /// the stored reference is dropped unless it is the form's result.
+    fn bind_declarations(&mut self, cs: &mut CompilationState) -> Option<*mut LispValLayout> {
+        let binds = std::mem::take(&mut cs.pending_binds);
+        let mut last_bound: Option<*mut LispValLayout> = None;
+        for (sym_id, fid) in binds {
+            self.register_callable(cs, fid);
+            let closure = alloc_closure(fid.0, 0);
+            let stored = runtime_set_var(self.runtime_env as *mut std::ffi::c_void, sym_id.0 as u64, closure);
+            lisp_val_decref(closure);
+            if let Some(previous) = last_bound.replace(stored) {
+                lisp_val_decref(previous);
+            }
+        }
+        match cs.declared_answer.take() {
+            Some(crate::ir::compilation_state::DeclaredAnswer::LastBound) if last_bound.is_some() => last_bound,
+            Some(_) => {
+                if let Some(bound) = last_bound {
+                    lisp_val_decref(bound);
+                }
+                Some(alloc_lisp_val())
+            }
+            None => {
+                if let Some(bound) = last_bound {
+                    lisp_val_decref(bound);
+                }
+                None
+            }
+        }
+    }
+
     pub fn repl_compile(&mut self, jit: &mut LLJit, cs: &mut CompilationState, tantalisp_ptr: *mut std::ffi::c_void) -> Result<String> {
 
         // A new eval line may define globals a previously-failed runtime
@@ -704,6 +757,12 @@ impl<'ctx> CodeGen<'ctx> {
             println!("-------- SSA IR ----------");
             println!("{}", cs.to_string());
             println!("--------------------------\n");
+        }
+
+        if let Some(declared) = self.bind_declarations(cs) {
+            let shown = lisp_val_to_string(declared);
+            lisp_val_decref(declared);
+            return shown;
         }
 
         let entry_fn_name = self.emit_ns(jit, cs)?;
@@ -752,6 +811,12 @@ impl<'ctx> CodeGen<'ctx> {
             println!("-------- SSA IR ----------");
             println!("{}", cs.to_string());
             println!("--------------------------\n");
+        }
+
+        if let Some(declared) = self.bind_declarations(cs) {
+            let expanded = lisp_val_to_sexpr(declared);
+            lisp_val_decref(declared);
+            return expanded;
         }
 
         let entry_fn_name = self.emit_ns(jit, cs)?;

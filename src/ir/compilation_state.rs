@@ -50,6 +50,14 @@ pub struct CompilationState {
 
     pub entry_fn_id: Option<FunctionId>,
 
+    /// Functions the form just lowered declared for a global, in order. The
+    /// form emitted no instruction for them; the driver stores a closure for
+    /// each (`CodeGen::bind_declarations`) before anything else runs.
+    pub pending_binds: Vec<(SymbolId, FunctionId)>,
+    /// Set when the form only declared, so no entry function exists: what
+    /// the form answers.
+    pub declared_answer: Option<DeclaredAnswer>,
+
     /// Functions whose IR is final: each has been through type application
     /// and the refcount pass, and nothing reads its blocks again except
     /// emission. The entry point is never a member, because it keeps
@@ -129,6 +137,8 @@ impl CompilationState {
             atom_types: Vec::new(),
             eval_counter: 0,
             entry_fn_id: None,
+            pending_binds: Vec::new(),
+            declared_answer: None,
             finished_functions: HashSet::new(),
             backward_solutions: HashMap::new(),
             #[cfg(test)]
@@ -429,6 +439,14 @@ impl CompilationState {
 
 }
 
+
+/// What a form that only declared answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeclaredAnswer {
+    /// The function it bound last (`def` of a `fn`, `deftype`, `defsum`).
+    LastBound,
+    Nil,
+}
 
 /// Identity of one specialization: which ORIGINAL function, specialized on
 /// which param types, with which function identities flowing in as args, at

@@ -27,6 +27,7 @@ pub use codegen::{set_gc_debug_mode, start_gc_monitor};
 use crate::ir::compilation_state::CompilationState;
 use crate::ir::ir_builder::IrLoweringContext;
 use crate::ir::namespaces::{DEFAULT_NAMESPACE_NAME, Namespaces};
+use crate::ir::special_forms::is_defmacro;
 use crate::{macro_expander::MacroExpander, parser::SExpr};
 
 /// The prelude subset [`Tantalisp::new_minimal_prelude`] loads: the measured
@@ -297,6 +298,10 @@ impl<'l> Tantalisp<'l> {
                     }
                     Err(e) => eprintln!("IR lowering error: {}", e),
                 }
+                // A dry run: what it declared is bound when the form is
+                // evaluated for real, not from here.
+                cs.pending_binds.clear();
+                cs.declared_answer = None;
             }
         }
 
@@ -317,8 +322,14 @@ impl<'l> Tantalisp<'l> {
                 if self.debug_scoped {
                     cs.debug_scope = Some((cs.next_function_id, cs.next_ssa_id));
                 }
+                let defines_macro = matches!(&expr, SExpr::List(items) if items.first().is_some_and(is_defmacro));
                 let mut jit_evaluator = JitEvaluator { codegen, cs, jit, tantalisp_ptr};
                 let expanded = self.macro_expander.expand(&mut self.namespaces, &mut jit_evaluator, expr)?;
+                // A `defmacro` is a declaration: the expander has registered
+                // the macro, and its answer is the empty list.
+                if defines_macro && expanded == SExpr::quoted(SExpr::empty()) {
+                    return Ok(SExpr::empty().to_string());
+                }
                 lower_to_ir(cs, &mut self.namespaces, &[expanded], self.debug_mode)?;
 
                 codegen.repl_compile(jit, cs, tantalisp_ptr)
