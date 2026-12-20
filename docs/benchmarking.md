@@ -30,6 +30,21 @@ brew install clojure racket sbcl chezscheme      # macOS
 
 ---
 
+## Check the answers first
+
+```bash
+cargo test --test benchmark_results -- --test-threads=1
+```
+
+One test per benchmark in `benchmarks/suite`: it runs the benchmark under the
+timing driver, in the real binary, and compares what it prints after
+`bench:result` with `expected` in its `bench.toml`. A benchmark that answers
+wrong has no timing worth recording, and the suite reports that only after it
+has spent the time measuring it. A benchmark added to the suite without a line
+in `tests/benchmark_results.rs` fails `every_benchmark_in_the_suite_has_a_test`.
+
+---
+
 ## The three commands you actually use
 
 ```bash
