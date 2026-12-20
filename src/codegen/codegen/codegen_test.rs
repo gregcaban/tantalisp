@@ -4106,9 +4106,8 @@ mod codegen_test {
         assert_eq!(lisp.eval("(bump 1)").unwrap(), "2");
         let Tantalisp { namespaces, backend, .. } = &mut lisp;
         let Backend::Jit { cs, .. } = backend else { panic!("JIT expected") };
-        let original = *cs.functions.iter()
-            .find(|(id, f)| !f.is_entry_point() && !cs.clone_origins.contains_key(id) && f.params.len() == 1)
-            .map(|(id, _)| id)
+        let original = cs.lookup_global_binding(&namespaces.resolve("bump").unwrap())
+            .and_then(|b| b.function_id)
             .expect("bump's original");
         assert!(cs.finished_functions.contains(&original));
         let param = cs.functions[&original].params[0].id;
