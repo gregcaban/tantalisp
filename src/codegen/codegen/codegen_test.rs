@@ -4068,6 +4068,54 @@ mod codegen_test {
     }
 
     #[test]
+    fn type_application_skips_finished_functions() {
+        let mut lisp = new_lisp();
+        lisp.eval("(defn twice [x] (* x 2))").unwrap();
+        for _ in 0..5 {
+            assert_eq!(lisp.eval("(twice 21)").unwrap(), "42");
+            assert_eq!(lisp.eval("(sum (map twice (list 1 2 3)))").unwrap(), "12");
+        }
+        let Backend::Jit { cs, .. } = &lisp.backend else { panic!("JIT expected") };
+        let repeated: Vec<_> = cs.type_applications.iter()
+            .filter(|(id, n)| **n > 1 && !cs.functions.get(id).is_some_and(|f| f.is_entry_point()))
+            .collect();
+        assert!(repeated.is_empty(), "applied more than once: {repeated:?}");
+        assert!(cs.type_applications.len() > 10, "the prelude's functions were counted");
+    }
+
+    #[test]
+    fn the_checking_mode_accepts_an_unchanged_session() {
+        let mut lisp = new_lisp();
+        lisp.eval("(defn twice [x] (* x 2))").unwrap();
+        assert_eq!(lisp.eval("(twice 21)").unwrap(), "42");
+        assert_eq!(lisp.eval("(sum (map twice (list 1 2)))").unwrap(), "6");
+        let Tantalisp { namespaces, backend, .. } = &mut lisp;
+        let Backend::Jit { cs, .. } = backend else { panic!("JIT expected") };
+        let finished: Vec<_> = cs.finished_functions.iter().copied().collect();
+        crate::ir::type_applicator::TypeApplicator::check_finished(
+            cs, namespaces, &std::collections::HashMap::new(), &finished);
+    }
+
+    #[test]
+    #[should_panic(expected = "TANTALISP_CHECK_FINISHED")]
+    fn the_checking_mode_reports_a_fact_that_re_application_would_change() {
+        let mut lisp = new_bare();
+        lisp.eval("(def bump (fn [x] (+ x 1)))").unwrap();
+        assert_eq!(lisp.eval("(bump 1)").unwrap(), "2");
+        let Tantalisp { namespaces, backend, .. } = &mut lisp;
+        let Backend::Jit { cs, .. } = backend else { panic!("JIT expected") };
+        let original = *cs.functions.iter()
+            .find(|(id, f)| !f.is_entry_point() && !cs.clone_origins.contains_key(id) && f.params.len() == 1)
+            .map(|(id, _)| id)
+            .expect("bump's original");
+        assert!(cs.finished_functions.contains(&original));
+        let param = cs.functions[&original].params[0].id;
+        cs.set_ssa_type(param, Type::String);
+        crate::ir::type_applicator::TypeApplicator::check_finished(
+            cs, namespaces, &std::collections::HashMap::new(), &[original]);
+    }
+
+    #[test]
     fn calling_a_non_function_is_a_runtime_trap_not_a_compile_error() {
         let mut lisp = new_bare();
         assert_eq!(lisp.eval("(let [x 5] (if (fn? x) (x) x))").unwrap(), "5");
