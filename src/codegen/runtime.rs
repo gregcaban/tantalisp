@@ -177,7 +177,10 @@ pub enum MapKey {
     Bool(bool),
     Char(char),
     String(String),
-    Keyword(String)
+    Keyword(String),
+    /// A symbol by its (possibly namespace-qualified) name: a key of its
+    /// own, distinct from the string that spells it.
+    Symbol(String),
 }
 
 // Safety: collection element pointers are managed by refcounting
@@ -1474,7 +1477,7 @@ pub extern "C" fn runtime_vector_push(vec_ptr: *mut LispValLayout, val: *mut Lis
 /// miss.
 fn key_ok(op: &str, role: &str, val: *mut LispValLayout) -> bool {
     let tag = if val.is_null() { None } else { Some(unsafe { (*val).tag }) };
-    if matches!(tag, Some(TAG_INT | TAG_BOOL | TAG_CHAR | TAG_STRING | TAG_KEYWORD)) {
+    if matches!(tag, Some(TAG_INT | TAG_BOOL | TAG_CHAR | TAG_STRING | TAG_KEYWORD | TAG_SYMBOL)) {
         return true;
     }
     trap(format!("{op}: {} cannot be a {role}", with_article(tag.map_or("null", tag_name))));
@@ -1488,8 +1491,11 @@ fn lisp_val_to_map_key(val: *mut LispValLayout) -> Option<MapKey> {
             TAG_INT => Some(MapKey::Int((*val).data)),
             TAG_BOOL => Some(MapKey::Bool((*val).data != 0)),
             TAG_CHAR => char::from_u32((*val).data as u32).map(MapKey::Char),
-            TAG_STRING | TAG_SYMBOL => {
+            TAG_STRING => {
                 lisp_val_data_as_string(val).map(|s| MapKey::String(s))
+            }
+            TAG_SYMBOL => {
+                lisp_val_data_as_string(val).map(|s| MapKey::Symbol(s))
             }
             TAG_KEYWORD  => {
                 lisp_val_data_as_string(val).map(|s| MapKey::Keyword(s))
@@ -1500,9 +1506,7 @@ fn lisp_val_to_map_key(val: *mut LispValLayout) -> Option<MapKey> {
 }
 
 /// Convert a MapKey back to an SExpr (used when reflecting a runtime map/set
-/// back into an AST, e.g. macro expansion). NOTE: symbol keys are stored as
-/// `MapKey::String` (see `lisp_val_to_map_key`), so this round-trips them as
-/// `SExpr::String` — the symbol/string distinction is lost in map keys.
+/// back into an AST, e.g. macro expansion).
 pub fn map_key_to_sexpr(key: &MapKey) -> SExpr {
     match key {
         MapKey::Int(i) => SExpr::Int(*i),
@@ -1513,6 +1517,11 @@ pub fn map_key_to_sexpr(key: &MapKey) -> SExpr {
                 Some((ns, sym)) if !ns.is_empty() && !sym.is_empty() =>
                     SExpr::qualified_keyword(ns, sym),
                 _ => SExpr::keyword(k),
+            }
+        MapKey::Symbol(name) => match name.split_once('/') {
+                Some((ns, sym)) if !ns.is_empty() && !sym.is_empty() =>
+                    SExpr::qualified_symbol(ns, sym),
+                _ => SExpr::symbol(name),
             }
     }
 }
@@ -2599,6 +2608,11 @@ fn map_key_to_lisp_val(key: &MapKey) -> *mut LispValLayout {
                 let c_str = std::ffi::CString::new(k.as_str()).unwrap();
                 (*lisp_val).data = c_str.into_raw() as i64;
             },
+            MapKey::Symbol(name) => {
+                (*lisp_val).tag = TAG_SYMBOL;
+                let c_str = std::ffi::CString::new(name.as_str()).unwrap();
+                (*lisp_val).data = c_str.into_raw() as i64;
+            },
         }
     }
     lisp_val
@@ -3014,9 +3028,8 @@ pub(crate) fn sexpr_to_lisp_val(form: &SExpr) -> Result<*mut LispValLayout, Stri
 
 fn check_form_keys(form: &SExpr) -> Result<(), String> {
     let hashable = |e: &SExpr| matches!(e,
-        SExpr::Int(_) | SExpr::Bool(_) | SExpr::Char(_) | SExpr::String(_) | SExpr::Keyword(..));
+        SExpr::Int(_) | SExpr::Bool(_) | SExpr::Char(_) | SExpr::String(_) | SExpr::Keyword(..) | SExpr::Symbol(..));
     let kind = |e: &SExpr| match e {
-        SExpr::Symbol(..) => "a Symbol",
         SExpr::List(_) => "a List",
         SExpr::Vector(_) => "a Vector",
         SExpr::Map(_) => "a Map",
@@ -3587,6 +3600,7 @@ pub fn lisp_val_to_display_string(val: *mut LispValLayout) -> String {
                         MapKey::Char(c) => crate::parser::char_display(*c),
                         MapKey::String(s) => format!("\"{}\"", s),
                         MapKey::Keyword(k) => format!(":{}", k),
+                        MapKey::Symbol(name) => name.clone(),
                     };
                     format!("{} {}", key_str, lisp_val_to_display_string(v.ptr()))
                 }).collect();
@@ -3601,6 +3615,7 @@ pub fn lisp_val_to_display_string(val: *mut LispValLayout) -> String {
                         MapKey::Char(c) => crate::parser::char_display(*c),
                         MapKey::String(s) => format!("\"{}\"", s),
                         MapKey::Keyword(k) => format!(":{}", k),
+                        MapKey::Symbol(name) => name.clone(),
                     }
                 }).collect();
                 format!("#{{{}}}", contents.join(" "))

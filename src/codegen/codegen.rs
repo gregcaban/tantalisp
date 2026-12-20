@@ -4908,6 +4908,7 @@ fn lisp_val_to_string(lisp_val_ptr: *mut LispValLayout) -> Result<String> {
                     runtime::MapKey::Char(c) => crate::parser::char_display(*c),
                     runtime::MapKey::String(s) => format!("\"{}\"", s),
                     runtime::MapKey::Keyword(s) => format!(":{}", s),
+                    runtime::MapKey::Symbol(s) => s.clone(),
                 };
                 let val_str = lisp_val_to_string(v.ptr())?;
                 Ok(format!("{} {}", key_str, val_str))
@@ -4922,6 +4923,7 @@ fn lisp_val_to_string(lisp_val_ptr: *mut LispValLayout) -> Result<String> {
                 runtime::MapKey::Char(c) => crate::parser::char_display(*c),
                 runtime::MapKey::String(s) => format!("\"{}\"", s),
                 runtime::MapKey::Keyword(s) => format!(":{}", s),
+                    runtime::MapKey::Symbol(s) => s.clone(),
             }).collect();
             Ok(format!("#{{{}}}", elems.join(" ")))
         }
