@@ -1481,6 +1481,20 @@ pub extern "C" fn runtime_vector_push(vec_ptr: *mut LispValLayout, val: *mut Lis
 // Map runtime FFI
 // ============================================================================
 
+/// Guard for every operation that puts a key into a map or an element into
+/// a set: a value `MapKey` cannot hold faithfully is an error, not a silent
+/// loss. Call it before the operation owns anything, so the trap skips no
+/// destructor. Lookups do not call it: a key that cannot be present is a
+/// miss.
+fn key_ok(op: &str, role: &str, val: *mut LispValLayout) -> bool {
+    let tag = if val.is_null() { None } else { Some(unsafe { (*val).tag }) };
+    if matches!(tag, Some(TAG_INT | TAG_BOOL | TAG_CHAR | TAG_STRING | TAG_KEYWORD)) {
+        return true;
+    }
+    trap(format!("{op}: {} cannot be a {role}", with_article(tag.map_or("null", tag_name))));
+    false
+}
+
 /// Extract a MapKey from a LispVal. Returns None for unhashable types (lambdas, lists, etc).
 fn lisp_val_to_map_key(val: *mut LispValLayout) -> Option<MapKey> {
     unsafe {
@@ -1519,6 +1533,9 @@ pub fn map_key_to_sexpr(key: &MapKey) -> SExpr {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn runtime_map_new(keys: *const *mut LispValLayout, vals: *const *mut LispValLayout, count: u64) -> *mut LispValLayout {
+    for i in 0..count as usize {
+        if !key_ok("map", "map key", unsafe { *keys.add(i) }) { return alloc_lisp_val(); }
+    }
     let mut map = imbl::HashMap::new();
     for i in 0..count as usize {
         unsafe {
@@ -1557,6 +1574,7 @@ pub extern "C" fn runtime_map_get(map_ptr: *mut LispValLayout, key_ptr: *mut Lis
 #[unsafe(no_mangle)]
 pub extern "C" fn runtime_map_assoc(map_ptr: *mut LispValLayout, key_ptr: *mut LispValLayout, val: *mut LispValLayout) -> *mut LispValLayout {
     if !receiver_tag_ok("assoc", map_ptr, TAG_MAP) { return alloc_lisp_val(); }
+    if !key_ok("assoc", "map key", key_ptr) { return alloc_lisp_val(); }
     unsafe {
         let tl_map = &*((*map_ptr).data as *const TlMap);
         let mut new_map = tl_map.0.clone();
@@ -1666,6 +1684,9 @@ pub extern "C" fn runtime_map_merge(map1_ptr: *mut LispValLayout, map2_ptr: *mut
 
 #[unsafe(no_mangle)]
 pub extern "C" fn runtime_set_new(elements: *const *mut LispValLayout, count: u64) -> *mut LispValLayout {
+    for i in 0..count as usize {
+        if !key_ok("set", "set element", unsafe { *elements.add(i) }) { return alloc_lisp_val(); }
+    }
     let mut set = imbl::HashSet::new();
     for i in 0..count as usize {
         let elem = unsafe { *elements.add(i) };
@@ -1702,6 +1723,7 @@ pub extern "C" fn runtime_set_contains(set_ptr: *mut LispValLayout, key_ptr: *mu
 #[unsafe(no_mangle)]
 pub extern "C" fn runtime_set_add(set_ptr: *mut LispValLayout, val: *mut LispValLayout) -> *mut LispValLayout {
     if !receiver_tag_ok("conj", set_ptr, TAG_SET) { return alloc_lisp_val(); }
+    if !key_ok("conj", "set element", val) { return alloc_lisp_val(); }
     unsafe {
         let tl_set = &*((*set_ptr).data as *const TlSet);
         let mut new_set = tl_set.0.clone();
@@ -2341,6 +2363,7 @@ pub extern "C" fn runtime_poly_conj(coll: *mut LispValLayout, elem: *mut LispVal
                 result
             }
             TAG_SET => {
+                if !key_ok("conj", "set element", elem) { return alloc_lisp_val(); }
                 if let Some(map_key) = lisp_val_to_map_key(elem) {
                     let tl_set = &*((*coll).data as *const TlSet);
                     let mut new_set = tl_set.0.clone();
@@ -2362,6 +2385,7 @@ pub extern "C" fn runtime_poly_conj(coll: *mut LispValLayout, elem: *mut LispVal
                     if pair_vec.0.len() == 2 {
                         let k = pair_vec.0.get(0).unwrap().ptr();
                         let v = pair_vec.0.get(1).unwrap().ptr();
+                        if !key_ok("conj", "map key", k) { return alloc_lisp_val(); }
                         if let Some(map_key) = lisp_val_to_map_key(k) {
                             let tl_map = &*((*coll).data as *const TlMap);
                             let mut new_map = tl_map.0.clone();
@@ -2420,6 +2444,7 @@ pub extern "C" fn runtime_poly_assoc(coll: *mut LispValLayout, key: *mut LispVal
                 }
             }
             TAG_MAP => {
+                if !key_ok("assoc", "map key", key) { return alloc_lisp_val(); }
                 if let Some(map_key) = lisp_val_to_map_key(key) {
                     let tl_map = &*((*coll).data as *const TlMap);
                     let mut new_map = tl_map.0.clone();

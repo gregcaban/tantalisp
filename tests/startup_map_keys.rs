@@ -79,6 +79,20 @@ mod new_behaviour {
     }
 
     #[test]
+    fn a_symbol_key_or_element_is_an_error() {
+        // A symbol used to be stored as the string of its name, so 'a and
+        // "a" were one key and the symbol came back as a string.
+        let mut s = minimal();
+        s.err_has("{'a 1}", &["map", "Symbol", "key"]);
+        s.err_has("(assoc {} 'a 1)", &["assoc", "Symbol", "key"]);
+        s.err_has("#{'a}", &["set", "Symbol", "element"]);
+        s.err_has("(conj #{} 'a)", &["conj", "Symbol", "element"]);
+        s.err_has("(conj {} ['a 1])", &["conj", "Symbol", "key"]);
+        s.is("(get {:k 'a} :k)", "a");
+        s.alive();
+    }
+
+    #[test]
     fn a_key_computed_at_run_time_traps_inside_a_function() {
         // The check is in the runtime, not only on literals.
         let mut s = minimal();

@@ -454,19 +454,25 @@ mod macro_expander_tests {
     }
 
     #[test]
-    fn probe_map_arg_roundtrip() {
-        // A map literal passed to a macro must survive quote + JIT eval +
-        // lisp_val_to_sexpr. Required two fixes: emit_quoted now handles
-        // Map/Set (ir_builder), and lisp_val_to_sexpr handles TAG_MAP/TAG_SET.
-        // NB: symbol map keys are stored as MapKey::String, so the key `a`
-        // round-trips as String("a") (lossy — a pre-existing MapKey limitation).
-        let result = expand_with_macro(
-            "(defmacro idm [m] `(quote ~m))",
-            "(idm {a b})",
-        );
-        assert_eq!(result, SExpr::list_of(&[
+    fn a_map_argument_with_a_symbol_key_is_an_error() {
+        // A symbol key used to come back as the string "a": the runtime map
+        // stored it as `MapKey::String`. It is refused now.
+        let mut e = MacroExpander::new();
+        let mut t = new_lisp();
+        let mut jit = new_jit(&mut t);
+        let mut ns = Namespaces::new_default();
+
+        let def = source_to_ast("(defmacro idm [m] `(quote ~m))").expect("failed to parse");
+        e.expand(&mut ns, &mut jit, def).expect("macro definition");
+
+        let err = e.expand(&mut ns, &mut jit, source_to_ast("(idm {a b})").unwrap())
+            .expect_err("a symbol key must be refused");
+        assert!(err.to_string().contains("Symbol") && err.to_string().contains("map key"), "got: {err}");
+
+        let kept = e.expand(&mut ns, &mut jit, source_to_ast("(idm {:a b})").unwrap()).unwrap();
+        assert_eq!(kept, SExpr::list_of(&[
             SExpr::symbol(QUOTE),
-            SExpr::Map(vec![(SExpr::String("a".into()), SExpr::symbol("b"))]),
+            SExpr::Map(vec![(SExpr::Keyword(String::new(), "a".into()), SExpr::symbol("b"))]),
         ]));
     }
 
