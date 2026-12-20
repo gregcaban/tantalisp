@@ -1462,14 +1462,15 @@ impl TypeApplicator {
     ///
     /// - an original: all of it (a clone is minted from it, the backward
     ///   solver and `track_closures` read its blocks);
-    /// - a clone: the representation of each parameter and of the return
-    ///   value, which is the ABI its machine code was emitted with. Its
-    ///   blocks and the types in its signature are not compared: the blocks
-    ///   were emitted once and are never read again, applying types to
+    /// - a clone: nothing of its own. Its blocks were emitted once and are
+    ///   never read again, and the signature recorded when they were emitted
+    ///   is the one that describes the machine code. Applying types to
     ///   blocks that have already been through the pipeline is not
-    ///   idempotent (it can widen a union return type to `Any`), and the
-    ///   signature recorded when the code was emitted is the one that
-    ///   describes that code;
+    ///   idempotent: it can widen a union return type to `Any`, and it can
+    ///   flip the return representation from boxed to native, which is how
+    ///   a later form came to read a returned pointer as an integer
+    ///   (`benchmarks/suite/deriv` and `browse`, before the skip). A clone is
+    ///   still re-applied here, for what that does to the facts below;
     /// - the type, rep and function identity of every SSA value that is not
     ///   a parameter or a result inside one of those clones;
     /// - every global binding.
@@ -1496,13 +1497,7 @@ impl TypeApplicator {
             .collect();
 
         let readable = |ns: &CompilationState, id: &FunctionId| -> String {
-            let f = &ns.functions[id];
-            if ns.clone_origins.contains_key(id) {
-                let params: Vec<String> = f.params.iter().map(|p| format!("{:?}", p.rep())).collect();
-                format!("@f{}({}) -> {:?} variadic={}", id.0, params.join(", "), Rep::canonical(&f.return_type), f.variadic)
-            } else {
-                format!("{f:?}")
-            }
+            if ns.clone_origins.contains_key(id) { String::new() } else { format!("{:?}", ns.functions[id]) }
         };
         let clone_body = |ns: &CompilationState, out: &mut std::collections::HashSet<SsaId>| {
             for (id, _) in checked.iter().filter(|(id, _)| ns.clone_origins.contains_key(id)) {
