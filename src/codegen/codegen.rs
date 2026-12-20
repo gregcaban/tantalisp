@@ -901,6 +901,7 @@ impl<'ctx> CodeGen<'ctx> {
         // (a clone body may DirectCall a sibling from this batch), then emit.
         let batch: Vec<FunctionId> = to_compile.iter().map(|(id, _)| *id).collect();
         self.emit_function_batch(jit, cs, &batch)?;
+        cs.finished_functions.extend(batch.iter().copied());
 
         let fn_name = cs.functions.get(&clone_id)
             .map(|f| f.name.clone())
@@ -1421,9 +1422,7 @@ the function batch was discarded and the session continues", f.name);
                 // them on EVERY subsequent line (a sticky session-wide error).
                 // Evict them and their spec-cache entries, so only an explicit
                 // re-request re-attempts (and re-reports) the failure.
-                cs.functions.remove(fid);
-                cs.specialization_cache.retain(|_, cid| cid != fid);
-                cs.clone_origins.remove(fid);
+                cs.evict_function(*fid);
             }
             return Err(e);
         }

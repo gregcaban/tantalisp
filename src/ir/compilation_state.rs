@@ -50,6 +50,14 @@ pub struct CompilationState {
 
     pub entry_fn_id: Option<FunctionId>,
 
+    /// Functions whose IR is final: each has been through type application
+    /// and the refcount pass, and nothing reads its blocks again except
+    /// emission. The entry point is never a member, because it keeps
+    /// `FunctionId(0)` while its body is new on every form.
+    pub finished_functions: HashSet<FunctionId>,
+    #[cfg(test)]
+    pub refcount_passes: HashMap<FunctionId, u32>,
+
     pub native_libs: NativeLibs,
     pub native_functions: HashMap<SymbolId, NativeFunction>,
     /// Never freed: emitted code holds their addresses for the session.
@@ -111,6 +119,9 @@ impl CompilationState {
             atom_types: Vec::new(),
             eval_counter: 0,
             entry_fn_id: None,
+            finished_functions: HashSet::new(),
+            #[cfg(test)]
+            refcount_passes: HashMap::new(),
             native_libs: NativeLibs::new(),
             native_functions: HashMap::new(),
             native_cifs: Vec::new(),
@@ -130,6 +141,15 @@ impl CompilationState {
         id
     }
     
+    /// Remove a function whose batch failed to emit, with everything that
+    /// names it.
+    pub(crate) fn evict_function(&mut self, id: FunctionId) {
+        self.functions.remove(&id);
+        self.specialization_cache.retain(|_, clone_id| *clone_id != id);
+        self.clone_origins.remove(&id);
+        self.finished_functions.remove(&id);
+    }
+
     pub(crate) fn lookup_function(&self, f_id: FunctionId) -> Option<&Function> {
         self.functions.get(&f_id)
     }
