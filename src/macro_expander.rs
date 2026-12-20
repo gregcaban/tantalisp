@@ -549,26 +549,26 @@ mod macro_expander_tests {
     }
 
     #[test]
-    fn a_map_argument_with_a_symbol_key_is_an_error() {
-        // A symbol key used to come back as the string "a": the runtime map
-        // stored it as `MapKey::String`. It is refused now.
+    fn a_map_argument_keeps_its_symbol_key() {
+        let result = expand_with_macro(
+            "(defmacro idm [m] `(quote ~m))",
+            "(idm {a b})",
+        );
+        assert_eq!(result, SExpr::list_of(&[
+            SExpr::symbol(QUOTE),
+            SExpr::Map(vec![(SExpr::symbol("a"), SExpr::symbol("b"))]),
+        ]));
+    }
+
+    #[test]
+    fn a_map_argument_with_a_collection_key_is_an_error_naming_macro_and_key() {
         let mut e = MacroExpander::new();
         let mut t = new_lisp();
         let mut jit = new_jit(&mut t);
         let mut ns = Namespaces::new_default();
-
-        let def = source_to_ast("(defmacro idm [m] `(quote ~m))").expect("failed to parse");
-        e.expand(&mut ns, &mut jit, def).expect("macro definition");
-
-        let err = e.expand(&mut ns, &mut jit, source_to_ast("(idm {a b})").unwrap())
-            .expect_err("a symbol key must be refused");
-        assert_eq!(err.to_string(), "macro idm: a Symbol cannot be a map key: a");
-
-        let kept = e.expand(&mut ns, &mut jit, source_to_ast("(idm {:a b})").unwrap()).unwrap();
-        assert_eq!(kept, SExpr::list_of(&[
-            SExpr::symbol(QUOTE),
-            SExpr::Map(vec![(SExpr::Keyword(String::new(), "a".into()), SExpr::symbol("b"))]),
-        ]));
+        e.expand(&mut ns, &mut jit, source_to_ast("(defmacro idm [m] `(quote ~m))").unwrap()).unwrap();
+        let err = e.expand(&mut ns, &mut jit, source_to_ast("(idm {(f x) b})").unwrap()).unwrap_err();
+        assert_eq!(err.to_string(), "macro idm: a List cannot be a map key: (f x)");
     }
 
     #[test]
@@ -599,20 +599,16 @@ mod macro_expander_tests {
     }
 
     #[test]
-    fn a_gensym_as_a_set_element_or_a_map_key_is_a_reported_error() {
-        // A symbol cannot be a set element or a map key until MapKey is
-        // total, so such a template cannot be built.
-        let mut e = MacroExpander::new();
-        let mut t = new_lisp();
-        let mut jit = new_jit(&mut t);
-        let mut ns = Namespaces::new_default();
-        for def in ["(defmacro in-set [] `#{t# 1})", "(defmacro as-key [] `{t# 1})"] {
-            e.expand(&mut ns, &mut jit, source_to_ast(def).unwrap()).expect("macro definition");
-        }
-        let err = e.expand(&mut ns, &mut jit, source_to_ast("(in-set)").unwrap()).unwrap_err().to_string();
-        assert!(err.contains("macro in-set") && err.contains("a Symbol cannot be a set element"), "got: {err}");
-        let err = e.expand(&mut ns, &mut jit, source_to_ast("(as-key)").unwrap()).unwrap_err().to_string();
-        assert!(err.contains("macro as-key") && err.contains("a Symbol cannot be a map key"), "got: {err}");
+    fn a_gensym_as_a_set_element_or_a_map_key_is_the_template_symbol() {
+        let result = expand_with_macro(
+            "(defmacro keyed [] `(let [t# 1] [#{t#} {t# 2}]))",
+            "(keyed)",
+        );
+        let SExpr::List(items) = &result else { panic!("expected a let form, got {result}") };
+        let [_, SExpr::Vector(bindings), SExpr::Vector(body)] = items.as_slice() else { panic!("got {result}") };
+        assert!(matches!(&bindings[0], SExpr::Symbol(_, s) if s.starts_with("t__")), "got {}", bindings[0]);
+        assert_eq!(body[0], SExpr::Set(vec![bindings[0].clone()]));
+        assert_eq!(body[1], SExpr::Map(vec![(bindings[0].clone(), SExpr::Int(2))]));
     }
 
     #[test]

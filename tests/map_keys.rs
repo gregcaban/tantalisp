@@ -78,37 +78,43 @@ fn the_error_names_the_operation_the_type_and_the_role() {
     assert_eq!(s.err("(assoc {} 1.5 2)"), "assoc: a Float cannot be a map key");
     assert_eq!(s.err("(conj #{} [1])"), "conj: a Vector cannot be a set element");
     s.run(SHOW);
-    assert_eq!(s.err("(show {a 1})"), "macro show: a Symbol cannot be a map key: a");
+    assert_eq!(s.err("(show {1.5 1})"), "macro show: a Float cannot be a map key: 1.5");
     assert_eq!(s.err("(show #{[1 2] 3})"), "macro show: a Vector cannot be a set element: [1 2]");
     assert_eq!(s.err("(show {:outer {(f x) 1}})"), "macro show: a List cannot be a map key: (f x)");
 }
 
 #[test]
-fn a_gensym_as_a_set_element_or_a_map_key_in_a_template_is_an_error() {
-    // A symbol cannot be a set element or a map key, so such a template
-    // cannot be built. As a map value it is fine.
+fn a_gensym_as_a_set_element_or_a_map_key_in_a_template() {
     let mut s = minimal();
-    s.run("(defmacro in-set [] `#{t# 1})");
-    s.err_has("(in-set)", &["in-set", "Symbol", "set element"]);
-    s.run("(defmacro as-key [] `{t# 1})");
-    s.err_has("(as-key)", &["as-key", "Symbol", "map key"]);
+    s.run("(defmacro in-set [] `(quote #{t# 1}))");
+    s.is("(count (in-set))", "2");
+    s.run("(defmacro as-key [] `(let [t# 7] (quote {t# 1})))");
+    s.is("(symbol? (first (keys (as-key))))", "true");
     s.run("(defmacro as-value [] `(quote {:k t#}))");
     s.is("(symbol? (get (as-value) :k))", "true");
     s.alive();
 }
 
 #[test]
-fn a_symbol_key_or_element_is_an_error() {
-    // A symbol used to be stored as the string of its name, so 'a and
-    // "a" were one key and the symbol came back as a string.
+fn a_symbol_is_a_key_of_its_own() {
+    // A symbol is not the string that spells it, nor the keyword.
     let mut s = minimal();
-    s.err_has("{'a 1}", &["map", "Symbol", "key"]);
-    s.err_has("(assoc {} 'a 1)", &["assoc", "Symbol", "key"]);
-    s.err_has("#{'a}", &["set", "Symbol", "element"]);
-    s.err_has("(conj #{} 'a)", &["conj", "Symbol", "element"]);
-    s.err_has("(conj {} ['a 1])", &["conj", "Symbol", "key"]);
-    s.is("(get {:k 'a} :k)", "a");
-    s.alive();
+    s.run("(def m {'a 1 \"a\" 2 :a 3})");
+    s.is("(count m)", "3");
+    s.is("(get m 'a)", "1");
+    s.is("(get m \"a\")", "2");
+    s.is("(get m :a)", "3");
+    s.is("(get (assoc {} 'k 5) 'k)", "5");
+    s.is("(get (assoc {} 'k 5) \"k\")", "nil");
+    s.is("(symbol? (first (keys {'only 1})))", "true");
+    s.is("{'x 1}", "{x 1}");
+    s.is("(contains? #{'a} 'a)", "true");
+    s.is("(contains? #{'a} \"a\")", "false");
+    s.is("(contains? (conj #{} 'b) 'b)", "true");
+    s.is("(get (conj {} ['c 1]) 'c)", "1");
+    s.is("(get (dissoc {'a 1 'b 2} 'a) 'b)", "2");
+    s.is("(= {'a 1} {'a 1})", "true");
+    s.is("(= {'a 1} {\"a\" 1})", "false");
 }
 
 #[test]
@@ -147,13 +153,14 @@ fn a_trap_leaves_the_existing_collection_intact() {
 // ---- macro arguments ----------------------------------------------------
 
 #[test]
-fn a_map_argument_with_a_symbol_key_is_an_error_naming_macro_and_key() {
-    // The symbol key is an error, not the string "a".
+fn a_map_argument_with_a_symbol_key_arrives_with_the_symbol() {
+    // The key is the symbol a, not the string "a".
     let mut s = minimal();
     s.run(SHOW);
-    s.err_has("(show {a 1})", &["show", "a"]);
-    s.alive();
+    s.is("(show {a 1})", "{a 1}");
+    s.is("(symbol? (first (keys (show {a 1}))))", "true");
     s.is("(show {:a 1})", "{:a 1}");
+    s.is("(count (show {a 1 \"a\" 2 :a 3}))", "3");
 }
 
 #[test]
@@ -170,7 +177,8 @@ fn a_set_argument_with_a_collection_element_is_an_error_naming_the_macro() {
     let mut s = minimal();
     s.run(SHOW);
     s.err_has("(show #{[1 2] 3})", &["show"]);
-    s.err_has("(show #{a b})", &["show"]);
+    s.is("(count (show #{a b}))", "2");
+    s.is("(contains? (show #{a b}) 'a)", "true");
     s.alive();
 }
 
@@ -178,19 +186,21 @@ fn a_set_argument_with_a_collection_element_is_an_error_naming_the_macro() {
 fn a_bad_key_nested_inside_a_macro_argument_is_an_error() {
     let mut s = minimal();
     s.run(SHOW);
-    s.err_has("(show [{a 1}])", &["show"]);
+    s.err_has("(show [{[1] 1}])", &["show"]);
     s.err_has("(show (f {[1 2] 3}))", &["show"]);
-    s.err_has("(show {:outer {inner 1}})", &["show"]);
+    s.err_has("(show {:outer {(f) 1}})", &["show"]);
+    s.is("(show [{a 1}])", "[{a 1}]");
     s.alive();
 }
 
 #[test]
-fn a_type_form_map_is_not_silently_rewritten_for_a_macro() {
-    // A type form such as {String Int} must be an error, not {"String" Int}.
+fn a_type_form_map_reaches_a_macro_unchanged() {
+    // A type form such as {String Int} arrives keyed by the symbol String,
+    // not by the string "String".
     let mut s = minimal();
     s.run("(defmacro first-key [m] (list 'quote (first (keys m))))");
-    s.err_has("(first-key {String Int})", &["first-key"]);
-    s.alive();
+    s.is("(first-key {String Int})", "String");
+    s.is("(symbol? (first-key {String Int}))", "true");
 }
 
 #[test]
@@ -199,7 +209,8 @@ fn a_macro_that_ignores_its_bad_argument_still_reports_it() {
     // does not depend on what the body does with it.
     let mut s = minimal();
     s.run("(defmacro ignore [x] nil)");
-    s.err_has("(ignore {a 1})", &["ignore"]);
+    s.err_has("(ignore {[1] 1})", &["ignore"]);
+    s.is("(ignore {a 1})", "nil");
     s.alive();
 }
 
