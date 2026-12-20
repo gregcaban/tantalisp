@@ -4145,6 +4145,68 @@ mod codegen_test {
         assert!(cs.backward_solutions.contains_key(&open));
     }
 
+    fn modules_built(lisp: &Tantalisp<'_>) -> u64 {
+        let Backend::Jit { codegen, .. } = &lisp.backend else { panic!("JIT expected") };
+        codegen.batch_counter
+    }
+
+    #[test]
+    fn a_declaration_builds_no_llvm_module() {
+        let mut lisp = new_bare();
+        let before = modules_built(&lisp);
+        assert_eq!(lisp.eval("(def f (fn [x] (+ x 1)))").unwrap(), "#<lambda>");
+        assert_eq!(lisp.eval("(deftype P [x@Int y@Int])").unwrap(), "#<lambda>");
+        assert_eq!(lisp.eval("(defsum Shape (Circle [r@Float]) (Rect [w@Float h@Float]))").unwrap(), "#<lambda>");
+        assert_eq!(lisp.eval("(defprotocol Len (len [x]))").unwrap(), "nil");
+        assert_eq!(lisp.eval("(extend-type String Len (len [s] 1))").unwrap(), "nil");
+        assert_eq!(lisp.eval("(defmacro m [x] x)").unwrap(), "()");
+        assert_eq!(lisp.eval("(in-ns other)").unwrap(), "nil");
+        assert_eq!(lisp.eval("(in-ns user)").unwrap(), "nil");
+        assert_eq!(modules_built(&lisp), before, "a declaration went through LLVM");
+
+        assert_eq!(lisp.eval("(f 1)").unwrap(), "2");
+        assert_eq!(lisp.eval("(.y (P 1 2))").unwrap(), "2");
+        assert_eq!(lisp.eval("(len \"abc\")").unwrap(), "1");
+        assert!(modules_built(&lisp) > before);
+    }
+
+    #[test]
+    fn the_core_protocols_load_without_an_llvm_module() {
+        assert_eq!(modules_built(&new_bare()), 0);
+    }
+
+    #[test]
+    fn the_bind_step_leaves_one_reference_in_the_global_slot() {
+        let mut lisp = new_bare();
+        lisp.eval("(def f (fn [x] x))").unwrap();
+        assert_eq!(lisp.global_refcount("f"), Some(1));
+        lisp.eval("(deftype P [x@Int])").unwrap();
+        assert_eq!(lisp.global_refcount("P"), Some(1));
+        lisp.eval("(defsum Shape (Circle [r@Float]) (Rect [w@Float h@Float]))").unwrap();
+        assert_eq!(lisp.global_refcount("Circle"), Some(1));
+        assert_eq!(lisp.global_refcount("Rect"), Some(1));
+        lisp.eval("(defprotocol Len (len [x]) (width [x y]))").unwrap();
+        assert_eq!(lisp.global_refcount("len"), Some(1));
+        assert_eq!(lisp.global_refcount("width"), Some(1));
+    }
+
+    #[test]
+    fn redefining_a_declared_function_releases_the_old_closure() {
+        let mut lisp = new_bare();
+        lisp.eval("(def f (fn [x] 1))").unwrap();
+        lisp.eval("(def kept f)").unwrap();
+        assert_eq!(lisp.global_refcount("f"), Some(2), "f and kept hold the same closure");
+        lisp.eval("(def f (fn [x] 2))").unwrap();
+        assert_eq!(lisp.global_refcount("kept"), Some(1), "the redefinition released f's reference");
+        assert_eq!(lisp.global_refcount("f"), Some(1));
+        for _ in 0..20 {
+            lisp.eval("(def f (fn [x] 3))").unwrap();
+            assert_eq!(lisp.global_refcount("f"), Some(1));
+        }
+        assert_eq!(lisp.eval("(kept 0)").unwrap(), "1");
+        assert_eq!(lisp.eval("(f 0)").unwrap(), "3");
+    }
+
     #[test]
     fn calling_a_non_function_is_a_runtime_trap_not_a_compile_error() {
         let mut lisp = new_bare();

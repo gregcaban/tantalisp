@@ -1040,23 +1040,166 @@ mod ir_lowering_tests {
             ]),
         ]);
 
-        let ns = lower_expr_to_namespace(&expr).unwrap();
+        let (ns, nss) = lower_exprs_full(&[expr]).unwrap();
 
         // Print to stdout for manual inspection (only when running with --nocapture)
         println!("\n====== Pretty Printed IR ======");
         println!("{}", ns);
         println!("==============================\n");
 
-        // Basic validation
-        assert!(ns.functions.len() >= 2); // At least toplevel + factorial
+        // A `def` of a `fn` is a declaration: one pending bind, no entry function.
+        assert!(ns.entry_fn_id.is_none());
+        assert!(get_toplevel_function(&ns).is_none());
+        let sym = nss.resolve("factorial").expect("factorial is interned");
+        let [(bound_sym, factorial_id)] = ns.pending_binds[..] else {
+            panic!("expected one pending bind, found {:?}", ns.pending_binds);
+        };
+        assert_eq!(bound_sym, sym);
+        assert_eq!(ns.lookup_global_binding(&sym).and_then(|b| b.function_id), Some(factorial_id));
+        assert!(ns.closure_targets.contains(&factorial_id));
 
-        // Find the factorial function
-        let factorial_fn = ns.functions.values()
-            .find(|f| f.params.len() == 1 && f.blocks.len() > 1)
-            .expect("Should have factorial function");
-
+        let factorial_fn = &ns.functions[&factorial_id];
+        assert_eq!(factorial_fn.params.len(), 1);
         // Should have multiple basic blocks (if-then-else structure)
         assert!(factorial_fn.blocks.len() >= 3);
+    }
+}
+
+/// A top-level form that only declares builds no entry function and emits no
+/// instruction; what it binds waits in `pending_binds` for the driver.
+#[cfg(test)]
+mod declaration_tests {
+    use super::*;
+    use crate::ir::compilation_state::DeclaredAnswer;
+
+    fn lower(src: &str) -> (CompilationState, Namespaces) {
+        let tokens = crate::lexer::tokenize(src).expect("tokenize");
+        let mut cs = CompilationState::new();
+        let mut nss = Namespaces::new_default();
+        let ast = crate::parser::parse(&tokens[..], &nss).expect("parse");
+        IrLoweringContext::new(&mut cs, &mut nss).lower_program(&ast).expect("lowering failed");
+        (cs, nss)
+    }
+
+    fn makes_closure(f: &Function) -> bool {
+        f.blocks.iter().flat_map(|bb| &bb.instructions)
+            .any(|i| matches!(i, Instruction::MakeClosure { .. } | Instruction::StoreGlobal { .. }))
+    }
+
+    #[test]
+    fn a_def_of_a_fn_declares() {
+        let (cs, nss) = lower("(def f (fn [x & more] x))");
+        assert!(cs.entry_fn_id.is_none());
+        assert_eq!(cs.declared_answer, Some(DeclaredAnswer::LastBound));
+        let [(sym, fid)] = cs.pending_binds[..] else { panic!("one bind expected") };
+        assert_eq!(Some(sym), nss.resolve("f"));
+        assert!(cs.functions[&fid].variadic);
+        assert!(cs.closure_targets.contains(&fid));
+        assert!(!cs.functions.values().any(makes_closure));
+    }
+
+    #[test]
+    fn a_deftype_declares_its_constructor() {
+        let (cs, nss) = lower("(deftype P [x@Int y@Int])");
+        assert!(cs.entry_fn_id.is_none());
+        assert_eq!(cs.declared_answer, Some(DeclaredAnswer::LastBound));
+        let [(sym, fid)] = cs.pending_binds[..] else { panic!("one bind expected") };
+        assert_eq!(Some(sym), nss.resolve("P"));
+        assert_eq!(cs.functions[&fid].params.len(), 2);
+    }
+
+    #[test]
+    fn a_defsum_declares_every_variant() {
+        let (cs, _) = lower("(defsum Shape (Circle [r@Float]) (Rect [w@Float h@Float]))");
+        assert!(cs.entry_fn_id.is_none());
+        assert_eq!(cs.pending_binds.len(), 2);
+        assert_eq!(cs.declared_answer, Some(DeclaredAnswer::LastBound));
+    }
+
+    #[test]
+    fn a_defprotocol_declares_its_method_stubs_and_answers_nil() {
+        let (cs, nss) = lower("(defprotocol Len (len [x]) (width [x y]))");
+        assert!(cs.entry_fn_id.is_none());
+        assert_eq!(cs.declared_answer, Some(DeclaredAnswer::Nil));
+        let names: Vec<_> = cs.pending_binds.iter().map(|(sym, _)| nss.symbol_name(*sym).unwrap().to_string()).collect();
+        assert_eq!(names.len(), 2);
+        assert!(names[0].ends_with("len") && names[1].ends_with("width"), "{names:?}");
+    }
+
+    #[test]
+    fn an_extend_type_binds_nothing_and_marks_its_impls_as_closure_targets() {
+        let (cs, _) = lower("(defprotocol Len (len [x])) (extend-type String Len (len [s] 1))");
+        assert!(cs.entry_fn_id.is_none());
+        assert_eq!(cs.declared_answer, Some(DeclaredAnswer::Nil));
+        assert_eq!(cs.pending_binds.len(), 1, "only the protocol's stub is bound");
+        let impl_fn = cs.functions.values()
+            .find(|f| f.name.starts_with("lambda_"))
+            .expect("the impl was lowered to a function");
+        assert!(cs.closure_targets.contains(&impl_fn.id));
+        assert!(!cs.functions.values().any(makes_closure));
+    }
+
+    #[test]
+    fn an_in_ns_answers_nil_without_an_entry_function() {
+        let (cs, nss) = lower("(in-ns other)");
+        assert!(cs.entry_fn_id.is_none());
+        assert_eq!(cs.declared_answer, Some(DeclaredAnswer::Nil));
+        assert!(cs.pending_binds.is_empty());
+        assert_eq!(nss.current_name, "other");
+    }
+
+    #[test]
+    fn a_form_that_computes_keeps_its_entry_function() {
+        for src in [
+            "(def x 5)",
+            "(def g (let [n 1] (fn [x] (+ x n))))",
+            "(do (def f (fn [x] x)))",
+            "(fn [x] x)",
+            "'()",
+            "5",
+        ] {
+            let (cs, _) = lower(src);
+            assert!(cs.entry_fn_id.is_some(), "`{src}` must build an entry function");
+            assert!(cs.pending_binds.is_empty(), "`{src}` must not leave a pending bind");
+            assert_eq!(cs.declared_answer, None);
+        }
+    }
+
+    #[test]
+    fn a_definition_nested_in_a_definition_is_not_a_declaration() {
+        let (cs, _) = lower("(def outer (fn [] (def inner (fn [] 1))))");
+        let [(_, outer)] = cs.pending_binds[..] else { panic!("only `outer` is declared") };
+        assert!(makes_closure(&cs.functions[&outer]), "`inner` is bound by instructions in `outer`");
+    }
+
+    #[test]
+    fn a_definition_after_a_computation_emits_its_instructions() {
+        // Binds are applied before the entry function runs, so a definition
+        // that follows a computation in the same program must stay in order.
+        let (cs, _) = lower("(def x 5) (def f (fn [y] y))");
+        assert!(cs.pending_binds.is_empty());
+        assert!(makes_closure(get_toplevel_function(&cs).expect("entry function")));
+    }
+
+    #[test]
+    fn declarations_before_a_computation_stay_pending() {
+        let (cs, _) = lower("(def f (fn [y] y)) (f 1)");
+        assert_eq!(cs.pending_binds.len(), 1);
+        assert_eq!(cs.declared_answer, None);
+        assert!(!makes_closure(get_toplevel_function(&cs).expect("entry function")));
+    }
+
+    #[test]
+    fn each_program_starts_with_no_pending_bind() {
+        let mut cs = CompilationState::new();
+        let mut nss = Namespaces::new_default();
+        for src in ["(def f (fn [y] y))", "(+ 1 2)"] {
+            let tokens = crate::lexer::tokenize(src).expect("tokenize");
+            let ast = crate::parser::parse(&tokens[..], &nss).expect("parse");
+            IrLoweringContext::new(&mut cs, &mut nss).lower_program(&ast).expect("lowering failed");
+        }
+        assert!(cs.pending_binds.is_empty());
+        assert!(cs.entry_fn_id.is_some());
     }
 }
 
