@@ -57,6 +57,8 @@ pub struct CompilationState {
     pub finished_functions: HashSet<FunctionId>,
     #[cfg(test)]
     pub refcount_passes: HashMap<FunctionId, u32>,
+    #[cfg(test)]
+    pub type_applications: HashMap<FunctionId, u32>,
 
     pub native_libs: NativeLibs,
     pub native_functions: HashMap<SymbolId, NativeFunction>,
@@ -122,6 +124,8 @@ impl CompilationState {
             finished_functions: HashSet::new(),
             #[cfg(test)]
             refcount_passes: HashMap::new(),
+            #[cfg(test)]
+            type_applications: HashMap::new(),
             native_libs: NativeLibs::new(),
             native_functions: HashMap::new(),
             native_cifs: Vec::new(),
