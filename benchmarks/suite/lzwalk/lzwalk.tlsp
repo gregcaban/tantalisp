@@ -1,0 +1,7 @@
+;; lzwalk — the same pipeline as lzfused, stepped with empty?/first/rest
+;; (lazy-seqs.md §3.2 "seq walk", gate 21). Today the walk is over a realized
+;; list. With views it steps two cursors per element: measured 2–5x, and the
+;; cost typed views (V8) are meant to remove.
+(def xs (into (list) (range 20000)))
+(defn walk-sum [s acc] (if (empty? s) acc (recur (rest s) (+ acc (first s)))))
+(def main (fn [] (walk-sum (filter even? (map inc xs)) 0)))

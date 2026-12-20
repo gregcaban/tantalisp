@@ -1,0 +1,4 @@
+;; lzrange — create and reduce a range (lazy-seqs.md §6 "Sources"). Today:
+;; a 20 000-cell list built by a non-tail-recursive helper, then walked.
+;; With the Range cursor: no list, and the Reducible row is a counting loop.
+(def main (fn [] (reduce + 0 (range 20000))))

@@ -1,0 +1,4 @@
+;; lzfor — `for` with :when, consumed by reduce (lazy-seqs.md §12). It
+;; expands to filter + map, so it should cost what lzfused costs.
+(def xs (into (list) (range 20000)))
+(def main (fn [] (reduce + 0 (for [x xs :when (even? x)] (* x x)))))

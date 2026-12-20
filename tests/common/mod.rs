@@ -78,3 +78,6 @@ pub fn assert_no_crash(expr: &str) {
     let (ok, out) = run(expr);
     assert!(ok, "tantalisp crashed evaluating `{expr}`\n--- stdout ---\n{out}");
 }
+
+/// Harness for the lazy-sequence suite: timeouts, traps, diagnostics, RSS.
+pub mod lazy;

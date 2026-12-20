@@ -7834,4 +7834,124 @@ mod codegen_test {
         }
         assert!(lisp.eval(r#"(double "a")"#).is_err());
     }
+
+    // ===== Lazy sequences: what holds a reference (lazy-seqs.md §7, §11; gate 17) =====
+    //
+    // Here, not in tests/lazy_*.rs, because `global_refcount` is crate-private.
+    // These fail until the lazy-seq phases land (docs/lazy-seqs-test-plan.md).
+
+    #[test]
+    fn lazy_seq_releases_its_thunk_once_realized() {
+        // Gate 17: "After (first s), a string captured by s's body has the
+        // refcount it had before s was created". Clojure's `fn = null`,
+        // Lean's closure release: a realized cell holds its value and
+        // nothing of its producer.
+        let mut lisp = new_full_lisp();
+        lisp.eval(r#"(def big (str "a" "b"))"#).unwrap();
+        let s0 = lisp.global_refcount("big").unwrap();
+        lisp.eval("(def s (let [x big] (lazy-seq (list (count x)))))").unwrap();
+        assert_eq!(lisp.global_refcount("big").unwrap(), s0 + 1, "the pending thunk captures x");
+        assert_eq!(lisp.eval("(first s)").unwrap(), "2");
+        assert_eq!(lisp.global_refcount("big").unwrap(), s0, "the realized cell still holds its thunk");
+        for form in ["(first s)", "(rest s)", "(empty? s)", "(count s)", "(into [] s)", "(realized? s)", "(str s)"] {
+            lisp.eval(form).unwrap();
+            assert_eq!(lisp.global_refcount("big").unwrap(), s0, "{form} moved big's refcount");
+        }
+    }
+
+    #[test]
+    fn lazy_seq_holds_what_its_value_holds_until_it_is_dropped() {
+        // Gate 17's positive control: the same shape, but the realized VALUE
+        // retains the string, so the count must stay up. If this reads s0 the
+        // probe is not seeing references at all.
+        let mut lisp = new_full_lisp();
+        lisp.eval(r#"(def big (str "a" "b"))"#).unwrap();
+        let s0 = lisp.global_refcount("big").unwrap();
+        lisp.eval("(def s (let [x big] (lazy-seq (list x))))").unwrap();
+        assert_eq!(lisp.global_refcount("big").unwrap(), s0 + 1);
+        assert_eq!(lisp.eval("(count (first s))").unwrap(), "2");
+        assert_eq!(lisp.global_refcount("big").unwrap(), s0 + 1, "the realized list holds the string");
+        lisp.eval("(def s nil)").unwrap();
+        assert_eq!(lisp.global_refcount("big").unwrap(), s0, "dropping the cell releases what it realized");
+    }
+
+    #[test]
+    fn a_pending_lazy_seq_that_is_dropped_releases_its_captures() {
+        let mut lisp = new_full_lisp();
+        lisp.eval(r#"(def big (str "a" "b"))"#).unwrap();
+        let s0 = lisp.global_refcount("big").unwrap();
+        lisp.eval("(def s (let [x big] (lazy-seq (list x))))").unwrap();
+        assert_eq!(lisp.global_refcount("big").unwrap(), s0 + 1);
+        lisp.eval("(def s nil)").unwrap();
+        assert_eq!(lisp.global_refcount("big").unwrap(), s0, "a never-forced cell leaked its thunk");
+    }
+
+    #[test]
+    fn every_cell_of_a_cached_view_releases_its_producer() {
+        // The cells `lazy-value` makes (§7, "the cached form") are lazy-seqs
+        // too: once the chain is realized to its end, nothing of the view or
+        // of the function it held is left alive.
+        let mut lisp = new_full_lisp();
+        lisp.eval(r#"(def big (str "a" "b"))"#).unwrap();
+        let s0 = lisp.global_refcount("big").unwrap();
+        lisp.eval("(def s (let [x big] (lazy-seq (map (fn [e] (+ e (count x))) (list 1 2 3)))))").unwrap();
+        assert_eq!(lisp.global_refcount("big").unwrap(), s0 + 1);
+        assert_eq!(lisp.eval("(first s)").unwrap(), "3");
+        assert_eq!(lisp.global_refcount("big").unwrap(), s0 + 1, "the unrealized tail still needs the function");
+        assert_eq!(lisp.eval("(into [] s)").unwrap(), "[3 4 5]");
+        assert_eq!(lisp.eval("(empty? (rest (rest (rest s))))").unwrap(), "true");
+        assert_eq!(lisp.global_refcount("big").unwrap(), s0, "a fully realized chain still holds its view");
+    }
+
+    #[test]
+    fn a_view_holds_its_function_and_source_and_nothing_it_produced() {
+        // §11 "Views retain nothing": traversing a view, any number of times
+        // and by any consumer, neither leaks nor drops a reference.
+        let mut lisp = new_full_lisp();
+        lisp.eval(r#"(def big (str "a" "b"))"#).unwrap();
+        lisp.eval(r#"(def src (list (str "c" "d") (str "e" "f")))"#).unwrap();
+        let s0 = lisp.global_refcount("big").unwrap();
+        lisp.eval("(def v (let [x big] (map (fn [e] (str e x)) src)))").unwrap();
+        assert_eq!(lisp.global_refcount("big").unwrap(), s0 + 1, "the view's function captures x");
+        for form in ["(first v)", "(rest v)", "(count v)", "(into [] v)", "(reduce (fn [a e] (+ a (count e))) 0 v)",
+                     "(str v)", "(doall v)", "(first (rest v))", "(= v v)", "(into [] (filter string? v))",
+                     "(into [] (take 1 v))", "(last v)", "(seq v)", "(empty? v)"] {
+            for _ in 0..3 {
+                lisp.eval(form).unwrap();
+            }
+            assert_eq!(lisp.global_refcount("big").unwrap(), s0 + 1, "{form} moved big's refcount");
+        }
+        lisp.eval("(def v nil)").unwrap();
+        assert_eq!(lisp.global_refcount("big").unwrap(), s0, "dropping the view releases its function");
+    }
+
+    // Ignored, unlike its neighbours: before P2 `(cons h (seq tail))` builds an
+    // improper cell and freeing it panics inside `free_lisp_val`, which aborts
+    // this whole test binary instead of failing one test. Un-ignore with P2.
+    //     cargo test --lib a_cons_record -- --ignored --test-threads=1
+    #[test]
+    #[ignore = "aborts the lib test binary until lazy-seqs P2 (cons onto a seq corrupts the heap today)"]
+    fn a_cons_record_holds_its_head_and_tail_once() {
+        // P2 (§8): the new `Cons` path through `cons`, for a typed tail and
+        // for the runtime choice on an `Any` tail.
+        let mut lisp = new_full_lisp();
+        lisp.eval(r#"(def h (str "a" "b"))"#).unwrap();
+        lisp.eval("(def tail [1 2 3])").unwrap();
+        let h0 = lisp.global_refcount("h").unwrap();
+        let t0 = lisp.global_refcount("tail").unwrap();
+        lisp.eval("(def c (cons h (seq tail)))").unwrap();
+        assert_eq!(lisp.global_refcount("h").unwrap(), h0 + 1);
+        assert_eq!(lisp.global_refcount("tail").unwrap(), t0 + 1);
+        for form in ["(first c)", "(rest c)", "(count c)", "(into [] c)", "(str c)", "(empty? c)", "(= c c)",
+                     "(first (cons h tail))", "(count (cons h (seq tail)))", "((fn [x t] (count (cons x t))) h tail)"] {
+            for _ in 0..3 {
+                lisp.eval(form).unwrap();
+            }
+            assert_eq!(lisp.global_refcount("h").unwrap(), h0 + 1, "{form} moved h's refcount");
+            assert_eq!(lisp.global_refcount("tail").unwrap(), t0 + 1, "{form} moved tail's refcount");
+        }
+        lisp.eval("(def c nil)").unwrap();
+        assert_eq!(lisp.global_refcount("h").unwrap(), h0);
+        assert_eq!(lisp.global_refcount("tail").unwrap(), t0);
+    }
 }

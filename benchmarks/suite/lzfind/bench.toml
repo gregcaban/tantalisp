@@ -1,0 +1,7 @@
+name = "lzfind"
+tags = ["lazyseq"]
+expected = "11"
+warmup = 3
+iters = 10
+timeout_secs = 120
+status = "ok"
