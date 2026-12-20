@@ -55,6 +55,14 @@ pub struct CompilationState {
     /// emission. The entry point is never a member, because it keeps
     /// `FunctionId(0)` while its body is new on every form.
     pub finished_functions: HashSet<FunctionId>,
+
+    /// The backward solver's answer for each original, recorded once, on the
+    /// form that defines it: the parameter types its body implies when every
+    /// one of them is determined, `None` otherwise. Nothing is specialized
+    /// from it until a call asks.
+    pub backward_solutions: HashMap<FunctionId, Option<Vec<Type>>>,
+    #[cfg(test)]
+    pub backward_solver_runs: u32,
     #[cfg(test)]
     pub refcount_passes: HashMap<FunctionId, u32>,
     #[cfg(test)]
@@ -122,6 +130,9 @@ impl CompilationState {
             eval_counter: 0,
             entry_fn_id: None,
             finished_functions: HashSet::new(),
+            backward_solutions: HashMap::new(),
+            #[cfg(test)]
+            backward_solver_runs: 0,
             #[cfg(test)]
             refcount_passes: HashMap::new(),
             #[cfg(test)]
@@ -336,12 +347,6 @@ impl CompilationState {
         self.specialization_cache.retain(|_, clone_id| !dynamic_clones.contains(clone_id));
     }
 
-    /// Has any specialization of this ORIGINAL been created (at any arg types
-    /// or ABI)? Distinct from `clone_origins`, which answers the reverse.
-    pub(crate) fn has_specialization_of(&self, original: FunctionId) -> bool {
-        self.specialization_cache.keys().any(|k| k.func() == original)
-    }
-
     /// Arg types and function identities for a call site's SSA args.
     fn call_arg_info(&self, args: &[SsaId]) -> (Vec<Type>, Vec<Option<FunctionId>>) {
         let arg_types = args.iter()
@@ -506,17 +511,35 @@ impl SpecKey {
     /// monomorphization gate. Analysis and `rewrite_calls` must BOTH go through
     /// this one: if their gates drift, the rewrite looks up a key analysis never
     /// created and the call silently stays indirect.
+    ///
+    /// One kind of argument passes without being concrete: one bound for a
+    /// parameter the callee declares with a protocol, when the backward
+    /// solver determined every parameter of the callee. The key then carries
+    /// the bound, which names the generic clone.
     pub(crate) fn for_concrete_call(
         cs: &CompilationState,
         func: FunctionId,
         args: &[SsaId],
         abi: SpecAbi,
     ) -> Option<SpecKey> {
-        let (arg_types, arg_fn_ids) = cs.call_arg_info(args);
+        let (mut arg_types, arg_fn_ids) = cs.call_arg_info(args);
         let original = cs.original_of(func);
-        let arity_ok = cs.functions.get(&original).is_none_or(|f| f.params.len() == args.len());
-        (arity_ok && arg_types.iter().all(Type::is_concrete))
-            .then(|| SpecKey::new(original, &arg_types, &arg_fn_ids, abi))
+        let callee = cs.functions.get(&original);
+        if callee.is_some_and(|f| f.params.len() != args.len()) {
+            return None;
+        }
+        let solved = cs.backward_solutions.get(&original).and_then(|s| s.as_ref());
+        for (i, ty) in arg_types.iter_mut().enumerate() {
+            if ty.is_concrete() {
+                continue;
+            }
+            let declared = callee.map(|f| f.params[i].ty());
+            match (solved.and_then(|s| s.get(i)), declared) {
+                (Some(bound @ Type::Protocol(..)), Some(Type::Protocol(..))) => *ty = bound.clone(),
+                _ => return None,
+            }
+        }
+        Some(SpecKey::new(original, &arg_types, &arg_fn_ids, abi))
     }
 }
 

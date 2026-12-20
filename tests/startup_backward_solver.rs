@@ -31,14 +31,17 @@ mod new_behaviour {
     fn fn_type_still_reports_the_implied_parameter_type_before_any_call() {
         // "fn-type on an uncalled function still answers with the parameter
         // types the body implies, from the stored solver answer. It lists
-        // no specialisation." Where in the map the answer goes is not
-        // specified (test plan, open question Q7), so look for it anywhere.
+        // no specialisation." The answer is under `:implied-params`: one
+        // type name per parameter, nil when the body does not pin them all.
         let mut s = minimal();
         s.run("(defnative cos [x@F64] F64)");
         s.run("(def deg (fn [x] (* (cos x) 57.3)))");
         assert_eq!(spec_count(&mut s, "deg"), "0");
-        let report = s.run("(fn-type deg)");
-        assert!(report.contains("Float"), "the solver's answer (Float) is missing from: {report}");
+        s.is("(get (fn-type deg) :implied-params)", "[Float]");
+        s.run("(def open (fn [xs] (first xs)))");
+        s.is("(get (fn-type open) :implied-params)", "nil");
+        s.is("(deg 0.0)", "57.3");
+        s.is("(get (fn-type deg) :implied-params)", "[Float]");
     }
 
     #[test]
@@ -78,8 +81,7 @@ mod new_behaviour {
         s.run("(defnative free [p@Ptr] Void)");
         s.run("(def release (fn [p] (free p)))");
         assert_eq!(spec_count(&mut s, "release"), "0");
-        let report = s.run("(fn-type release)");
-        assert!(report.contains("CPtr"), "the solver's answer (CPtr) is missing from: {report}");
+        s.is("(get (fn-type release) :implied-params)", "[CPtr]");
     }
 
     #[test]

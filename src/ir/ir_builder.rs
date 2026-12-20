@@ -1299,6 +1299,10 @@ impl<'n> IrLoweringContext<'n> {
     /// lowered, because `f` was def'd (and specialized) on an earlier form.
     /// So it resolves here and lowers as an ordinary map literal.
     ///
+    /// `:implied-params` is the backward solver's stored answer: one type
+    /// name per parameter when the body pins them all, nil otherwise. It is
+    /// there from the definition on; `:specializations` fills at calls.
+    ///
     /// The point of it is the `:self-calls` counts. Both reverted `bake_for`
     /// attempts regressed fib from 2.4 ms to 413 ms by turning a `DirectCall`
     /// self-call into runtime dispatch, and BOTH were caught only by the
@@ -1345,9 +1349,17 @@ impl<'n> IrLoweringContext<'n> {
         // pin.
         let impls = self.fn_type_impls(ns, sym, sym_id)?;
 
+        let implied_params = match self.compilation_state.backward_solutions.get(&original) {
+            Some(Some(params)) => SExpr::Vector(params.iter()
+                .map(|t| SExpr::String(self.namespaces.display_type(t)))
+                .collect()),
+            _ => SExpr::symbol("nil"),
+        };
+
         let report = SExpr::Map(vec![
             (kw("name"), kw(sym)),
             (kw("original"), self.fn_type_entry(original, original, sym_id, None)?),
+            (kw("implied-params"), implied_params),
             (kw("specializations"), SExpr::Vector(spec_entries)),
             (kw("impls"), SExpr::Vector(impls)),
         ]);

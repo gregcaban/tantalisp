@@ -3298,6 +3298,7 @@ mod codegen_test {
         // unchanged, and is in fact shown better by a concrete answer.
         let mut lisp = new_bare();
         lisp.eval("(def f (fn [s@(Seq Int)] (first s)))").unwrap();
+        assert_eq!(lisp.eval("(f (first (list (list 7 8) \"ab\")))").unwrap(), "7");
         let dests = bounded_clone_method_dests(&lisp);
         assert_eq!(dests, vec!["Int"],
             "(first s) must type as Int, the declared T with T bound");
@@ -3313,6 +3314,7 @@ mod codegen_test {
         // wrong would substitute Seq's Int into a variable that isn't Seq's.
         let mut lisp = new_bare();
         lisp.eval("(def f (fn [s@(Seq Int)] (nth s 0)))").unwrap();
+        assert_eq!(lisp.eval("(f (first (list (list 7 8) \"ab\")))").unwrap(), "7");
         let dests = bounded_clone_method_dests(&lisp);
         assert_eq!(dests, vec!["Any"],
             "an unrelated protocol's variable must not bind to Seq's argument");
@@ -4113,6 +4115,34 @@ mod codegen_test {
         cs.set_ssa_type(param, Type::String);
         crate::ir::type_applicator::TypeApplicator::check_finished(
             cs, namespaces, &std::collections::HashMap::new(), &[original]);
+    }
+
+    #[test]
+    fn the_backward_solver_runs_once_per_function_and_mints_nothing() {
+        let mut lisp = new_lisp();
+        lisp.eval("(defnative cos [x@F64] F64)").unwrap();
+        lisp.eval("(def deg (fn [x] (* (cos x) 57.3)))").unwrap();
+        lisp.eval("(def open (fn [xs] (first xs)))").unwrap();
+        for i in 0..10 {
+            assert_eq!(lisp.eval(&format!("(+ {i} 1)")).unwrap(), (i + 1).to_string());
+        }
+        let Tantalisp { namespaces, backend, .. } = &lisp;
+        let Backend::Jit { cs, .. } = backend else { panic!("JIT expected") };
+        let originals = cs.functions.iter()
+            .filter(|(id, f)| !f.is_entry_point() && !cs.clone_origins.contains_key(id))
+            .count();
+        assert_eq!(cs.backward_solver_runs as usize, originals);
+        assert_eq!(cs.backward_solutions.len(), originals);
+
+        let deg = cs.lookup_global_binding(&namespaces.resolve("deg").unwrap())
+            .and_then(|b| b.function_id)
+            .expect("deg is a function");
+        assert_eq!(cs.backward_solutions[&deg], Some(vec![Type::Float]));
+        assert!(!cs.clone_origins.values().any(|original| *original == deg), "no clone before a call");
+        let open = cs.lookup_global_binding(&namespaces.resolve("open").unwrap())
+            .and_then(|b| b.function_id)
+            .expect("open is a function");
+        assert!(cs.backward_solutions.contains_key(&open));
     }
 
     #[test]
@@ -6180,10 +6210,12 @@ mod codegen_test {
         let mut lisp = new_bare();
         lisp.eval("(defnative cos [x@F64] F64)").unwrap();
         lisp.eval("(def deg (fn [x] (* (cos x) 57.3)))").unwrap();
+        assert_eq!(lisp.eval("(first (get (fn-type deg) :implied-params))").unwrap(), "Float");
+        assert_eq!(lisp.eval("(count (get (fn-type deg) :specializations))").unwrap(), "0");
+        assert_eq!(lisp.eval("(deg 0.0)").unwrap(), "57.3");
         lisp.eval("(def s (first (get (fn-type deg) :specializations)))").unwrap();
         assert_eq!(lisp.eval("(get (first (get s :params)) :type)").unwrap(), "Float");
         assert_eq!(lisp.eval("(get (first (get s :params)) :rep)").unwrap(), ":Native");
-        assert_eq!(lisp.eval("(deg 0.0)").unwrap(), "57.3");
     }
 
     #[test]
@@ -6965,9 +6997,8 @@ mod codegen_test {
         let mut lisp = new_bare();
         lisp.eval("(defnative free [p@Ptr] Void)").unwrap();
         lisp.eval("(def release (fn [p] (free p)))").unwrap();
-        lisp.eval("(def s (first (get (fn-type release) :specializations)))").unwrap();
-        assert_eq!(lisp.eval("(get (first (get s :params)) :type)").unwrap(), "CPtr");
-        assert_eq!(lisp.eval("(get (first (get s :params)) :rep)").unwrap(), ":Boxed");
+        assert_eq!(lisp.eval("(first (get (fn-type release) :implied-params))").unwrap(), "CPtr");
+        assert_eq!(lisp.eval("(count (get (fn-type release) :specializations))").unwrap(), "0");
     }
 
     #[test]
