@@ -1,7 +1,7 @@
-;; Fixture for tests/startup_load_order.rs: every kind of top-level form the
-;; startup-cost proposal treats differently, each depending on the ones above
-;; it having been EVALUATED (not just parsed) by the time it is reached.
-(in-ns tests.fixtures.startup_lib)
+;; Fixture for tests/load_order.rs: every kind of top-level form, each
+;; depending on the ones above it having been EVALUATED (not just parsed) by
+;; the time it is reached.
+(in-ns tests.fixtures.load_order_lib)
 
 ;; a declaration
 (def scale (fn [x] (* x 10)))
