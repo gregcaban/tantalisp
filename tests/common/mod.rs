@@ -8,6 +8,8 @@
 //! assertion instead of taking the whole test binary down.
 #![allow(dead_code)] // each test crate uses a different subset of this harness
 
+pub mod session;
+
 use std::io::Write;
 use std::process::{Command, Stdio};
 

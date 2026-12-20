@@ -1,18 +1,11 @@
-//! Shared harness for the `startup_*` test binaries, which cover
-//! `proposals/startup-cost.md` (test plan: `proposals/startup-cost-test-plan.md`).
+//! Shared harness for the integration tests: one REPL session, Lisp source
+//! in, printed result (or error) out.
 //!
-//! Every test is a Lisp source string in, a printed result (or an error) out.
-//! Nothing here reads compiler internals, so the tests survive the rewrite the
-//! proposal describes.
+//! Nothing here reads compiler internals; tests assert only on what the REPL
+//! prints.
 //!
-//! Each test file has up to three modules:
-//!
-//! * `new_behaviour` — what the proposal introduces. FAILS on `feat/atoms`.
-//! * `guard` — semantics the proposal must not change. Passes today and must
-//!   keep passing after each of the five changes.
-//! * `known_gaps` — `#[ignore]`d. Behaviour where Tantalisp disagrees with
-//!   Clojure / Common Lisp today and the proposal does not promise a fix.
-//!   Listed so the gap is visible and the test is ready.
+//! A test file may have a `known_gaps` module: `#[ignore]`d tests for places
+//! where Tantalisp differs from Clojure or Common Lisp.
 //!
 //! Run with `--test-threads=1` (LLVM is not thread-safe within one process).
 #![allow(dead_code)] // each test binary uses a different subset
@@ -29,7 +22,7 @@ pub fn minimal() -> Session {
     Session(Tantalisp::new_minimal_prelude(false, false, false).expect("init with minimal prelude"))
 }
 
-/// A session with the whole prelude. Slow on `feat/atoms`; use only where the
+/// A session with the whole prelude. Slow to construct; use only where the
 /// prelude's own macros are the subject.
 pub fn full() -> Session {
     Session(Tantalisp::new(false, false, false).expect("init with full prelude"))
