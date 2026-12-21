@@ -7939,6 +7939,18 @@ mod codegen_test {
     }
 
     #[test]
+    fn a_call_chain_that_nearly_fills_the_stack_is_a_trap_and_the_session_goes_on() {
+        let mut lisp = new_lisp();
+        lisp.eval("(deftype Wrap [inner])").unwrap();
+        lisp.eval("(extend-type Wrap (Seq Any) (first [w] (first (.inner w))) (rest [w] w) (empty? [w] false))").unwrap();
+        lisp.eval("(defn wrap-n [n@Int acc] (if (> n 0) (recur (- n 1) (Wrap. acc)) acc))").unwrap();
+        assert_eq!(lisp.eval("(first (wrap-n 300 (list 7)))").unwrap(), "7");
+        let err = lisp.eval("(first (wrap-n 500000 (list 7)))").unwrap_err().to_string();
+        assert!(err.contains("stack depth exceeded") && err.contains("doall"), "{err}");
+        assert_eq!(lisp.eval("(first (wrap-n 300 (list 7)))").unwrap(), "7");
+    }
+
+    #[test]
     fn comparing_a_seq_record_leaves_its_elements_refcounts_unchanged() {
         let mut lisp = new_lisp();
         lisp.eval("(def k (str \"a\" \"b\"))").unwrap();
