@@ -21,7 +21,7 @@ is deliberately out of scope live in `proposals/core-stdlib.md`.
 | --- | --- |
 | `'()` **is** `nil` | The empty list is falsey and identical to nil. `(if '() :y :n)` → `:n`. Nil-punning is the `Seq` protocol's law here. |
 | `rest` ≡ `next` | Both nil-pun at the end of a sequence. |
-| No laziness | `repeat`, `repeatedly`, `iterate` and `cycle` all take a **count** first: `(repeat 3 :x)`, `(iterate 4 inc 0)`. Infinite sequences are not expressible. |
+| Lazy sources | `(range …)`, `(repeat x)`, `(iterate f x)` and `(cycle coll)` are lazy and may be infinite; see [Generate](#generate-lazy-sources). `repeat-n` is Clojure's `(repeat n x)`. `repeatedly` still takes a count first and builds a list. |
 | `(= 2 2.0)` is `false` | `=` is type-strict. Use `==` for numeric comparison across Int/Float. |
 | `vec` is Clojure's `vector` | `(vec 1 2 3)` → `[1 2 3]`. To convert a collection, use `(into [] coll)`. `vector` is also defined as the same constructor. |
 | `case` is O(n) | It expands to a `cond` of `=` tests, not a jump table. Semantics are Clojure's. |
@@ -191,7 +191,10 @@ set, or your own type.
 (dotimes [i 3] (println i))
 ```
 
-`doall` and `dorun` exist and are no-ops — evaluation is eager.
+`(doall coll)` answers a realized sequence: a list, vector, string, map or
+set is itself, and a lazy source is a new list of its elements
+(`(doall (range 5))` is a `List<Int>`). `(dorun coll)` traverses for effect
+and answers nil.
 
 ### Search and test
 
@@ -216,16 +219,36 @@ set, or your own type.
 
 Merge sort, driven by `Ord`'s `<` — so it sorts anything with an `Ord` impl.
 
-### Generate (count first — no laziness)
+### Generate (lazy sources)
 
 ```clojure
+(range)                                 ; 0 1 2 … without end
 (range 5)                               ; => (0 1 2 3 4)
-(range-from 2 5)                        ; => (2 3 4)
-(range-step 0 10 3)                     ; => (0 3 6 9)
-(repeat 3 :x)                           ; => (:x :x :x)
-(repeatedly 3 f) (iterate 4 inc 0) (cycle 5 [1 2])
+(range 2 5)                             ; => (2 3 4)
+(range 0 10 3)                          ; => (0 3 6 9)
+(range 5 0 -2)                          ; => (5 3 1)
+(repeat :x)                             ; :x :x :x … without end
+(repeat-n 3 :x)                         ; => (:x :x :x)
+(iterate inc 0)                         ; 0 1 2 … ; f must be free of side effects
+(cycle [1 2])                           ; 1 2 1 2 … ; (cycle []) is ()
+(repeatedly 3 f)                        ; a list, built now
 (tree-seq branch? children node)
 ```
+
+A source is a small record (`Range`, `Naturals`, `Repeat`, `Iterate`,
+`Cycle`), not a list: creating one does no work, whatever its length, and
+`(count (range 1000000000))` answers at once. It prints, counts and compares
+as the sequence of its elements, and `(first (range n))` is an `Int` to the
+type system. Take a bounded piece of an unbounded one with `take`.
+
+- `(into [] (range n))` and `(doall (range n))` are the eager collections.
+- `(lazy? x)` says whether a value is a lazy seq.
+- `range-from` and `range-step` are the functions behind the two- and
+  three-argument calls and still work under those names.
+- The counted forms `(iterate n f x)` and `(cycle n coll)` are gone:
+  write `(take n (iterate f x))`.
+- Under `--interpreter`, `range` builds a list and the unbounded sources are
+  an error.
 
 ---
 

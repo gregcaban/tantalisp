@@ -2,4 +2,6 @@
 ;; reduce + 0.0 over a range forces the + PrimOp to specialize against the
 ;; Float accumulator on every step, exercising the same machinery verified by
 ;; the `(reduce + 0.0 (list 1.5 2.5))` => 4.0 landmark in the M2/M3 handoff.
-(def main (fn [] (reduce + 0.0 (range 8000))))
+;; `(range n)` is a lazy source; `doall` collects it into a List<Int>, so this
+;; keeps measuring the reduce over a typed list (lazy-seqs.md §14).
+(def main (fn [] (reduce + 0.0 (doall (range 8000)))))

@@ -13,4 +13,7 @@
 ;; not manifest as a hard failure in this test.
 (def inc1 (fn [a] (+ a 1)))
 (def big (fn [x] (> x 1250)))
-(def main (fn [] (sum (map inc1 (filter big (range 5000))))))
+;; `(range n)` is a lazy source; `doall` collects it into a List<Int>, so this
+;; keeps measuring the eager pipeline over a typed list (lazy-seqs.md §14).
+;; The lazy pipeline is measured by the lz* benchmarks.
+(def main (fn [] (sum (map inc1 (filter big (doall (range 5000)))))))

@@ -578,6 +578,11 @@ pub struct CodeGen<'ctx> {
     callables_registered_below: u32,
     #[cfg(test)]
     pub(crate) fail_next_emission: bool,
+    /// The form being compiled is a `def`: its value is not traversed to
+    /// display it when it is a lazy seq.
+    pub(crate) result_is_a_def: bool,
+    /// `CompilationState::seq_record_types`, as of the batch being emitted.
+    seq_record_types: std::collections::HashSet<crate::ir::ir_types::TypeId>,
     builder: Builder<'ctx>,
     // Middle-end pass target — LLVM runs no IR passes without one (the engine's
     // OptimizationLevel only tunes backend codegen).
@@ -808,7 +813,23 @@ impl<'ctx> CodeGen<'ctx> {
                 bail!("JIT returned null pointer");
             }
             // The form's result is ours (+1): display it, then release it.
-            let shown = lisp_val_to_string(lisp_val_ptr);
+            let shown = if !runtime::is_lazy_seq_record(lisp_val_ptr) {
+                lisp_val_to_string(lisp_val_ptr)
+            } else if self.result_is_a_def {
+                Ok("#<lazy seq>".to_string())
+            } else {
+                match runtime::repl_show_lazy(lisp_val_ptr) {
+                    Some(s) => {
+                        let shown = lisp_val_to_string(s);
+                        lisp_val_decref(s);
+                        shown
+                    }
+                    None => match runtime::take_runtime_error() {
+                        Some(err) => Err(anyhow!(err)),
+                        None => lisp_val_to_string(lisp_val_ptr),
+                    },
+                }
+            };
             lisp_val_decref(lisp_val_ptr);
             shown
             // let res = lisp_val_ptr ;
@@ -1254,6 +1275,8 @@ impl<'ctx> CodeGen<'ctx> {
             callables_registered_below: 0,
             #[cfg(test)]
             fail_next_emission: false,
+            result_is_a_def: false,
+            seq_record_types: std::collections::HashSet::new(),
             builder,
             ptr_type,
             lisp_val_type,
@@ -1422,6 +1445,9 @@ impl<'ctx> CodeGen<'ctx> {
     }
 
     fn emit_ns(&mut self, jit: &mut LLJit, cs: &mut CompilationState) -> Result<String> {
+        if self.seq_record_types.len() != cs.seq_record_types.len() {
+            self.seq_record_types = cs.seq_record_types.clone();
+        }
         for (_, nat_fn) in &cs.native_functions {
             jit.ensure_absolute_symbol(&nat_fn.native_symbol(), nat_fn.addr)?;
         }
@@ -4559,8 +4585,19 @@ the function batch was discarded and the session continues", f.name);
             Type::Int | Type::Float | Type::Char | Type::String | Type::Function { .. }
             // A SumT value is some record variant — records are never
             // nil/false, so a sum-typed value is statically truthy too.
-            | Type::Record { .. } | Type::SumT(_) | Type::Array(_) =>
+            | Type::SumT(_) | Type::Array(_) =>
                 Ok(self.ctx.bool_type().const_int(1, false)),
+            // A record that is a sequence (a range, a view, a lazy seq) in
+            // condition position is the same mistake as a bare collection.
+            Type::Record { tid, .. } if self.seq_record_types.contains(tid) => {
+                let msg = format!(
+                    "condition of type {ty} is always truthy — a sequence is \
+                     never nil/false, whether or not it has elements. If this \
+                     asks whether it has elements, use `(not (empty? …))`.");
+                self.warn(msg);
+                Ok(self.ctx.bool_type().const_int(1, false))
+            }
+            Type::Record { .. } => Ok(self.ctx.bool_type().const_int(1, false)),
             // An atom is truthy whatever it holds, so a bare atom in
             // condition position is almost always a missing deref.
             Type::Atom(_) => {

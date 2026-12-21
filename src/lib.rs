@@ -49,7 +49,7 @@ pub const MINIMAL_PRELUDE: &[&str] = &[
     "drop-helper", "drop",
     "any-helper", "any",
     "all-helper", "all",
-    "range-helper", "range",
+    "range-all", "range-to", "range-from", "range-step", "range",
     // the later one-liners tests reach for
     "not", "inc", "dec",
     "second", "ffirst", "fnext",
@@ -347,7 +347,11 @@ impl<'l> Tantalisp<'l> {
                 if defines_macro && expanded == SExpr::quoted(SExpr::empty()) {
                     return Ok(SExpr::empty().to_string());
                 }
+                let is_def = matches!(&expanded,
+                    SExpr::List(xs) if matches!(xs.first(), Some(SExpr::Symbol(_, head)) if head == "def"));
                 lower_to_ir(cs, &mut self.namespaces, &[expanded], self.debug_mode)?;
+
+                codegen.result_is_a_def = is_def;
 
                 codegen.repl_compile(jit, cs, tantalisp_ptr)
             }
@@ -424,6 +428,15 @@ impl<'l> Tantalisp<'l> {
                     None => self.eval_source(&prelude_source).map(|_| ()),
                     Some(names) => self.eval_selected_forms(&prelude_source, names),
                 };
+                // The interpreter has no records (core.tlsp is JIT-only), so
+                // it keeps eager definitions of what the prelude builds on them.
+                let result = result.and_then(|_| match self.backend {
+                    Backend::Interpreted(_) => {
+                        const INTERPRETER_PRELUDE: &str = include_str!("../prelude-interp.tlsp");
+                        self.eval_source(INTERPRETER_PRELUDE).map(|_| ())
+                    }
+                    Backend::Jit { .. } => Ok(()),
+                });
                 self.print_ir = saved_print_ir;
                 self.namespaces.set_current(&saved);
                 result?;
@@ -467,7 +480,7 @@ impl<'l> Tantalisp<'l> {
         let SExpr::List(items) = form else { return None };
         match &items[..] {
             [SExpr::Symbol(_, head), SExpr::Symbol(_, name), ..]
-                if head == "def" || head == "defn" || head == "defmacro" => Some(name),
+                if head == "def" || head == "defn" || head == "defmacro" || head == "def-arities" => Some(name),
             _ => None,
         }
     }

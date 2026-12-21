@@ -54,6 +54,13 @@ pub struct CompilationState {
     /// form emitted no instruction for them; the driver stores a closure for
     /// each (`CodeGen::bind_declarations`) before anything else runs.
     pub pending_binds: Vec<(SymbolId, FunctionId)>,
+    /// `def-arities`: for a global, the function a direct call with a given
+    /// number of arguments goes to instead, as (argument count, namespace, name).
+    pub arity_aliases: HashMap<SymbolId, Vec<(usize, String, String)>>,
+    /// Record types that are sequences: each has its own row of core's
+    /// `first`. A value of one is never falsy, and in condition position it
+    /// gets the collection warning.
+    pub seq_record_types: std::collections::HashSet<crate::ir::ir_types::TypeId>,
     /// Set when the form only declared, so no entry function exists: what
     /// the form answers.
     pub declared_answer: Option<DeclaredAnswer>,
@@ -138,6 +145,8 @@ impl CompilationState {
             eval_counter: 0,
             entry_fn_id: None,
             pending_binds: Vec::new(),
+            arity_aliases: HashMap::new(),
+            seq_record_types: std::collections::HashSet::new(),
             declared_answer: None,
             finished_functions: HashSet::new(),
             backward_solutions: HashMap::new(),

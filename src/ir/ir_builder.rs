@@ -5,7 +5,7 @@ use crate::ffi::ffi_types::{CType, read_cbinding, read_cparam, read_ctype};
 use crate::ffi::layout::{FieldSlot, size_align, struct_layout};
 use crate::ffi::call_interface::by_value_cif;
 use crate::ir::compilation_state::{CompilationState, DeclaredAnswer};
-use crate::ir::special_forms::{is_aget, is_alength, is_array, is_aset, is_at_op, is_def, is_defmacro, is_defnative, is_defnativestruct, is_defprotocol, is_defsum, is_deftype, is_do, is_extend_type, is_fn, is_fn_type, is_if, is_in_ns, is_inferred_type, is_let, is_loop, is_make_array, is_match, is_native_load, is_new, is_nil, is_null_ptr, is_prim_op, is_ptr_deref, is_ptr_set, is_quote, is_recur, is_satisfies, is_set_bang, is_special_form};
+use crate::ir::special_forms::{is_aget, is_alength, is_array, is_aset, is_at_op, is_def, is_def_arities, is_defmacro, is_defnative, is_defnativestruct, is_defprotocol, is_defsum, is_deftype, is_do, is_extend_type, is_fn, is_fn_type, is_if, is_in_ns, is_inferred_type, is_let, is_loop, is_make_array, is_match, is_native_load, is_new, is_nil, is_null_ptr, is_prim_op, is_ptr_deref, is_ptr_set, is_quote, is_recur, is_satisfies, is_set_bang, is_special_form};
 use crate::ir::type_applicator::{coerce, CoerceAction};
 use crate::ir::type_reader::read_type_in_scope;
 use crate::ir::ir_types::{Rep, TypeId, TypeRep};
@@ -386,6 +386,9 @@ impl<'n> IrLoweringContext<'n> {
         Some(match items {
             [e, SExpr::Symbol(_, ns_name)] if is_in_ns(e) => self.emit_in_ns(ns_name, declaring),
             [e, SExpr::Symbol(_, var_sym), val] if is_def(e) => self.lower_def(var_sym, val, declaring),
+            [e, SExpr::Symbol(_, name), fns @ ..] if is_def_arities(e) => self.lower_def_arities(name, fns, declaring),
+            [e, ..] if is_def_arities(e) =>
+                Err(anyhow!("def-arities: expected (def-arities name fn …), found {}", SExpr::List(items.to_vec()))),
             [e, SExpr::Symbol(_, ty_name), SExpr::Vector(fields)] if is_deftype(e) =>
                 self.lower_deftype(ty_name, fields, declaring),
             [e, SExpr::Symbol(_, name), SExpr::Vector(fields)] if is_defnativestruct(e) =>
@@ -1393,6 +1396,11 @@ impl<'n> IrLoweringContext<'n> {
                         return_type: TypeRep::boxed(declared_ret.clone()),
                         body: crate::ir::method_table::MethodBody::Function(fn_id),
                     });
+                    if let (Type::Record { tid, .. }, "first") = (&impl_ty, mname.as_str()) {
+                        if self.namespaces.resolve_fqs(CORE_NAMESPACE_NAME, "first") == Some(mid) {
+                            self.compilation_state.seq_record_types.insert(*tid);
+                        }
+                    }
                 }
                 any_impl = true;
                 i += 1;
@@ -2235,10 +2243,41 @@ impl<'n> IrLoweringContext<'n> {
         Ok(FieldSlot { offset: offsets[i], size, ctype })
     }
 
+    /// `(def-arities name f0 f1 …)`: each `f` is a fixed-arity function
+    /// already defined; a direct call of `name` with as many arguments as
+    /// `f` takes is lowered as a call of `f`.
+    fn lower_def_arities(&mut self, name: &str, fns: &[SExpr], declaring: bool) -> Result<Lowered> {
+        let sym_id = self.namespaces
+            .resolve_or_intern("", name)
+            .ok_or_else(|| anyhow!("def-arities: current namespace missing for '{name}'"))?;
+        let ns_name = self.namespaces.current_name.clone();
+        let mut table: Vec<(usize, String, String)> = Vec::new();
+        for f in fns {
+            let SExpr::Symbol(f_ns, f_name) = f else {
+                bail!("def-arities {name}: expected a function name, found {f}");
+            };
+            let f_id = self.resolve_symbol(f_ns, f_name)?;
+            let arity = self.compilation_state.lookup_global_binding(&f_id)
+                .and_then(|b| b.function_id)
+                .and_then(|fid| self.compilation_state.functions.get(&fid))
+                .filter(|func| !func.variadic)
+                .map(|func| func.params.len())
+                .ok_or_else(|| anyhow!("def-arities {name}: {f_name} is not a fixed-arity function"))?;
+            if table.iter().any(|(n, _, _)| *n == arity) {
+                bail!("def-arities {name}: two functions take {arity} argument(s)");
+            }
+            let f_ns = if f_ns.is_empty() { ns_name.clone() } else { f_ns.clone() };
+            table.push((arity, f_ns, f_name.clone()));
+        }
+        self.compilation_state.arity_aliases.insert(sym_id, table);
+        self.nil_answer(declaring)
+    }
+
     fn lower_def(&mut self,  sym: &str,  val_expr: &SExpr, declaring: bool) -> Result<Lowered> {
         let sym_id = self.namespaces
             .resolve_or_intern("", sym)  // "" = current namespace
             .ok_or_else(|| anyhow!("lower_def: current namespace missing for '{}'", sym))?;
+        self.compilation_state.arity_aliases.remove(&sym_id);
 
         // A `fn` literal at top level has no enclosing locals to capture, so
         // the whole form says "bind this symbol to that function".
@@ -3040,6 +3079,15 @@ impl<'n> IrLoweringContext<'n> {
             return self.emit_first_with_default(ns, args[0], args[1]);
         }
 
+        // `(nth coll i default)` is the operator itself, whatever rows the
+        // two-argument method has gained: its runtime walks a seq record.
+        if args.len() == 3 && me.seeded_operator() == Some(Operator::Nth) {
+            let arg_types = args.iter()
+                .map(|id| self.get_ssa_type(*id).map(|tr| tr.ty))
+                .collect::<Result<Vec<Type>>>()?;
+            return self.lower_primop(Operator::Nth, args, &Operator::Nth.result_type_rep(&arg_types));
+        }
+
         let arg_types = args.iter()
             .map(|id| self.get_ssa_type(*id).map(|tr| tr.ty))
             .collect::<Result<Vec<Type>>>()?;
@@ -3116,6 +3164,20 @@ impl<'n> IrLoweringContext<'n> {
     }
 
     fn emit_dynamic_call(&mut self, fun: &SExpr, args: Vec<SsaId>) -> Result<SsaId> {
+
+        // `def-arities`: a direct call of a global with an arity table goes
+        // to the function registered for this argument count.
+        if let SExpr::Symbol(ns, sym) = fun {
+            if !self.env.contains_key(sym) && !is_special_form(sym) && !self.compilation_state.arity_aliases.is_empty() {
+                let alias = self.resolve_symbol(ns, sym).ok()
+                    .and_then(|sid| self.compilation_state.arity_aliases.get(&sid))
+                    .and_then(|table| table.iter().find(|(n, _, _)| *n == args.len()))
+                    .map(|(_, a_ns, a_name)| SExpr::Symbol(a_ns.clone(), a_name.clone()));
+                if let Some(alias) = alias {
+                    return self.emit_dynamic_call(&alias, args);
+                }
+            }
+        }
 
         let func_val = self.lower_expr(fun)?;
         let func_type = self.get_ssa_type(func_val)?;

@@ -393,10 +393,14 @@ fn record_show_string(val: *mut LispValLayout) -> Option<String> {
         let rec_type = t.namespaces.record_type(TypeId(type_id));
         // Only a registered Function row counts — no impl means the default
         // form, silently (Show has no catch-all row by design).
-        match entry.resolve(&[rec_type]) {
-            Resolution::One(mi) if matches!(mi.body, MethodBody::Function(_)) => {}
+        // A record with no row of its own that is a sequence (it has its
+        // own `first`) displays as its elements, through `core/seq-show`.
+        let mid = match entry.resolve(&[rec_type]) {
+            Resolution::One(mi) if matches!(mi.body, MethodBody::Function(_)) => mid,
+            _ if is_seq_record(val) => t.namespaces.resolve_or_intern("core", "seq-show")
+                .filter(|m| t.namespaces.method_entry(*m).is_some())?,
             _ => return None,
-        }
+        };
         let crate::Backend::Jit { codegen, .. } = &t.backend else {
             return None;
         };
@@ -2007,6 +2011,12 @@ fn call_core_method(name: &str, val: *mut LispValLayout) -> Result<*mut LispValL
     Ok(result)
 }
 
+/// A lazy seq as the REPL echoes it: its first hundred elements, through
+/// `core/repl-show`.
+pub fn repl_show_lazy(val: *mut LispValLayout) -> Option<*mut LispValLayout> {
+    call_core_method("repl-show", val).ok()
+}
+
 /// A position in a sequential value. A list and a vector are walked in
 /// place; a seq record is stepped through its own `empty?`/`first`/`rest`.
 enum SeqCursor {
@@ -2297,6 +2307,9 @@ pub extern "C" fn runtime_poly_count(coll: *mut LispValLayout) -> *mut LispValLa
                 }
             }
             TAG_ARRAY => (*((*coll).data as *const ArrayLayout)).len as i64,
+            // A record that is a sequence counts its elements, by walking
+            // (`core/seq-count`); any other record counts its fields.
+            TAG_RECORD if is_seq_record(coll) => return or_raise(call_core_method("seq-count", coll)),
             TAG_RECORD => (*((*coll).data as *const RecordLayout)).field_count as i64,
             _ => 0,
         }
@@ -2343,6 +2356,7 @@ fn poly_first_opt(coll: *mut LispValLayout) -> Option<*mut LispValLayout> {
                 let tl_set = &*((*coll).data as *const TlSet);
                 tl_set.0.iter().next().map(map_key_to_lisp_val)
             }
+            TAG_RECORD if is_seq_record(coll) => seq_record_nth(coll, 0),
             _ => None,
         }
     }
@@ -2607,7 +2621,34 @@ fn poly_nth_opt(coll: *mut LispValLayout, index: *mut LispValLayout)
                 lisp_val_incref(head);
                 Some(head)
             }
+            TAG_RECORD if is_seq_record(coll) => seq_record_nth(coll, idx),
             _ => None,
+        }
+    }
+}
+
+/// Element `idx` of a seq record, by stepping it; `None` when it ends first.
+/// A trap in the record's own code is raised from here.
+fn seq_record_nth(coll: *mut LispValLayout, idx: usize) -> Option<*mut LispValLayout> {
+    let walk = || -> Result<Option<*mut LispValLayout>, Trapped> {
+        let mut cursor = SeqCursor::of(coll)?;
+        let mut left = idx;
+        loop {
+            match cursor.step()? {
+                SeqStep::Elem(x) if left == 0 => return Ok(Some(x)),
+                SeqStep::Elem(x) => {
+                    lisp_val_decref(x);
+                    left -= 1;
+                }
+                _ => return Ok(None),
+            }
+        }
+    };
+    match walk() {
+        Ok(found) => found,
+        Err(Trapped) => {
+            raise();
+            None
         }
     }
 }

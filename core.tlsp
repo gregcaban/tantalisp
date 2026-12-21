@@ -346,11 +346,6 @@
 (extend-type Cons (Seqable Any)
   (seq [c] c))
 
-;; The automatic Counted row of a record answers its field count; a Cons
-;; counts its elements, by walking.
-(extend-type Cons (Counted Any)
-  (count [c] (reduce-internal c (fn [n x] (+ n 1)) 0)))
-
 ;; `nth` on anything without an Indexed row of its own walks its seq.
 (def nth-walk (fn [s i@Int]
   (if (empty? s)
@@ -360,15 +355,195 @@
 (extend-type Any (Indexed Any)
   (nth [c i] (nth-walk (seq c) i)))
 
-;; A seq record prints as its elements, capped at 100.
-(def seq-show-loop (fn [s n@Int acc]
+;; ===========================================================================
+;; Sequences that are records (proposals/lazy-seqs.md)
+;; ===========================================================================
+;;
+;; A record whose type has its own `first` row is a SEQUENCE to the runtime:
+;;
+;;   - it prints as its elements, through `seq-show` below, unless the type
+;;     has a Show row of its own;
+;;   - `(count r)` is its number of elements, through `seq-count` below,
+;;     unless the type has a Counted row of its own (deftype's automatic row
+;;     answers the field count for every other record);
+;;   - `=` compares it element by element with a list, a vector or another
+;;     sequence record;
+;;   - `(nth r i)` walks it (the Indexed row of Any above).
+;;
+;; The three protocols below exist so that the runtime can call these walks
+;; by name; they are not meant to be extended.
+
+;; `limit` stops the walk early (the REPL's echo of a result); -1 walks to
+;; the end.
+(def seq-show-loop (fn [s n@Int limit@Int acc]
   (if (empty? s)
     (str acc ")")
-    (if (>= n 100)
+    (if (= n limit)
       (str acc " ...)")
-      (seq-show-loop (rest s) (+ n 1) (if (= n 0) (str acc (first s)) (str acc " " (first s))))))))
+      (seq-show-loop (rest s) (+ n 1) limit (if (= n 0) (str acc (first s)) (str acc " " (first s))))))))
 
-(def seq-show (fn [s] (seq-show-loop s 0 "(")))
+(defprotocol SeqShow (seq-show [s] String))
+(extend-type Any SeqShow (seq-show [s] (seq-show-loop (seq s) 0 -1 "(")))
 
-(extend-type Cons Show
-  (show [c] (seq-show c)))
+(defprotocol ReplShow (repl-show [s] String))
+(extend-type Any ReplShow (repl-show [s] (seq-show-loop (seq s) 0 100 "(")))
+
+(defprotocol SeqCount (seq-count [s] Int))
+(extend-type Any SeqCount (seq-count [s] (reduce-internal s (fn [n x] (+ n 1)) 0)))
+
+;; ---- Which sequences are lazy ----
+;;
+;; A sequence function is lazy when its argument is: handed a value whose
+;; type answers true here it builds a view and does no work; handed anything
+;; else it runs at once and answers a list. Every row's body is a literal, so
+;; when the argument's type is known the question is decided during inference
+;; and the arm not taken is pruned. A user type becomes lazy with one row:
+;;
+;;   (extend-type MySeq IsLazy (lazy? [s] true))
+(defprotocol IsLazy (lazy? [s] Bool))
+(extend-type Any IsLazy (lazy? [s] false))
+
+;; A Cons is lazy, because its tail may be.
+(extend-type Cons IsLazy (lazy? [s] true))
+
+;; ---- doall: a realized sequence ----
+;;
+;; A collection is itself. Anything else that can be reduced (a view, a
+;; cursor, a source) answers a new list of its elements, built by one
+;; reduction: a view cannot be realized in place, so `(doall v)` is used for
+;; its result.
+(def seq-list-reverse (fn [s acc]
+  (if (empty? s) acc (seq-list-reverse (rest s) (cons (first s) acc)))))
+
+(def seq-list (fn [c]
+  (seq-list-reverse (reduce-internal c (fn [acc x] (cons x acc)) '()) '())))
+
+(defprotocol Doall (doall [s] Any))
+(extend-type Any Doall
+  (doall [c]
+    (if (list? c) c
+      (if (vector? c) c
+        (if (map? c) c
+          (if (set? c) c
+            (if (string? c) c
+              (if (nil? c) c
+                (seq-list c)))))))))
+
+;; ---- Sources: cursors with their own types ----
+;;
+;; A source is its own seq. `rest` builds the next cursor; `reduce` does not
+;; touch the record and runs a counted loop.
+
+;; (range n), (range a b), (range a b step)
+(deftype Range [i@Int end@Int step@Int])
+
+(def range-up (fn [i@Int end@Int step@Int rf acc]
+  (if (< i end) (range-up (+ i step) end step rf (rf acc i)) acc)))
+
+(def range-down (fn [i@Int end@Int step@Int rf acc]
+  (if (> i end) (range-down (+ i step) end step rf (rf acc i)) acc)))
+
+(extend-type Range
+  IsLazy (lazy? [s] true)
+  (Seqable Int) (seq [s] s)
+  (Seq Int)
+    ;; `error` does not return, but its type is Any, which would make this
+    ;; row answer Any: the arm ends in the Int it never reaches.
+    (first  [s] (if (if (> (.step s) 0) (>= (.i s) (.end s)) (<= (.i s) (.end s)))
+                  (do (error "first: the sequence is empty") (.i s))
+                  (.i s)))
+    (rest   [s] (Range. (+ (.i s) (.step s)) (.end s) (.step s)))
+    (empty? [s] (if (> (.step s) 0) (>= (.i s) (.end s)) (<= (.i s) (.end s))))
+  (Reducible Int)
+    (reduce-internal [r rf init]
+      (if (> (.step r) 0)
+        (range-up (.i r) (.end r) (.step r) rf init)
+        (range-down (.i r) (.end r) (.step r) rf init)))
+  (Counted Any)
+    (count [r]
+      (if (> (.step r) 0)
+        (if (< (.i r) (.end r)) (/ (+ (- (.end r) (.i r)) (- (.step r) 1)) (.step r)) 0)
+        (if (> (.i r) (.end r)) (/ (- (- (.i r) (.end r)) (+ (.step r) 1)) (- 0 (.step r))) 0))))
+
+;; (doall (range n)) is a List<Int>: consed from the last element back, so
+;; the loop is typed and uses constant stack.
+(def range-list (fn [x@Int n@Int step@Int acc@'(Int)]
+  (if (> n 0) (range-list (- x step) (- n 1) step (cons x acc)) acc)))
+
+(extend-type Range Doall
+  (doall [r]
+    (let [n (count r)]
+      (range-list (+ (.i r) (* (- n 1) (.step r))) n (.step r) '()))))
+
+;; (range): 0, 1, 2, …
+(deftype Naturals [i@Int step@Int])
+
+(def naturals-loop (fn [i@Int step@Int rf acc]
+  (naturals-loop (+ i step) step rf (rf acc i))))
+
+(extend-type Naturals
+  IsLazy (lazy? [s] true)
+  (Seqable Int) (seq [s] s)
+  (Seq Int)
+    (first  [s] (.i s))
+    (rest   [s] (Naturals. (+ (.i s) (.step s)) (.step s)))
+    (empty? [s] false)
+  (Reducible Int)
+    (reduce-internal [r rf init] (naturals-loop (.i r) (.step r) rf init)))
+
+;; (iterate f x): x, (f x), (f (f x)), … `f` must be free of side effects:
+;; nothing is remembered, so `rest` on one cursor twice calls `f` twice.
+(deftype Iterate [f x])
+
+(def iterate-loop (fn [f x rf acc]
+  (iterate-loop f (f x) rf (rf acc x))))
+
+(extend-type Iterate
+  IsLazy (lazy? [s] true)
+  (Seqable Any) (seq [s] s)
+  (Seq Any)
+    (first  [s] (.x s))
+    (rest   [s] (Iterate. (.f s) ((.f s) (.x s))))
+    (empty? [s] false)
+  (Reducible Any)
+    (reduce-internal [r rf init] (iterate-loop (.f r) (.x r) rf init)))
+
+;; (repeat x) and (repeat-n n x). `n` is the number of elements left; a
+;; negative `n` is the unbounded one.
+(deftype Repeat [x n@Int])
+
+(def repeat-loop (fn [x n@Int rf acc]
+  (if (= n 0) acc (repeat-loop x (if (> n 0) (- n 1) n) rf (rf acc x)))))
+
+(extend-type Repeat
+  IsLazy (lazy? [s] true)
+  (Seqable Any) (seq [s] s)
+  (Seq Any)
+    (first  [s] (if (= (.n s) 0) (error "first: the sequence is empty") (.x s)))
+    (rest   [s] (Repeat. (.x s) (if (> (.n s) 0) (- (.n s) 1) (.n s))))
+    (empty? [s] (= (.n s) 0))
+  (Reducible Any)
+    (reduce-internal [r rf init] (repeat-loop (.x r) (.n r) rf init))
+  (Counted Any)
+    (count [r] (if (< (.n r) 0) (error "count: (repeat x) has no end") (.n r))))
+
+;; (cycle coll). `s` is where the cursor stands in `coll`'s seq and is never
+;; empty: `rest` starts again from `coll` when it runs out.
+(deftype Cycle [coll s])
+
+(def cycle-loop (fn [coll rf acc]
+  (cycle-loop coll rf (reduce-internal coll rf acc))))
+
+(extend-type Cycle
+  IsLazy (lazy? [s] true)
+  (Seqable Any) (seq [s] s)
+  (Seq Any)
+    (first  [c] (first (.s c)))
+    (rest   [c] (let [r (rest (.s c))]
+                  (if (empty? r)
+                    (Cycle. (.coll c) (seq (.coll c)))
+                    (Cycle. (.coll c) r))))
+    (empty? [c] false)
+  (Reducible Any)
+    (reduce-internal [c rf init]
+      (cycle-loop (.coll c) rf (reduce-internal (.s c) rf init))))

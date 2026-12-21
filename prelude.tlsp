@@ -149,14 +149,6 @@
 (defn all [pred coll]
   (all-helper pred (seq coll)))
 
-(defn range-helper [current end]
-  (if (>= current end)
-    '()
-    (cons current (range-helper (+ current 1) end))))
-
-(defn range [n@Int]
-  (range-helper 0 n))
-
 ;; ===========================================================================
 ;; L1 — logic and control flow  (proposals/core-stdlib.md §5.1)
 ;; ===========================================================================
@@ -779,50 +771,47 @@
 (defn not-any?   [pred coll] (not (any pred coll)))
 (defn not-every? [pred coll] (not (all pred coll)))
 
-;; ---- Generators (bounded — no laziness, core-stdlib.md §3.4) ----
+;; ---- Sources ----
+;;
+;; Each answers a cursor record (core.tlsp) and does no work: `(range n)` is
+;; O(1) whatever `n` is. They are lazy seqs, so a sequence function handed one
+;; answers a view. `(into [] (range n))` and `(doall (range n))` are the typed
+;; eager collections.
 
-(defn repeat-helper [n@Int x]
-  (if (> n 0) (cons x (repeat-helper (- n 1) x)) '()))
+(defn range-all  [] (Naturals. 0 1))
+(defn range-to   [n@Int] (Range. 0 n 1))
+(defn range-from [start@Int end@Int] (Range. start end 1))
+(defn range-step [start@Int end@Int step@Int]
+  (if (= step 0) (error "range: the step must not be zero") (Range. start end step)))
 
-(defn repeat [n@Int x] (repeat-helper n x))
+;; (range), (range n), (range start end), (range start end step). A direct
+;; call goes to the function for its argument count (`def-arities`), so each
+;; arity keeps its own return type; this variadic body serves `range` passed
+;; as a value.
+(defn range [& args]
+  (cond (empty? args)                      (range-all)
+        (empty? (rest args))               (range-to (first args))
+        (empty? (rest (rest args)))        (range-from (first args) (first (rest args)))
+        (empty? (rest (rest (rest args)))) (range-step (first args) (first (rest args)) (first (rest (rest args))))
+        :else                              (error "range takes at most 3 arguments")))
+
+(def-arities range range-all range-to range-from range-step)
+
+;; `repeat-n` is Clojure's `(repeat n x)`, under its own name until `defn`
+;; takes several arities.
+(defn repeat   [x] (Repeat. x -1))
+(defn repeat-n [n@Int x] (Repeat. x (if (< n 0) 0 n)))
+
+(defn iterate [f x] (Iterate. f x))
+
+;; An empty collection cycles to the empty list.
+(defn cycle [coll]
+  (let [s (seq coll)] (if (empty? s) '() (Cycle. coll s))))
 
 (defn repeatedly-helper [n@Int f]
   (if (> n 0) (cons (f) (repeatedly-helper (- n 1) f)) '()))
 
 (defn repeatedly [n@Int f] (repeatedly-helper n f))
-
-(defn iterate-helper [n@Int f x]
-  (if (> n 0) (cons x (iterate-helper (- n 1) f (f x))) '()))
-
-(defn iterate [n@Int f x] (iterate-helper n f x))
-
-(defn cycle-helper [n@Int s orig]
-  (if (> n 0)
-    (if (empty? s)
-      (cons (first orig) (cycle-helper (- n 1) (rest orig) orig))
-      (cons (first s) (cycle-helper (- n 1) (rest s) orig)))
-    '()))
-
-;; `append` materializes to a LIST first. Handing one let-bound VecSeq to two
-;; parameters of a recursive function double-frees it ("Attempted to free
-;; LispVal with unknown tag N") — see the aliased-argument bug row in
-;; CLAUDE.md; a list is immune because cons cells are not records.
-(defn cycle [n@Int coll]
-  (let [s (append coll '())] (if (empty? s) '() (cycle-helper n s s))))
-
-;; range with Clojure's 2- and 3-arity forms. The 1-arity `range` above is
-;; left non-variadic on purpose — it is on the benchmark hot path.
-(defn range-step-helper [current@Int end@Int step@Int]
-  (if (> step 0)
-    (if (>= current end)
-      '()
-      (cons current (range-step-helper (+ current step) end step)))
-    (if (<= current end)
-      '()
-      (cons current (range-step-helper (+ current step) end step)))))
-
-(defn range-from [start@Int end@Int] (range-step-helper start end 1))
-(defn range-step [start@Int end@Int step@Int] (range-step-helper start end step))
 
 ;; ---- Folds and traversal ----
 
@@ -836,9 +825,9 @@
 
 (defn run! [f coll] (reduce (fn [_ x] (do (f x) nil)) nil coll))
 
-;; Eager evaluation makes these no-ops; kept so ported code runs unchanged.
-(defn doall [coll] coll)
-(defn dorun [coll] nil)
+;; `doall` is a protocol method (core.tlsp): a collection answers itself, a
+;; lazy seq a new list of its elements. `dorun` traverses for effect.
+(defn dorun [coll] (reduce (fn [acc x] nil) nil coll))
 
 (defmacro doseq [bindings & body]
   `(run! (fn [~(first bindings)] (do ~@body)) ~(first (rest bindings))))
