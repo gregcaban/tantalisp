@@ -1934,6 +1934,206 @@ fn alloc_bool_lisp_val(v: bool) -> *mut LispValLayout {
     lisp_val
 }
 
+/// The function a record's own row of the one-argument method `core/<name>`
+/// runs, when it has one: an `extend-type` row for the record itself, not
+/// the `Any` row and not a builtin.
+fn own_core_row(val: *mut LispValLayout, name: &str) -> Option<crate::ir::ir_types::FunctionId> {
+    use crate::ir::method_table::{MethodBody, Resolution};
+
+    if val.is_null() || unsafe { (*val).tag } != TAG_RECORD {
+        return None;
+    }
+    let ptr = ACTIVE_TANTALISP.with(|slot| slot.get());
+    if ptr.is_null() {
+        return None;
+    }
+    let type_id = unsafe { (*((*val).data as *const RecordLayout)).type_id };
+    let t = unsafe { &mut *(ptr as *mut Tantalisp) };
+    let mid = t.namespaces.resolve_or_intern("core", name)?;
+    let entry = t.namespaces.method_entry(mid)?;
+    let rec_type = t.namespaces.record_type(TypeId(type_id));
+    match entry.resolve(&[rec_type]) {
+        Resolution::One(mi) => match mi.body {
+            MethodBody::Function(f) => Some(f),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// A record that is a sequence: its type has its own `first` row.
+fn is_seq_record(val: *mut LispValLayout) -> bool {
+    own_core_row(val, "first").is_some()
+}
+
+/// A record whose type says it is lazy: it has its own `lazy?` row.
+pub fn is_lazy_seq_record(val: *mut LispValLayout) -> bool {
+    own_core_row(val, "lazy?").is_some()
+}
+
+/// Call the one-argument method `core/<name>` on `val` through runtime
+/// dispatch. The caller owns the result.
+fn call_core_method(name: &str, val: *mut LispValLayout) -> Result<*mut LispValLayout, Trapped> {
+    let ptr = ACTIVE_TANTALISP.with(|slot| slot.get());
+    if ptr.is_null() {
+        return fail(format!("{name}: no active session"));
+    }
+    let (mid, cache_ptr, handle_ptr) = {
+        let t = unsafe { &mut *(ptr as *mut Tantalisp) };
+        let Some(mid) = t.namespaces.resolve_or_intern("core", name) else {
+            return fail(format!("no method core/{name}"));
+        };
+        let crate::Backend::Jit { codegen, .. } = &t.backend else {
+            return fail(format!("{name}: not available in interpreter mode"));
+        };
+        let (cache, handle) = codegen.method_dispatch_raw_parts();
+        (mid, cache, handle)
+    };
+    let args = [val];
+    let result = unsafe {
+        method_dispatch(
+            cache_ptr as *mut std::ffi::c_void,
+            handle_ptr as *mut std::ffi::c_void,
+            mid.0,
+            args.as_ptr(),
+            1,
+        )
+    }?;
+    if result.is_null() {
+        return fail(format!("core/{name} answered nothing"));
+    }
+    Ok(result)
+}
+
+/// A position in a sequential value. A list and a vector are walked in
+/// place; a seq record is stepped through its own `empty?`/`first`/`rest`.
+enum SeqCursor {
+    List(*mut LispValLayout),
+    Vector(*const TlVector, usize),
+    /// Owned.
+    Record(*mut LispValLayout),
+}
+
+enum SeqStep {
+    /// Owned.
+    Elem(*mut LispValLayout),
+    End,
+    /// A list cell whose tail is not a list.
+    Improper,
+}
+
+impl SeqCursor {
+    fn of(val: *mut LispValLayout) -> Result<SeqCursor, Trapped> {
+        unsafe {
+            match (*val).tag {
+                TAG_VECTOR => Ok(SeqCursor::Vector((*val).data as *const TlVector, 0)),
+                TAG_RECORD => Ok(SeqCursor::Record(call_core_method("seq", val)?)),
+                _ => Ok(SeqCursor::List(val)),
+            }
+        }
+    }
+
+    fn step(&mut self) -> Result<SeqStep, Trapped> {
+        unsafe {
+            match self {
+                SeqCursor::List(cur) => {
+                    if is_list_end(*cur) {
+                        return Ok(SeqStep::End);
+                    }
+                    if (**cur).tag != TAG_LIST {
+                        return Ok(SeqStep::Improper);
+                    }
+                    let cell = (**cur).data as *mut ConsCellLayout;
+                    let head = (*cell).head;
+                    lisp_val_incref(head);
+                    *cur = (*cell).tail;
+                    Ok(SeqStep::Elem(head))
+                }
+                SeqCursor::Vector(vec, idx) => match (**vec).0.get(*idx) {
+                    Some(elem) => {
+                        *idx += 1;
+                        lisp_val_incref(elem.ptr());
+                        Ok(SeqStep::Elem(elem.ptr()))
+                    }
+                    None => Ok(SeqStep::End),
+                },
+                SeqCursor::Record(cur) => {
+                    let empty = call_core_method("empty?", *cur)?;
+                    let is_empty = (*empty).tag != TAG_BOOL || (*empty).data != 0;
+                    lisp_val_decref(empty);
+                    if is_empty {
+                        return Ok(SeqStep::End);
+                    }
+                    let head = call_core_method("first", *cur)?;
+                    let next = match call_core_method("rest", *cur) {
+                        Ok(next) => next,
+                        Err(t) => {
+                            lisp_val_decref(head);
+                            return Err(t);
+                        }
+                    };
+                    lisp_val_decref(*cur);
+                    *cur = next;
+                    Ok(SeqStep::Elem(head))
+                }
+            }
+        }
+    }
+}
+
+impl Drop for SeqCursor {
+    fn drop(&mut self) {
+        if let SeqCursor::Record(cur) = self {
+            lisp_val_decref(*cur);
+        }
+    }
+}
+
+/// Two sequential values compared element by element, stopping at the first
+/// difference, so a finite sequence against an infinite one answers. A trap
+/// in a seq record's own code is raised from here.
+fn seq_equal(a: *mut LispValLayout, b: *mut LispValLayout) -> bool {
+    match seq_equal_stepwise(a, b) {
+        Ok(equal) => equal,
+        Err(Trapped) => {
+            raise();
+            false
+        }
+    }
+}
+
+fn seq_equal_stepwise(a: *mut LispValLayout, b: *mut LispValLayout) -> Result<bool, Trapped> {
+    let mut ca = SeqCursor::of(a)?;
+    let mut cb = SeqCursor::of(b)?;
+    loop {
+        match (ca.step()?, cb.step()) {
+            (SeqStep::Elem(x), Ok(SeqStep::Elem(y))) => {
+                let equal = lisp_val_equal(x, y);
+                lisp_val_decref(x);
+                lisp_val_decref(y);
+                if !equal {
+                    return Ok(false);
+                }
+            }
+            (SeqStep::End, Ok(SeqStep::End)) => return Ok(true),
+            (SeqStep::Elem(x), Ok(_)) => {
+                lisp_val_decref(x);
+                return Ok(false);
+            }
+            (_, Ok(SeqStep::Elem(y))) => {
+                lisp_val_decref(y);
+                return Ok(false);
+            }
+            (SeqStep::Elem(x), Err(t)) => {
+                lisp_val_decref(x);
+                return Err(t);
+            }
+            (_, Err(t)) => return Err(t),
+            (_, Ok(_)) => return Ok(false),
+        }
+    }
+}
+
 /// Structural list equality, over every spelling of a cons chain.
 ///
 /// The END test comes FIRST, before anything looks at tags or cells: three
@@ -2023,6 +2223,13 @@ fn lisp_val_equal(a: *mut LispValLayout, b: *mut LispValLayout) -> bool {
                                 lisp_val_equal(va.ptr(), vb.ptr())))
             },
             (TAG_LAMBDA, TAG_LAMBDA) => (*a).data == (*b).data, // lambdas are equal if data pointer refers to the same object
+            // Sequential equality: a list, a vector and a seq record are
+            // equal when their elements are, pairwise and in order.
+            (TAG_LIST, TAG_VECTOR) | (TAG_VECTOR, TAG_LIST) => seq_equal(a, b),
+            (TAG_RECORD, TAG_LIST | TAG_VECTOR) if is_seq_record(a) => seq_equal(a, b),
+            (TAG_LIST | TAG_VECTOR, TAG_RECORD) if is_seq_record(b) => seq_equal(a, b),
+            (TAG_RECORD, TAG_RECORD) if is_seq_record(a) || is_seq_record(b) =>
+                is_seq_record(a) && is_seq_record(b) && seq_equal(a, b),
             // Nominal-then-structural: same type_id, then fields pairwise.
             // (= (Point 1 2) (Pair 1 2)) is false even with identical fields.
             (TAG_RECORD, TAG_RECORD) => {
