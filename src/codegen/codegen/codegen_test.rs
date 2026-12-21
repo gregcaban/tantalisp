@@ -7939,6 +7939,27 @@ mod codegen_test {
     }
 
     #[test]
+    fn comparing_a_seq_record_leaves_its_elements_refcounts_unchanged() {
+        let mut lisp = new_lisp();
+        lisp.eval("(def k (str \"a\" \"b\"))").unwrap();
+        lisp.eval("(def v [k k])").unwrap();
+        let k0 = lisp.global_refcount("k").unwrap();
+        for (form, expected) in [
+            ("(= (seq v) (list k k))", "true"),
+            ("(= (list k k) (seq v))", "true"),
+            ("(= (seq v) (seq v))", "true"),
+            ("(= (seq v) v)", "true"),
+            ("(= (list k k) v)", "true"),
+            ("(= (seq v) (list k))", "false"),
+            ("(= (cons k (seq v)) (list k k))", "false"),
+            ("(= (cons k (seq v)) [k k k])", "true"),
+        ] {
+            assert_eq!(lisp.eval(form).unwrap(), expected, "{form}");
+            assert_eq!(lisp.global_refcount("k").unwrap(), k0, "{form} moved k's refcount");
+        }
+    }
+
+    #[test]
     fn a_cons_record_holds_its_head_and_tail_once() {
         // P2 (§8): the new `Cons` path through `cons`, for a typed tail and
         // for the runtime choice on an `Any` tail.
