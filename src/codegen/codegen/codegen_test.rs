@@ -5703,7 +5703,7 @@ mod codegen_test {
         // which is a fact about dispatch, not a stable reporting order.
         assert_eq!(lisp.eval("(first (get (first (get (fn-type count) :impls)) :dispatch))")
             .unwrap(), "VecSeq");
-        assert_eq!(lisp.eval("(get (nth (get (fn-type count) :impls) 2) :intrinsic)")
+        assert_eq!(lisp.eval("(get (nth (get (fn-type count) :impls) 3) :intrinsic)")
             .unwrap(), ":Count", "a builtin row names its operator, and has no function");
         // A plain function has no rows, so the key is always present and a
         // corpus assertion never branches on what kind of name it was given.
@@ -7938,12 +7938,7 @@ mod codegen_test {
         assert_eq!(lisp.global_refcount("big").unwrap(), s0, "dropping the view releases its function");
     }
 
-    // Ignored, unlike its neighbours: before P2 `(cons h (seq tail))` builds an
-    // improper cell and freeing it panics inside `free_lisp_val`, which aborts
-    // this whole test binary instead of failing one test. Un-ignore with P2.
-    //     cargo test --lib a_cons_record -- --ignored --test-threads=1
     #[test]
-    #[ignore = "aborts the lib test binary until lazy-seqs P2 (cons onto a seq corrupts the heap today)"]
     fn a_cons_record_holds_its_head_and_tail_once() {
         // P2 (§8): the new `Cons` path through `cons`, for a typed tail and
         // for the runtime choice on an `Any` tail.
