@@ -71,7 +71,7 @@ macro_rules! benchmark_tests {
 benchmark_tests!(
     boyer, browse, deriv, div2, fib, mapfilter, respec, sum, sumf, tak, takl, triang,
     // lazy sequences: lzcached and lzfor fail until `lazy-seq` and `for` exist
-    lzcached, lzfind, lzfor, lzfused, lzrange, lztake, lzwalk,
+    lzcached, lzfind, lzfor, lzfused, lzrange, lztake, lzvec, lzwalk,
 );
 
 #[test]

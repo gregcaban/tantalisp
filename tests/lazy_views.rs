@@ -1,6 +1,12 @@
 //! Lazy sequences, phase V2 (`lazy-seqs.md` §5, §6, §11, §12; gates 4–10):
-//! every sequence function answers an uncached VIEW, and `reduce` over a view
-//! is one loop over its source.
+//! a sequence function handed a LAZY seq answers an uncached VIEW, and
+//! `reduce` over a view is one loop over its source.
+//!
+//! This file is the lazy arm. A source here is lazy: `(range …)`, another
+//! source, a view, or `(lazy coll)` over a list or vector. What the same
+//! functions do when handed a list or vector directly (the eager arm, gates
+//! 22–25) is in `lazy_eager.rs`. Where a test below passes a bare collection,
+//! it asserts elements only, which are the same in both arms.
 //!
 //! What a view promises, and each has tests below:
 //!   1. nothing runs when it is built;
@@ -22,7 +28,8 @@ use common::lazy::*;
 // 1. Nothing runs early (gate 4)
 // ============================================================================
 
-/// Every transformer of §12, built over counting functions.
+/// Every transformer of §12, built over counting functions. `xs` and `v`
+/// are a list and a vector opted in with `(lazy …)`.
 const TRANSFORMS: &[&str] = &[
     "(map cinc xs)",
     "(map cinc v)",
@@ -57,7 +64,7 @@ const TRANSFORMS: &[&str] = &[
 
 #[test]
 fn v2_no_transformer_calls_anything_when_it_is_built() {
-    let mut prog = format!("{COUNTERS} (def xs (list 1 2 3 4)) (def v [1 2 3 4])\n");
+    let mut prog = format!("{COUNTERS} (def xs (lazy (list 1 2 3 4))) (def v (lazy [1 2 3 4]))\n");
     for (i, form) in TRANSFORMS.iter().enumerate() {
         prog.push_str(&format!("(def built{i} {form}) (println (+ @calls @pcalls))\n"));
     }
@@ -80,15 +87,15 @@ fn v2_first_of_a_view_computes_one_element() {
     prints(
         &format!(
             "{COUNTERS}
-             (println (first (map cinc (list 1 2 3))))
+             (println (first (map cinc (lazy (list 1 2 3)))))
              (println @calls)
-             (println (first (filter ceven? (list 1 3 4 5 6))))
+             (println (first (filter ceven? (lazy (list 1 3 4 5 6)))))
              (println @pcalls)
              (reset! calls 0) (reset! pcalls 0)
-             (println (first (map cinc (filter ceven? (list 1 2 3 4)))))
+             (println (first (map cinc (filter ceven? (lazy (list 1 2 3 4))))))
              (println (str @calls \" \" @pcalls))
              (reset! calls 0) (reset! pcalls 0)
-             (println (first (filter ceven? (map cinc (list 1 2 3 4)))))
+             (println (first (filter ceven? (map cinc (lazy (list 1 2 3 4))))))
              (println (str @calls \" \" @pcalls))"
         ),
         &["2", "1", "4", "3", "3", "1 2", "2", "1 1"],
@@ -99,10 +106,12 @@ fn v2_first_of_a_view_computes_one_element() {
 fn v2_building_a_view_does_not_even_seq_its_source() {
     // §6: "(map f coll) allocates one record and calls nothing: not f, and
     // not (seq coll). That matters when coll is itself a view whose seq does work."
+    // `Bag` is a user type made lazy by its one `IsLazy` row (§6 "Choosing the arm").
     prints(
         "(def seqs (atom 0))
          (deftype Bag [items])
          (extend-type Bag (Seqable Any) (seq [b] (do (swap! seqs inc) (seq (.items b)))))
+         (extend-type Bag IsLazy (lazy? [b] true))
          (def m (map inc (Bag. (list 1 2 3))))
          (def f (filter even? (Bag. (list 1 2 3))))
          (def t (take 2 (Bag. (list 1 2 3))))
@@ -119,10 +128,11 @@ fn v2_building_a_view_does_not_even_seq_its_source() {
 
 #[test]
 fn v2_an_error_in_the_function_surfaces_where_the_view_is_consumed() {
-    // §5: "errors and side effects surface where the pipeline is consumed,
-    // not where it is written".
+    // A view runs its function when it is consumed, so that is where the
+    // error is. (Over a bare list it surfaces where the `map` is written:
+    // `lazy_eager.rs`.)
     let before = traps(
-        "(def bad (map (fn [x] (first (rest (list x)))) (list 1 2)))
+        "(def bad (map (fn [x] (first (rest (list x)))) (lazy (list 1 2))))
          (println :built)
          (println (first bad))",
         &["empty"],
@@ -170,19 +180,19 @@ fn v2_each_transformer_calls_its_function_once_per_element_it_needs() {
     prints(
         &format!(
             "{COUNTERS}
-             (println (into [] (remove ceven? (list 1 2 3 4))))
+             (println (into [] (remove ceven? (lazy (list 1 2 3 4)))))
              (println @pcalls) (reset! pcalls 0)
-             (println (into [] (keep (fn [x] (if (ceven? x) x nil)) (list 1 2 3 4))))
+             (println (into [] (keep (fn [x] (if (ceven? x) x nil)) (lazy (list 1 2 3 4)))))
              (println @pcalls) (reset! pcalls 0)
-             (println (into [] (map-indexed (fn [i x] (+ i (cinc x))) (list 1 2 3))))
+             (println (into [] (map-indexed (fn [i x] (+ i (cinc x))) (lazy (list 1 2 3)))))
              (println @calls) (reset! calls 0)
-             (println (into [] (mapcat (fn [x] (list x (cinc x))) (list 1 2 3))))
+             (println (into [] (mapcat (fn [x] (list x (cinc x))) (lazy (list 1 2 3)))))
              (println @calls) (reset! calls 0)
-             (println (into [] (take-while ceven? (list 2 4 5 6 8))))
+             (println (into [] (take-while ceven? (lazy (list 2 4 5 6 8)))))
              (println @pcalls) (reset! pcalls 0)
-             (println (into [] (drop-while ceven? (list 2 4 5 6 8))))
+             (println (into [] (drop-while ceven? (lazy (list 2 4 5 6 8)))))
              (println @pcalls) (reset! pcalls 0)
-             (println (into [] (map2 (fn [a b] (+ a (cinc b))) (list 1 2 3) [10 20])))
+             (println (into [] (map2 (fn [a b] (+ a (cinc b))) (lazy (list 1 2 3)) [10 20])))
              (println @calls)"
         ),
         &[
@@ -197,7 +207,7 @@ fn v2_printing_a_view_traverses_it_once() {
     prints(
         &format!(
             "{COUNTERS}
-             (def m (map cinc (list 1 2 3)))
+             (def m (map cinc (lazy (list 1 2 3))))
              (println m)
              (println @calls)
              (println (str m))
@@ -208,7 +218,7 @@ fn v2_printing_a_view_traverses_it_once() {
 }
 
 // ============================================================================
-// 3. A view does not remember (gate 6, §5 "Where D differs from Clojure")
+// 3. A view does not remember (gate 6, §5 "Where C differs from Clojure")
 // ============================================================================
 
 #[test]
@@ -217,7 +227,7 @@ fn v2_twice_is_twice() {
     prints(
         &format!(
             "{COUNTERS}
-             (def s (map cinc (list 1 2 3)))
+             (def s (map cinc (lazy (list 1 2 3))))
              (println (reduce + 0 s))
              (println @calls)
              (println (reduce + 0 s))
@@ -235,7 +245,7 @@ fn v2_one_cursor_asked_for_first_twice_computes_twice() {
     prints(
         &format!(
             "{COUNTERS}
-             (def c (seq (map cinc (list 1 2 3))))
+             (def c (seq (map cinc (lazy (list 1 2 3)))))
              (println (first c))
              (println (first c))
              (println @calls)"
@@ -246,7 +256,7 @@ fn v2_one_cursor_asked_for_first_twice_computes_twice() {
 
 #[test]
 fn v2_a_view_over_an_impure_function_is_not_equal_to_itself() {
-    // §5 table, row 3: two traversals, two sets of values.
+    // Two traversals, two sets of values.
     prints(
         "(def k (atom 0))
          (def s (map (fn [x] (swap! k inc)) (range 3)))
@@ -260,11 +270,11 @@ fn v2_a_view_over_an_impure_function_is_not_equal_to_itself() {
 
 #[test]
 fn v2_doall_computes_once_and_answers_a_list() {
-    // §12: doall on a view is a NEW list; the view stays a view (§5, row 5).
+    // §12: doall on a view is a NEW list; the view stays a view (§5).
     prints(
         &format!(
             "{COUNTERS}
-             (def s (map cinc (list 1 2 3)))
+             (def s (map cinc (lazy (list 1 2 3))))
              (def d (doall s))
              (println @calls)
              (println (type d))
@@ -331,8 +341,13 @@ fn v2_map() {
          (println (take 3 (map inc (range))))
          (println (nth (map (fn [x] (* x x)) (range)) 100))
          (println (map inc (map inc (map inc [1 2]))))
-         (println (list? (map inc (list 1 2))))",
-        &["(2 3 4)", "(2 3 4)", "()", "(1)", "3", "9", "([0 0] [1 1] [2 4])", "(1 2 3)", "10000", "(4 5)", "false"],
+         (println (map inc (lazy [1 2 3])))
+         (println (list? (map inc (lazy (list 1 2)))))
+         (println (list? (map inc (range 2))))",
+        &[
+            "(2 3 4)", "(2 3 4)", "()", "(1)", "3", "9", "([0 0] [1 1] [2 4])", "(1 2 3)", "10000", "(4 5)",
+            "(2 3 4)", "false", "false",
+        ],
     );
 }
 
@@ -391,8 +406,9 @@ fn v2_mapcat_is_lazy_in_the_outer_and_the_inner_sequence() {
 }
 
 #[test]
-fn v2_concat_is_a_view_over_any_number_of_collections() {
-    // §12: `concat` leaves the variadic primop and returns a view.
+fn v2_concat_takes_any_number_of_collections_and_is_lazy_when_one_is() {
+    // §12: over lists and vectors `concat` builds a list, as before; with a
+    // lazy seq among its arguments it answers a view and walks nothing.
     prints(
         &format!(
             "{COUNTERS}
@@ -405,11 +421,15 @@ fn v2_concat_is_a_view_over_any_number_of_collections() {
              (println (take 4 (concat [:a :b] (range))))
              (println (take 5 (concat [1] (concat [2] (concat [3] (range))))))
              (println (list? (concat (list 1) (list 2))))
-             (println (first (concat (list 1) (map cinc (list 1 2)))))
+             (println (list? (concat (list 1) (range 2))))
+             (println (first (concat (list 1) (map cinc (lazy (list 1 2))))))
              (println @calls)
              (println (count (concat (range 3) (range 4))))"
         ),
-        &["()", "(1 2)", "(1 2 3 4)", "(1 2)", "()", "(0 1 2)", "(:a :b 0 1)", "(1 2 3 0 1)", "false", "1", "0", "7"],
+        &[
+            "()", "(1 2)", "(1 2 3 4)", "(1 2)", "()", "(0 1 2)", "(:a :b 0 1)", "(1 2 3 0 1)", "true", "false", "1",
+            "0", "7",
+        ],
     );
 }
 
@@ -430,10 +450,11 @@ fn v2_take_and_drop() {
          (println (first (drop 3 (range))))
          (println (take 2 (drop 1000000 (range))))
          (println (take 2 (drop 2 (map inc (range)))))
-         (println (list? (take 2 (list 1 2 3))))",
+         (println (list? (take 2 (lazy (list 1 2 3)))))
+         (println (take 2 (lazy (list 1 2 3))))",
         &[
             "(1 2)", "()", "()", "(1 2)", "()", "(0 1 2)", "(0 1)", "(3)", "(1 2 3)", "()", "(1 2)", "3",
-            "(1000000 1000001)", "(3 4)", "false",
+            "(1000000 1000001)", "(3 4)", "false", "(1 2)",
         ],
     );
 }
@@ -460,9 +481,9 @@ fn v2_take_computes_exactly_the_elements_it_yields() {
     prints(
         &format!(
             "{COUNTERS}
-             (println (take 2 (map cinc (list 1 2 3 4))))
+             (println (take 2 (map cinc (lazy (list 1 2 3 4)))))
              (println @calls)
-             (println (take 1 (filter ceven? (list 1 2 3 4 6))))
+             (println (take 1 (filter ceven? (lazy (list 1 2 3 4 6)))))
              (println @pcalls)
              (reset! calls 0)
              (println (take 2 (iterate cinc 0)))
@@ -538,10 +559,10 @@ fn v2_partition_family() {
 
 #[test]
 fn v2_distinct_and_dedupe_keep_their_state_in_the_cursor() {
-    // §12: "The state lives in the cursor, built fresh by each `seq`, so two
-    // traversals do not share it."
+    // §12: "In the lazy arm the state lives in the cursor, built fresh by
+    // each `seq`, so two traversals do not share it."
     prints(
-        "(def d (distinct (list 1 2 1 3 2 4)))
+        "(def d (distinct (lazy (list 1 2 1 3 2 4))))
          (println d)
          (println d)
          (println (into [] d))
@@ -552,7 +573,7 @@ fn v2_distinct_and_dedupe_keep_their_state_in_the_cursor() {
          (println (into [] (rest a)))
          (println (take 3 (distinct (cycle [1 2 3]))))
          (println (take 3 (distinct (map (fn [x] (quot x 2)) (range)))))
-         (def u (dedupe (list 1 1 2 2 1 1)))
+         (def u (dedupe (lazy (list 1 1 2 2 1 1))))
          (println u)
          (println u)
          (println (take 3 (dedupe (map (fn [x] (quot x 2)) (range)))))
@@ -587,15 +608,15 @@ fn v2_rest_of_a_list_is_a_list_and_rest_of_a_view_is_a_cursor() {
         &format!(
             "{COUNTERS}
              (println (type (rest (list 1 2 3))))
-             (println (list? (rest (map inc [1 2 3]))))
-             (println (rest (map inc [1 2 3])))
-             (println (rest (rest (map inc [1 2 3]))))
-             (println (empty? (rest (map inc [1]))))
+             (println (list? (rest (map inc (lazy [1 2 3])))))
+             (println (rest (map inc (lazy [1 2 3]))))
+             (println (rest (rest (map inc (lazy [1 2 3])))))
+             (println (empty? (rest (map inc (lazy [1])))))
              (println (rest (filter even? (range 7))))
-             (println (first (rest (map cinc (list 1 2 3)))))
+             (println (first (rest (map cinc (lazy (list 1 2 3))))))
              (println @calls)
-             (println (next (map inc [1])))
-             (println (second (map inc [1 2])))"
+             (println (next (map inc (lazy [1]))))
+             (println (second (map inc (lazy [1 2]))))"
         ),
         &[":List", "false", "(3 4)", "(4)", "true", "(2 4 6)", "3", "1", "nil", "3"],
     );
@@ -622,13 +643,15 @@ fn guard_v2_what_cannot_be_lazy_consumes_its_argument_and_answers_a_list() {
 #[test]
 fn v2_gate_10_everything_is_a_seq() {
     prints(
-        "(println (= (map inc [1 2]) (list 2 3)))
-         (println (count (map inc [1 2])))
+        "(println (= (map inc (range 2)) (list 1 2)))
+         (println (= (map inc [1 2]) (list 2 3)))
+         (println (count (map inc (range 2))))
          (println (filter even? (range 6)))
          (println (map inc (cons 1 (seq [2 3]))))
+         (println (cons 1 [2 3]))
          (println (cons 1 2))
          (println (take 3 (mapcat (fn [x] (range)) (range))))",
-        &["true", "2", "(0 2 4)", "(2 3 4)", "(1 . 2)", "(0 1 2)"],
+        &["true", "true", "2", "(0 2 4)", "(2 3 4)", "(1 2 3)", "(1 . 2)", "(0 1 2)"],
     );
 }
 
@@ -694,7 +717,7 @@ fn v2_count_of_a_map_over_a_counted_source_calls_nothing() {
     prints(
         &format!(
             "{COUNTERS}
-             (println (count (map cinc [1 2 3])))
+             (println (count (map cinc (lazy [1 2 3]))))
              (println (count (map cinc (range 1000000000))))
              (println (count (take 5 (map cinc (range 1000000000)))))
              (println (count (take 5000 (range 1000000000))))
@@ -722,7 +745,7 @@ fn v2_views_are_equal_by_their_elements() {
              (println (= (map inc (range)) [1 2 3]))
              (println (= [1 2 3] (map inc (range))))
              (println (!= (map inc [1 2]) [2 3]))
-             (println (= (map cinc (list 1 2 3 4)) (list 2 99 4 5)))
+             (println (= (map cinc (lazy (list 1 2 3 4))) (list 2 99 4 5)))
              (println (<= @calls 2))
              (println (= (partition 2 (range 4)) (list (list 0 1) (list 2 3))))
              (println (= (map inc [1 2]) \"23\"))
@@ -836,30 +859,34 @@ fn v2_views_are_records_with_these_names() {
     // shows up here and nowhere else. `inferred-type` answering the record
     // is §10: "inferred-type answers 'is this lazy?' as data".
     prints(
-        "(println (type (map inc [1])))
-         (println (type (seq (map inc [1]))))
-         (println (type (filter even? [1])))
-         (println (type (seq (filter even? [1]))))
-         (println (type (take 1 [1])))
-         (println (type (concat [1] [2])))
-         (println (get (inferred-type (map inc [1 2])) :type))
-         (println (get (inferred-type (filter even? (list 1 2))) :type))
-         (println (list? (map inc (list 1))))
-         (println (vector? (map inc [1])))",
-        &[":Mapped", ":MappedSeq", ":Filtered", ":FilteredSeq", ":Taken", ":Concat", "Mapped", "Filtered", "false", "false"],
+        "(println (type (map inc (lazy [1]))))
+         (println (type (seq (map inc (lazy [1])))))
+         (println (type (filter even? (range 2))))
+         (println (type (seq (filter even? (range 2)))))
+         (println (type (take 1 (range))))
+         (println (type (concat (range 1) [2])))
+         (println (type (lazy [1])))
+         (println (get (inferred-type (map inc (range 2))) :type))
+         (println (get (inferred-type (filter even? (lazy (list 1 2)))) :type))
+         (println (list? (map inc (lazy (list 1)))))
+         (println (vector? (map inc (lazy [1]))))",
+        &[
+            ":Mapped", ":MappedSeq", ":Filtered", ":FilteredSeq", ":Taken", ":Concat", ":Lazy", "Mapped", "Filtered",
+            "false", "false",
+        ],
     );
 }
 
 #[test]
 fn v2_no_chunking_first_of_a_view_over_a_vector_runs_its_function_once() {
-    // §13, and §5 row 6: Clojure runs f 32 times here.
+    // §13, and §5: Clojure runs f 32 times here.
     prints(
         &format!(
             "{COUNTERS}
              (def big (into [] (range 100)))
-             (println (first (map cinc big)))
+             (println (first (map cinc (lazy big))))
              (println @calls)
-             (println (first (filter ceven? big)))
+             (println (first (filter ceven? (lazy big))))
              (println @pcalls)
              (println (chunked-seq? big))
              (println (chunked-seq? (seq big)))
@@ -882,7 +909,7 @@ fn guard_v2_the_chunk_functions_are_not_defined() {
 
 /// `(expression, printed value, probe report)`: the expression consumes a
 /// pipeline over `Src` by reducing, so the source's own loop must run and its
-/// cursor must never be stepped.
+/// cursor must never be stepped. `Src` is lazy here (`LAZY_PROBE`).
 const FUSED: &[(&str, &str, &str)] = &[
     ("(reduce + 0 (map inc (Src. 0 10)))", "55", "steps=0 reductions=1"),
     ("(reduce + 0 (filter even? (Src. 0 10)))", "20", "steps=0 reductions=1"),
@@ -942,12 +969,12 @@ fn assert_fused(table: &[(&str, &str, &str)], preamble: &str) {
 
 #[test]
 fn v2_a_reducing_consumer_runs_the_sources_own_loop() {
-    assert_fused(FUSED, PROBE);
+    assert_fused(FUSED, LAZY_PROBE);
 }
 
 #[test]
 fn v2_stateful_transformers_reduce_through_their_source_too() {
-    assert_fused(FUSED_STATEFUL, PROBE);
+    assert_fused(FUSED_STATEFUL, LAZY_PROBE);
 }
 
 #[test]
@@ -957,7 +984,7 @@ fn v2_a_cursor_reduces_over_its_remaining_source() {
     // One step to get past the head, then the source's loop.
     prints(
         &format!(
-            "{PROBE}
+            "{LAZY_PROBE}
              (println (reduce + 0 (rest (map inc (Src. 0 10)))))
              (println (<= @steps 1))
              (println @reductions)
@@ -975,7 +1002,7 @@ fn v2_a_stepping_consumer_walks_the_cursor_and_does_not_reduce() {
     // reduces" (§3.2): `first` over a huge source must not run its loop.
     prints(
         &format!(
-            "{PROBE}
+            "{LAZY_PROBE}
              (println (first (map inc (Src. 0 1000000000))))
              (println @reductions)
              (println (first (filter (fn [x] (> x 3)) (Src. 0 1000000000))))
@@ -1085,8 +1112,9 @@ fn v2_a_long_run_of_rejected_elements_uses_constant_stack() {
 
 #[test]
 fn v2_building_a_collection_from_a_long_pipeline_is_a_loop() {
-    // §3.5(c): the prelude helpers that recurse in non-tail position are
-    // deleted; what builds a collection is a loop.
+    // Every consumer that builds a collection from a LAZY pipeline does it by
+    // reducing, so a million elements need no deep recursion. (The eager arm
+    // keeps its recursive helpers: §16, open question 6.)
     prints_within(
         "(println (count (doall (map inc (range 1000000)))))
          (println (count (into [] (filter even? (range 1000000)))))

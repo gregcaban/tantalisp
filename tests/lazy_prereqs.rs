@@ -172,7 +172,7 @@ fn guard_p2_cons_onto_a_list_is_still_a_list() {
 
 #[test]
 fn guard_p2_cons_onto_a_scalar_is_still_an_improper_cell() {
-    // §8 table, last row: the microKanren port depends on it.
+    // §8 table, last row.
     prints(
         "(println (cons 1 2))
          (println (cons 1 :k))
@@ -251,8 +251,8 @@ fn p2_a_value_typed_list_is_never_a_record() {
 
 #[test]
 fn guard_p2_macro_expansion_still_splices_real_lists() {
-    // §12: `concat` leaves the primop, which keeps a private name for
-    // quasiquote. Splicing a vector, a list and a nested expansion still works.
+    // §12: `concat` stays a primop because macro expansion needs real lists.
+    // Splicing a vector, a list and a nested expansion still works.
     prints(
         "(defmacro sum-all [v] `(+ ~@v))
          (println (sum-all [1 2 3]))
@@ -347,9 +347,11 @@ fn p3_a_cons_is_equal_to_the_list_with_its_elements() {
 fn p5_twenty_thousand_stacked_views_are_a_trap_that_names_doall() {
     // §11 "Stacked layers": measured today with nested lazy records, 20 000
     // layers abort the process. The gate is the behaviour: a clean error, with
-    // a message that names the cause and `doall`.
+    // a message that names the cause and `doall`. The accumulator starts lazy,
+    // so every `concat` wraps one more view; from `(list)` it would be a list
+    // rebuilt each time and nothing would stack.
     traps_within(
-        "(def stacked (reduce (fn [acc x] (concat acc (list x))) (list) (range 20000)))
+        "(def stacked (reduce (fn [acc x] (concat acc (list x))) (lazy (list)) (range 20000)))
          (println (first stacked))",
         &["doall"],
         LONG_TIMEOUT,
@@ -372,7 +374,7 @@ fn p5_the_filter_on_filter_sieve_is_a_trap_not_a_crash() {
 fn p5_a_few_hundred_stacked_views_just_work() {
     // The control: the check must not fire on ordinary nesting.
     prints(
-        "(def stacked (reduce (fn [acc x] (concat acc (list x))) (list) (range 300)))
+        "(def stacked (reduce (fn [acc x] (concat acc (list x))) (lazy (list)) (range 300)))
          (println (first stacked))
          (println (count stacked))
          (println (last stacked))

@@ -106,10 +106,10 @@ fn v6_a_lazy_seq_is_a_seq_like_any_other() {
 #[test]
 fn v6_realized_is_false_for_a_view_and_tracks_each_cell() {
     // §7: `Pending`, implemented by LazySeq; "each view record gets a row
-    // answering false: a view is never realized". §5 table, last row.
+    // answering false: a view is never realized".
     prints(
-        "(println (realized? (map inc [1])))
-         (println (realized? (filter even? [1])))
+        "(println (realized? (map inc (lazy [1]))))
+         (println (realized? (filter even? (lazy [1]))))
          (println (realized? (range 3)))
          (println (realized? (take 1 (range))))
          (def s (lazy-seq (cons 1 (lazy-seq (list 2)))))
@@ -132,7 +132,7 @@ fn v6_gate_15_lazy_seq_caches_a_view() {
     prints(
         &format!(
             "{COUNTERS}
-             (def s (lazy-seq (map cinc [1 2 3])))
+             (def s (lazy-seq (map cinc (lazy [1 2 3]))))
              (println @calls)
              (println (first s))
              (println @calls)
@@ -176,19 +176,19 @@ fn v6_caching_reaches_through_every_kind_of_view() {
     prints(
         &format!(
             "{COUNTERS}
-             (def a (lazy-seq (filter ceven? (map cinc (list 1 2 3 4)))))
+             (def a (lazy-seq (filter ceven? (map cinc (lazy (list 1 2 3 4))))))
              (println (into [] a)) (println (into [] a))
              (println (str @calls \" \" @pcalls))
              (reset! calls 0)
-             (def b (lazy-seq (concat (map cinc [1 2]) (map cinc (list 3)))))
+             (def b (lazy-seq (concat (map cinc (lazy [1 2])) (map cinc (lazy (list 3))))))
              (println (into [] b)) (println (into [] b))
              (println @calls)
              (reset! calls 0)
-             (def c (lazy-seq (cons 0 (map cinc [1 2]))))
+             (def c (lazy-seq (cons 0 (map cinc (lazy [1 2])))))
              (println (into [] c)) (println (into [] c))
              (println @calls)
              (reset! calls 0)
-             (def d (lazy-seq (for [x [1 2] y [10 20]] (cinc (+ x y)))))
+             (def d (lazy-seq (for [x (lazy [1 2]) y [10 20]] (cinc (+ x y)))))
              (println (into [] d)) (println (into [] d))
              (println @calls)
              (reset! calls 0)
@@ -209,17 +209,18 @@ fn v6_rest_of_a_lazy_seq_is_a_lazy_seq_or_a_list() {
     prints(
         "(println (type (rest (lazy-seq (list 1 2)))))
          (println (type (rest (lazy-seq (cons 1 (list 2))))))
-         (println (type (rest (lazy-seq (map inc [1 2 3])))))
+         (println (type (rest (lazy-seq (map inc (lazy [1 2 3]))))))
          (println (type (rest (lazy-seq [1 2 3]))))
          (println (type (rest (lazy-seq (range)))))
-         (println (type (rest (lazy-seq (cons 1 (map inc [1 2]))))))
+         (println (type (rest (lazy-seq (cons 1 (map inc (lazy [1 2])))))))
+         (println (type (rest (lazy-seq (map inc [1 2 3])))))
          (println (type (rest (lazy-seq (cons 1 (lazy-seq (list 2)))))))
          (println (type (rest (lazy-seq (cons 1 [2 3])))))
          (println (type (rest (rest (lazy-seq (filter even? (range)))))))
          (println (type (rest (lazy-seq (seq [1 2])))))",
         &[
-            ":List", ":List", ":LazySeq", ":LazySeq", ":LazySeq", ":LazySeq", ":LazySeq", ":LazySeq", ":LazySeq",
-            ":LazySeq",
+            ":List", ":List", ":LazySeq", ":LazySeq", ":LazySeq", ":LazySeq", ":List", ":LazySeq", ":LazySeq",
+            ":LazySeq", ":LazySeq",
         ],
     );
 }
@@ -230,7 +231,7 @@ fn v6_doall_forces_a_lazy_seq_to_its_end_and_answers_it() {
     prints(
         &format!(
             "{COUNTERS}
-             (def s (lazy-seq (map cinc [1 2 3])))
+             (def s (lazy-seq (map cinc (lazy [1 2 3]))))
              (def d (doall s))
              (println @calls)
              (println (type d))
@@ -238,7 +239,7 @@ fn v6_doall_forces_a_lazy_seq_to_its_end_and_answers_it() {
              (println (into [] s))
              (println (into [] d))
              (println @calls)
-             (def t (lazy-seq (map cinc [1 2 3])))
+             (def t (lazy-seq (map cinc (lazy [1 2 3]))))
              (println (nil? (dorun t)))
              (println @calls)
              (println (into [] t))

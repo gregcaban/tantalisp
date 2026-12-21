@@ -1,5 +1,5 @@
-;; lzfind — find-first, match at element 11 of 20 000 (lazy-seqs.md §3.2,
-;; gate 21). Today: the whole pass, 16–31 ms. With views: 36–42 µs.
-(def v (into [] (range 20000)))
+;; lzfind — find-first over a lazy source, match at element 11 of 20 000
+;; (lazy-seqs.md §3.2, gate 21). Today: the whole pass, 16–31 ms. With views:
+;; 36–42 µs.
 (defn big? [x] (> x 10))
-(def main (fn [] (first (filter big? (map inc v)))))
+(def main (fn [] (first (filter big? (map inc (range 20000))))))

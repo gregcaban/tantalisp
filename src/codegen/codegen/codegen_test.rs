@@ -7894,7 +7894,7 @@ mod codegen_test {
         let mut lisp = new_full_lisp();
         lisp.eval(r#"(def big (str "a" "b"))"#).unwrap();
         let s0 = lisp.global_refcount("big").unwrap();
-        lisp.eval("(def s (let [x big] (lazy-seq (map (fn [e] (+ e (count x))) (list 1 2 3)))))").unwrap();
+        lisp.eval("(def s (let [x big] (lazy-seq (map (fn [e] (+ e (count x))) (lazy (list 1 2 3))))))").unwrap();
         assert_eq!(lisp.global_refcount("big").unwrap(), s0 + 1);
         assert_eq!(lisp.eval("(first s)").unwrap(), "3");
         assert_eq!(lisp.global_refcount("big").unwrap(), s0 + 1, "the unrealized tail still needs the function");
@@ -7911,7 +7911,7 @@ mod codegen_test {
         lisp.eval(r#"(def big (str "a" "b"))"#).unwrap();
         lisp.eval(r#"(def src (list (str "c" "d") (str "e" "f")))"#).unwrap();
         let s0 = lisp.global_refcount("big").unwrap();
-        lisp.eval("(def v (let [x big] (map (fn [e] (str e x)) src)))").unwrap();
+        lisp.eval("(def v (let [x big] (map (fn [e] (str e x)) (lazy src))))").unwrap();
         assert_eq!(lisp.global_refcount("big").unwrap(), s0 + 1, "the view's function captures x");
         for form in ["(first v)", "(rest v)", "(count v)", "(into [] v)", "(reduce (fn [a e] (+ a (count e))) 0 v)",
                      "(str v)", "(doall v)", "(first (rest v))", "(= v v)", "(into [] (filter string? v))",

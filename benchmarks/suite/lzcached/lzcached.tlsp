@@ -1,5 +1,4 @@
 ;; lzcached — a full pass through a memoized cell per element (lazy-seqs.md
 ;; §3.1, §7, gate 21). The price of asking for memory: measured 15–45x the
 ;; eager pipeline with a thunk-per-element prototype.
-(def xs (into (list) (range 20000)))
-(def main (fn [] (reduce + 0 (lazy-seq (map inc xs)))))
+(def main (fn [] (reduce + 0 (lazy-seq (map inc (range 20000))))))

@@ -1,5 +1,5 @@
-;; lzfused — a full pass that ends in reduce (lazy-seqs.md §3.2, gate 21).
-;; Today: two intermediate lists. With views: one loop over the source, no
-;; cursor. The proposal measured 1.0–1.6x today's time for this shape.
-(def xs (into (list) (range 20000)))
-(def main (fn [] (reduce + 0 (filter even? (map inc xs)))))
+;; lzfused — a full pass over a lazy source that ends in reduce
+;; (lazy-seqs.md §3.2, §10, gate 21). Today `(range n)` is a list and the
+;; pipeline builds two more. With the lazy arm: one loop over the range, no
+;; cursor, and untyped elements.
+(def main (fn [] (reduce + 0 (filter even? (map inc (range 20000))))))

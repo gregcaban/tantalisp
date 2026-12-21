@@ -5,8 +5,8 @@
 //! process and not `Tantalisp::eval`:
 //!
 //! - what these tests guard against is a segfault (`cons` onto a seq), a stack
-//!   overflow (deep free, stacked views) or a hang (an eager `filter` over
-//!   `(range)`), none of which `catch_unwind` can contain;
+//!   overflow (deep free, stacked views) or a hang (a `filter` that is not
+//!   lazy over `(range)`), none of which `catch_unwind` can contain;
 //! - a hang needs a TIMEOUT, and only a child can be killed;
 //! - max RSS and the allocation counter are per-process measurements.
 //!
@@ -389,6 +389,9 @@ pub const COUNTERS: &str = "
 /// calls of its `Reducible` row (a fused loop), and `items` counts the
 /// elements that row handed to the reducing function. Its loop honours
 /// `reduced` once that exists; before V4 it simply never sees one.
+///
+/// `Src` as defined here has no `lazy?` row, so a sequence function handed
+/// one takes its EAGER arm (§5). The fusion tests use `LAZY_PROBE`.
 pub const PROBE: &str = "
 (def steps (atom 0))
 (def reductions (atom 0))
@@ -409,8 +412,31 @@ pub const PROBE: &str = "
 (defn probe [] (str \"steps=\" @steps \" reductions=\" @reductions))
 ";
 
-/// `PROBE` whose loop stops at a `reduced` value and unwraps it, as every
-/// `Reducible` loop does from V4 on.
+/// `PROBE` with the one row that makes a user type a lazy seq (§6 "Choosing
+/// the arm"): a sequence function handed a `Src` now answers a view.
+pub const LAZY_PROBE: &str = "
+(def steps (atom 0))
+(def reductions (atom 0))
+(def items (atom 0))
+(deftype Src [i@Int end@Int])
+(extend-type Src (Seq Any)
+  (first  [s] (do (swap! steps inc) (.i s)))
+  (rest   [s] (do (swap! steps inc) (Src. (+ (.i s) 1) (.end s))))
+  (empty? [s] (>= (.i s) (.end s))))
+(extend-type Src (Seqable Any) (seq [s] s))
+(extend-type Src IsLazy (lazy? [s] true))
+(defn src-loop [i@Int end@Int rf acc]
+  (if (< i end)
+    (do (swap! items inc) (recur (+ i 1) end rf (rf acc i)))
+    acc))
+(extend-type Src (Reducible Any)
+  (reduce-internal [s rf init] (do (swap! reductions inc) (src-loop (.i s) (.end s) rf init))))
+(defn probe-reset [] (reset! steps 0) (reset! reductions 0) (reset! items 0))
+(defn probe [] (str \"steps=\" @steps \" reductions=\" @reductions))
+";
+
+/// `LAZY_PROBE` whose loop stops at a `reduced` value and unwraps it, as
+/// every `Reducible` loop does from V4 on.
 pub const PROBE_REDUCED: &str = "
 (def steps (atom 0))
 (def reductions (atom 0))
@@ -421,6 +447,7 @@ pub const PROBE_REDUCED: &str = "
   (rest   [s] (do (swap! steps inc) (Src. (+ (.i s) 1) (.end s))))
   (empty? [s] (>= (.i s) (.end s))))
 (extend-type Src (Seqable Any) (seq [s] s))
+(extend-type Src IsLazy (lazy? [s] true))
 (defn src-loop [i@Int end@Int rf acc]
   (if (reduced? acc)
     (unreduced acc)

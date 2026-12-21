@@ -51,7 +51,7 @@ fn v2_a_view_over_a_trapping_function_traps_again_and_is_not_poisoned() {
     // error; nothing about the view changed.
     let (_guard, mut ts) = session();
     ts.eval("(def n (atom 0))").unwrap();
-    ts.eval("(def s (map (fn [x] (do (swap! n inc) (first (rest (list x))))) (list 1 2)))").unwrap();
+    ts.eval("(def s (map (fn [x] (do (swap! n inc) (first (rest (list x))))) (lazy (list 1 2))))").unwrap();
     let first = err(&mut ts, "(first s)", &["empty"]);
     let second = err(&mut ts, "(first s)", &["empty"]);
     assert_eq!(first, second, "a view reports the same error on every traversal");
@@ -66,7 +66,7 @@ fn v2_a_view_calls_a_redefined_global_function_as_it_is_now() {
     let (_guard, mut ts) = session();
     ts.eval("(defn parse [x] (first (rest (list x))))").unwrap();
     ts.eval("(def lines (list 1 2 3))").unwrap();
-    ts.eval("(def s (map parse lines))").unwrap();
+    ts.eval("(def s (map parse (lazy lines)))").unwrap();
     err(&mut ts, "(first s)", &["empty"]);
     ts.eval("(defn parse [x] (* x 10))").unwrap();
     ok(&mut ts, "(first s)", "10");
@@ -77,7 +77,7 @@ fn v2_a_view_calls_a_redefined_global_function_as_it_is_now() {
 fn v2_a_view_that_trapped_part_way_can_be_traversed_again() {
     let (_guard, mut ts) = session();
     ts.eval("(def limit (atom 2))").unwrap();
-    ts.eval("(def s (map (fn [x] (if (> x @limit) (first (list)) x)) (list 1 2 3)))").unwrap();
+    ts.eval("(def s (map (fn [x] (if (> x @limit) (first (list)) x)) (lazy (list 1 2 3))))").unwrap();
     err(&mut ts, "(into [] s)", &["empty"]);
     ok(&mut ts, "(into [] (take 2 s))", "[1 2]");
     ts.eval("(reset! limit 9)").unwrap();
@@ -127,7 +127,7 @@ fn v6_only_the_cell_that_failed_is_poisoned() {
 fn v6_a_cached_view_that_fails_part_way_keeps_what_it_had_realized() {
     let (_guard, mut ts) = session();
     ts.eval("(def n (atom 0))").unwrap();
-    ts.eval("(def s (lazy-seq (map (fn [x] (do (swap! n inc) (if (= x 3) (first (list)) (* x 10)))) (list 1 2 3 4))))")
+    ts.eval("(def s (lazy-seq (map (fn [x] (do (swap! n inc) (if (= x 3) (first (list)) (* x 10)))) (lazy (list 1 2 3 4)))))")
         .unwrap();
     ok(&mut ts, "(first s)", "10");
     ok(&mut ts, "(into [] (take 2 s))", "[10 20]");
@@ -155,7 +155,7 @@ fn v6_a_re_entrant_force_is_an_error_and_the_session_goes_on() {
 fn p5_a_stack_depth_trap_leaves_the_session_usable() {
     // §11: "turns this into an ordinary trap". Ordinary means the next form runs.
     let (_guard, mut ts) = session();
-    ts.eval("(def stacked (reduce (fn [acc x] (concat acc (list x))) (list) (range 20000)))").unwrap();
+    ts.eval("(def stacked (reduce (fn [acc x] (concat acc (list x))) (lazy (list)) (range 20000)))").unwrap();
     err(&mut ts, "(first stacked)", &["doall"]);
     ok(&mut ts, "(+ 1 2)", "3");
     ok(&mut ts, "(first (concat (list 1) (list 2)))", "1");

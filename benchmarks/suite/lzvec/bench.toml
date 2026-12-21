@@ -1,0 +1,7 @@
+name = "lzvec"
+tags = ["lazyseq"]
+expected = "100010000"
+warmup = 3
+iters = 10
+timeout_secs = 120
+status = "ok"

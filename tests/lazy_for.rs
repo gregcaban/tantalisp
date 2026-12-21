@@ -1,7 +1,8 @@
 //! Lazy sequences, phase V5 (`lazy-seqs.md` §12 "`for`" and "Realization
-//! control", gate 13): `for` expands to the views it describes, `doseq` gets
-//! the same binding grammar and compiles to nested reductions, `run!` is one
-//! reduction.
+//! control", gate 13): `for` expands to the functions it describes, so it is
+//! a list over lists and lazy when its first collection is lazy or an inner
+//! one is; `doseq` gets the same binding grammar and compiles to nested
+//! reductions; `run!` is one reduction.
 //!
 //! Tests named `guard_…` pass on the tree as it is and must keep passing.
 //! Every other test fails until V5 lands. Plan: `docs/lazy-seqs-test-plan.md`.
@@ -24,9 +25,10 @@ fn v5_for_with_one_binding_is_a_map() {
          (println (for [x (range 3)] (for [y (range x)] y)))
          (println (take 3 (for [x (range)] (* 2 x))))
          (println (list? (for [x (list 1 2)] x)))
+         (println (list? (for [x (range 2)] x)))
          (println (count (for [x (range 7)] x)))
          (println (into [] (for [e {:a 1}] (nth e 1))))",
-        &["(1 4 9)", "([1] [2] [3])", "()", "(() (0) (0 1))", "(0 2 4)", "false", "7", "[1]"],
+        &["(1 4 9)", "([1] [2] [3])", "()", "(() (0) (0 1))", "(0 2 4)", "true", "false", "7", "[1]"],
     );
 }
 
@@ -86,8 +88,9 @@ fn v5_for_with_several_bindings_nests_rightmost_fastest() {
 }
 
 #[test]
-fn v5_for_is_lazy_in_every_binding() {
-    // "(for [x [1 2] y (range)] …) is lazy in both bindings."
+fn v5_for_is_lazy_when_its_first_collection_or_an_inner_one_is() {
+    // §12: "It is lazy when its first collection is lazy, and when an inner
+    // one is … (take 3 (for [x [1 2] y (range)] (list x y))) answers."
     prints(
         "(println (take 3 (for [x [1 2] y (range)] [x y])))
          (println (take 3 (for [x (range) :when (odd? x)] (* x x))))
@@ -101,18 +104,18 @@ fn v5_for_is_lazy_in_every_binding() {
 
 #[test]
 fn v5_for_runs_its_body_when_consumed_and_again_when_consumed_again() {
-    // "Like any view, a `for` traversed twice computes twice."
+    // "A lazy `for` traversed twice computes twice, like any view."
     prints(
         &format!(
             "{COUNTERS}
-             (def fr (for [x (list 1 2 3) :when (ceven? x)] (cinc x)))
+             (def fr (for [x (lazy (list 1 2 3)) :when (ceven? x)] (cinc x)))
              (println (+ @calls @pcalls))
              (println (first fr))
              (println (str @calls \" \" @pcalls))
              (println (into [] fr))
              (println (into [] fr))
              (println (str @calls \" \" @pcalls))
-             (def two (for [x (list 1 2) y (list 1 2)] (cinc (+ x y))))
+             (def two (for [x (lazy (list 1 2)) y (lazy (list 1 2))] (cinc (+ x y))))
              (reset! calls 0)
              (println (first two))
              (println @calls)"
@@ -122,14 +125,15 @@ fn v5_for_runs_its_body_when_consumed_and_again_when_consumed_again() {
 }
 
 #[test]
-fn v5_for_is_the_views_it_describes() {
-    // "(for [x xs] (f x)) IS (map (fn [x] (f x)) xs), with the same cost and
-    // the same fusion": the same record, and a reduce over it runs the
-    // source's loop.
+fn v5_for_is_the_functions_it_describes() {
+    // "(for [x xs] (f x)) IS (map (fn [x] (f x)) xs), with the same arm, the
+    // same cost and the same fusion": a list over a list, the same record
+    // over a lazy seq, and a reduce over that runs the source's loop.
     prints(
         &format!(
-            "{PROBE}
+            "{LAZY_PROBE}
              (println (type (for [x (list 1 2)] (inc x))))
+             (println (type (for [x (range 2)] (inc x))))
              (println (= (for [x (range 5) :when (odd? x)] (* x x)) (map (fn [x] (* x x)) (filter odd? (range 5)))))
              (probe-reset)
              (println (reduce + 0 (for [x (Src. 0 10) :when (even? x)] (* x x))))
@@ -142,7 +146,7 @@ fn v5_for_is_the_views_it_describes() {
              (println (probe))"
         ),
         &[
-            ":Mapped", "true", "120", "steps=0 reductions=1", "96", "steps=0 reductions=1", "[4 6]",
+            ":List", ":Mapped", "true", "120", "steps=0 reductions=1", "96", "steps=0 reductions=1", "[4 6]",
             "steps=0 reductions=1",
         ],
     );
@@ -200,7 +204,7 @@ fn v5_doseq_compiles_to_nested_reductions() {
     // cursor is never stepped, for one binding and for the outer of two.
     prints(
         &format!(
-            "{PROBE}
+            "{LAZY_PROBE}
              (def acc (atom 0))
              (doseq [x (map inc (Src. 0 4))] (swap! acc + x))
              (println @acc)
@@ -246,7 +250,7 @@ fn v5_run_is_one_reduction_for_effect() {
     // "(run! f coll) is (dorun (map f coll)) as one reduction."
     prints(
         &format!(
-            "{PROBE}
+            "{LAZY_PROBE}
              (run! println (map inc [1 2]))
              (println (nil? (run! identity (range 3))))
              (def acc (atom 0))

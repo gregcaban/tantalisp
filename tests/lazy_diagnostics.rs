@@ -1,5 +1,12 @@
 //! Lazy sequences, phase V3 (`lazy-seqs.md` §10 "What the compiler should
-//! say", gate 11): the two hazards of an uncached pipeline are said out loud.
+//! say", gate 11): where the choice of arm costs something, the compiler says
+//! so. The eager arm's hazard is a partial consumer over a whole pass; a
+//! view's are being discarded and being traversed twice.
+//!
+//! `xs` below is `(range 3)`: the list `(0 1 2)` on the tree as it is, and
+//! a lazy source after V1, so a pipeline over it is a view. The same shapes
+//! over a list are not views and must stay silent; each section has that
+//! control.
 //!
 //! Each diagnostic has a control that must stay SILENT, because a lint that
 //! fires on the idiom it recommends is worse than none.
@@ -16,7 +23,7 @@
 mod common;
 use common::lazy::*;
 
-const F: &str = "(defn f [x] (+ x 1)) (def xs (list 1 2 3))";
+const F: &str = "(defn f [x] (+ x 1)) (def xs (range 3))";
 
 /// Several programs that must all be silent, run as ONE process (each child
 /// pays a prelude load). A diagnostic names what it is about, so the failure
@@ -63,10 +70,19 @@ fn v3_a_discarded_view_warns_whatever_built_it() {
 
 #[test]
 fn v3_the_classic_map_println_mistake_warns_and_prints_nothing() {
-    // §5 table, row 4: "(map println xs), result discarded … prints nothing;
-    // the compiler warns".
-    let out = diagnoses("(def xs (list 1 2 3)) (do (map println xs) nil)", &["map", "lazy", "not used"]);
+    // §5: "(map println (range 3)), result discarded … prints nothing; the
+    // compiler warns".
+    let out = diagnoses("(def xs (range 3)) (do (map println xs) nil)", &["map", "lazy", "not used"]);
     assert_eq!(out.lines().unwrap(), Vec::<String>::new(), "the discarded map must not have printed");
+}
+
+#[test]
+fn guard_v3_map_println_over_a_list_prints_and_says_nothing() {
+    // §5: over a list or vector the same form runs at once. It is dead code
+    // with an effect, not a view that never runs.
+    let src = "(def ys (list 1 2 3)) (do (map println ys) nil)";
+    silent(src);
+    check_lines(src, &run(src), &["1", "2", "3"]);
 }
 
 #[test]
@@ -94,10 +110,14 @@ fn guard_v3_a_view_in_result_position_is_silent() {
 
 #[test]
 fn guard_v3_a_discarded_list_is_silent() {
-    // Only a VIEW is lazy. A realized collection discarded is ordinary dead code.
+    // Only a VIEW is lazy. A realized collection discarded is ordinary dead
+    // code, and so is the result of a sequence function over a list or vector.
     silent_all(&[
         format!("{F} (println (do (list 1 2) 5))"),
         format!("{F} (println (do (into [] xs) 5))"),
+        format!("{F} (println (do (map f (list 1 2)) 5))"),
+        format!("{F} (println (do (filter even? [1 2]) 5))"),
+        format!("{F} (println (let [a 1] (concat (list 1) [2]) a))"),
     ]);
 }
 
@@ -117,7 +137,7 @@ fn v3_a_local_view_consumed_twice_warns_and_names_it() {
     let diags = out.diagnostics().join("\n");
     assert!(diags.contains("doall"), "the warning should name doall: {diags}");
     assert!(diags.contains("lazy-seq"), "the warning should name lazy-seq: {diags}");
-    assert_eq!(out.lines().unwrap(), vec!["12"]);
+    assert_eq!(out.lines().unwrap(), vec!["9"]);
 }
 
 #[test]
@@ -137,8 +157,11 @@ fn guard_v3_a_view_consumed_once_is_silent() {
 
 #[test]
 fn v3_a_realized_or_memoized_local_consumed_twice_is_silent() {
-    // The two fixes the warning recommends, and a plain list.
+    // The two fixes the warning recommends, a plain list, and a pipeline
+    // over a list, whose result is a list.
     silent_all(&[
+        format!("{F} (println (let [s (map f (list 1 2 3))] (+ (count s) (reduce + 0 s))))"),
+        format!("{F} (defn g [ys] (let [s (map f ys)] (+ (count s) (reduce + 0 s)))) (println (g [1 2 3]))"),
         format!("{F} (defn g [ys] (let [s (doall (map f ys))] (+ (count s) (reduce + 0 s)))) (println (g xs))"),
         format!("{F} (defn g [ys] (let [s (into [] (map f ys))] (+ (count s) (reduce + 0 s)))) (println (g xs))"),
         format!("{F} (defn g [ys] (let [s (lazy-seq (map f ys))] (+ (count s) (reduce + 0 s)))) (println (g xs))"),
@@ -156,7 +179,7 @@ fn v3_def_of_a_view_hints_that_every_use_recomputes() {
     //  `(def name (doall …))` to compute once."
     let out = diagnoses(&format!("{F} (def parsed (map f xs)) (println (count parsed))"), &["`parsed`", "lazy view", "recomputes"]);
     assert!(out.diagnostics().join("\n").contains("doall"), "{:?}", out.diagnostics());
-    diagnoses(&format!("{F} (def evens (filter even? [1 2 3 4])) (println (count evens))"), &["`evens`", "recomputes"]);
+    diagnoses(&format!("{F} (def evens (filter even? (lazy [1 2 3 4]))) (println (count evens))"), &["`evens`", "recomputes"]);
 }
 
 #[test]
@@ -181,6 +204,10 @@ fn v3_def_of_a_realized_sequence_is_silent() {
         format!("{F} (def parsed (mapv f xs)) (println (count parsed))"),
         format!("{F} (def parsed (lazy-seq (map f xs))) (println (count parsed))"),
         format!("{F} (def total (reduce + 0 (map f xs))) (println total)"),
+        // Over a list the result is a list; a source is not a view.
+        format!("{F} (def parsed (map f (list 1 2 3))) (println (count parsed))"),
+        "(def r (range 10)) (println (count r))".to_string(),
+        "(def lv (lazy [1 2 3])) (println (count lv))".to_string(),
     ]);
 }
 
@@ -191,7 +218,7 @@ fn v3_def_of_a_realized_sequence_is_silent() {
 #[test]
 fn v3_doall_for_effect_on_a_view_warns_that_the_view_is_still_a_view() {
     // "`doall` returns the realized list; `s` itself is still a view."
-    // §5 table, row 5: the Clojure habit that silently stops working.
+    // §5: the Clojure habit that silently stops working.
     diagnoses(
         &format!("{F} (defn g [ys] (let [s (map f ys)] (doall s) (first s))) (println (g xs))"),
         &["doall", "still a view"],
@@ -213,10 +240,12 @@ fn guard_v3_doall_whose_result_is_bound_is_silent() {
 #[test]
 fn guard_v3_a_view_as_a_condition_warns_that_it_is_always_true() {
     // "always true; did you mean (not (empty? …))?": the existing
-    // collection-condition warning, extended to the view records.
-    diagnoses(&format!("{F} (println (if (filter even? xs) :some :none))"), &["always", "empty?"]);
+    // collection-condition warning, extended to every lazy seq.
+    // Written inline: each is a list on the tree as it is and a lazy seq
+    // after V1, and must warn as both.
+    diagnoses(&format!("{F} (println (if (filter even? (range 3)) :some :none))"), &["always", "empty?"]);
     diagnoses(&format!("{F} (println (if (map f (list)) :some :none))"), &["always", "empty?"]);
-    diagnoses(&format!("{F} (println (when (take 2 xs) :some))"), &["always", "empty?"]);
+    diagnoses(&format!("{F} (println (when (take 2 (range 3)) :some))"), &["always", "empty?"]);
     diagnoses("(println (if (range 0) :some :none))", &["always", "empty?"]);
 }
 
@@ -318,14 +347,94 @@ fn v3_each_diagnostic_has_the_level_the_proposal_gives_it() {
         level(&format!("{F} (println (let [s (map f xs)] (doall s) (first s)))"), "still a view"),
         "warning"
     );
-    assert_eq!(level(&format!("{F} (println (if (filter even? xs) 1 2))"), "always"), "warning");
+    assert_eq!(level(&format!("{F} (println (if (filter even? (range 3)) 1 2))"), "always"), "warning");
     assert_eq!(level(&format!("{F} {WALK} (println (walk-sum (map f xs) 0))"), "dispatch"), "hint");
+    assert_eq!(level("(def v [1 2 3 4]) (println (first (filter even? v)))", "every element"), "hint");
+    assert_eq!(level(&format!("{F} (println (reduce + 0 (map f (range 100000))))"), "into []"), "hint");
+}
+
+// ---------------------------------------------------------------------------
+// 8. A partial consumer over an eager pipeline (the eager arm's own hazard)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn v3_a_partial_consumer_over_an_eager_pipeline_hints_at_lazy() {
+    // "`filter` over a vector processes every element before `first` takes
+    //  one. `(filter p (lazy v))` stops at the first match."
+    let v = "(def v [1 2 3 4]) (def l (list 1 2 3 4))";
+    let out = diagnoses(&format!("{v} (println (first (filter even? v)))"), &["filter", "every element", "first"]);
+    assert!(out.diagnostics().join("\n").contains("(lazy"), "the hint should name (lazy …): {:?}", out.diagnostics());
+    assert_eq!(out.lines().unwrap(), vec!["2"]);
+    diagnoses(&format!("{v} {F} (println (take 2 (map f l)))"), &["map", "every element", "take"]);
+    diagnoses(&format!("{v} {F} (println (nth (map f v) 1))"), &["map", "every element", "nth"]);
+    diagnoses(&format!("{v} {F} (println (second (map f l)))"), &["map", "every element", "second"]);
+    diagnoses(&format!("{v} (println (some even? (filter odd? v)))"), &["filter", "every element", "some"]);
+    diagnoses(&format!("{v} {F} (println (into [] (take-while even? (map f v))))"), &["map", "every element", "take-while"]);
+    diagnoses(&format!("{v} {F} (println (first (take 2 (map f v))))"), &["map", "every element", "take"]);
+}
+
+#[test]
+fn guard_v3_a_partial_consumer_that_costs_nothing_extra_is_silent() {
+    // The controls: nothing here builds a whole intermediate collection only
+    // to read part of it. A pipeline split across two functions is not caught.
+    let v = "(def v [1 2 3 4]) (def l (list 1 2 3 4))";
+    silent_all(&[
+        format!("{v} (println (first v))"),
+        format!("{v} (println (take 2 l))"),
+        format!("{v} (println (nth v 1))"),
+        format!("{v} (println (count (filter even? v)))"),
+        format!("{v} (println (reduce + 0 (filter even? l)))"),
+        format!("{v} (println (into [] (filter even? v)))"),
+        format!("{v} (defn evens [c] (filter even? c)) (println (first (evens v)))"),
+    ]);
+}
+
+#[test]
+fn v3_a_partial_consumer_over_a_lazy_pipeline_is_silent() {
+    let v = "(def v [1 2 3 4])";
+    silent_all(&[
+        format!("{v} (println (first (filter even? (lazy v))))"),
+        format!("{v} (println (take 2 (map inc (lazy v))))"),
+        format!("{v} (println (first (filter even? (range))))"),
+        format!("{v} (println (nth (map inc (range)) 3))"),
+        format!("{v} (println (some even? (map inc (range 5))))"),
+    ]);
+}
+
+// ---------------------------------------------------------------------------
+// 9. A reduced pipeline that starts from a bounded range
+// ---------------------------------------------------------------------------
+
+#[test]
+fn v3_a_reduced_pipeline_from_a_big_range_hints_at_the_typed_collection() {
+    // "this pipeline starts from a lazy `(range n)`, so its elements are
+    //  untyped. `(into [] (range n))` gives a typed eager collection."
+    diagnoses(&format!("{F} (println (reduce + 0 (map f (range 100000))))"), &["range", "untyped", "into []"]);
+    diagnoses(&format!("{F} (println (count (filter even? (map f (range 0 100000 2)))))"), &["range", "untyped", "into []"]);
+    diagnoses(&format!("{F} (defn total [n] (reduce + 0 (map f (range n)))) (println (total 10))"), &["range", "untyped", "into []"]);
+}
+
+#[test]
+fn v3_a_range_pipeline_that_is_small_bounded_or_already_typed_is_silent() {
+    // §10: silent for a literal bound below 1000, when a partial consumer
+    // bounds the pipeline, when the range has no transformer on it, and for
+    // the spelling the hint recommends.
+    silent_all(&[
+        format!("{F} (println (reduce + 0 (map f (range 10))))"),
+        format!("{F} (println (take 5 (map f (range 1000000))))"),
+        format!("{F} (println (first (filter even? (map f (range 1000000)))))"),
+        format!("{F} (println (reduce + 0 (range 100000)))"),
+        format!("{F} (println (reduce + 0 (map f (into [] (range 100000)))))"),
+        format!("{F} (println (reduce + 0 (map f (doall (range 100000)))))"),
+        format!("{F} (println (first (map f (range))))"),
+    ]);
 }
 
 #[test]
 fn v3_idiomatic_pipelines_say_nothing() {
-    // One program of ordinary lazy code, every line of it the recommended
-    // spelling: the whole thing compiles without a word.
+    // One program of ordinary code, every line of it the recommended
+    // spelling: the whole thing compiles without a word. A partial consumer
+    // takes from `(lazy v)`, and the only bounded ranges are small literals.
     silent(
         "(defn square [x] (* x x))
          (def v [1 2 3 4 5 6])
@@ -334,8 +443,11 @@ fn v3_idiomatic_pipelines_say_nothing() {
          (println (first (filter (fn [x] (> x 10)) (map square (range)))))
          (println (mapv square (remove even? v)))
          (println (count (filter even? v)))
-         (doseq [x (take 2 (map square v))] (println x))
-         (run! println (take 1 (filter even? v)))
+         (doseq [x (take 2 (map square (lazy v)))] (println x))
+         (run! println (take 1 (filter even? (lazy v))))
+         (println (first (filter even? (lazy v))))
+         (println (take 2 v))
+         (println (first (rest v)))
          (def squares (doall (map square v)))
          (println (+ (count squares) (reduce + 0 squares)))
          (def naturals (range))
@@ -347,7 +459,7 @@ fn v3_idiomatic_pipelines_say_nothing() {
 
 #[test]
 fn guard_v3_loading_the_standard_library_says_nothing() {
-    // The prelude is rewritten against views; its own definitions must not
-    // trip the lints it ships with.
+    // The prelude gains the lazy arms; its own definitions must not trip the
+    // lints it ships with.
     silent("(println 1)");
 }

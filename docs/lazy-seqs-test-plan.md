@@ -2,33 +2,45 @@
 
 Acceptance tests for the lazy-sequences proposal (`proposals/lazy-seqs.md`,
 a gitignored symlink that exists only in the main checkout; status
-*proposed, not started*), written before the implementation. They cover the
+*decided, in progress*), written before the implementation. They cover the
 prerequisites P1–P5 and phases V1–V6. V7 is documentation and V8 (typed
 views) needs its own proposal; neither has tests here.
 
+The proposal decides **option C: a sequence function is lazy when its
+argument is.** Handed a list, vector, string, map or set it runs at once
+and answers a typed list, as today; handed a lazy seq (`range`, another
+source, a view, a `lazy-seq`, a `Cons`, or `(lazy coll)`) it answers a view.
+So the suite has two halves:
+
+- the **lazy arm**: every test whose source is a range, another source, or
+  a collection wrapped in `(lazy …)`;
+- the **eager arm** and the choice between the two: `tests/lazy_eager.rs`,
+  and the silent controls in `tests/lazy_diagnostics.rs`.
+
+A test that hands a bare list or vector to a sequence function outside
+those two files asserts elements only, which are the same in both arms.
+
 The tests are written against the **final state**. The branch sits on
-`feat/startup` (403264b); the tests were written on `feat/atoms` and rebased.
-On that base they fail, except the ones named `guard_…`, which pin behaviour
-that already works and must survive the change, and one perf test that
-happens to hold already (`perf_a_fused_pipeline_costs_a_small_factor_…`; the
-table counts it with the guards). A phase is done when its tests pass and no
-guard has gone red.
+`feat/startup` (403264b). On that base they fail, except the ones named
+`guard_…`, which pin behaviour that already works and must survive the
+change. A phase is done when its tests pass and no guard has gone red.
 
 | | tests | of which guards | fails today |
 | --- | --- | --- | --- |
 | `tests/lazy_prereqs.rs` (P1, P2, P3, P5) | 23 | 5 | 18 |
 | `tests/lazy_sources.rs` (V1) | 21 | 4 | 17 |
-| `tests/lazy_views.rs` (V2) | 54 | 10 | 44 |
-| `tests/lazy_diagnostics.rs` (V3) | 26 | 10 | 16 |
-| `tests/lazy_reduced.rs` (V4) | 10 | 0 | 10 |
+| `tests/lazy_views.rs` (V2, the lazy arm) | 54 | 10 | 44 |
+| `tests/lazy_eager.rs` (V2, the eager arm and the choice) | 14 | 6 | 8 |
+| `tests/lazy_diagnostics.rs` (V3) | 32 | 12 | 20 |
+| `tests/lazy_reduced.rs` (V4) | 11 | 1 | 10 |
 | `tests/lazy_for.rs` (V5) | 13 | 1 | 12 |
 | `tests/lazy_seq_cell.rs` (V6) | 30 | 0 | 30 |
 | `tests/lazy_session.rs` (traps across forms: V2, V6, P5) | 8 | 0 | 8 |
-| `tests/lazy_perf.rs` (cost ratios) | 10 | 2 | 8 |
-| `src/codegen/codegen/codegen_test.rs` (refcounts: gate 17, P2) | 6 | 0 | 6 |
-| **total** | **201** | **32** | **169** |
+| `tests/lazy_perf.rs` (cost ratios) | 12 | 1 | 11 |
+| `src/codegen/codegen/codegen_test.rs` (refcounts: gate 17, P2) | 6 | 0 | 5, and 1 ignored |
+| **total** | **224** | **40** | **183, and 1 ignored** |
 
-Plus seven benchmark programs under `benchmarks/suite/lz*/`, tag `lazyseq`.
+Plus eight benchmark programs under `benchmarks/suite/lz*/`, tag `lazyseq`.
 
 ## 1. Running
 
@@ -50,7 +62,7 @@ cargo run -p tbench --release -- run --suite lazyseq                   # the ben
   rebuild it before a run or the tests see a stale one. Tests run in parallel
   safely, because each is its own process.
 - `tests/benchmark_results.rs` (from `feat/startup`) fails when a benchmark in
-  `benchmarks/suite` has no test. The seven `lz*` programs are registered
+  `benchmarks/suite` has no test. The eight `lz*` programs are registered
   there; `lzcached` and `lzfor` fail in it until V6 and V5.
 - `lazy_perf` must be run against the release binary. It measures one child
   at a time whatever `--test-threads` is.
@@ -86,11 +98,17 @@ Three program fragments recur:
 
 - **`COUNTERS`**: `cinc` and `ceven?`, which count their calls in atoms.
   Laziness, once-per-element and caching are all asserted as call counts.
-- **`PROBE`**: a user sequence type `Src` that reports how it was consumed.
-  `steps` counts `first`/`rest` on it, `reductions` counts calls of its
-  `Reducible` row, `items` counts elements its loop handed out. "Fused" is
+- **`LAZY_PROBE`**: a user sequence type `Src` that reports how it was
+  consumed. `steps` counts `first`/`rest` on it, `reductions` counts calls of
+  its `Reducible` row, `items` counts elements its loop handed out. "Fused" is
   asserted as `steps=0 reductions=1`: the source's own loop ran and no cursor
   was stepped. This makes fusion a deterministic, in-language assertion.
+  `Src` is lazy because of one row, `(extend-type Src IsLazy (lazy? [s] true))`.
+  **`PROBE`** is the same type without that row: a sequence function handed
+  it takes the eager arm. P2's test uses it, so that it does not need V2.
+- **`(lazy coll)`** wherever a test needs a view over a list or vector, and
+  **`(range n)`** wherever a guard needs a source that is a list today and
+  lazy after V1.
 - **`WALK`**: a hand-written `empty?`/`first`/`rest` loop, the consumer that
   must *not* be fused. It begins with `(seq coll)`, as every prelude consumer
   does (finding 12 in §9 is why that matters).
@@ -130,8 +148,9 @@ One test per row of §8's table, and the invariant it buys.
 | `Cons` onto `Cons`, onto a user `Seq` type, as a pipeline source | `p2_a_cons_is_a_seq_like_any_other` |
 | a value typed `List<T>` is never a record | `p2_a_value_typed_list_is_never_a_record` |
 | consing onto a view neither realizes nor caches it | in `v2_no_transformer_calls_anything_when_it_is_built` |
+| a `Cons` is lazy; consing onto a list is not | `v2_lazy_is_a_question_…`, `v2_laziness_spreads_…` (`lazy_eager.rs`) |
 | `Cons` holds its head and tail exactly once | `a_cons_record_holds_its_head_and_tail_once` (lib) |
-| quasiquote still splices real lists once `concat` is a view | `guard_p2_macro_expansion_still_splices_real_lists` |
+| quasiquote still splices real lists once `concat` can answer a view | `guard_p2_macro_expansion_still_splices_real_lists` |
 
 ### P3: sequential `=` (§3.5(d), §12)
 
@@ -150,7 +169,7 @@ One test per row of §8's table, and the invariant it buys.
 
 | requirement | test |
 | --- | --- |
-| 20 000 stacked `concat` layers: a clean error that names `doall` | `p5_twenty_thousand_stacked_views_…` |
+| 20 000 stacked `concat` layers over a lazy accumulator: a clean error that names `doall` | `p5_twenty_thousand_stacked_views_…` |
 | the filter-on-filter sieve | `p5_the_filter_on_filter_sieve_is_a_trap_not_a_crash` |
 | a few hundred layers just work | `p5_a_few_hundred_stacked_views_just_work` |
 | the trap is ordinary: the next form runs | `p5_a_stack_depth_trap_leaves_the_session_usable` (session) |
@@ -173,14 +192,16 @@ One test per row of §8's table, and the invariant it buys.
 | bounded `(iterate n f x)`, `(cycle n coll)` are gone | `v1_the_bounded_iterate_and_cycle_are_removed` |
 | `Show`, `Eq`, record names, every consumer | `v1_sources_print_as_their_elements`, `…_are_equal_…`, `v1_sources_are_not_lists`, `v1_every_consumer_already_accepts_a_source` |
 
-### V2: views (§5, §6, §11, §12; gates 4–10)
+### V2, the lazy arm: views (§5, §6, §11, §12; gates 4–10)
+
+Every source in these tests is lazy.
 
 **Laziness and call counts**
 
 | requirement | test |
 | --- | --- |
 | nothing runs when a view is built: 29 forms, every transformer of §12 (gate 4) | `v2_no_transformer_calls_anything_when_it_is_built` |
-| not even `(seq coll)` | `v2_building_a_view_does_not_even_seq_its_source` |
+| not even `(seq coll)`; a user type made lazy by its `IsLazy` row | `v2_building_a_view_does_not_even_seq_its_source` |
 | `first` computes one element (gate 4) | `v2_first_of_a_view_computes_one_element` |
 | errors surface at consumption | `v2_an_error_in_the_function_surfaces_where_the_view_is_consumed` |
 | once per element per traversal, by `reduce` and by a cursor walk (gate 5) | `guard_v2_a_full_reduce_…`, `guard_v2_a_full_cursor_walk_…` |
@@ -189,7 +210,7 @@ One test per row of §8's table, and the invariant it buys.
 | twice is twice (gate 6) | `v2_twice_is_twice` |
 | one cursor, `first` twice: `f` twice | `v2_one_cursor_asked_for_first_twice_computes_twice` |
 | an impure view is not `=` to itself | `v2_a_view_over_an_impure_function_is_not_equal_to_itself` |
-| no chunking: `first` over a vector runs `f` once; `chunked-seq?` is false | `v2_no_chunking_…`, `guard_v2_the_chunk_functions_are_not_defined` |
+| no chunking: `first` over `(lazy v)` runs `f` once; `chunked-seq?` is false | `v2_no_chunking_…`, `guard_v2_the_chunk_functions_are_not_defined` |
 
 **Elements.** One test per family. Each has finite input, empty input, edge
 arguments and at least one infinite source, so none can pass on an eager
@@ -200,13 +221,13 @@ implementation.
 | `map`, `map2` | `v2_map`, `v2_map2_walks_two_collections_…` |
 | `filter` `remove` `keep` `keep-indexed` `map-indexed` | `v2_filter_remove_keep` |
 | `mapcat` (infinite outer and inner) | `v2_mapcat_is_lazy_in_the_outer_and_the_inner_sequence` |
-| `concat` (0 to 3 arguments, nested, infinite) | `v2_concat_is_a_view_over_any_number_of_collections` |
+| `concat` (0 to 3 arguments, nested, infinite; a list over lists, a view with one lazy argument) | `v2_concat_takes_any_number_of_collections_and_is_lazy_when_one_is` |
 | `take` `drop` | `v2_take_and_drop`, `v2_take_never_steps_…`, `v2_take_computes_exactly_…` |
 | `take-while` `drop-while` `take-nth` | `v2_take_while_drop_while_take_nth` |
 | `interleave` `interpose` | `v2_interleave_and_interpose` |
 | `partition` `partition-all` `partition-by` | `v2_partition_family` |
 | `distinct` `dedupe` (state per traversal) | `v2_distinct_and_dedupe_keep_their_state_in_the_cursor` |
-| `flatten` `tree-seq` | `v2_flatten_and_tree_seq` |
+| `flatten`; `tree-seq`, which has no collection to follow and is always lazy | `v2_flatten_and_tree_seq` |
 | `rest` | `v2_rest_of_a_list_is_a_list_and_rest_of_a_view_is_a_cursor` |
 | `reverse` `sort` `sort-by` answer a `List` | `guard_v2_what_cannot_be_lazy_…` |
 
@@ -238,25 +259,53 @@ implementation.
 | a held view retains nothing | `v2_a_held_view_retains_nothing` |
 | a view holds its function and source and nothing else | `a_view_holds_its_function_and_source_and_nothing_it_produced` (lib) |
 | constant stack over long rejected runs, nine shapes (gate 7) | `v2_a_long_run_of_rejected_elements_uses_constant_stack` |
-| building a collection from a long pipeline is a loop | `v2_building_a_collection_from_a_long_pipeline_is_a_loop` |
+| building a collection from a long lazy pipeline is a loop | `v2_building_a_collection_from_a_long_pipeline_is_a_loop` |
 | a view has no state to poison; a redefined function is picked up | three tests in `lazy_session.rs` |
 | the interpreter keeps eager lists and answers an error for the lazy forms | `guard_v2_the_interpreter_…` (2) |
 
+### V2, the eager arm and the choice (§5, §6; gates 22–25)
+
+All in `tests/lazy_eager.rs`.
+
+| requirement | test |
+| --- | --- |
+| over a list or vector a function runs at once, and once (gate 22) | `guard_v2_over_a_list_or_vector_a_sequence_function_runs_at_once_and_once` |
+| the result is a `List` | `guard_v2_an_eager_result_is_a_list` |
+| a list pipeline keeps its element type (gate 22) | `guard_v2_an_eager_pipeline_over_a_list_keeps_its_element_type` |
+| a vector pipeline keeps its element type (§6 "The eager arm") | `v2_an_eager_pipeline_over_a_vector_keeps_its_element_type` |
+| an error surfaces where the pipeline is written | `guard_v2_an_error_in_an_eager_pipeline_surfaces_where_it_is_written` |
+| a user seq type is eager until it has an `IsLazy` row | `v2_a_user_seq_type_takes_the_eager_arm_until_it_says_it_is_lazy` |
+| `(into [] (range n))` is a `Vector<Int>`, `(doall (range n))` a `List<Int>` (gate 23) | `v2_collecting_a_range_gives_a_typed_collection` |
+| `conj` in place never changes a vector someone else holds (gate 23) | `guard_v2_conj_never_changes_a_vector_someone_else_holds` |
+| the vector pipeline is no slower than the list one (gate 23) | `perf_a_pipeline_over_a_collected_range_…` (`lazy_perf.rs`) |
+| `lazy?` for every kind of value | `v2_lazy_is_a_question_answered_by_the_type` |
+| several collections: lazy when any is; `cons` by its tail (gate 24) | `v2_laziness_spreads_in_the_documented_directions_and_no_other` |
+| `(lazy coll)`: a pass-through, the identity on a lazy seq | `v2_lazy_opts_a_collection_in_and_is_the_identity_on_a_lazy_seq` |
+| `(lazy v)` buys the partial pass, counted (gate 25) | `v2_lazy_buys_the_partial_pass`; timed in `perf_find_first_…` |
+| a function's result follows its argument, statically and at runtime | `v2_a_functions_laziness_follows_what_its_caller_passed` |
+| `range` has the elements it had | `guard_v2_the_bounded_sources_have_the_elements_they_had` |
+| a `for` over lists is a list (gate 13) | `v5_for_with_one_binding_is_a_map`, `v5_for_is_the_functions_it_describes` |
+| the eager pipeline's cost is unchanged (gate 22) | `guard_perf_the_eager_pipeline_costs_…`; `mapfilter`, `sum`, `respec` in the benchmark suite |
+
 ### V3: diagnostics (§10; gate 11)
 
-Each row of §10's table, with the control that must stay silent.
+Each row of §10's table, with the control that must stay silent. A pipeline
+over a list or vector is not a view, so each view diagnostic has that as a
+control too.
 
 | situation | fires | silent |
 | --- | --- | --- |
-| a discarded view (`do`, `let`, fn body, top level; `map`, `filter`, `concat`, `take`, `mapcat`, `for`) | `v3_a_discarded_view_…` (3), `v3_the_classic_map_println_mistake_…` | `guard_v3_consuming_for_effect_is_silent`, `…_a_view_in_result_position_…`, `…_a_discarded_list_…` |
+| a partial consumer over an eager transformer | `v3_a_partial_consumer_over_an_eager_pipeline_hints_at_lazy` | `guard_v3_a_partial_consumer_that_costs_nothing_extra_…`, `v3_a_partial_consumer_over_a_lazy_pipeline_is_silent` |
+| a reduced pipeline from a bounded range | `v3_a_reduced_pipeline_from_a_big_range_…` | `v3_a_range_pipeline_that_is_small_bounded_or_already_typed_is_silent` |
+| a discarded view (`do`, `let`, fn body, top level; `map`, `filter`, `concat`, `take`, `mapcat`, `for`) | `v3_a_discarded_view_…` (3), `v3_the_classic_map_println_mistake_…` | `guard_v3_consuming_for_effect_is_silent`, `…_a_view_in_result_position_…`, `…_a_discarded_list_…`, `guard_v3_map_println_over_a_list_prints_and_says_nothing` |
 | a local view consumed twice | `v3_a_local_view_consumed_twice_…`, `v3_twice_traversed_warns_…` | `guard_v3_a_view_consumed_once_…`, `v3_a_realized_or_memoized_local_…` |
-| `(def name <view>)` | `v3_def_of_a_view_hints_…` | `v3_def_of_a_view_over_an_infinite_source_…`, `v3_def_of_a_realized_sequence_…` |
+| `(def name <view>)` | `v3_def_of_a_view_hints_…` | `v3_def_of_a_view_over_an_infinite_source_…`, `v3_def_of_a_realized_sequence_…` (also a def'd source and a def'd `(lazy v)`) |
 | `(doall s)` as a statement | `v3_doall_for_effect_on_a_view_…` | `guard_v3_doall_whose_result_is_bound_…` |
-| a view as a condition | `guard_v3_a_view_as_a_condition_…` | `guard_v3_asking_whether_a_view_is_empty_…` |
+| a lazy seq as a condition | `guard_v3_a_view_as_a_condition_…` | `guard_v3_asking_whether_a_view_is_empty_…` |
 | a cursor walk over a view | `v3_stepping_a_view_in_a_loop_…` | `guard_v3_stepping_a_list_or_reducing_a_view_…` |
 | arithmetic on a `lazy-seq` capture | `v3_arithmetic_on_a_lazy_seq_capture_…` | `v3_a_lazy_seq_body_that_annotates_its_captures_…` |
 | levels (warning or hint) | `v3_each_diagnostic_has_the_level_…` | |
-| fifteen lines of idiomatic lazy code; the prelude itself | | `v3_idiomatic_pipelines_say_nothing`, `guard_v3_loading_the_standard_library_…` |
+| ordinary code in the recommended spellings; the prelude itself | | `v3_idiomatic_pipelines_say_nothing`, `guard_v3_loading_the_standard_library_…` |
 
 ### V4: `reduced` (§6; gate 12)
 
@@ -272,6 +321,7 @@ Each row of §10's table, with the control that must stay silent.
 | `(take 0 …)` touches nothing | `v4_taking_nothing_does_not_touch_the_source` |
 | reducing a `take` of each infinite source terminates | `v4_reducing_a_take_of_an_infinite_source_terminates` |
 | a fused `take` computes exactly what it yields | `v4_a_fused_take_computes_exactly_…` |
+| `(reduce + 0 xs)` over a typed list or vector still infers its number (gate 12) | `guard_v4_reducing_a_typed_collection_still_infers_its_number` |
 
 ### V5: `for`, `doseq`, `run!` (§12; gate 13)
 
@@ -280,9 +330,9 @@ Each row of §10's table, with the control that must stay silent.
 | one binding | `v5_for_with_one_binding_is_a_map` |
 | `:when`, `:let`, `:while`, alone and combined | `v5_for_when_let_while`, `v5_gate_13_the_proposals_own_example` |
 | several bindings; where a modifier sits decides what it ends | `v5_for_with_several_bindings_nests_rightmost_fastest` |
-| lazy in every binding | `v5_for_is_lazy_in_every_binding` |
+| lazy when its first collection is, or an inner one | `v5_for_is_lazy_when_its_first_collection_or_an_inner_one_is` |
 | the body runs at consumption, and again | `v5_for_runs_its_body_when_consumed_…` |
-| it *is* the views: same record, same fusion | `v5_for_is_the_views_it_describes` |
+| it *is* the functions: a list over a list, the same record and fusion over a lazy seq | `v5_for_is_the_functions_it_describes` |
 | `doseq` grammar, order of effects, nil | `v5_doseq_has_the_full_binding_grammar`, `guard_v5_doseq_with_one_binding`, `v5_doseq_consumes_a_view_once_in_order` |
 | `doseq` is nested reductions; allocates no sequence | `v5_doseq_compiles_to_nested_reductions`, `v5_doseq_allocates_no_sequence` |
 | `run!` is one reduction | `v5_run_is_one_reduction_for_effect` |
@@ -297,7 +347,7 @@ Each row of §10's table, with the control that must stay silent.
 | caches a view (gate 15) | `v6_gate_15_lazy_seq_caches_a_view` |
 | element by element | `v6_a_cached_view_is_realized_one_element_at_a_time` |
 | through `filter`+`map`, `concat`, `cons`, `for`, `take` | `v6_caching_reaches_through_every_kind_of_view` |
-| `rest` is a `LazySeq` or a `List`: ten body shapes | `v6_rest_of_a_lazy_seq_is_a_lazy_seq_or_a_list` |
+| `rest` is a `LazySeq` or a `List`: eleven body shapes | `v6_rest_of_a_lazy_seq_is_a_lazy_seq_or_a_list` |
 | `doall` forces and answers the cell; `dorun` | `v6_doall_forces_a_lazy_seq_to_its_end_and_answers_it` |
 | body normalization: 22 bodies (gate 20) | `v6_gate_20_a_body_may_answer_any_seqable_or_nil` |
 | a non-seqable body is an error naming its type | `v6_gate_20_a_body_that_is_not_seqable_…` |
@@ -330,7 +380,7 @@ Each row of §10's table, with the control that must stay silent.
 | 9 | `v2_fusion_allocates_no_cursor`, and deterministically by the `PROBE` tests |
 | 10 | `v2_gate_10_everything_is_a_seq` |
 | 11 | `tests/lazy_diagnostics.rs` |
-| 12 | `v4_gate_12_…`, `v4_early_terminating_consumers_fuse` |
+| 12 | `v4_gate_12_…`, `v4_early_terminating_consumers_fuse`, `guard_v4_reducing_a_typed_collection_…` |
 | 13 | `tests/lazy_for.rs` |
 | 14 | `v6_gate_14_…` |
 | 15 | `v6_gate_15_…` |
@@ -340,6 +390,10 @@ Each row of §10's table, with the control that must stay silent.
 | 19 | `v6_gate_19_…` (cell), `v6_gate_19_a_failed_realization_poisons_the_cell`, `v2_a_view_over_a_trapping_function_…` (session) |
 | 20 | `v6_gate_20_…` (2) |
 | 21 | `tests/lazy_perf.rs` and the `lazyseq` benchmarks (§7 below). Recorded, not asserted: the absolute times, and max RSS of a memoized walk whose head the caller holds |
+| 22 | `guard_v2_over_a_list_or_vector_…`, `guard_v2_an_eager_pipeline_over_a_list_…`, `v2_an_eager_pipeline_over_a_vector_…`, `guard_perf_the_eager_pipeline_…`; the before/after of `mapfilter`, `sum`, `respec` |
+| 23 | `v2_collecting_a_range_gives_a_typed_collection`, `guard_v2_conj_never_changes_…`, `perf_a_pipeline_over_a_collected_range_…`, benchmark `lzvec` |
+| 24 | `v2_laziness_spreads_…`, `v2_lazy_opts_a_collection_in_…`, `v2_lazy_is_a_question_…` |
+| 25 | `v2_lazy_buys_the_partial_pass`, `perf_find_first_…`, `perf_take_of_a_long_pipeline_…` |
 
 ## 5. Requirements the tests add
 
@@ -362,22 +416,38 @@ other way is a one-test change.
 
 ## 6. Assumptions
 
-**Open questions (§16)**, taken as the body of the proposal has them:
+**Decided in the body of the proposal**, and pinned:
+
+| decision | tests that pin it |
+| --- | --- |
+| `iterate` is an uncached cursor (§6) | `v1_iterate_calls_its_function_only_to_step` |
+| `doall` on a view answers a new `List` (§12) | `v2_doall_computes_once_and_answers_a_list` |
+| `reduced` lands in V4; V2 tests do not need it (§14) | `tests/lazy_reduced.rs` |
+| a failed force poisons the cell (§9) | `v6_gate_19_a_failed_realization_poisons_the_cell` |
+| `map2`, `repeat-n`, `repeatedly-n` until multi-arity `defn` (§12) | wherever those names appear |
+| `tree-seq` is always lazy (§12) | `v2_flatten_and_tree_seq`, `v2_no_transformer_calls_anything_…` |
+
+**Open questions (§16)**, as the tests take them:
 
 | question | assumed | tests that pin it |
 | --- | --- | --- |
-| 2. `iterate` | an uncached cursor | `v1_iterate_calls_its_function_only_to_step` |
-| 3. `def`-of-a-view hint | on, level `hint` | `v3_def_of_a_view_hints_…`, `v3_each_diagnostic_has_the_level_…` |
-| 4. `doall` on a view | answers a new `List` | `v2_doall_computes_once_and_answers_a_list` |
-| 5. `reduced` | lands in V4; V2 tests do not need it | `tests/lazy_reduced.rs` |
-| 7. multi-arity `defn` | not there: `map2`, `repeat-n`, `repeatedly-n` | wherever those names appear |
-| 8. retry after a failed force | no: poisoned | `v6_gate_19_a_failed_realization_poisons_the_cell` |
+| 2. `def`-of-a-view hint | on, level `hint` | `v3_def_of_a_view_hints_…`, `v3_each_diagnostic_has_the_level_…` |
+| 10. when the range-pipeline hint fires | written as a `(range …)` call at the head of a reduced pipeline; a literal bound of 1000 or more, or a non-literal bound | `v3_a_reduced_pipeline_from_a_big_range_…`, `v3_a_range_pipeline_that_is_small_…` |
+| 4. `reduced` in the eager reduce loops | the mechanism is open; the behaviour is not: lists and vectors stop at `reduced`, and a plain reduce keeps its type | `v4_every_reducible_loop_stops_at_reduced`, `guard_v4_reducing_a_typed_collection_…` |
 | 1. REPL print limit | not tested | |
+| 6. long lists in the eager arm | not tested | |
+| 7. in-place `conj` under `reduce` | only that it is correct: `(reduce conj a …)` leaves `a` alone | `guard_v2_conj_never_changes_…` |
 | 9. `vec` | not tested; the tests use `(into [] s)` | |
 
+**Not specified by the proposal**, and left unpinned: `(realized? x)` for a
+list or vector; the record type of a `mapcat` whose outer collection is
+eager and whose inner results are lazy (the test asserts only that it is not
+a list).
+
 **Record names** (`Range`, `Naturals`, `Iterate`, `Repeat`, `Cycle`, `Mapped`,
-`MappedSeq`, `Filtered`, `FilteredSeq`, `Taken`, `Concat`, `Cons`, `LazySeq`,
-`Reduced`) are the proposal's. Two tests pin the source and view names
+`MappedSeq`, `Filtered`, `FilteredSeq`, `Taken`, `Concat`, `Lazy`, `Cons`,
+`LazySeq`, `Reduced`) and the protocol `IsLazy` with its method `lazy?` are
+the proposal's. Two tests pin the source and view names
 (`v1_sources_are_not_lists`, `v2_views_are_records_with_these_names`); `:Cons`,
 `:LazySeq` and `:Mapped` also appear where a type *is* the requirement.
 
@@ -385,6 +455,8 @@ other way is a one-test change.
 
 | message | words |
 | --- | --- |
+| partial consumer over an eager transformer | the transformer's name, `every element`, the consumer's name; and `(lazy` |
+| range pipeline | `range`, `untyped`, `into []` |
 | discarded view | the function's name, `lazy`, `not used`; and `doseq` or `run!` |
 | traversed twice | `` `name` ``, `traversed twice`; and `doall`, `lazy-seq` |
 | def of a view | `` `name` ``, `lazy view`, `recomputes`; and `doall` |
@@ -407,31 +479,36 @@ a change of complexity class.
 
 | test | asserts | proposal's figure |
 | --- | --- | --- |
-| `perf_find_first_…` | find-first ≥ 50× faster than a full pass, vector and list | ~500× (§3.2) |
-| `perf_take_of_a_long_pipeline_…` | `take 10` ≥ 50× faster than a full pass | ~300× (§3.4) |
-| `perf_a_fused_reduce_beats_stepping_the_same_view` | fused ≤ 0.8× the cursor walk | 0.3–0.6× (§3.2) |
-| `perf_a_fused_pipeline_costs_a_small_factor_…` | fused ≤ 15× a hand-written reduce | ~10× (§3.3) |
+| `perf_find_first_…` | find-first over `(lazy coll)` ≥ 50× faster than a full pass, vector and list | ~500× (§3.2, §3.4) |
+| `perf_take_of_a_long_pipeline_…` | `take 10` over `(lazy coll)` ≥ 50× faster than a full pass | ~300× (§3.4) |
+| `perf_a_fused_reduce_beats_stepping_the_same_view` | fused ≤ 0.8× the cursor walk, over `(lazy coll)` | 0.3–0.6× (§3.2) |
+| `perf_a_fused_pipeline_costs_a_small_factor_…` | fused ≤ 15× a hand-written reduce, over `(lazy v)` and a range | ~10× (§3.3) |
+| `guard_perf_the_eager_pipeline_costs_a_small_factor_…` | the eager pipeline ≤ 15× a hand-written reduce, vector and list | ~6× today (gate 22) |
+| `perf_a_pipeline_over_a_collected_range_…` | pipeline over `(into [] (range n))` ≤ 1.3× the same over `(doall (range n))`; building the vector ≤ 1.5× building the list | 0.8× and 0.4× on the spike (§6, gate 23) |
 | `perf_a_range_is_created_and_counted_in_constant_time` | a billion-element range ≤ 5× a ten-element one | O(1) (§6) |
 | `perf_a_fused_reduce_scales_linearly` | 10× the elements ≤ 20× the time | 1.35 µs/element at 2M (§3.2) |
 | `perf_a_second_traversal_of_a_lazy_seq_does_not_recompute` | second ≤ ⅓ of first; a view's is not | §7 |
 | `perf_a_memoized_cell_per_element_…` | cached pass ≤ 150× fused | 15–45× (§3.1) |
 | `perf_a_self_referential_lazy_seq_is_linear_in_time` | 8× the index ≤ 28× the time | gate 16 |
-| `guard_perf_stepping_a_view_costs_a_bounded_factor_per_layer` | one layer ≤ 12×, three ≤ 30× the bare walk | 2–5× (§3.3) |
+| `perf_stepping_a_view_costs_a_bounded_factor_per_layer` | one layer ≤ 12×, three ≤ 30× the bare walk, over `(lazy v)` | 2–5× (§3.3) |
 
 **Constant factors, recorded** (`benchmarks/suite/lz*`, tag `lazyseq`; gate
 21). Each program's result is checked against `expected` on every iteration.
 
-| benchmark | workload | on `feat/atoms` (release, this laptop) | status |
+| benchmark | workload | today | status |
 | --- | --- | --- | --- |
-| `lzfused` | `(reduce + 0 (filter even? (map inc xs)))`, 20 000 | 26 ms | runs |
-| `lzwalk` | the same pipeline, stepped by hand | 26 ms | runs |
-| `lzfind` | `(first (filter big? (map inc v)))`, match at 11 | 60 ms | runs |
-| `lztake` | `(reduce + 0 (take 10 (filter even? (map inc v))))` | 52 ms | runs |
-| `lzrange` | `(reduce + 0 (range 20000))` | 6.7 ms | runs |
-| `lzcached` | `(reduce + 0 (lazy-seq (map inc xs)))` | | `broken:` until V6 |
-| `lzfor` | `(reduce + 0 (for [x xs :when (even? x)] (* x x)))` | | `broken:` until V5 |
+| `lzfused` | `(reduce + 0 (filter even? (map inc (range 20000))))` | an eager list pipeline | runs |
+| `lzwalk` | the same pipeline, stepped by hand | a walk over a realized list | runs |
+| `lzfind` | `(first (filter big? (map inc (range 20000))))`, match at 11 | the whole pass | runs |
+| `lztake` | `(reduce + 0 (take 10 (filter even? (map inc (range 20000)))))` | the whole pass | runs |
+| `lzrange` | `(reduce + 0 (range 20000))` | a list built, then walked | runs |
+| `lzvec` | `(reduce + 0 (filter even? (map inc (into [] (range 20000)))))` | a `Vector<Any>` copied per element | runs |
+| `lzcached` | `(reduce + 0 (lazy-seq (map inc (range 20000))))` | | `broken:` until V6 |
+| `lzfor` | `(reduce + 0 (for [x (range 20000) :when (even? x)] (* x x)))` | | `broken:` until V5 |
 
-The five that run today are the *before*. Workflow:
+Every lazy benchmark starts from `(range 20000)` written inside `main`: it
+is a list today and a lazy source after V1, so the six that run today are a
+true *before* of the same program. Workflow:
 
 ```bash
 cargo run -p tbench --release -- run --save --label before-lazy-seqs     # once, on a quiet machine
@@ -441,16 +518,19 @@ cargo run -p tbench --release -- compare before-lazy-seqs post-lazy-V2
 ```
 
 - Save with the whole suite, so `mapfilter`, `sum` and `respec` are in the
-  same run: §14 says V2 will move them and that the move is recorded.
+  same run. §14 has them rewritten in V1 to start from `(into [] (range n))`
+  or `(doall (range n))`, so that they keep measuring the eager arm; gate 22
+  is that they do not move.
 - Set `lzfor` and `lzcached` to `status = "ok"` when their phase lands.
-- The timings above are single runs on a loaded machine, taken on
-  `feat/atoms` before the rebase, and are not a baseline. No run has been
-  saved; take the *before* on this base.
+- No run has been saved; take the *before* on this base.
+- Startup time is recorded before V1 and after each phase (§14).
 
 ## 8. Not covered
 
-- **V8, typed views.** `(first (map inc (list 1 2 3)))` infers `Any` until
+- **V8, typed views.** `(first (map inc (range 3)))` infers `Any` until
   then; no test pins either answer.
+- **Long lists in the eager arm** (open question 6): `(map f a-list)` over a
+  few hundred thousand elements overflows today and the proposal leaves it.
 - **The REPL's print limit** (open question 1) and the interactive REPL at all.
 - **Rival implementations** of the `lz*` benchmarks.
 - **Max RSS of a walk over a lazy seq** (gate 21). §11 predicts it is linear
@@ -473,7 +553,8 @@ confirm any you rely on):
 
 1. **`(def name value)` renders `value`.** A `Show` row runs at every `def`.
    With views that print as their elements, a def'd view is traversed when it
-   is defined and `(def nat (range))` does not return. Not in the proposal.
+   is defined and `(def nat (range))` does not return. The proposal's §12
+   now has a `def` display `#<lazy seq>` instead.
 2. **`nth` has no fallback for seq records** ("no method 'core/nth' for
    (LazySeq, Int)"). §12 assumes one.
 3. **`reduce` does not work under `--interpreter`** ("Undefined variable:
@@ -491,16 +572,22 @@ confirm any you rely on):
    view-returning function breaks every macro expanded afterwards. §12 has
    this ("the primop keeps a private name"); it is the first thing to do in V2.
 
+8. **A global defined from a call is not statically typed where it is
+   read.** `(def xs (range 3))` then `(if (filter even? xs) …)` does not
+   get the collection-condition warning; `(def xs (list 1 2 3))` does. The
+   diagnostics that key on a view's inferred type will meet the same gap
+   for a def'd source, so the tests that must warn today write the
+   expression inline.
+
 About the proposal:
 
-8. §6's `FilteredSeq` contradicts gate 5 (§5 above, second row).
-9. §6's cursors position eagerly in `rest`; `take` needs the opposite (§5
-   above, first row).
-10. A user `Reducible` row written before V4 does not check `reduced`. After
+9. §6's `FilteredSeq` contradicts gate 5 (§5 above, second row).
+10. §6's cursors position eagerly in `rest`; `take` needs the opposite (§5
+    above, first row).
+11. A user `Reducible` row written before V4 does not check `reduced`. After
     V4, `(take 5 (map f user-seq))` reduces through it and runs to the end of
     the source: forever, if it is infinite. `core.tlsp`'s protocol comment
     should state the contract.
-11. §15's intro counts gates to 22; the list ends at 21.
 12. §6 gives a view `Seq` rows that each take a fresh seq:
     `(first m)` is `(first (seq m))`, and so are `rest` and `empty?`. A loop
     that steps a *view* without calling `seq` first therefore positions a
@@ -528,3 +615,10 @@ About the proposal:
   and have only been reasoned through.
 - The five runnable benchmarks pass their `expected` gate in
   `tests/benchmark_results.rs` on `feat/startup`; they were not timed there.
+- After the proposal was rewritten around option C, every test was re-read
+  against it and amended where it assumed a list or vector gives a view;
+  `tests/lazy_eager.rs` and the two new diagnostics were added. The whole
+  suite was then run on this base (release build): the 40 `guard_` tests
+  pass, nothing else does, and the six benchmarks marked `ok` answer their
+  `expected` value. None of the amended or new non-guard tests has been run
+  against an implementation.

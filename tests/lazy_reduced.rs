@@ -186,6 +186,20 @@ fn v4_early_terminating_consumers_fuse() {
 }
 
 #[test]
+fn guard_v4_reducing_a_typed_collection_still_infers_its_number() {
+    // Gate 12, last clause, and §6: a `Reduced` box in the accumulator must
+    // not turn the accumulator of an ordinary reduce into a union. These
+    // answer `Int` and `Float` today and must after V4.
+    prints(
+        "(println (get (inferred-type (reduce + 0 (list 1 2 3))) :type))
+         (println (get (inferred-type (reduce + 0 [1 2 3])) :type))
+         (println (get (inferred-type (reduce + 0.0 (list 1.5 2.5))) :type))
+         (println (get (inferred-type (reduce (fn [a x] (+ a (* x x))) 0 [1 2 3])) :type))",
+        &["Int", "Int", "Float", "Int"],
+    );
+}
+
+#[test]
 fn v4_taking_nothing_does_not_touch_the_source() {
     prints(
         &format!(
@@ -223,9 +237,9 @@ fn v4_a_fused_take_computes_exactly_the_elements_it_yields() {
     prints(
         &format!(
             "{COUNTERS}
-             (println (reduce + 0 (take 2 (map cinc (list 1 2 3 4)))))
+             (println (reduce + 0 (take 2 (map cinc (lazy (list 1 2 3 4))))))
              (println @calls)
-             (println (into [] (take 1 (filter ceven? (list 1 2 3 4 6)))))
+             (println (into [] (take 1 (filter ceven? (lazy (list 1 2 3 4 6))))))
              (println @pcalls)
              (reset! calls 0)
              (println (into [] (take 3 (map cinc (range)))))

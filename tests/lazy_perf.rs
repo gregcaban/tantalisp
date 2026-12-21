@@ -14,7 +14,12 @@
 //!     cargo build --release
 //!     TANTALISP_BIN=target/release/tantalisp cargo test --test lazy_perf
 //!
-//! Every test here fails until its phase lands. Plan: `docs/lazy-seqs-test-plan.md`.
+//! `v` and `xs` are a vector and a list. A pipeline over them directly takes
+//! the eager arm; the lazy-arm measurements go through `(lazy v)`, `(lazy xs)`
+//! or a range.
+//!
+//! Every test here fails until its phase lands, except those named `guard_…`.
+//! Plan: `docs/lazy-seqs-test-plan.md`.
 
 mod common;
 use common::lazy::*;
@@ -41,14 +46,16 @@ fn timings(body: &str) -> Vec<f64> {
 
 #[test]
 fn perf_find_first_does_not_pay_for_the_whole_collection() {
-    // §3.2: (first (filter big? (map inc xs))), match at element 11 of
-    // 20 000, is 36–42 µs against 16–31 ms for a full pass: about 500×.
+    // §3.2, §3.4 and gate 25: (first (filter big? (map inc (lazy v)))), match
+    // at element 11 of 20 000, is 36–55 µs against 15–31 ms for a full pass:
+    // about 500×. `(lazy …)` is what buys it; without it the find IS the
+    // full pass.
     let t = timings(
         "(defn big? [x] (> x 10))
          (println (best-of 5 (fn [] (reduce + 0 (map inc v)))))
-         (println (best-of 5 (fn [] (times 100 (fn [] (first (filter big? (map inc v))))))))
+         (println (best-of 5 (fn [] (times 100 (fn [] (first (filter big? (map inc (lazy v)))))))))
          (println (best-of 5 (fn [] (reduce + 0 (map inc xs)))))
-         (println (best-of 5 (fn [] (times 100 (fn [] (first (filter big? (map inc xs))))))))",
+         (println (best-of 5 (fn [] (times 100 (fn [] (first (filter big? (map inc (lazy xs)))))))))",
     );
     let (full_v, find_v, full_l, find_l) = (t[0], t[1] / 100.0, t[2], t[3] / 100.0);
     assert!(full_v / find_v >= 50.0, "vector: find-first {find_v:.0} ns, full pass {full_v:.0} ns, only {:.1}x apart", full_v / find_v);
@@ -57,12 +64,12 @@ fn perf_find_first_does_not_pay_for_the_whole_collection() {
 
 #[test]
 fn perf_take_of_a_long_pipeline_does_not_pay_for_the_whole_collection() {
-    // §3.4: (reduce + 0 (take 10 (map inc v))) is 54–59 µs lazily against
-    // 15–19 ms eagerly: about 300×.
+    // §3.4: (reduce + 0 (take 10 (map inc (lazy v)))) is 54–59 µs against
+    // 15–19 ms for the same over the bare vector: about 300×.
     let t = timings(
         "(println (best-of 5 (fn [] (reduce + 0 (filter even? (map inc v))))))
-         (println (best-of 5 (fn [] (times 100 (fn [] (reduce + 0 (take 10 (filter even? (map inc v)))))))))
-         (println (best-of 5 (fn [] (times 100 (fn [] (into [] (take 10 (map inc xs))))))))",
+         (println (best-of 5 (fn [] (times 100 (fn [] (reduce + 0 (take 10 (filter even? (map inc (lazy v))))))))))
+         (println (best-of 5 (fn [] (times 100 (fn [] (into [] (take 10 (map inc (lazy xs)))))))))",
     );
     let (full, take, into) = (t[0], t[1] / 100.0, t[2] / 100.0);
     assert!(full / take >= 50.0, "take 10: {take:.0} ns, full pass {full:.0} ns, only {:.1}x apart", full / take);
@@ -76,10 +83,10 @@ fn perf_a_fused_reduce_beats_stepping_the_same_view() {
     // If these come out equal, `reduce` is walking the cursor.
     let t = timings(&format!(
         "{WALK}
-         (println (best-of 7 (fn [] (reduce + 0 (filter even? (map inc xs))))))
-         (println (best-of 7 (fn [] (walk-sum (filter even? (map inc xs)) 0))))
-         (println (best-of 7 (fn [] (reduce + 0 (filter even? (map inc v))))))
-         (println (best-of 7 (fn [] (walk-sum (filter even? (map inc v)) 0))))"
+         (println (best-of 7 (fn [] (reduce + 0 (filter even? (map inc (lazy xs)))))))
+         (println (best-of 7 (fn [] (walk-sum (filter even? (map inc (lazy xs))) 0))))
+         (println (best-of 7 (fn [] (reduce + 0 (filter even? (map inc (lazy v)))))))
+         (println (best-of 7 (fn [] (walk-sum (filter even? (map inc (lazy v))) 0))))"
     ));
     assert!(t[0] <= t[1] * 0.8, "list: fused reduce {:.0} ns, cursor walk {:.0} ns", t[0], t[1]);
     assert!(t[2] <= t[3] * 0.8, "vector: fused reduce {:.0} ns, cursor walk {:.0} ns", t[2], t[3]);
@@ -94,12 +101,45 @@ fn perf_a_fused_pipeline_costs_a_small_factor_over_the_hand_written_loop() {
     // the fused view near 10× and the bound is 15×.
     let t = timings(
         "(println (best-of 7 (fn [] (reduce (fn [acc x] (let [y (+ x 1)] (if (even? y) (+ acc y) acc))) 0 v))))
-         (println (best-of 7 (fn [] (reduce + 0 (filter even? (map inc v))))))
+         (println (best-of 7 (fn [] (reduce + 0 (filter even? (map inc (lazy v)))))))
          (println (best-of 7 (fn [] (reduce (fn [acc x] (+ acc (+ x 1))) 0 (range 20000)))))
          (println (best-of 7 (fn [] (reduce + 0 (map inc (range 20000))))))",
     );
     assert!(t[1] <= t[0] * 15.0, "vector: fused pipeline {:.0} ns is {:.1}x the hand-written reduce ({:.0} ns)", t[1], t[1] / t[0], t[0]);
     assert!(t[3] <= t[2] * 15.0, "range: fused pipeline {:.0} ns is {:.1}x the hand-written reduce ({:.0} ns)", t[3], t[3] / t[2], t[2]);
+}
+
+#[test]
+fn guard_perf_the_eager_pipeline_costs_a_small_factor_over_the_hand_written_loop() {
+    // Gate 22: the eager arm is unchanged. Today's pipeline over a vector is
+    // about 6× the hand-fused reduce (measured on feat/atoms, release build);
+    // the bound is the same 15× the fused view gets.
+    let t = timings(
+        "(println (best-of 7 (fn [] (reduce (fn [acc x] (let [y (+ x 1)] (if (even? y) (+ acc y) acc))) 0 v))))
+         (println (best-of 7 (fn [] (reduce + 0 (filter even? (map inc v))))))
+         (println (best-of 7 (fn [] (reduce (fn [acc x] (let [y (+ x 1)] (if (even? y) (+ acc y) acc))) 0 xs))))
+         (println (best-of 7 (fn [] (reduce + 0 (filter even? (map inc xs))))))",
+    );
+    assert!(t[1] <= t[0] * 15.0, "vector: eager pipeline {:.0} ns is {:.1}x the hand-written reduce ({:.0} ns)", t[1], t[1] / t[0], t[0]);
+    assert!(t[3] <= t[2] * 15.0, "list: eager pipeline {:.0} ns is {:.1}x the hand-written reduce ({:.0} ns)", t[3], t[3] / t[2], t[2]);
+}
+
+#[test]
+fn perf_a_pipeline_over_a_collected_range_is_no_slower_as_a_vector_than_as_a_list() {
+    // Gate 23: `(into [] (range n))` is the recommended typed collection, so
+    // it must not be the slow one. Measured on the spike: 0.47 s for the
+    // vector against 0.58 s for the list `doall` builds. The build is timed
+    // too: without in-place `conj` it copies the vector once per element.
+    let t = timings(
+        "(def cv (into [] (range 20000)))
+         (def cl (doall (range 20000)))
+         (println (best-of 7 (fn [] (reduce + 0 (filter even? (map inc cl))))))
+         (println (best-of 7 (fn [] (reduce + 0 (filter even? (map inc cv))))))
+         (println (best-of 7 (fn [] (count (doall (range 20000))))))
+         (println (best-of 7 (fn [] (count (into [] (range 20000))))))",
+    );
+    assert!(t[1] <= t[0] * 1.3, "pipeline over the vector {:.0} ns, over the list {:.0} ns", t[1], t[0]);
+    assert!(t[3] <= t[2] * 1.5, "building the vector {:.0} ns, building the list {:.0} ns", t[3], t[2]);
 }
 
 #[test]
@@ -171,15 +211,15 @@ fn perf_a_self_referential_lazy_seq_is_linear_in_time() {
 }
 
 #[test]
-fn guard_perf_stepping_a_view_costs_a_bounded_factor_per_layer() {
+fn perf_stepping_a_view_costs_a_bounded_factor_per_layer() {
     // §3.3, fact 3: a layer with Any fields costs about 1.8 µs per element on
     // a seq walk, against 0.8–0.9 µs for the bare walk: 2–5× per pipeline in
     // §5's table. The bound is 12× for one layer and 30× for three.
     let t = timings(&format!(
         "{WALK}
          (println (best-of 5 (fn [] (walk-sum (seq v) 0))))
-         (println (best-of 5 (fn [] (walk-sum (map inc v) 0))))
-         (println (best-of 5 (fn [] (walk-sum (map inc (map inc (map inc v))) 0))))"
+         (println (best-of 5 (fn [] (walk-sum (map inc (lazy v)) 0))))
+         (println (best-of 5 (fn [] (walk-sum (map inc (map inc (map inc (lazy v)))) 0))))"
     ));
     assert!(t[1] <= t[0] * 12.0, "one view layer is {:.1}x the bare walk", t[1] / t[0]);
     assert!(t[2] <= t[0] * 30.0, "three view layers are {:.1}x the bare walk", t[2] / t[0]);
