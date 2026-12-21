@@ -369,10 +369,13 @@ fn quantifiers() {
 #[test]
 fn bounded_generators() {
     evals(&[
-        ("(repeat 3 :x)", "(:x :x :x)"),
+        ("(repeat-n 3 :x)", "(:x :x :x)"),
+        ("(take 2 (repeat :x))", "(:x :x)"),
         ("(repeatedly 3 (fn [] 1))", "(1 1 1)"),
-        ("(iterate 4 inc 0)", "(0 1 2 3)"),
-        ("(cycle 5 [1 2])", "(1 2 1 2 1)"),
+        ("(take 4 (iterate inc 0))", "(0 1 2 3)"),
+        ("(take 5 (cycle [1 2]))", "(1 2 1 2 1)"),
+        ("(range 2 5)", "(2 3 4)"),
+        ("(range 0 10 3)", "(0 3 6 9)"),
         ("(range-from 2 5)", "(2 3 4)"),
         ("(range-step 0 10 3)", "(0 3 6 9)"),
         ("(range-step 5 0 -2)", "(5 3 1)"),

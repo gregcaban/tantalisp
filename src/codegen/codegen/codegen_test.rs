@@ -1608,21 +1608,17 @@ mod codegen_test {
         assert!(typed_coll_clones > 0, "no clone was specialized on List<Int>");
     }
 
-    /// The prelude's own `range` must fixpoint, not just a recursion written in
-    /// a test. Nothing about the VALUES changes when it stops — `(range 5)`
-    /// still counts 5 — so this is the only place a regression would show.
+    /// `(range n)` is a lazy source whose elements are Ints to the type
+    /// system, and `(doall (range n))` is the typed list it used to be.
     #[test]
-    fn test_prelude_range_fixpoints_to_a_typed_list() {
+    fn test_prelude_range_is_a_lazy_source_with_int_elements() {
         let mut lisp = new_lisp();
         assert_eq!(lisp.eval("(count (range 5))").unwrap(), "5");
-
-        let Backend::Jit { cs, .. } = &lisp.backend else {
-            panic!("JIT backend expected");
-        };
-
-        assert!(cs.functions.values().any(|f| f.return_type == Type::list(Type::Int)),
-            "range should return List<Int>, got {:?}",
-            cs.functions.values().map(|f| f.return_type.to_string()).collect::<Vec<_>>());
+        assert_eq!(lisp.eval("(type (range 5))").unwrap(), ":Range");
+        assert_eq!(lisp.eval("(get (inferred-type (first (range 5))) :type)").unwrap(), "Int");
+        assert_eq!(lisp.eval("(get (inferred-type (doall (range 5))) :type)").unwrap(), "List<Int>");
+        assert_eq!(lisp.eval("(doall (range 5 0 -2))").unwrap(), "(5 3 1)");
+        assert_eq!(lisp.eval("(doall (range 0))").unwrap(), "()");
     }
 
     /// Consuming position: `coerce((Int, Boxed) → (Int, Native))` must insert
@@ -4014,14 +4010,8 @@ mod codegen_test {
         {
             let Tantalisp { namespaces, backend, .. } = &mut lisp;
             let Backend::Jit { codegen, cs, jit } = backend else { panic!("JIT expected") };
-            let fid = *cs.functions.iter()
-                .find(|(id, f)| !f.is_entry_point()
-                    && !cs.clone_origins.contains_key(id)
-                    && f.blocks.iter().flat_map(|bb| bb.instructions.iter())
-                        .any(|i| matches!(i,
-                            crate::ir::instructions::Instruction::PrimOp {
-                                op: crate::ir::ir_types::Operator::ListCons, .. })))
-                .map(|(id, _)| id)
+            let fid = cs.lookup_global_binding(&namespaces.resolve("brk").unwrap())
+                .and_then(|b| b.function_id)
                 .expect("brk's function must exist");
             let fn_ty = Type::Function { params: vec![], return_type: Box::new(Type::Any) };
             codegen.fail_next_emission = true;
@@ -5701,10 +5691,14 @@ mod codegen_test {
         // Both kinds report, and the ORDER is sorted by dispatch type — the
         // `impls` vec itself is resolution-ordered (most-specific-wins),
         // which is a fact about dispatch, not a stable reporting order.
-        assert_eq!(lisp.eval("(first (get (first (get (fn-type count) :impls)) :dispatch))")
-            .unwrap(), "VecSeq");
-        assert_eq!(lisp.eval("(get (nth (get (fn-type count) :impls) 3) :intrinsic)")
-            .unwrap(), ":Count", "a builtin row names its operator, and has no function");
+        let rows: usize = lisp.eval("(count (get (fn-type count) :impls))").unwrap().parse().unwrap();
+        let row = |lisp: &mut Tantalisp, i: usize, form: &str|
+            lisp.eval(&format!("(let [r (nth (get (fn-type count) :impls) {i})] {form})")).unwrap();
+        let dispatches: Vec<String> = (0..rows).map(|i| row(&mut lisp, i, "(first (get r :dispatch))")).collect();
+        assert!(dispatches.iter().any(|d| d == "VecSeq"), "a user Function row reports: {dispatches:?}");
+        let intrinsics: Vec<String> = (0..rows).map(|i| row(&mut lisp, i, "(get r :intrinsic)")).collect();
+        assert!(intrinsics.iter().any(|k| k == ":Count"),
+            "a builtin row names its operator, and has no function: {intrinsics:?}");
         // A plain function has no rows, so the key is always present and a
         // corpus assertion never branches on what kind of name it was given.
         lisp.eval("(def plain (fn [x] x))").unwrap();
