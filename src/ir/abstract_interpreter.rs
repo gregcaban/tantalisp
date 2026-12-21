@@ -648,6 +648,15 @@ impl<'n> AbstractInterpreter<'n> {
     /// before the table existed. `Ambiguous` also falls back for now; it
     /// becomes a compile error when user registration exists.
     fn method_result_type(&self, op: &Operator, arg_types: &[Type]) -> Type {
+        // `cons` onto a seq record or a collection that is not a list builds
+        // a `core/Cons` record (`runtime_cons_onto`), so that is its type.
+        if matches!(op, Operator::ListCons) {
+            if let Some(Type::Record { .. } | Type::Vector(_) | Type::String | Type::Map(..) | Type::Set(_)) = arg_types.get(1) {
+                if let Some(cons @ Type::Record { .. }) = self.nss.resolve_type_fqn(CORE_NAMESPACE_NAME, "Cons") {
+                    return cons;
+                }
+            }
+        }
         if let Some(entry) = op.name()
             .and_then(|n| self.nss.resolve_fqs(CORE_NAMESPACE_NAME, n))
             .and_then(|id| self.nss.method_entry(id))

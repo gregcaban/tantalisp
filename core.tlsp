@@ -346,6 +346,20 @@
 (extend-type Cons (Seqable Any)
   (seq [c] c))
 
+;; The automatic Counted row of a record answers its field count; a Cons
+;; counts its elements, by walking.
+(extend-type Cons (Counted Any)
+  (count [c] (reduce-internal c (fn [n x] (+ n 1)) 0)))
+
+;; `nth` on anything without an Indexed row of its own walks its seq.
+(def nth-walk (fn [s i@Int]
+  (if (empty? s)
+    (error "nth: index out of range")
+    (if (<= i 0) (first s) (nth-walk (rest s) (- i 1))))))
+
+(extend-type Any (Indexed Any)
+  (nth [c i] (nth-walk (seq c) i)))
+
 ;; A seq record prints as its elements, capped at 100.
 (def seq-show-loop (fn [s n@Int acc]
   (if (empty? s)

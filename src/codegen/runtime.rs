@@ -1266,7 +1266,7 @@ pub extern "C" fn runtime_record_new(
 #[unsafe(no_mangle)]
 pub extern "C" fn runtime_cons_onto(head: *mut LispValLayout, tail: *mut LispValLayout) -> *mut LispValLayout {
     let seq_tail = !tail.is_null()
-        && matches!(unsafe { (*tail).tag }, TAG_RECORD | TAG_VECTOR | TAG_STRING);
+        && matches!(unsafe { (*tail).tag }, TAG_RECORD | TAG_VECTOR | TAG_STRING | TAG_MAP | TAG_SET);
     if seq_tail {
         if let Some(tid) = cons_record_type_id() {
             let fields = [head, tail];
@@ -1468,7 +1468,7 @@ pub extern "C" fn runtime_list_concat(lists: *const *mut LispValLayout, count: u
 fn list_concat(lists: *const *mut LispValLayout, count: u64) -> Result<*mut LispValLayout, Trapped> {
     let args: Vec<*mut LispValLayout> = (0..count as usize).map(|i| unsafe { *lists.add(i) }).collect();
     if args.iter().any(|a| unsafe { (**a).tag } == TAG_RECORD) {
-        if let Some(tid) = core_record_type_id("ConcatView") {
+        if let Some(tid) = core_record_type_id("Concat") {
             return Ok(lazy_concat(&args, tid));
         }
     }
