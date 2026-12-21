@@ -1,14 +1,18 @@
 # Lazy sequences: test plan
 
-Acceptance tests for the lazy-sequences proposal (`lazy-seqs.md`, status
+Acceptance tests for the lazy-sequences proposal (`proposals/lazy-seqs.md`,
+a gitignored symlink that exists only in the main checkout; status
 *proposed, not started*), written before the implementation. They cover the
 prerequisites P1–P5 and phases V1–V6. V7 is documentation and V8 (typed
 views) needs its own proposal; neither has tests here.
 
-The tests are written against the **final state**. On `feat/atoms` as it is
-today they fail, except the ones named `guard_…`, which pin behaviour that
-already works and must survive the change. A phase is done when its tests
-pass and no guard has gone red.
+The tests are written against the **final state**. The branch sits on
+`feat/startup` (403264b); the tests were written on `feat/atoms` and rebased.
+On that base they fail, except the ones named `guard_…`, which pin behaviour
+that already works and must survive the change, and one perf test that
+happens to hold already (`perf_a_fused_pipeline_costs_a_small_factor_…`; the
+table counts it with the guards). A phase is done when its tests pass and no
+guard has gone red.
 
 | | tests | of which guards | fails today |
 | --- | --- | --- | --- |
@@ -34,13 +38,20 @@ TANTALISP_BIN=target/release/tantalisp cargo test --test 'lazy_*'     # everythi
 TANTALISP_BIN=target/release/tantalisp cargo test --test lazy_views v2_take
 cargo test --test lazy_session -- --test-threads=1                     # in-process
 cargo test --lib lazy_seq -- --test-threads=1                          # the refcount tests
+cargo test --test benchmark_results -- --test-threads=1                # each benchmark's answer
 cargo run -p tbench --release -- run --suite lazyseq                   # the benchmarks
 ```
 
-- Each test starts the real binary, which loads the whole prelude: about ten
-  seconds with the release build and several times that with the binary
-  `cargo test` builds by default. `TANTALISP_BIN` points the suite at another
-  build. Tests run in parallel safely, because each is its own process.
+- Each test starts the real binary. On `feat/startup` that is cheap: with the
+  release build, the suites that only fail fast finish in a few seconds
+  (`lazy_sources`, 21 tests, 1.3 s on 8 threads). On `feat/atoms` each child
+  took about ten seconds to load the prelude; ignore any older note that
+  budgets for that. `TANTALISP_BIN` points the suite at a prebuilt binary, so
+  rebuild it before a run or the tests see a stale one. Tests run in parallel
+  safely, because each is its own process.
+- `tests/benchmark_results.rs` (from `feat/startup`) fails when a benchmark in
+  `benchmarks/suite` has no test. The seven `lz*` programs are registered
+  there; `lzcached` and `lzfor` fail in it until V6 and V5.
 - `lazy_perf` must be run against the release binary. It measures one child
   at a time whatever `--test-threads` is.
 - `TANTALISP_TEST_PREAMBLE=file.tlsp` evaluates a file of definitions before
@@ -87,8 +98,10 @@ Three program fragments recur:
 Conventions:
 
 - A test name starts with its phase (`p2_`, `v4_`), or `guard_` + phase.
-- A test batches the checks that belong together, because each process pays a
-  prelude load. The first failing form hides the rest of that program.
+- A test batches the checks that belong together. This was done when each
+  process paid a ten-second prelude load; the load is now cheap, and the
+  batching stays. Its cost: the first failing form hides the rest of that
+  program, so a batched test can be split if that gets in the way.
 - Where the proposal gives a message "in substance", the test matches a few
   words of it, case ignored. The words are listed in §6.
 
@@ -408,7 +421,7 @@ a change of complexity class.
 **Constant factors, recorded** (`benchmarks/suite/lz*`, tag `lazyseq`; gate
 21). Each program's result is checked against `expected` on every iteration.
 
-| benchmark | workload | today (release, this laptop) | status |
+| benchmark | workload | on `feat/atoms` (release, this laptop) | status |
 | --- | --- | --- | --- |
 | `lzfused` | `(reduce + 0 (filter even? (map inc xs)))`, 20 000 | 26 ms | runs |
 | `lzwalk` | the same pipeline, stepped by hand | 26 ms | runs |
@@ -430,8 +443,9 @@ cargo run -p tbench --release -- compare before-lazy-seqs post-lazy-V2
 - Save with the whole suite, so `mapfilter`, `sum` and `respec` are in the
   same run: §14 says V2 will move them and that the move is recorded.
 - Set `lzfor` and `lzcached` to `status = "ok"` when their phase lands.
-- The timings above are single runs on a loaded machine and are not a
-  baseline. No run has been saved.
+- The timings above are single runs on a loaded machine, taken on
+  `feat/atoms` before the rebase, and are not a baseline. No run has been
+  saved; take the *before* on this base.
 
 ## 8. Not covered
 
@@ -454,7 +468,8 @@ cargo run -p tbench --release -- compare before-lazy-seqs post-lazy-V2
 
 ## 9. Found while writing these
 
-About the tree as it is on `feat/atoms`:
+About the tree as it was on `feat/atoms` (not re-checked on `feat/startup`;
+confirm any you rely on):
 
 1. **`(def name value)` renders `value`.** A `Show` row runs at every `def`.
    With views that print as their elements, a def'd view is traversed when it
@@ -497,13 +512,19 @@ About the proposal:
 
 ## 10. Checked how
 
-- All of `tests/lazy_*.rs` was run against `feat/atoms` (release build): 32
-  guards pass, everything else fails, and each failure was read to confirm it
-  fails on the missing behaviour, not on a mistake in the test program.
+- All of `tests/lazy_*.rs` was run against `feat/atoms` (release build), and
+  each failure was read to confirm it fails on the missing behaviour, not on
+  a mistake in the test program. A few test programs were corrected after
+  that reading.
+- After the rebase onto `feat/startup` the whole suite was run again (release
+  build): 32 pass (the 31 `guard_` tests and the one perf test named at the
+  top), 168 fail, 1 lib test is ignored. On this base only the pass/fail
+  split was checked, not each failure's reason.
 - A throwaway userland prototype of §6–§8 (the records as plain `deftype`s)
   was run under `TANTALISP_TEST_PREAMBLE` to check that test programs are
   well-formed against something that should pass them. It is where findings
   1, 2 and 7 came from. Tests that need `concat`, `for`, `reduced`, the
   diagnostics, iterative free or sequential `=` could not be checked this way
   and have only been reasoned through.
-- The five runnable benchmarks pass their `expected` gate today.
+- The five runnable benchmarks pass their `expected` gate in
+  `tests/benchmark_results.rs` on `feat/startup`; they were not timed there.
