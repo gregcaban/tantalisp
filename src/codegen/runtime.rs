@@ -831,6 +831,7 @@ unsafe fn method_dispatch(
     args: *const *mut LispValLayout,
     arg_count: u32,
 ) -> Result<*mut LispValLayout, Trapped> {
+    trap::check_stack_depth()?;
     unsafe {
         let cache = &mut *(cache_ptr as *mut MethodDispatchCache);
         let count = arg_count as usize;
@@ -932,6 +933,7 @@ unsafe fn specialize_and_call(
     args: *const *mut LispValLayout,
     arg_count: u32,
 ) -> Result<*mut LispValLayout, Trapped> {
+    trap::check_stack_depth()?;
     unsafe {
         let dispatch_cache = &mut *(dispatch_cache_ptr as *mut DispatchCache);
         let raw_count = arg_count as usize;

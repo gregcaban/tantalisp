@@ -44,3 +44,50 @@ pub fn fail<T>(msg: String) -> Result<T, Trapped> {
     super::set_runtime_error_if_unset(msg);
     Err(Trapped)
 }
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn pthread_self() -> *mut c_void;
+    fn pthread_get_stackaddr_np(thread: *mut c_void) -> *mut c_void;
+    fn pthread_get_stacksize_np(thread: *mut c_void) -> usize;
+}
+
+/// The lowest address this thread's stack may reach, plus a margin for the
+/// frames between two checks. Zero when the platform does not say.
+fn stack_floor() -> usize {
+    const MARGIN: usize = 256 * 1024;
+    #[cfg(target_os = "macos")]
+    {
+        let (top, size) = unsafe {
+            let me = pthread_self();
+            (pthread_get_stackaddr_np(me) as usize, pthread_get_stacksize_np(me))
+        };
+        if size > 2 * MARGIN {
+            return top - size + MARGIN;
+        }
+        0
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = MARGIN;
+        0
+    }
+}
+
+thread_local! {
+    static STACK_FLOOR: usize = stack_floor();
+}
+
+/// Called on the dynamic call paths: a call chain that has nearly used the
+/// stack is an ordinary trap instead of a dead process.
+pub fn check_stack_depth() -> Result<(), Trapped> {
+    let here = 0u8;
+    let sp = &here as *const u8 as usize;
+    if sp < STACK_FLOOR.with(|f| *f) {
+        return fail(concat!(
+            "stack depth exceeded: calls are nested too deeply. Lazy views stacked on one another ",
+            "(a loop that keeps wrapping its accumulator in concat, filter or map) step one inside ",
+            "the next; (doall ...) at each step realizes the sequence instead").to_string());
+    }
+    Ok(())
+}
