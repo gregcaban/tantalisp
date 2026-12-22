@@ -7933,6 +7933,31 @@ mod codegen_test {
     }
 
     #[test]
+    fn reduced_is_checked_only_where_the_accumulator_can_be_one() {
+        let mut lisp = new_lisp();
+        // decided during inference for a value that cannot be a Reduced
+        assert_eq!(lisp.eval("(get (inferred-type (reduced? 5)) :type)").unwrap(), "Bool");
+        for (form, want) in [
+            ("(reduced? 5)", "false"), ("(reduced? (list 1))", "false"), ("(reduced? nil)", "false"),
+            ("(reduced? (reduced 5))", "true"), ("(reduced? (reduced nil))", "true"),
+            ("(unreduced (reduced 5))", "5"), ("(unreduced 5)", "5"),
+            // an untyped value takes the runtime test
+            ("(reduced? (first (list (reduced 1) 2)))", "true"),
+            ("(reduced? (first (rest (list (reduced 1) 2))))", "false"),
+            // another record is not a Reduced
+            ("(do (deftype Box1 [val]) (reduced? (Box1. 1)))", "false"),
+        ] {
+            assert_eq!(lisp.eval(form).unwrap(), want, "{form}");
+        }
+        // a typed reduce keeps its number; one that can stop still answers the value
+        assert_eq!(lisp.eval("(get (inferred-type (reduce + 0 (list 1 2 3))) :type)").unwrap(), "Int");
+        assert_eq!(lisp.eval("(get (inferred-type (reduce + 0.5 [1.5 2.5])) :type)").unwrap(), "Float");
+        assert_eq!(lisp.eval("(reduce (fn [a x] (if (> x 2) (reduced a) (+ a x))) 0 (list 1 2 3 4))").unwrap(), "3");
+        assert_eq!(lisp.eval("(reduce (fn [a x] (if (> x 2) (reduced a) (+ a x))) 0 [1 2 3 4])").unwrap(), "3");
+        assert_eq!(lisp.eval("(reduce (fn [a x] (reduced :stop)) 0 \"ab\")").unwrap(), ":stop");
+    }
+
+    #[test]
     fn def_arities_sends_a_direct_call_to_the_function_for_its_argument_count() {
         let mut lisp = new_lisp();
         lisp.eval("(deftype A0 [x])").unwrap();
