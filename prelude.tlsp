@@ -953,8 +953,134 @@
 ;; lazy seq a new list of its elements. `dorun` traverses for effect.
 (defn dorun [coll] (reduce (fn [acc x] nil) nil coll))
 
+;; ---- for, doseq ----
+;;
+;;   (for [x (range) :when (odd? x) :let [y (* x x)] :while (< y 100)] y)
+;;
+;; `for` expands to the sequence functions it describes, so it is lazy
+;; exactly when they are: when its first collection is lazy, or an inner one.
+;;
+;;   - the last binding is a `map`; with only `:when` after it, a `map` over a
+;;     `filter`, so `(for [x xs] (f x))` IS `(map (fn [x] (f x)) xs)`;
+;;   - every other binding is a `mapcat`, whose element function answers the
+;;     sequence of the bindings inside it: `:when` answers the empty list for
+;;     an element it rejects, `:let` is a `let` around the rest;
+;;   - `:while` ends the binding it follows: that binding's collection is
+;;     wrapped in a `take-while` whose predicate is the `:while` test, reached
+;;     through the `:when`s and `:let`s written before it. Those are evaluated
+;;     again for the elements that get through.
+;;
+;; The helpers below run at macro-expansion time and work on forms. `mods` is
+;; the flat list of keyword/form pairs that follows one binding.
+
+(defn for-mods [bs]
+  (if (empty? bs)
+    '()
+    (if (keyword? (first bs))
+      (cons (first bs) (cons (first (rest bs)) (for-mods (rest (rest bs)))))
+      '())))
+
+(defn for-after-mods [bs]
+  (if (empty? bs)
+    '()
+    (if (keyword? (first bs)) (for-after-mods (rest (rest bs))) bs)))
+
+(defn for-before-while [mods]
+  (if (empty? mods)
+    '()
+    (if (= (first mods) :while)
+      '()
+      (cons (first mods) (cons (first (rest mods)) (for-before-while (rest (rest mods))))))))
+
+(defn for-from-while [mods]
+  (if (empty? mods)
+    '()
+    (if (= (first mods) :while) mods (for-from-while (rest (rest mods))))))
+
+(defn for-without-whiles [mods]
+  (if (empty? mods)
+    '()
+    (if (= (first mods) :while)
+      (for-without-whiles (rest (rest mods)))
+      (cons (first mods) (cons (first (rest mods)) (for-without-whiles (rest (rest mods))))))))
+
+;; The `:while` test as a predicate body: an element an earlier `:when`
+;; rejects never reaches the test, so it does not end the binding.
+(defn for-while-test [mods test]
+  (if (empty? mods)
+    test
+    (if (= (first mods) :when)
+      `(if ~(first (rest mods)) ~(for-while-test (rest (rest mods)) test) true)
+      `(let ~(first (rest mods)) ~(for-while-test (rest (rest mods)) test)))))
+
+;; `coll` wrapped in one `take-while` per `:while` in `mods`.
+(defn for-coll [x coll mods]
+  (let [w (for-from-while mods)]
+    (if (empty? w)
+      coll
+      (let [pre (for-before-while mods)]
+        (for-coll x
+                  `(take-while (fn [~x] ~(for-while-test pre (first (rest w)))) ~coll)
+                  (append pre (rest (rest w))))))))
+
+(defn for-only-whens? [mods]
+  (if (empty? mods)
+    true
+    (if (= (first mods) :when) (for-only-whens? (rest (rest mods))) false)))
+
+(defn for-filtered [x coll mods]
+  (if (empty? mods)
+    coll
+    (for-filtered x `(filter (fn [~x] ~(first (rest mods))) ~coll) (rest (rest mods)))))
+
+;; The element function's body: `inner` is a form answering a sequence.
+(defn for-element [mods inner]
+  (if (empty? mods)
+    inner
+    (cond (= (first mods) :when) `(if ~(first (rest mods)) ~(for-element (rest (rest mods)) inner) (list))
+          (= (first mods) :let)  `(let ~(first (rest mods)) ~(for-element (rest (rest mods)) inner))
+          :else (error (str "for: " (first mods) " is not :when, :let or :while")))))
+
+(defn for-form [bs body]
+  (let [x     (first bs)
+        tail  (rest (rest bs))
+        mods0 (for-mods tail)
+        more  (for-after-mods tail)
+        coll  (for-coll x (first (rest bs)) mods0)
+        mods  (for-without-whiles mods0)]
+    (if (empty? more)
+      (if (for-only-whens? mods)
+        `(map (fn [~x] ~body) ~(for-filtered x coll mods))
+        `(mapcat (fn [~x] ~(for-element mods `(list ~body))) ~coll))
+      `(mapcat (fn [~x] ~(for-element mods (for-form more body))) ~coll))))
+
+(defmacro for [bindings & body]
+  (for-form (append bindings '()) `(do ~@body)))
+
+;; `doseq` takes the same bindings and builds nothing: each binding is a
+;; reduction for effect over its collection, so a lazy collection is consumed
+;; by its source's own loop and no cursor is stepped. `:while` ends its
+;; binding's reduction with `reduced`.
+(defn doseq-element [mods inner]
+  (if (empty? mods)
+    inner
+    (cond (= (first mods) :when)  `(if ~(first (rest mods)) ~(doseq-element (rest (rest mods)) inner) nil)
+          (= (first mods) :let)   `(let ~(first (rest mods)) ~(doseq-element (rest (rest mods)) inner))
+          (= (first mods) :while) `(if ~(first (rest mods)) ~(doseq-element (rest (rest mods)) inner) (reduced nil))
+          :else (error (str "doseq: " (first mods) " is not :when, :let or :while")))))
+
+(defn doseq-form [bs body]
+  (let [x    (first bs)
+        tail (rest (rest bs))
+        more (for-after-mods tail)]
+    `(reduce (fn [_ ~x]
+               ~(doseq-element (for-mods tail)
+                               (if (empty? more) body `(do ~(doseq-form more body) nil))))
+             nil
+             ~(first (rest bs)))))
+
 (defmacro doseq [bindings & body]
-  `(run! (fn [~(first bindings)] (do ~@body)) ~(first (rest bindings))))
+  (doseq-form (append bindings '()) `(do ~@body nil)))
 
 (defmacro dotimes [bindings & body]
   `(run! (fn [~(first bindings)] (do ~@body)) (range ~(first (rest bindings)))))

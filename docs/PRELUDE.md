@@ -256,6 +256,26 @@ range by the forms after it.
 (dotimes [i 3] (println i))
 ```
 
+`for` and `doseq` take Clojure's bindings: several collections, the
+rightmost varying fastest, and `:when`, `:let` and `:while` after any of them.
+
+```clojure
+(for [x [1 2] y [:a :b]] [x y])         ; => ([1 :a] [1 :b] [2 :a] [2 :b])
+(for [x (range 6) :when (even? x)] x)   ; => (0 2 4)
+(for [x (range) :when (odd? x) :let [y (* x x)] :while (< y 100)] y)
+                                        ; => (1 9 25 49 81)
+(doseq [x (range 3) y (range x) :when (odd? (+ x y))] (println x y))
+```
+
+- `for` *is* the sequence functions it describes (`map`, `mapcat`, `filter`,
+  `take-while`), so it follows its collections: a list over lists and vectors,
+  a view when its first collection is lazy or an inner one is.
+  `(take 3 (for [x [1 2] y (range)] [x y]))` answers.
+- `:while` ends the binding it follows. The `:when` and `:let` forms written
+  before it in that binding are evaluated twice for the elements that pass.
+- `doseq` builds nothing: each binding is a reduction for effect, so a lazy
+  collection is consumed by its source's own loop. It answers nil.
+
 A reducing function stops its reduction by answering `(reduced x)`; `reduce`
 then answers `x`. Every collection, source and view stops on it, so a
 reduction over a sequence without end can end:
