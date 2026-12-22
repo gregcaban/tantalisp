@@ -26,3 +26,5 @@
 (defn take [n@Int coll] (take-helper n (seq coll)))
 
 (defn lazy [coll] coll)
+
+(defn unreduced [x] x)

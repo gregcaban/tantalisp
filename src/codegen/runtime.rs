@@ -634,6 +634,16 @@ pub extern "C" fn runtime_get_var(
     }
 }
 
+/// Whether `val` is a record of the type `type_id`: 1 or 0.
+#[unsafe(no_mangle)]
+pub extern "C" fn runtime_is_record_of(val: *mut LispValLayout, type_id: u64) -> u64 {
+    unsafe {
+        (!val.is_null()
+            && (*val).tag == TAG_RECORD
+            && (*((*val).data as *const RecordLayout)).type_id as u64 == type_id) as u64
+    }
+}
+
 /// `runtime_get_var` for a read that was typed from what a top-level `def`
 /// was found to hold. Such a read is compiled anew for every form, so the
 /// value has that type unless something outside a top-level `def` replaced

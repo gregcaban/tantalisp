@@ -278,6 +278,37 @@
                  (StrSeq. s 0))))
   (empty? [s] (nil? (char-at s 0 nil))))
 
+;; ---- reduced: stopping a reduction early ----
+;;
+;; A reducing function answers `(reduced x)` to say "stop, the answer is x".
+;; EVERY `reduce-internal` loop, the ones below and the ones a user type
+;; brings, must check what the reducing function answered and stop on it:
+;;
+;;   (let [a (rf acc x)]
+;;     (if (reduced? a) (unreduced a) <go on with a>))
+;;
+;; and answer the value inside, never the wrapper. A loop that does not check
+;; runs to the end of its collection, which is forever under
+;; `(take 5 (map f an-infinite-seq))`.
+;;
+;; `reduced?` is a builtin predicate, like `int?`. In a loop whose accumulator
+;; type is known not to be a Reduced (`(reduce + 0 xs)`) it is decided during
+;; inference and nothing of it is compiled; on an untyped accumulator it is a
+;; tag and type-id compare.
+;;
+;; A row that reduces in two steps (first one part, then another with the
+;; same reducing function) has to know whether the first was stopped. It
+;; hands `(preserving-reduced rf)` to the first part: a stop comes back still
+;; wrapped once.
+(deftype Reduced [val])
+
+(def reduced (fn [x] (Reduced. x)))
+
+(def unreduced (fn [x] (if (reduced? x) (.val x) x)))
+
+(def preserving-reduced (fn [rf]
+  (fn [acc x] (let [r (rf acc x)] (if (reduced? r) (reduced r) r)))))
+
 ;; ---- Reducible impls (SP3): internal iteration, THE perf backbone ----
 ;;
 ;; The Top-type impl is the protocol's law made executable — Clojure's
@@ -290,7 +321,8 @@
 (def reduce-seq-walk (fn [f acc s]
   (if (empty? s)
     acc
-    (reduce-seq-walk f (f acc (first s)) (rest s)))))
+    (let [a (f acc (first s))]
+      (if (reduced? a) (unreduced a) (reduce-seq-walk f a (rest s)))))))
 
 (extend-type Any (Reducible Any)
   (reduce-internal [c f init] (reduce-seq-walk f init (seq c))))
@@ -302,7 +334,8 @@
 ;; Vector: index loop — no VecSeq allocation per step.
 (def vec-reduce-loop (fn [v f acc i n]
   (if (< i n)
-    (vec-reduce-loop v f (f acc (nth v i)) (+ i 1) n)
+    (let [a (f acc (nth v i))]
+      (if (reduced? a) (unreduced a) (vec-reduce-loop v f a (+ i 1) n)))
     acc)))
 
 (extend-type Vector (Reducible Any)
@@ -312,7 +345,8 @@
 (def str-reduce-loop (fn [s f acc i]
   (let [ch (char-at s i nil)]
     (if ch
-      (str-reduce-loop s f (f acc ch) (+ i (char-width ch)))
+      (let [a (f acc ch)]
+        (if (reduced? a) (unreduced a) (str-reduce-loop s f a (+ i (char-width ch)))))
       acc))))
 
 (extend-type String (Reducible Char)
@@ -324,7 +358,8 @@
 ;; element type — Array is invariant.
 (def arr-reduce-loop (fn [a f acc i n]
   (if (< i n)
-    (arr-reduce-loop a f (f acc (aget a i)) (+ i 1) n)
+    (let [r (f acc (aget a i))]
+      (if (reduced? r) (unreduced r) (arr-reduce-loop a f r (+ i 1) n)))
     acc)))
 
 (extend-type (Array Int) (Reducible Int)
@@ -345,15 +380,6 @@
 
 (extend-type Cons (Seqable Any)
   (seq [c] c))
-
-;; `nth` on anything without an Indexed row of its own walks its seq.
-(def nth-walk (fn [s i@Int]
-  (if (empty? s)
-    (error "nth: index out of range")
-    (if (<= i 0) (first s) (nth-walk (rest s) (- i 1))))))
-
-(extend-type Any (Indexed Any)
-  (nth [c i] (nth-walk (seq c) i)))
 
 ;; ===========================================================================
 ;; Sequences that are records (proposals/lazy-seqs.md)
@@ -406,6 +432,29 @@
 ;; A Cons is lazy, because its tail may be.
 (extend-type Cons IsLazy (lazy? [s] true))
 
+;; `nth` on anything without an Indexed row of its own walks its seq. A lazy
+;; seq is reduced instead, stopping at the element: over a view that is the
+;; source's own loop.
+(def nth-walk (fn [s i@Int]
+  (if (empty? s)
+    (error "nth: index out of range")
+    (if (<= i 0) (first s) (nth-walk (rest s) (- i 1))))))
+
+;; The countdown atom doubles as the "nothing found" answer: no element is it.
+(def nth-reduce (fn [c i@Int]
+  (if (< i 0)
+    (error "nth: index out of range")
+    (let [k (atom i)
+          r (reduce-internal c
+              (fn [acc x]
+                (let [j (deref k)]
+                  (if (= j 0) (reduced x) (do (reset! k (- j 1)) acc))))
+              k)]
+      (if (= r k) (error "nth: index out of range") r)))))
+
+(extend-type Any (Indexed Any)
+  (nth [c i] (if (lazy? c) (nth-reduce c i) (nth-walk (seq c) i))))
+
 ;; ---- doall: a realized sequence ----
 ;;
 ;; A collection is itself. Anything else that can be reduced (a view, a
@@ -438,10 +487,16 @@
 (deftype Range [i@Int end@Int step@Int])
 
 (def range-up (fn [i@Int end@Int step@Int rf acc]
-  (if (< i end) (range-up (+ i step) end step rf (rf acc i)) acc)))
+  (if (< i end)
+    (let [a (rf acc i)]
+      (if (reduced? a) (unreduced a) (range-up (+ i step) end step rf a)))
+    acc)))
 
 (def range-down (fn [i@Int end@Int step@Int rf acc]
-  (if (> i end) (range-down (+ i step) end step rf (rf acc i)) acc)))
+  (if (> i end)
+    (let [a (rf acc i)]
+      (if (reduced? a) (unreduced a) (range-down (+ i step) end step rf a)))
+    acc)))
 
 (extend-type Range
   IsLazy (lazy? [s] true)
@@ -479,7 +534,8 @@
 (deftype Naturals [i@Int step@Int])
 
 (def naturals-loop (fn [i@Int step@Int rf acc]
-  (naturals-loop (+ i step) step rf (rf acc i))))
+  (let [a (rf acc i)]
+    (if (reduced? a) (unreduced a) (naturals-loop (+ i step) step rf a)))))
 
 (extend-type Naturals
   IsLazy (lazy? [s] true)
@@ -496,7 +552,8 @@
 (deftype Iterate [f x])
 
 (def iterate-loop (fn [f x rf acc]
-  (iterate-loop f (f x) rf (rf acc x))))
+  (let [a (rf acc x)]
+    (if (reduced? a) (unreduced a) (iterate-loop f (f x) rf a)))))
 
 (extend-type Iterate
   IsLazy (lazy? [s] true)
@@ -513,7 +570,10 @@
 (deftype Repeat [x n@Int])
 
 (def repeat-loop (fn [x n@Int rf acc]
-  (if (= n 0) acc (repeat-loop x (if (> n 0) (- n 1) n) rf (rf acc x)))))
+  (if (= n 0)
+    acc
+    (let [a (rf acc x)]
+      (if (reduced? a) (unreduced a) (repeat-loop x (if (> n 0) (- n 1) n) rf a))))))
 
 (extend-type Repeat
   IsLazy (lazy? [s] true)
@@ -531,8 +591,10 @@
 ;; empty: `rest` starts again from `coll` when it runs out.
 (deftype Cycle [coll s])
 
+;; `rf` here is a preserving one: a pass that was stopped answers a Reduced.
 (def cycle-loop (fn [coll rf acc]
-  (cycle-loop coll rf (reduce-internal coll rf acc))))
+  (let [a (reduce-internal coll rf acc)]
+    (if (reduced? a) (unreduced a) (cycle-loop coll rf a)))))
 
 (extend-type Cycle
   IsLazy (lazy? [s] true)
@@ -546,7 +608,9 @@
     (empty? [c] false)
   (Reducible Any)
     (reduce-internal [c rf init]
-      (cycle-loop (.coll c) rf (reduce-internal (.s c) rf init))))
+      (let [rf2 (preserving-reduced rf)
+            a (reduce-internal (.s c) rf2 init)]
+        (if (reduced? a) (unreduced a) (cycle-loop (.coll c) rf2 a)))))
 
 ;; ---- Views: what a sequence function answers for a lazy seq ----
 ;;
@@ -580,7 +644,9 @@
 
 ;; A Cons hands the reduction on to its tail.
 (extend-type Cons (Reducible Any)
-  (reduce-internal [c rf init] (reduce-internal (.tail c) rf (rf init (.head c)))))
+  (reduce-internal [c rf init]
+    (let [a (rf init (.head c))]
+      (if (reduced? a) (unreduced a) (reduce-internal (.tail c) rf a)))))
 
 ;; (lazy coll): a pass-through view over an eager collection's seq. Its only
 ;; job is to answer true to `lazy?`, so what is built on it is a view.
@@ -712,10 +778,11 @@
   (Reducible Any)
     (reduce-internal [c rf init]
       (if (.live c)
-        (let [pred (.pred c)]
-          (reduce-internal (rest (.s c))
-            (fn [acc x] (if (pred x) (rf acc x) acc))
-            (rf init (.x c))))
+        (let [pred (.pred c)
+              a (rf init (.x c))]
+          (if (reduced? a)
+            (unreduced a)
+            (reduce-internal (rest (.s c)) (fn [acc x] (if (pred x) (rf acc x) acc)) a)))
         init)))
 
 (extend-type Filtered
@@ -764,12 +831,26 @@
     (first  [t] (first (seq t)))
     (rest   [t] (rest (seq t)))
     (empty? [t] (empty? (seq t)))
+  ;; A countdown threaded through the reducing function: the element that
+  ;; brings it to zero is the last one the source's loop hands out.
+  (Reducible Any)
+    (reduce-internal [t rf init]
+      (if (> (.n t) 0)
+        (let [left (atom (.n t))]
+          (reduce-internal (.coll t)
+            (fn [acc x]
+              (let [k (deref left)
+                    r (rf acc x)]
+                (reset! left (- k 1))
+                (if (> k 1) r (if (reduced? r) r (reduced r)))))
+            init))
+        init))
   (Counted Any)
     (count [t]
       (if (> (.n t) 0)
         (if (count-known? (.coll t))
           (let [k (count (.coll t))] (if (< k (.n t)) k (.n t)))
-          (seq-count (seq t)))
+          (reduce-internal t (fn [n x] (+ n 1)) 0))
         0)))
 
 (def drop-loop (fn [n@Int s]
@@ -823,7 +904,11 @@
   (Seq Any)
     (first  [t] (first (seq t)))
     (rest   [t] (rest (seq t)))
-    (empty? [t] (empty? (seq t))))
+    (empty? [t] (empty? (seq t)))
+  (Reducible Any)
+    (reduce-internal [t rf init]
+      (let [pred (.pred t)]
+        (reduce-internal (.coll t) (fn [acc x] (if (pred x) (rf acc x) (reduced acc))) init))))
 
 (deftype DroppedWhile [pred coll])
 
@@ -906,7 +991,8 @@
     (empty? [c] false)
   (Reducible Any)
     (reduce-internal [c rf init]
-      (reduce-internal (.b c) rf (reduce-internal (.s c) rf init))))
+      (let [a (reduce-internal (.s c) (preserving-reduced rf) init)]
+        (if (reduced? a) (unreduced a) (reduce-internal (.b c) rf a)))))
 
 (extend-type Concat
   IsLazy (lazy? [c] true)
@@ -917,7 +1003,8 @@
     (empty? [c] (empty? (seq c)))
   (Reducible Any)
     (reduce-internal [c rf init]
-      (reduce-internal (.b c) rf (reduce-internal (.a c) rf init))))
+      (let [a (reduce-internal (.a c) (preserving-reduced rf) init)]
+        (if (reduced? a) (unreduced a) (reduce-internal (.b c) rf a)))))
 
 ;; A MapcatSeq stands in `inner`, the seq of `(f (first outer))`. `outer` is
 ;; stepped only when `inner` runs out, so both may be without end.
@@ -954,8 +1041,9 @@
     (empty? [m] (empty? (seq m)))
   (Reducible Any)
     (reduce-internal [m rf init]
-      (let [f (.f m)]
-        (reduce-internal (.coll m) (fn [acc x] (reduce-internal (f x) rf acc)) init))))
+      (let [f (.f m)
+            rf2 (preserving-reduced rf)]
+        (reduce-internal (.coll m) (fn [acc x] (reduce-internal (f x) rf2 acc)) init))))
 
 ;; ---- interleave, interpose ----
 
@@ -1007,7 +1095,7 @@
         (reduce-internal (.coll v)
           (fn [acc x]
             (if (deref started)
-              (rf (rf acc sep) x)
+              (let [a (rf acc sep)] (if (reduced? a) a (rf a x)))
               (do (reset! started true) (rf acc x))))
           init))))
 

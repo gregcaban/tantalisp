@@ -61,6 +61,8 @@ pub struct CompilationState {
     /// `first`. A value of one is never falsy, and in condition position it
     /// gets the collection warning.
     pub seq_record_types: std::collections::HashSet<crate::ir::ir_types::TypeId>,
+    /// The type id of `core/Reduced`, once core.tlsp has defined it.
+    pub reduced_type_id: Option<crate::ir::ir_types::TypeId>,
     /// For a global defined at top level from a call: the type inference
     /// found for its value once the `def` had run (`promote_def_types`). Used
     /// to type reads of the global in TOP-LEVEL forms only: those are
@@ -176,6 +178,7 @@ impl CompilationState {
             pending_binds: Vec::new(),
             arity_aliases: HashMap::new(),
             seq_record_types: std::collections::HashSet::new(),
+            reduced_type_id: None,
             local_names: HashMap::new(),
             library_fn_limit: 0,
             lints_reported: HashSet::new(),

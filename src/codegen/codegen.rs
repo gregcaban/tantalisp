@@ -157,6 +157,7 @@ pub(crate) struct RuntimeFns<'ctx> {
     release_fn: FunctionValue<'ctx>,
     runtime_get_var_fn: FunctionValue<'ctx>,
     runtime_get_var_checked_fn: FunctionValue<'ctx>,
+    runtime_is_record_of_fn: FunctionValue<'ctx>,
     runtime_set_var_fn: FunctionValue<'ctx>,
     runtime_specialize_and_call_fn: FunctionValue<'ctx>,
     value_not_a_function_error_handler_fn: FunctionValue<'ctx>,
@@ -319,6 +320,8 @@ impl<'ctx> RuntimeFns<'ctx> {
         let get_var_checked_type = ptr_type.fn_type(
             &[ptr_type.into(), ctx.i64_type().into(), ctx.i64_type().into(), ctx.i64_type().into()], false);
         let runtime_get_var_checked_fn = module.add_function("runtime_get_var_checked", get_var_checked_type, None);
+        let is_record_of_type = ctx.i64_type().fn_type(&[ptr_type.into(), ctx.i64_type().into()], false);
+        let runtime_is_record_of_fn = module.add_function("runtime_is_record_of", is_record_of_type, None);
 
         // declare: void runtime_set_var(ptr env, u64 symbol_id, ptr value)
         let set_var_type =
@@ -493,6 +496,7 @@ impl<'ctx> RuntimeFns<'ctx> {
             memcpy_fn: memcpy,
             runtime_get_var_fn,
             runtime_get_var_checked_fn,
+            runtime_is_record_of_fn,
             runtime_set_var_fn,
             runtime_specialize_and_call_fn,
             value_not_a_function_error_handler_fn,
@@ -597,6 +601,8 @@ pub struct CodeGen<'ctx> {
     /// The globals in `CompilationState::top_level_value_types`, as of the
     /// batch being emitted.
     checked_globals: std::collections::HashSet<SymbolId>,
+    /// `CompilationState::reduced_type_id`, as of the batch being emitted.
+    reduced_type_id: Option<IrTypeId>,
     builder: Builder<'ctx>,
     // Middle-end pass target — LLVM runs no IR passes without one (the engine's
     // OptimizationLevel only tunes backend codegen).
@@ -1296,6 +1302,7 @@ impl<'ctx> CodeGen<'ctx> {
             result_is_a_def: false,
             seq_record_types: std::collections::HashSet::new(),
             checked_globals: std::collections::HashSet::new(),
+            reduced_type_id: None,
             builder,
             ptr_type,
             lisp_val_type,
@@ -1375,6 +1382,7 @@ impl<'ctx> CodeGen<'ctx> {
         vec![
             sym!(runtime_get_var),
             sym!(runtime_get_var_checked, runtime::runtime_get_var_checked),
+            sym!(runtime_is_record_of, runtime::runtime_is_record_of),
             sym!(runtime_set_var),
             sym!(lisp_val_incref),
             sym!(lisp_val_decref),
@@ -1467,10 +1475,6 @@ impl<'ctx> CodeGen<'ctx> {
     }
 
     fn emit_ns(&mut self, jit: &mut LLJit, cs: &mut CompilationState) -> Result<String> {
-        if self.seq_record_types.len() != cs.seq_record_types.len() {
-            self.seq_record_types = cs.seq_record_types.clone();
-        }
-        self.checked_globals = cs.top_level_value_types.keys().copied().collect();
         for (_, nat_fn) in &cs.native_functions {
             jit.ensure_absolute_symbol(&nat_fn.native_symbol(), nat_fn.addr)?;
         }
@@ -1526,6 +1530,15 @@ impl<'ctx> CodeGen<'ctx> {
     /// when these didn't exist), and intra-batch references die together.
     fn emit_function_batch(&mut self, jit: &mut LLJit, cs: &mut CompilationState, batch: &[FunctionId]) -> Result<()> {
         self.begin_batch_module();
+        // What emission reads of the compilation state, as of this batch.
+        if self.seq_record_types.len() != cs.seq_record_types.len() {
+            self.seq_record_types = cs.seq_record_types.clone();
+        }
+        if self.checked_globals.len() != cs.top_level_value_types.len()
+            || !cs.top_level_value_types.keys().all(|k| self.checked_globals.contains(k)) {
+            self.checked_globals = cs.top_level_value_types.keys().copied().collect();
+        }
+        self.reduced_type_id = cs.reduced_type_id;
         cs.intern_atom_types(batch);
 
         let result = (|| -> Result<()> {
@@ -3533,6 +3546,23 @@ the function batch was discarded and the session continues", f.name);
             Operator::IsMap => self.emit_type_pred(&args[0], &[TAG_MAP]),
             Operator::IsVector => self.emit_type_pred(&args[0], &[TAG_VECTOR]),
             Operator::IsSet => self.emit_type_pred(&args[0], &[TAG_SET]),
+            Operator::IsReduced => {
+                let (TypeRep { rep, .. }, val) = self.lookup_ssa_id_with_type(&args[0])?;
+                let (rep, val) = (*rep, *val);
+                match (rep, self.reduced_type_id) {
+                    (Rep::Boxed, Some(tid)) => {
+                        let is = self.builder
+                            .build_call(self.rt.runtime_is_record_of_fn,
+                                &[val.into(), self.ctx.i64_type().const_int(tid.0 as u64, false).into()], "is_reduced")?
+                            .try_as_basic_value().basic()
+                            .ok_or(anyhow!("runtime_is_record_of returned void"))?
+                            .into_int_value();
+                        Ok(self.builder.build_int_compare(
+                            IntPredicate::NE, is, self.ctx.i64_type().const_zero(), "reduced_pred")?.into())
+                    }
+                    _ => Ok(self.ctx.bool_type().const_zero().into()),
+                }
+            }
             Operator::NanoTime => {
                 if !args.is_empty() { bail!("nano-time expects no arguments"); }
                 Ok(self.builder.build_call(self.rt.runtime_nano_time_fn, &[], "nano_time")?

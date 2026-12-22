@@ -108,8 +108,13 @@
 ;; Types without a registered impl land on the Top-type (extend-type Any)
 ;; seq-walk in core.tlsp, so this is total; registered impls (Vector,
 ;; String, arrays) iterate internally with no per-step seq allocation.
+;;
+;; `f` may answer `(reduced x)` to stop: every reduce-internal loop checks for
+;; it and answers the value inside. The `unreduced` here is for a user
+;; Reducible row that does not check; for a typed result it compiles to
+;; nothing.
 (defn reduce [f acc coll]
-  (reduce-internal coll f acc))
+  (unreduced (reduce-internal coll f acc)))
 
 (defn length [coll]
   (count coll))
@@ -185,8 +190,11 @@
       (all-helper pred (rest s))
       false)))
 
+;; Over a lazy seq it is a reduction that stops at the first failure.
 (defn all [pred coll]
-  (all-helper pred (seq coll)))
+  (if (lazy? coll)
+    (reduce (fn [acc x] (if (pred x) acc (reduced false))) true coll)
+    (all-helper pred (seq coll))))
 
 ;; ===========================================================================
 ;; L1 — logic and control flow  (proposals/core-stdlib.md §5.1)
@@ -870,7 +878,11 @@
     (let [r (pred (first s))]
       (if r r (some-helper pred (rest s))))))
 
-(defn some [pred coll] (some-helper pred (seq coll)))
+;; Over a lazy seq it is a reduction that stops at the first truthy result.
+(defn some [pred coll]
+  (if (lazy? coll)
+    (reduce (fn [acc x] (let [r (pred x)] (if r (reduced r) acc))) nil coll)
+    (some-helper pred (seq coll))))
 
 (defn every?     [pred coll] (all pred coll))
 (defn not-any?   [pred coll] (not (any pred coll)))

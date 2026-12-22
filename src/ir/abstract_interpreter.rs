@@ -666,6 +666,15 @@ impl<'n> AbstractInterpreter<'n> {
                 }
             }
         }
+        // `(reduced? x)` on a record: true for `core/Reduced`, false for
+        // every other record type.
+        if matches!(op, Operator::IsReduced) {
+            if let Some(Type::Record { tid, .. }) = arg_types.first() {
+                let is_reduced = matches!(self.nss.resolve_type_fqn(CORE_NAMESPACE_NAME, "Reduced"),
+                    Some(Type::Record { tid: reduced, .. }) if reduced == *tid);
+                return Type::BoolConst(is_reduced);
+            }
+        }
         // `concat` with a lazy seq among its arguments answers a chain of
         // `core/Concat` views (`runtime_list_concat`); with one argument that
         // is not nil, that argument.

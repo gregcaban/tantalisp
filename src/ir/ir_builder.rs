@@ -1712,7 +1712,11 @@ impl<'n> IrLoweringContext<'n> {
     /// binding, `defs` (value position). A later `(def Point …)` shadows the
     /// value; the type-position meaning is unaffected.
     fn lower_deftype(&mut self, name: &str, fields: &[SExpr], declaring: bool) -> Result<Lowered> {
-        self.lower_record_def(name, fields, None, declaring).map(|(_, bound)| bound)
+        let (tid, bound) = self.lower_record_def(name, fields, None, declaring)?;
+        if name == "Reduced" && self.namespaces.current_name == CORE_NAMESPACE_NAME {
+            self.compilation_state.reduced_type_id = Some(tid);
+        }
+        Ok(bound)
     }
 
     /// `(defnativestruct Point [x@F64 y@F64])` — a nominal C struct. Unlike

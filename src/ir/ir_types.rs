@@ -1255,6 +1255,9 @@ pub enum Operator {
         IsMap,
         IsVector,
         IsSet,
+        /// `(reduced? x)`: is `x` a `core/Reduced` record, the wrapper a
+        /// reducing function answers to stop its reduction.
+        IsReduced,
         // I/O
         Println,
         // `(type x)` — the runtime TAG of a value as a keyword (`:Int`,
@@ -1356,6 +1359,7 @@ pub(crate) const PRIMOP_NAMES: &[(&str, Operator)] = &[
     ("map?", Operator::IsMap),
     ("vector?", Operator::IsVector),
     ("set?", Operator::IsSet),
+    ("reduced?", Operator::IsReduced),
     // I/O
     ("println", Operator::Println),
     ("type", Operator::TypeName),
@@ -1524,7 +1528,7 @@ impl Operator {
             Get | ContainsQ | Nth => vec![Type::Any, Type::Any],
             Assoc => vec![Type::Any, Type::Any, Type::Any],
             IsSymbol | IsKeyword | IsString | IsList | IsNil | IsNumber | IsInt
-            | IsFloat | IsChar | IsBool | IsFn | IsMap | IsVector | IsSet => vec![Type::Any],
+            | IsFloat | IsChar | IsBool | IsFn | IsMap | IsVector | IsSet | IsReduced => vec![Type::Any],
             Println => vec![Type::Any],
             TypeName => vec![Type::Any],
             NanoTime => vec![],
@@ -1681,6 +1685,7 @@ impl Operator {
             "map?" => Some(Operator::IsMap),
             "vector?" => Some(Operator::IsVector),
             "set?" => Some(Operator::IsSet),
+            "reduced?" => Some(Operator::IsReduced),
             // I/O
             "println" => Some(Operator::Println),
             "type" => Some(Operator::TypeName),
@@ -1909,6 +1914,13 @@ impl Operator {
             IsSymbol | IsKeyword | IsString | IsList | IsNil | IsNumber | IsInt
             | IsFloat | IsChar | IsBool | IsFn | IsMap | IsVector | IsSet =>
                 arg(0).and_then(|ty| self.static_type_pred(ty)).map_or(Type::Bool, Type::BoolConst),
+            // A value that cannot be a record is not a Reduced. Which record
+            // a record is, is decided where the type table is at hand
+            // (`AbstractInterpreter::method_result_type`).
+            IsReduced => match arg(0).and_then(Type::possible_tags) {
+                Some(tags) if !tags.contains(&RuntimeTag::Record) => Type::BoolConst(false),
+                _ => Type::Bool,
+            },
             Println => Type::Any, // returns nil
             // A keyword. There is no `Type::Keyword` — keywords are `Any`
             // everywhere (`Constant::Keyword::ty()` says so too).

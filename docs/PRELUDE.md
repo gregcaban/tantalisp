@@ -256,6 +256,26 @@ range by the forms after it.
 (dotimes [i 3] (println i))
 ```
 
+A reducing function stops its reduction by answering `(reduced x)`; `reduce`
+then answers `x`. Every collection, source and view stops on it, so a
+reduction over a sequence without end can end:
+
+```clojure
+(reduce (fn [acc x] (if (> x 3) (reduced acc) (+ acc x))) 0 (range))   ; => 6
+(reduced? (reduced 1))                  ; => true
+(unreduced (reduced 5))                 ; => 5 ; (unreduced 5) is 5
+```
+
+- `take`, `take-while`, `some`, `every?` and `nth` over a lazy seq use it:
+  `(reduce + 0 (take 5 (map inc (range))))` is one loop over the range that
+  stops after five elements.
+- An ordinary reduce pays nothing for it: where the reducing function cannot
+  answer a `Reduced` (`(reduce + 0 xs)`), no check is compiled.
+- A `Reducible` row of your own must make the check after each step:
+  `(let [a (rf acc x)] (if (reduced? a) (unreduced a) …))`. A row that does
+  not runs to the end of its collection.
+- `reduced?` is a builtin predicate like `int?`: call it, do not pass it.
+
 `(doall coll)` answers a realized sequence: a list, vector, string, map or
 set is itself, and a lazy source is a new list of its elements
 (`(doall (range 5))` is a `List<Int>`). `(dorun coll)` traverses for effect
