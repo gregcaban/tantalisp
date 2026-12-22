@@ -7933,6 +7933,71 @@ mod codegen_test {
     }
 
     #[test]
+    fn def_arities_sends_a_direct_call_to_the_function_for_its_argument_count() {
+        let mut lisp = new_lisp();
+        lisp.eval("(deftype A0 [x])").unwrap();
+        lisp.eval("(deftype A1 [x])").unwrap();
+        lisp.eval("(defn mk0 [] (A0. 0))").unwrap();
+        lisp.eval("(defn mk1 [n] (A1. n))").unwrap();
+        lisp.eval("(defn mk [& args] (if (empty? args) (mk0) (mk1 (first args))))").unwrap();
+        lisp.eval("(def-arities mk mk0 mk1)").unwrap();
+        // each arity keeps its own static type
+        assert_eq!(lisp.eval("(get (inferred-type (mk)) :type)").unwrap(), "A0");
+        assert_eq!(lisp.eval("(get (inferred-type (mk 5)) :type)").unwrap(), "A1");
+        // an argument count with no entry is the variadic function
+        assert_eq!(lisp.eval("(type (mk 1 2))").unwrap(), ":A1");
+        // as a value it is the variadic function
+        assert_eq!(lisp.eval("(type ((fn [f] (f)) mk))").unwrap(), ":A0");
+        // a local of the same name is not rewritten
+        assert_eq!(lisp.eval("(let [mk (fn [x] :local)] (mk 1))").unwrap(), ":local");
+        // redefining the name drops its table
+        lisp.eval("(defn mk [& args] :redefined)").unwrap();
+        assert_eq!(lisp.eval("(mk 5)").unwrap(), ":redefined");
+        // every entry must be a fixed-arity function, one per argument count
+        let err = lisp.eval("(def-arities mk mk0 mk0)").unwrap_err().to_string();
+        assert!(err.contains("two functions take 0"), "{err}");
+        let err = lisp.eval("(def-arities mk mk)").unwrap_err().to_string();
+        assert!(err.contains("not a fixed-arity function"), "{err}");
+    }
+
+    #[test]
+    fn a_top_level_form_reads_a_global_at_the_type_its_def_was_found_to_hold() {
+        let mut lisp = new_lisp();
+        lisp.eval("(def ys (range 3))").unwrap();
+        assert_eq!(lisp.eval("(get (inferred-type ys) :type)").unwrap(), "Range");
+        assert_eq!(lisp.eval("(get (inferred-type (first ys)) :type)").unwrap(), "Int");
+        // a function reads it untyped, so it survives a redefinition
+        lisp.eval("(defn head [] (first ys))").unwrap();
+        assert_eq!(lisp.eval("(head)").unwrap(), "0");
+        lisp.eval("(def ys (list 7 8))").unwrap();
+        assert_eq!(lisp.eval("(head)").unwrap(), "7");
+        assert_eq!(lisp.eval("(get (inferred-type ys) :type)").unwrap(), "List<Int>");
+        lisp.eval("(def ys (range 5 9))").unwrap();
+        assert_eq!(lisp.eval("(head)").unwrap(), "5");
+        assert_eq!(lisp.eval("(get (inferred-type ys) :type)").unwrap(), "Range");
+        // a def that traps leaves the global, and what is known of it, alone
+        assert!(lisp.eval("(def ys (map inc (first (list))))").is_err());
+        assert_eq!(lisp.eval("(first ys)").unwrap(), "5");
+        // a global also defined inside a function body is never typed this way
+        lisp.eval("(def zs (range 2))").unwrap();
+        lisp.eval("(defn reset-zs [] (def zs (list :a)))").unwrap();
+        lisp.eval("(def zs (range 2))").unwrap();
+        assert_eq!(lisp.eval("(get (inferred-type zs) :type)").unwrap(), "Any");
+        lisp.eval("(reset-zs)").unwrap();
+        assert_eq!(lisp.eval("(first zs)").unwrap(), ":a");
+    }
+
+    #[test]
+    fn a_record_constructor_called_with_untyped_arguments_still_answers_its_record() {
+        let mut lisp = new_lisp();
+        lisp.eval("(deftype Pair [a b])").unwrap();
+        lisp.eval("(deftype Holder [p])").unwrap();
+        lisp.eval("(defn swap-pair [h] (Pair. (.b (.p h)) (.a (.p h))))").unwrap();
+        assert_eq!(lisp.eval("(get (inferred-type (swap-pair (Holder. (Pair. 1 2)))) :type)").unwrap(), "Pair");
+        assert_eq!(lisp.eval("(.a (swap-pair (Holder. (Pair. 1 2))))").unwrap(), "2");
+    }
+
+    #[test]
     fn a_call_chain_that_nearly_fills_the_stack_is_a_trap_and_the_session_goes_on() {
         let mut lisp = new_lisp();
         lisp.eval("(deftype Wrap [inner])").unwrap();
