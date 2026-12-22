@@ -634,6 +634,40 @@ pub extern "C" fn runtime_get_var(
     }
 }
 
+/// `runtime_get_var` for a read that was typed from what a top-level `def`
+/// was found to hold. Such a read is compiled anew for every form, so the
+/// value has that type unless something outside a top-level `def` replaced
+/// it; then the read is an error instead of a misread. `expected_type_id` is a record's type id, and
+/// `u64::MAX` for anything that is not a record.
+#[unsafe(no_mangle)]
+pub extern "C" fn runtime_get_var_checked(
+    env_ptr: *mut std::ffi::c_void,
+    symbol_id: u64,
+    expected_tag: u64,
+    expected_type_id: u64,
+) -> *mut LispValLayout {
+    let val = runtime_get_var(env_ptr, symbol_id);
+    unsafe {
+        let tag = (*val).tag;
+        let same = tag as u64 == expected_tag
+            && (tag != TAG_RECORD
+                || (*((*val).data as *const RecordLayout)).type_id as u64 == expected_type_id);
+        if !same {
+            let name = symbol_display_name(symbol_id).unwrap_or_else(|| format!("SymbolId {symbol_id}"));
+            let now = match tag {
+                TAG_RECORD => record_type_name(val).unwrap_or_else(|| "Record".to_string()),
+                tag => tag_name(tag).to_string(),
+            };
+            lisp_val_decref(val);
+            trap(format!(
+                "{name} now holds a value of type {now}, and this code was compiled when it held another type of value. \
+                 Redefine the functions that read {name} after redefining it"));
+            return alloc_lisp_val();
+        }
+    }
+    val
+}
+
 fn undefined_variable_message(symbol_id: u64) -> String {
     match symbol_display_name(symbol_id) {
         Some(name) => format!("Error: undefined variable: {name}!"),

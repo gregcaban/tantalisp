@@ -647,6 +647,15 @@ impl<'n> AbstractInterpreter<'n> {
     /// no entry, or an unnamed operator → the operator rule, exactly as
     /// before the table existed. `Ambiguous` also falls back for now; it
     /// becomes a compile error when user registration exists.
+    /// A record type with its own `lazy?` row: a lazy seq.
+    fn is_lazy_record(&self, ty: &Type) -> bool {
+        matches!(ty, Type::Record { .. })
+            && self.nss.resolve_fqs(CORE_NAMESPACE_NAME, "lazy?")
+                .and_then(|id| self.nss.method_entry(id))
+                .is_some_and(|entry| matches!(entry.resolve(std::slice::from_ref(ty)),
+                    Resolution::One(mi) if matches!(mi.body, crate::ir::method_table::MethodBody::Function(_))))
+    }
+
     fn method_result_type(&self, op: &Operator, arg_types: &[Type]) -> Type {
         // `cons` onto a seq record or a collection that is not a list builds
         // a `core/Cons` record (`runtime_cons_onto`), so that is its type.
@@ -655,6 +664,20 @@ impl<'n> AbstractInterpreter<'n> {
                 if let Some(cons @ Type::Record { .. }) = self.nss.resolve_type_fqn(CORE_NAMESPACE_NAME, "Cons") {
                     return cons;
                 }
+            }
+        }
+        // `concat` with a lazy seq among its arguments answers a chain of
+        // `core/Concat` views (`runtime_list_concat`); with one argument that
+        // is not nil, that argument.
+        if matches!(op, Operator::ListConcat) && arg_types.iter().all(|t| t.is_concrete())
+            && arg_types.iter().any(|t| self.is_lazy_record(t))
+        {
+            let kept: Vec<&Type> = arg_types.iter().filter(|t| **t != Type::Nil).collect();
+            match kept.as_slice() {
+                [only] => return (*only).clone(),
+                _ => if let Some(view @ Type::Record { .. }) = self.nss.resolve_type_fqn(CORE_NAMESPACE_NAME, "Concat") {
+                    return view;
+                },
             }
         }
         if let Some(entry) = op.name()
@@ -739,7 +762,12 @@ impl<'n> AbstractInterpreter<'n> {
             Instruction::LoadGlobal { late_bound: true, .. } => Ok(Type::Any),
             Instruction::LoadGlobal { dest, sym_id, expected_type, .. } => {
                 if let Some(bnd) = self.cs.lookup_global_binding(sym_id).cloned() {
-                    let ty = bnd.ty.widen_consts();
+                    // A top-level form reads a global defined from a call
+                    // at the type its value was found to have.
+                    let ty = match self.cs.top_level_value_types.get(sym_id) {
+                        Some(found) if bnd.ty == Type::Any && f.is_entry_point() => found.clone(),
+                        _ => bnd.ty.widen_consts(),
+                    };
                     self.cs.add_ssa_info(dest.id, ty.clone(), bnd.function_id);
                     Ok(ty)
                 } else {
@@ -916,9 +944,16 @@ impl<'n> AbstractInterpreter<'n> {
                         self.analyze_function(
                             f_id, key.param_types(), key.param_fn_ids(), key.abi())
                     } else {
-                        // Unknown/abstract call: boxed unknown result, like the
-                        // no-identity case below.
-                        Ok(Type::Any)
+                        // A record constructor answers its record whatever
+                        // it is handed: the call stays indirect, its result
+                        // is known.
+                        let constructed = self.cs.functions.get(&original)
+                            .filter(|f| matches!(f.blocks.as_slice(), [bb]
+                                if matches!(bb.instructions.as_slice(), [Instruction::MakeRecord { .. }])))
+                            .map(|f| f.return_type.clone());
+                        // Any other unknown/abstract call: boxed unknown
+                        // result, like the no-identity case below.
+                        Ok(constructed.unwrap_or(Type::Any))
                     }
                 } else if let Some(Type::Function { return_type, .. }) = self.cs.lookup_ssa_type(func) {
                     Ok(return_type.widen_consts())

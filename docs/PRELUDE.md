@@ -174,6 +174,27 @@ A sequence function is lazy when its argument is.
   there is no chunking.
 - Under `--interpreter` everything is eager and `lazy?` is always false.
 
+### What the compiler says about the choice
+
+Each arm has one behaviour that is correct and silently expensive. The
+compiler names it where it can see it; a `warning:` is probably a mistake, a
+`hint:` is a cost.
+
+| written | level | says |
+| --- | --- | --- |
+| `(first (filter p v))`, `(take 2 (map f xs))`, and `second`, `nth`, `some`, `take-while` over a transformer of a list, vector, string, map or set | hint | the transformer processes every element first; `(lazy coll)` avoids it |
+| `(reduce + 0 (map f (range n)))`: a reducing consumer over a pipeline that starts from `(range …)` with a bound of 1000 or more, or a bound that is not a literal | hint | the elements are untyped; `(into [] (range n))` is the typed collection |
+| a view whose result is not used: `(do (map f xs) …)` | warning | nothing runs; use `doseq` or `run!` |
+| a local bound to a view and read twice | warning | it is traversed twice; bind `(doall …)` or `(lazy-seq …)` |
+| `(def name <view>)`, unless the view's source has no end | hint | every use recomputes it; `(def name (doall …))` |
+| `(doall s)` with its result unused, `s` a view | warning | `s` is still a view |
+| a sequence as a condition: `(if (filter p s) …)` | warning | always truthy; ask `(not (empty? …))` |
+| `rest` on a view inside a loop | hint | a runtime dispatch per layer per step; `reduce`, or `(doall …)` first |
+
+They are decided from types within one function, so a pipeline split across
+two functions is not seen. A top-level `(def xs (range 3))` is known to be a
+range by the forms after it.
+
 ### Access
 
 ```clojure

@@ -61,6 +61,16 @@ pub struct CompilationState {
     /// `first`. A value of one is never falsy, and in condition position it
     /// gets the collection warning.
     pub seq_record_types: std::collections::HashSet<crate::ir::ir_types::TypeId>,
+    /// For a global defined at top level from a call: the type inference
+    /// found for its value once the `def` had run (`promote_def_types`). Used
+    /// to type reads of the global in TOP-LEVEL forms only: those are
+    /// compiled anew for every form, so they always see the current entry,
+    /// where a function compiled earlier would keep an old one.
+    pub top_level_value_types: HashMap<SymbolId, Type>,
+    /// Globals with a `def` inside a function body: such a `def` runs when
+    /// the function does, so nothing recorded when a form is read says what
+    /// the global holds, and it is never given a top-level value type.
+    pub nested_def_syms: HashSet<SymbolId>,
     /// Set when the form only declared, so no entry function exists: what
     /// the form answers.
     pub declared_answer: Option<DeclaredAnswer>,
@@ -95,6 +105,19 @@ pub struct CompilationState {
     pub native_cifs: Vec<Box<Cif>>,
     pub native_wrappers: HashMap<SymbolId, FunctionId>,
     pub warnings: Vec<String>,
+    /// The names `let` and `loop` gave to values, for diagnostics that name a
+    /// local. A clone's values carry the names of the values they copy.
+    pub local_names: HashMap<SsaId, String>,
+    /// Functions with an id below this were defined by the standard library
+    /// (core.tlsp and the prelude); the sequence lints read only what was
+    /// defined after it.
+    pub library_fn_limit: u32,
+    /// The sequence lints already reported for the form being evaluated.
+    pub lints_reported: HashSet<String>,
+    /// Values an `(inferred-type e)` form asked about. The form is lowered
+    /// to a constant, so nothing in the IR reads them afterwards; they are
+    /// not discarded results.
+    pub inspected_values: HashSet<SsaId>,
 }
 
 impl CompilationState {
@@ -153,6 +176,12 @@ impl CompilationState {
             pending_binds: Vec::new(),
             arity_aliases: HashMap::new(),
             seq_record_types: std::collections::HashSet::new(),
+            local_names: HashMap::new(),
+            library_fn_limit: 0,
+            lints_reported: HashSet::new(),
+            inspected_values: HashSet::new(),
+            top_level_value_types: HashMap::new(),
+            nested_def_syms: HashSet::new(),
             declared_answer: None,
             finished_functions: HashSet::new(),
             closures_tracked: HashSet::new(),
@@ -171,8 +200,59 @@ impl CompilationState {
         }
     }
 
+    /// After a top-level `def` has run: a global whose type was not known
+    /// when the form was read (the value of a call) is given the type
+    /// inference found for the stored value, in `top_level_value_types`.
+    /// A function binding and a binding that already has a type are left
+    /// alone.
+    pub(crate) fn promote_def_types(&mut self) {
+        fn mentions_bottom(t: &Type) -> bool {
+            match t {
+                Type::Bottom => true,
+                Type::List(e) | Type::Vector(e) | Type::Set(e) => mentions_bottom(e),
+                Type::Map(k, v) => mentions_bottom(k) || mentions_bottom(v),
+                _ => false,
+            }
+        }
+        let Some(entry) = self.get_entry_fn() else { return };
+        let stored: Vec<(SymbolId, SsaId)> = entry.blocks.iter()
+            .flat_map(|bb| bb.instructions.iter())
+            .filter_map(|i| match i {
+                Instruction::StoreGlobal { sym_id, val_id, .. } => Some((*sym_id, *val_id)),
+                _ => None,
+            })
+            .collect();
+        for (sym_id, val_id) in stored {
+            let Some(ty) = self.lookup_ssa_type(&val_id).cloned() else { continue };
+            let ty = ty.widen_consts();
+            let promotable = matches!(ty,
+                Type::Int | Type::Float | Type::Char | Type::Bool | Type::String
+                | Type::List(_) | Type::Vector(_) | Type::Map(..) | Type::Set(_) | Type::Record { .. })
+                && ty.is_concrete()
+                && !mentions_bottom(&ty);
+            if !promotable {
+                continue;
+            }
+            if self.nested_def_syms.contains(&sym_id) {
+                continue;
+            }
+            let untyped = self.globals.get(&sym_id)
+                .is_some_and(|binding| binding.function_id.is_none() && binding.ty == Type::Any);
+            if untyped {
+                self.top_level_value_types.insert(sym_id, ty);
+            }
+        }
+    }
+
     pub(crate) fn warn(&mut self, msg: String) {
         eprintln!("warning: {msg}");
+        self.warnings.push(msg);
+    }
+
+    /// A diagnostic one level below a warning: correct code whose cost the
+    /// author may not have meant.
+    pub(crate) fn hint(&mut self, msg: String) {
+        eprintln!("hint: {msg}");
         self.warnings.push(msg);
     }
 
@@ -198,6 +278,7 @@ impl CompilationState {
 
     /// Add a global variable definition
     pub(crate) fn add_def(&mut self, sym_id: SymbolId, name: &str, ssa_id: SsaId, val_type: Type) {
+        self.top_level_value_types.remove(&sym_id);
         self.ssa_types.insert(ssa_id, SsaInfo { rep: Rep::canonical(&val_type), ty: val_type.clone(), function_id: None });
         self.globals.insert(sym_id, GlobalBinding { 
                 name: name.to_string(), 
@@ -206,6 +287,7 @@ impl CompilationState {
     }
 
     pub(crate) fn add_fn_def(&mut self, sym_id: SymbolId, name: &str, ty: &Type,  fn_id: FunctionId)  {
+        self.top_level_value_types.remove(&sym_id);
         self.globals.insert(sym_id, GlobalBinding { 
             name: name.to_string(), 
             ty: ty.clone(), function_id: Some(fn_id) });
@@ -422,6 +504,11 @@ impl CompilationState {
                 }
             }
         }
+
+        let names: Vec<(SsaId, String)> = ssa_remap.iter()
+            .filter_map(|(old, new)| self.local_names.get(old).map(|n| (*new, n.clone())))
+            .collect();
+        self.local_names.extend(names);
 
         // Build cloned function with remapped SSA IDs, same Block IDs
         let new_params: Vec<TypedValue> = original.params.iter().map(|p| {

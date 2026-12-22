@@ -156,6 +156,7 @@ pub(crate) struct RuntimeFns<'ctx> {
     retain_fn: FunctionValue<'ctx>,
     release_fn: FunctionValue<'ctx>,
     runtime_get_var_fn: FunctionValue<'ctx>,
+    runtime_get_var_checked_fn: FunctionValue<'ctx>,
     runtime_set_var_fn: FunctionValue<'ctx>,
     runtime_specialize_and_call_fn: FunctionValue<'ctx>,
     value_not_a_function_error_handler_fn: FunctionValue<'ctx>,
@@ -315,6 +316,9 @@ impl<'ctx> RuntimeFns<'ctx> {
         let get_var_type = ptr_type.fn_type(&[ptr_type.into(), ctx.i64_type().into()], false);
 
         let runtime_get_var_fn = module.add_function("runtime_get_var", get_var_type, None);
+        let get_var_checked_type = ptr_type.fn_type(
+            &[ptr_type.into(), ctx.i64_type().into(), ctx.i64_type().into(), ctx.i64_type().into()], false);
+        let runtime_get_var_checked_fn = module.add_function("runtime_get_var_checked", get_var_checked_type, None);
 
         // declare: void runtime_set_var(ptr env, u64 symbol_id, ptr value)
         let set_var_type =
@@ -488,6 +492,7 @@ impl<'ctx> RuntimeFns<'ctx> {
             release_fn: decref_fn,
             memcpy_fn: memcpy,
             runtime_get_var_fn,
+            runtime_get_var_checked_fn,
             runtime_set_var_fn,
             runtime_specialize_and_call_fn,
             value_not_a_function_error_handler_fn,
@@ -589,6 +594,9 @@ pub struct CodeGen<'ctx> {
     pub(crate) result_is_a_def: bool,
     /// `CompilationState::seq_record_types`, as of the batch being emitted.
     seq_record_types: std::collections::HashSet<crate::ir::ir_types::TypeId>,
+    /// The globals in `CompilationState::top_level_value_types`, as of the
+    /// batch being emitted.
+    checked_globals: std::collections::HashSet<SymbolId>,
     builder: Builder<'ctx>,
     // Middle-end pass target — LLVM runs no IR passes without one (the engine's
     // OptimizationLevel only tunes backend codegen).
@@ -1034,6 +1042,10 @@ impl<'ctx> CodeGen<'ctx> {
             TypeApplicator::run_pipeline(cs, nss, &mut clone_fn, *abi, &spec_cache)?;
             cs.functions.insert(*id, clone_fn);
         }
+        {
+            let minted: Vec<FunctionId> = to_compile.iter().map(|(id, _)| *id).collect();
+            crate::ir::seq_lints::lint(cs, nss, &minted);
+        }
 
         // SECOND SWEEP, for the same reason the emitter declares all
         // signatures before emitting any body: a call seam's result arrives in
@@ -1283,6 +1295,7 @@ impl<'ctx> CodeGen<'ctx> {
             fail_next_emission: false,
             result_is_a_def: false,
             seq_record_types: std::collections::HashSet::new(),
+            checked_globals: std::collections::HashSet::new(),
             builder,
             ptr_type,
             lisp_val_type,
@@ -1361,6 +1374,7 @@ impl<'ctx> CodeGen<'ctx> {
         }
         vec![
             sym!(runtime_get_var),
+            sym!(runtime_get_var_checked, runtime::runtime_get_var_checked),
             sym!(runtime_set_var),
             sym!(lisp_val_incref),
             sym!(lisp_val_decref),
@@ -1456,6 +1470,7 @@ impl<'ctx> CodeGen<'ctx> {
         if self.seq_record_types.len() != cs.seq_record_types.len() {
             self.seq_record_types = cs.seq_record_types.clone();
         }
+        self.checked_globals = cs.top_level_value_types.keys().copied().collect();
         for (_, nat_fn) in &cs.native_functions {
             jit.ensure_absolute_symbol(&nat_fn.native_symbol(), nat_fn.addr)?;
         }
@@ -2308,10 +2323,38 @@ the function batch was discarded and the session continues", f.name);
             self.ptr_type,
                 "env_ptr")?;
 
-        let call_val = self.builder.build_call(func_val, &[
-            env_ptr.into(),
-            symbol_index_val.into()
-        ], "load_global")?;
+        // A read typed from what a top-level `def` was found to hold
+        // (`CompilationState::top_level_value_types`) checks what it loads.
+        // A read typed from the binding itself does not: that type is the
+        // build-time one, and code that only asks runtime questions of the
+        // value goes on working when the global is redefined.
+        let expected: Option<(u8, u64)> = match dest.ty() {
+            _ if !self.checked_globals.contains(sym_id) => None,
+            Type::Int => Some((runtime::TAG_INT, u64::MAX)),
+            Type::Float => Some((TAG_FLOAT, u64::MAX)),
+            Type::Char => Some((runtime::TAG_CHAR, u64::MAX)),
+            Type::Bool => Some((runtime::TAG_BOOL, u64::MAX)),
+            Type::String => Some((runtime::TAG_STRING, u64::MAX)),
+            Type::List(_) => Some((TAG_LIST, u64::MAX)),
+            Type::Vector(_) => Some((runtime::TAG_VECTOR, u64::MAX)),
+            Type::Map(..) => Some((runtime::TAG_MAP, u64::MAX)),
+            Type::Set(_) => Some((runtime::TAG_SET, u64::MAX)),
+            Type::Atom(_) => Some((runtime::TAG_ATOM, u64::MAX)),
+            Type::Record { tid, .. } => Some((TAG_RECORD, tid.0 as u64)),
+            _ => None,
+        };
+        let call_val = match expected {
+            Some((tag, type_id)) => self.builder.build_call(self.rt.runtime_get_var_checked_fn, &[
+                env_ptr.into(),
+                symbol_index_val.into(),
+                self.ctx.i64_type().const_int(tag as u64, false).into(),
+                self.ctx.i64_type().const_int(type_id, false).into(),
+            ], "load_global")?,
+            None => self.builder.build_call(func_val, &[
+                env_ptr.into(),
+                symbol_index_val.into()
+            ], "load_global")?,
+        };
         let call_result = call_val.try_as_basic_value().basic().ok_or(anyhow!("Failed to get call result as basic value"))?;
 
         self.bind_ssa(dest, call_result);

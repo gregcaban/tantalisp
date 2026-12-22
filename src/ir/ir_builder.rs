@@ -251,6 +251,9 @@ pub struct IrLoweringContext<'n> {
     /// dynamically, so nothing about a helper or a global is fixed when the
     /// macro is compiled.
     late_bound: bool,
+    /// How many function bodies enclose what is being lowered; zero at top
+    /// level.
+    lambda_depth: usize,
     pub namespaces: &'n mut Namespaces
 }
 
@@ -289,6 +292,7 @@ impl<'n> IrLoweringContext<'n> {
             namespaces,
             type_var_scope: Vec::new(),
             late_bound: false,
+            lambda_depth: 0,
         }
     }
 
@@ -800,6 +804,7 @@ impl<'n> IrLoweringContext<'n> {
                         Some(ty) =>  self.emit_type_assert(val_id, &ty)?,
                         None => val_id
                     };
+                    self.compilation_state.local_names.insert(val_id, name.clone());
                     self.env.insert(name.clone(), val_id);
                 }
                 _ => bail!("let binding must be [symbol expr], got: {:?}", pair),
@@ -2315,6 +2320,11 @@ impl<'n> IrLoweringContext<'n> {
             _ => val_id,
         };
 
+        if self.lambda_depth > 0 {
+            self.compilation_state.nested_def_syms.insert(sym_id);
+            self.compilation_state.top_level_value_types.remove(&sym_id);
+        }
+
         // Numeric is an inference-side constraint; the stored value is boxed
         // with an unknown concrete flavor, so the binding is honestly Any.
         // Registering Numeric would make a later LoadGlobal try to unbox it.
@@ -2864,6 +2874,7 @@ impl<'n> IrLoweringContext<'n> {
 
         // need to store current state, as new function needs fresh env and builder
         let old_builder = std::mem::replace(&mut self.builder, FunctionIrBuilder::new());
+        self.lambda_depth += 1;
         let old_env = std::mem::replace(&mut self.env, HashMap::new());
         let old_scope = std::mem::take(&mut self.scope);
 
@@ -2925,6 +2936,7 @@ impl<'n> IrLoweringContext<'n> {
 
          // swap builder and env back
          let mut lambda_builder = std::mem::replace(&mut self.builder, old_builder);
+        self.lambda_depth -= 1;
          self.env = old_env;
          self.scope = old_scope;
 

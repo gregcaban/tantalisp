@@ -681,6 +681,10 @@
 
 ;; ---- filter ----
 ;;
+;; The `(@ … FilteredSeq)` on the calls of filter-skip below says what it
+;; always answers: called with a record's fields its arguments are untyped,
+;; and the result of such a call would otherwise be unknown too.
+;;
 ;; A FilteredSeq holds the element it stands on: `x` passed `pred`, and `s`
 ;; is the source cursor at that element. So a walk calls `pred` once per
 ;; source element and never asks the source for the same `first` twice.
@@ -703,7 +707,7 @@
   (Seqable Any) (seq [c] c)
   (Seq Any)
     (first  [c] (if (.live c) (.x c) (error "first: the sequence is empty")))
-    (rest   [c] (if (.live c) (filter-skip (.pred c) (rest (.s c))) c))
+    (rest   [c] (if (.live c) (@ (filter-skip (.pred c) (rest (.s c))) FilteredSeq) c))
     (empty? [c] (if (.live c) false true))
   (Reducible Any)
     (reduce-internal [c rf init]
@@ -716,7 +720,7 @@
 
 (extend-type Filtered
   IsLazy (lazy? [v] true)
-  (Seqable Any) (seq [v] (filter-skip (.pred v) (seq (.coll v))))
+  (Seqable Any) (seq [v] (@ (filter-skip (.pred v) (seq (.coll v))) FilteredSeq))
   (Seq Any)
     (first  [v] (first (seq v)))
     (rest   [v] (rest (seq v)))
@@ -810,12 +814,12 @@
   (Seqable Any) (seq [c] c)
   (Seq Any)
     (first  [c] (if (.live c) (.x c) (error "first: the sequence is empty")))
-    (rest   [c] (if (.live c) (take-while-at (.pred c) (rest (.s c))) c))
+    (rest   [c] (if (.live c) (@ (take-while-at (.pred c) (rest (.s c))) TakenWhileSeq) c))
     (empty? [c] (if (.live c) false true)))
 
 (extend-type TakenWhile
   IsLazy (lazy? [t] true)
-  (Seqable Any) (seq [t] (take-while-at (.pred t) (seq (.coll t))))
+  (Seqable Any) (seq [t] (@ (take-while-at (.pred t) (seq (.coll t))) TakenWhileSeq))
   (Seq Any)
     (first  [t] (first (seq t)))
     (rest   [t] (rest (seq t)))
@@ -933,7 +937,7 @@
   (Seqable Any) (seq [c] c)
   (Seq Any)
     (first  [c] (first (.inner c)))
-    (rest   [c] (mapcat-at (.f c) (rest (.inner c)) (.outer c)))
+    (rest   [c] (@ (mapcat-at (.f c) (rest (.inner c)) (.outer c)) MapcatSeq))
     (empty? [c] (empty? (.inner c))))
 
 (extend-type Mapcat

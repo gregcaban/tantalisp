@@ -1215,6 +1215,7 @@ impl TypeApplicator {
         for bb in &mut f.blocks {
             for instr in &mut bb.instructions {
                 let Instruction::InferredType { dest, value, field } = instr else { continue };
+                ns.inspected_values.insert(*value);
                 let (ty, rep) = match ns.lookup_ssa_info(value) {
                     Some(info) => (info.ty.clone(), info.rep),
                     // No recorded info means nothing ever typed this SSA;

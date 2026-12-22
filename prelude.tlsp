@@ -886,8 +886,12 @@
 (defn range-all  [] (Naturals. 0 1))
 (defn range-to   [n@Int] (Range. 0 n 1))
 (defn range-from [start@Int end@Int] (Range. start end 1))
+;; `error` does not return, but its type is Any: the arm ends in the Range it
+;; never reaches, so that the function's return type is Range.
 (defn range-step [start@Int end@Int step@Int]
-  (if (= step 0) (error "range: the step must not be zero") (Range. start end step)))
+  (if (= step 0)
+    (do (error "range: the step must not be zero") (Range. start end step))
+    (Range. start end step)))
 
 ;; (range), (range n), (range start end), (range start end step). A direct
 ;; call goes to the function for its argument count (`def-arities`), so each

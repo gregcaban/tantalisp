@@ -43,7 +43,14 @@ pub fn infer_namespace(cs: &mut CompilationState, nss: &Namespaces) -> Result<()
     }; // ai drops here, releasing &mut namespace
 
     // Pass 3: Apply types to IR
+    let applied: Vec<FunctionId> = cs.functions.iter()
+        .filter(|(id, f)| f.is_entry_point() || !cs.finished_functions.contains(id))
+        .map(|(id, _)| *id)
+        .collect();
     TypeApplicator::apply_all(cs, nss, &spec_cache)?;
+
+    // What was just typed is read once for the sequence diagnostics.
+    crate::ir::seq_lints::lint(cs, nss, &applied);
 
     Ok(())
 }

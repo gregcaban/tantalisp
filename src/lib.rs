@@ -225,6 +225,7 @@ impl<'l> Tantalisp<'l> {
         self.print_ir = saved_print_ir;
         self.namespaces.set_current(&saved);
         result.expect("core.tlsp failed to load — a build-level bug, not a user error");
+        self.mark_library_loaded();
     }
 
    pub fn repl(&mut self) -> Result<()> {
@@ -347,13 +348,18 @@ impl<'l> Tantalisp<'l> {
                 if defines_macro && expanded == SExpr::quoted(SExpr::empty()) {
                     return Ok(SExpr::empty().to_string());
                 }
+                cs.lints_reported.clear();
                 let is_def = matches!(&expanded,
                     SExpr::List(xs) if matches!(xs.first(), Some(SExpr::Symbol(_, head)) if head == "def"));
                 lower_to_ir(cs, &mut self.namespaces, &[expanded], self.debug_mode)?;
 
                 codegen.result_is_a_def = is_def;
 
-                codegen.repl_compile(jit, cs, tantalisp_ptr)
+                let result = codegen.repl_compile(jit, cs, tantalisp_ptr);
+                if is_def && result.is_ok() {
+                    cs.promote_def_types();
+                }
+                result
             }
         }
 
@@ -399,6 +405,14 @@ impl<'l> Tantalisp<'l> {
         }
     }
 
+    /// Everything defined so far is the standard library: the sequence
+    /// lints leave it alone.
+    fn mark_library_loaded(&mut self) {
+        if let Backend::Jit { cs, .. } = &mut self.backend {
+            cs.library_fn_limit = cs.next_function_id;
+        }
+    }
+
     fn load_prelude(&mut self) -> Result<()> {
         self.load_prelude_filtered(None)
     }
@@ -440,6 +454,7 @@ impl<'l> Tantalisp<'l> {
                 self.print_ir = saved_print_ir;
                 self.namespaces.set_current(&saved);
                 result?;
+                self.mark_library_loaded();
                 println!("Loaded standard library from {}", prelude_path);
                 return Ok(());
             }
