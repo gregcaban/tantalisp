@@ -1230,6 +1230,7 @@ pub enum Operator {
         // Polymorphic collection operations (runtime tag dispatch)
         Count,       // count: any collection or string → Int
         Conj,        // conj: add element (type-aware)
+        ConjOwned,
         First,       // first: first element or nil
         Rest,        // rest: remaining elements as list
         Get,         // get: by key/index, nil if missing
@@ -1519,7 +1520,7 @@ impl Operator {
             SetDifference => vec![Type::set_of_any(), Type::set_of_any()],
             // Polymorphic ops: first arg is any collection, no backward narrowing
             Count | EmptyQ | Seq | First | Rest => vec![Type::Any],
-            Conj => vec![Type::Any, Type::Any],
+            Conj | ConjOwned => vec![Type::Any, Type::Any],
             Get | ContainsQ | Nth => vec![Type::Any, Type::Any],
             Assoc => vec![Type::Any, Type::Any, Type::Any],
             IsSymbol | IsKeyword | IsString | IsList | IsNil | IsNumber | IsInt
@@ -1859,7 +1860,7 @@ impl Operator {
             },
 
             // WIDEN, Map explicit 
-            Conj => match arg(0) {
+            Conj | ConjOwned => match arg(0) {
                 Some(Type::Map(..)) => Type::map_of_any(),
                 Some(coll) => coll.with_elem(arg_or_any(1)),
                 None => Type::Any,
@@ -1938,7 +1939,7 @@ impl Operator {
         use Operator::*;
         match self {
             // -> *mut LispValLayout
-            Count | First | Rest | Seq | Get | Nth | Conj | ContainsQ
+            Count | First | Rest | Seq | Get | Nth | Conj | ConjOwned | ContainsQ
             | ListHead | RecordGetDyn | CharAt | TypeName
             | AtomNew | AtomDeref | AtomReset => Rep::Boxed,
             // everything else: rep follows the type

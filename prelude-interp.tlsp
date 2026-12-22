@@ -16,3 +16,13 @@
 (defn range-from [start@Int end@Int] (range-step start end 1))
 
 (defn range-to [n@Int] (range-step 0 n 1))
+
+(defn into [to from] (into-helper to (seq from)))
+
+(defn map [f coll] (map-helper f (seq coll)))
+
+(defn filter [pred coll] (filter-helper pred (seq coll)))
+
+(defn take [n@Int coll] (take-helper n (seq coll)))
+
+(defn lazy [coll] coll)

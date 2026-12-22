@@ -130,6 +130,50 @@ All returned functions take one argument.
 Every function below accepts anything `Seqable` — list, vector, string, map,
 set, or your own type.
 
+### Eager or lazy: it follows the argument
+
+A sequence function is lazy when its argument is.
+
+| the argument is… | the function… | the answer is… |
+| --- | --- | --- |
+| a list, vector, string, map or set | runs at once | a list, with its element type inferred (`(map inc [1 2 3])` is a `List<Int>`) |
+| a lazy seq: a source (`range`, `repeat`, `iterate`, `cycle`), a view, a `Cons`, or `(lazy coll)` | does no work | a *view*: a small record (`Mapped`, `Filtered`, `Taken`, `Concat`, …) holding the function and the source |
+
+```clojure
+(map inc (list 1 2 3))                  ; => (2 3 4), a list, built now
+(map inc (range))                       ; a view; nothing has run
+(take 3 (map inc (range)))              ; => (1 2 3)
+(first (filter big? (lazy v)))          ; stops at the first match
+(first (filter big? v))                 ; same answer, filters all of v first
+(reduce + 0 (filter even? (map inc (range 1000000))))   ; one loop, no intermediate seq
+```
+
+- **`(lazy coll)`** opts an eager collection in. It is the collection itself
+  when that is already lazy.
+- **A view does not remember.** Walking it computes each element; walking it
+  twice computes twice, and calls the function twice. `(doall v)` is the
+  realized list.
+- **`reduce` over a view is a loop over its source.** `reduce`, `into`,
+  `count`, `mapv`, `filterv`, `doall`, `dorun`, `run!`, `frequencies` and
+  `group-by` step no cursor and build no intermediate sequence.
+- **Several collections**: `concat`, `interleave`, `map2` and `mapcat` (when
+  its function answers lazy seqs) are lazy when any collection is.
+- **`cons`** onto a list is a list. Onto any other sequence or collection it
+  is a `Cons` record, which is lazy: `(map f (cons x a-vector))` is a view.
+- A view prints, counts and compares (`=`) as the sequence of its elements.
+  `(lazy? x)` and `(type x)` say what a value is; `(inferred-type expr)` says
+  what the compiler knows.
+- The elements of a view are untyped (`Any`) to the compiler. A pipeline that
+  wants typed elements starts from a collection: `(into [] (range n))` is a
+  `Vector<Int>`, `(doall (range n))` a `List<Int>`.
+- A user sequence type is eager until it says otherwise:
+  `(extend-type MySeq IsLazy (lazy? [s] true))`.
+- Stacking views without end (a loop that wraps its accumulator in one more
+  `concat` or `filter` each time) is an error that names `doall`, not a crash.
+- `map2` is Clojure's two-collection `map`. `chunked-seq?` is always false:
+  there is no chunking.
+- Under `--interpreter` everything is eager and `lazy?` is always false.
+
 ### Access
 
 ```clojure

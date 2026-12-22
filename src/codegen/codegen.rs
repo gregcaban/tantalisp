@@ -168,6 +168,8 @@ pub(crate) struct RuntimeFns<'ctx> {
     // runtime equals
     runtime_equals_fn: FunctionValue<'ctx>,
     runtime_cons_onto_fn: FunctionValue<'ctx>,
+    runtime_conj_owned_fn: FunctionValue<'ctx>,
+    runtime_nth_int_fn: FunctionValue<'ctx>,
 
     // runtime require
     runtime_require_fn: FunctionValue<'ctx>,
@@ -324,6 +326,8 @@ impl<'ctx> RuntimeFns<'ctx> {
         let runtime_equals_fn_type = ptr_type.fn_type(&[ptr_type.into(), ptr_type.into()], false);
         let runtime_equals_fn = module.add_function("runtime_equals", runtime_equals_fn_type, None);
         let runtime_cons_onto_fn = module.add_function("runtime_cons_onto", runtime_equals_fn_type, None);
+        let runtime_conj_owned_fn = module.add_function("runtime_conj_owned", runtime_equals_fn_type, None);
+        let runtime_nth_int_fn = module.add_function("runtime_nth_int", ptr_type.fn_type(&[ptr_type.into(), ctx.i64_type().into()], false), None);
 
         // runtime_specialize_and_call(dispatch_cache, fn_table, compiler_handle, closure_ptr,
         //                             function_id, args_ptr, arg_count) -> ptr
@@ -492,6 +496,8 @@ impl<'ctx> RuntimeFns<'ctx> {
             runtime_nano_time_fn,
             runtime_equals_fn,
             runtime_cons_onto_fn,
+            runtime_conj_owned_fn,
+            runtime_nth_int_fn,
             runtime_require_fn,
             runtime_list_concat_fn,
             runtime_str_fn,
@@ -1384,6 +1390,8 @@ impl<'ctx> CodeGen<'ctx> {
             sym!(runtime_nano_time),
             sym!(runtime_equals),
             sym!(runtime_cons_onto, runtime::runtime_cons_onto),
+            sym!(runtime_conj_owned, runtime::runtime_conj_owned),
+            sym!(runtime_nth_int, runtime::runtime_nth_int),
             sym!(runtime_require),
             sym!(runtime_list_concat),
             sym!(runtime_str),
@@ -3894,12 +3902,27 @@ the function batch was discarded and the session continues", f.name);
                 Ok(self.call_borrowing(self.rt.runtime_char_int_fn, &[], &[&args[0]], "char_int")?
                     .ok_or(anyhow!("runtime_char_int returned void"))?)
             }
-            Operator::Get | Operator::Nth | Operator::Conj | Operator::ContainsQ
+            Operator::Get | Operator::Nth | Operator::Conj | Operator::ConjOwned | Operator::ContainsQ
             | Operator::CharAt => {
+                if matches!(op, Operator::Nth) {
+                    let (TypeRep { ty, rep }, idx) = self.lookup_ssa_id_with_type(&args[1])?;
+                    if *ty == Type::Int && *rep == Rep::Native {
+                        let idx = *idx;
+                        let mut temps = Vec::new();
+                        let coll = self.borrowed_box(&args[0], &mut temps)?;
+                        let result = self.builder
+                            .build_call(self.rt.runtime_nth_int_fn, &[coll.into(), idx.into()], "nth")?
+                            .try_as_basic_value().basic()
+                            .ok_or(anyhow!("nth returned void"))?;
+                        self.release_temps(temps)?;
+                        return Ok(result);
+                    }
+                }
                 let func = match op {
                     Operator::Get => self.rt.runtime_poly_get_fn,
                     Operator::Nth => self.rt.runtime_poly_nth_fn,
                     Operator::Conj => self.rt.runtime_poly_conj_fn,
+                    Operator::ConjOwned => self.rt.runtime_conj_owned_fn,
                     Operator::ContainsQ => self.rt.runtime_poly_contains_fn,
                     Operator::CharAt => self.rt.runtime_char_at_fn,
                     _ => unreachable!(),
@@ -3907,7 +3930,7 @@ the function batch was discarded and the session continues", f.name);
                 let name = match op {
                     Operator::Get => "get",
                     Operator::Nth => "nth",
-                    Operator::Conj => "conj",
+                    Operator::Conj | Operator::ConjOwned => "conj",
                     Operator::CharAt => "char_at",
                     Operator::ContainsQ => "contains_q",
                     _ => unreachable!(),

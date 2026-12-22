@@ -1473,7 +1473,8 @@ pub extern "C" fn runtime_list_concat(lists: *const *mut LispValLayout, count: u
 
 fn list_concat(lists: *const *mut LispValLayout, count: u64) -> Result<*mut LispValLayout, Trapped> {
     let args: Vec<*mut LispValLayout> = (0..count as usize).map(|i| unsafe { *lists.add(i) }).collect();
-    if args.iter().any(|a| unsafe { (**a).tag } == TAG_RECORD) {
+    // Lazy when any argument is: nothing is walked.
+    if args.iter().any(|a| is_lazy_seq_record(*a)) {
         if let Some(tid) = core_record_type_id("Concat") {
             return Ok(lazy_concat(&args, tid));
         }
@@ -1490,6 +1491,15 @@ fn list_concat(lists: *const *mut LispValLayout, count: u64) -> Result<*mut Lisp
             if tag == TAG_VECTOR {
                 let tl_vec = unsafe { &*((*current).data as *const TlVector) };
                 elements.extend(tl_vec.0.iter().map(|rc| rc.share_out()));
+                break;
+            }
+            // A seq record that is not lazy (a vector's or a string's seq,
+            // a user seq type) is walked like the collection it stands for.
+            if tag == TAG_RECORD && is_seq_record(current) {
+                let mut cursor = SeqCursor::of(current)?;
+                while let SeqStep::Elem(x) = cursor.step()? {
+                    elements.push(x);
+                }
                 break;
             }
             if tag != TAG_LIST {
@@ -2667,6 +2677,25 @@ pub extern "C" fn runtime_poly_nth(coll: *mut LispValLayout, index: *mut LispVal
     })
 }
 
+/// `nth` with an index the caller holds unboxed.
+#[unsafe(no_mangle)]
+pub extern "C" fn runtime_nth_int(coll: *mut LispValLayout, index: i64) -> *mut LispValLayout {
+    unsafe {
+        if !coll.is_null() && (*coll).tag == TAG_VECTOR && index >= 0 {
+            let tl_vec = &*((*coll).data as *const TlVector);
+            if let Some(rc) = tl_vec.0.get(index as usize) {
+                return rc.share_out();
+            }
+        }
+        let boxed = alloc_lisp_val();
+        (*boxed).tag = TAG_INT;
+        (*boxed).data = index;
+        let result = runtime_poly_nth(coll, boxed);
+        lisp_val_decref(boxed);
+        result
+    }
+}
+
 /// `(nth xs i d)` — the defaulted arity (§3.1's escape hatch).
 #[unsafe(no_mangle)]
 pub extern "C" fn runtime_poly_nth_default(
@@ -2764,6 +2793,22 @@ pub extern "C" fn runtime_poly_conj(coll: *mut LispValLayout, elem: *mut LispVal
         }
     };
     // coll and elem are borrowed: released by the RefCountOptimizer at last use.
+    result
+}
+
+/// `conj` for a collection the caller hands over: a vector nobody else holds
+/// is appended to in place.
+#[unsafe(no_mangle)]
+pub extern "C" fn runtime_conj_owned(coll: *mut LispValLayout, elem: *mut LispValLayout) -> *mut LispValLayout {
+    unsafe {
+        if (*coll).tag == TAG_VECTOR && (*coll).refcount == 1 {
+            let tl_vec = &mut *((*coll).data as *mut TlVector);
+            tl_vec.0.push_back(RcLispVal::acquire(elem));
+            return coll;
+        }
+    }
+    let result = runtime_poly_conj(coll, elem);
+    lisp_val_decref(coll);
     result
 }
 

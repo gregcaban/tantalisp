@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::ir::compilation_state::CompilationState;
 
-use super::{instructions::{Function, Instruction, Terminator}, ir_types::{BlockId, Rep, SsaId, Type}};
+use super::{instructions::{Function, Instruction, Terminator}, ir_types::{BlockId, Operator, Rep, SsaId, Type}};
 use anyhow::Result;
 
 pub struct RefCountOptimizer {
@@ -312,7 +312,28 @@ impl RefCountOptimizer {
                 for v in dead_on_entry.drain(..) {
                     new_instr.push(Instruction::Release { value: v });
                 }
-                new_instr.push(i.clone());
+                let handed_over = match i {
+                    Instruction::PrimOp { op: Operator::Conj, args, .. } if args.len() == 2 && args[0] != args[1] => {
+                        let coll = args[0];
+                        (needs_rc(&coll)
+                            && !borrowed_ids.contains(&coll)
+                            && self.last_uses.get(&(bb.id, coll)) == Some(&idx)
+                            && !live.live_out[&bb.id].contains(&coll)
+                            && !cfg[&bb.id].iter().any(|s| live.edge_uses.get(&(bb.id, *s)).is_some_and(|e| e.contains(&coll))))
+                            .then_some(coll)
+                    }
+                    _ => None,
+                };
+                match (i, handed_over) {
+                    (Instruction::PrimOp { .. }, Some(_)) => {
+                        let mut owned = i.clone();
+                        if let Instruction::PrimOp { op, .. } = &mut owned {
+                            *op = Operator::ConjOwned;
+                        }
+                        new_instr.push(owned);
+                    }
+                    _ => new_instr.push(i.clone()),
+                }
 
 
                 let consumed = i.consumes();
@@ -357,6 +378,9 @@ impl RefCountOptimizer {
                         continue;
                     }
                     if !released_here.insert(used) {
+                        continue;
+                    }
+                    if handed_over == Some(used) {
                         continue;
                     }
                     if let Some((ty, rep)) = self.type_map.get(&used) {

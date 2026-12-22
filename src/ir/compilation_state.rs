@@ -71,6 +71,12 @@ pub struct CompilationState {
     /// `FunctionId(0)` while its body is new on every form.
     pub finished_functions: HashSet<FunctionId>,
 
+    /// Functions whose `MakeClosure` instructions `track_closures` has
+    /// recorded. A function's closures are created when it is lowered or
+    /// cloned and do not change, so each is recorded once. The entry point
+    /// is never a member, for the reason above.
+    pub closures_tracked: HashSet<FunctionId>,
+
     /// The backward solver's answer for each original, recorded once, on the
     /// form that defines it: the parameter types its body implies when every
     /// one of them is determined, `None` otherwise. Nothing is specialized
@@ -149,6 +155,7 @@ impl CompilationState {
             seq_record_types: std::collections::HashSet::new(),
             declared_answer: None,
             finished_functions: HashSet::new(),
+            closures_tracked: HashSet::new(),
             backward_solutions: HashMap::new(),
             #[cfg(test)]
             backward_solver_runs: 0,
@@ -182,6 +189,7 @@ impl CompilationState {
         self.specialization_cache.retain(|_, clone_id| *clone_id != id);
         self.clone_origins.remove(&id);
         self.finished_functions.remove(&id);
+        self.closures_tracked.remove(&id);
     }
 
     pub(crate) fn lookup_function(&self, f_id: FunctionId) -> Option<&Function> {
@@ -491,6 +499,10 @@ impl SpecKey {
     fn key_type(ty: &Type) -> Type {
         match ty {
             Type::BoolConst(_) => ty.clone(),
+            // The empty vector literal. Keyed as it is, so a callee that
+            // builds on its argument (`into`, `(reduce conj [] xs)`) types
+            // the result by what it adds.
+            Type::Vector(elem) if **elem == Type::Bottom => ty.clone(),
             _ => ty.sanitize_abstract(),
         }
     }

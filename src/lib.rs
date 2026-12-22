@@ -40,12 +40,12 @@ use crate::{macro_expander::{MacroExpander, MacroFunction}, parser::SExpr};
 pub const MINIMAL_PRELUDE: &[&str] = &[
     // S0 — the base seq walk
     "defn", "swap!", "typed-atom",
-    "map-helper", "map",
-    "filter-helper", "filter",
+    "map-helper", "vec-map-loop", "map",
+    "filter-helper", "vec-filter-loop", "filter",
     "reduce", "length", "sum",
     "reverse-helper", "reverse",
     "append-helper", "append",
-    "take-helper", "take",
+    "take-helper", "vec-take-loop", "take",
     "drop-helper", "drop",
     "any-helper", "any",
     "all-helper", "all",
