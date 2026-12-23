@@ -141,7 +141,10 @@ fn v6_a_cached_view_that_fails_part_way_keeps_what_it_had_realized() {
 fn v6_a_re_entrant_force_is_an_error_and_the_session_goes_on() {
     let (_guard, mut ts) = session();
     ts.eval("(def cell (atom nil))").unwrap();
-    ts.eval("(reset! cell (lazy-seq (list (first @cell))))").unwrap();
+    // `reset!` answers what it stored, and a session displays every form's
+    // value, which for a lazy seq means walking it (§12 "Printing"): the
+    // form answers nil here so that the force under test is the next one.
+    ts.eval("(do (reset! cell (lazy-seq (list (first @cell)))) nil)").unwrap();
     err(&mut ts, "(first @cell)", &["lazy seq", "being realized"]);
     ok(&mut ts, "(+ 1 2)", "3");
     ok(&mut ts, "(first (lazy-seq (list 7)))", "7");

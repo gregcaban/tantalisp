@@ -371,7 +371,8 @@ fn bounded_generators() {
     evals(&[
         ("(repeat-n 3 :x)", "(:x :x :x)"),
         ("(take 2 (repeat :x))", "(:x :x)"),
-        ("(repeatedly 3 (fn [] 1))", "(1 1 1)"),
+        ("(repeatedly-n 3 (fn [] 1))", "(1 1 1)"),
+        ("(take 2 (repeatedly (fn [] 1)))", "(1 1)"),
         ("(take 4 (iterate inc 0))", "(0 1 2 3)"),
         ("(take 5 (cycle [1 2]))", "(1 2 1 2 1)"),
         ("(range 2 5)", "(2 3 4)"),

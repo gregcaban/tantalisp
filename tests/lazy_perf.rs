@@ -174,12 +174,17 @@ fn perf_a_second_traversal_of_a_lazy_seq_does_not_recompute() {
          (def cached (lazy-seq (map slow (range 5000))))
          (println (time-of (fn [] (reduce + 0 cached))))
          (println (best-of 3 (fn [] (reduce + 0 cached))))
+         (reduce + 0 (map slow (range 5000)))
          (def view (map slow (range 5000)))
          (println (time-of (fn [] (reduce + 0 view))))
          (println (best-of 3 (fn [] (reduce + 0 view))))",
     );
     assert!(t[1] <= t[0] / 3.0, "first traversal {:.0} ns, second {:.0} ns: the cell is not remembering", t[0], t[1]);
     // The control: the uncached view pays again (gate 6), so the saving above is the cache's.
+    // An equal pipeline is reduced once before `view` is timed: the first
+    // reduction of a new pipeline shape also pays for compiling it, which
+    // made a view's second traversal look cheap for a reason that is not
+    // remembering.
     assert!(t[3] >= t[2] / 3.0, "a view's second traversal ({:.0} ns) was far cheaper than its first ({:.0} ns)", t[3], t[2]);
 }
 
