@@ -16,7 +16,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::ir::compilation_state::CompilationState;
 use crate::ir::instructions::{Function, Instruction, Terminator};
-use crate::ir::ir_types::{Constant, FunctionId, SsaId, SymbolId, Type, TypeId};
+use crate::ir::ir_types::{Constant, FunctionId, Operator, SsaId, SymbolId, Type, TypeId};
 use crate::ir::method_table::MethodBody;
 use crate::ir::namespaces::{Namespaces, CORE_NAMESPACE_NAME};
 
@@ -53,6 +53,10 @@ const REDUCING: &[(&str, usize)] = &[
     ("reduce", 2), ("sum", 0), ("into", 1), ("count", 0), ("length", 0), ("mapv", 1), ("filterv", 1),
     ("doall", 0), ("dorun", 0), ("run!", 1), ("frequencies", 0), ("group-by", 1), ("reduce-internal", 0),
 ];
+
+/// Operators that are typed, and so compiled natively, only when their
+/// operands are.
+const ARITHMETIC: &[&str] = &["+", "-", "*", "/", "<", ">", "<=", ">=", "mod"];
 
 const RANGES: &[&str] = &["range-to", "range-from", "range-step"];
 const UNBOUNDED: &[&str] = &["range-all", "iterate", "repeat", "cycle"];
@@ -107,6 +111,10 @@ struct Tables {
     /// Rows of the methods in `METHODS`, by the function that implements them.
     rows: HashMap<FunctionId, &'static str>,
     methods: HashMap<SymbolId, &'static str>,
+    /// The arithmetic and ordering methods of core.
+    arithmetic: HashSet<SymbolId>,
+    /// `core/LazySeq`, once the cell exists.
+    lazy_seq: Option<TypeId>,
 }
 
 impl Tables {
@@ -139,7 +147,14 @@ impl Tables {
                 rows.insert(fid, *name);
             }
         }
-        Some(Tables { views, globals, rows, methods })
+        let arithmetic = ARITHMETIC.iter()
+            .filter_map(|name| nss.resolve_fqs(CORE_NAMESPACE_NAME, name))
+            .collect();
+        let lazy_seq = match nss.resolve_type_fqn(CORE_NAMESPACE_NAME, "LazySeq") {
+            Some(Type::Record { tid, .. }) => Some(tid),
+            _ => None,
+        };
+        Some(Tables { views, globals, rows, methods, arithmetic, lazy_seq })
     }
 }
 
@@ -267,6 +282,58 @@ impl<'a> FunctionLints<'a> {
         self.partial_consumer_over_a_whole_pass(found);
         self.reduced_range_pipeline(found);
         self.cursor_walk(found);
+        self.lazy_seq_capture_arithmetic(found);
+    }
+
+    /// `(lazy-seq … (+ i 1) …)` with `i` a variable of the enclosing
+    /// function: inside the body `i` is a capture, a capture is untyped, and
+    /// arithmetic on it is dispatched at runtime.
+    fn lazy_seq_capture_arithmetic(&self, found: &mut Vec<(Level, String)>) {
+        let Some(lazy_seq) = self.tables.lazy_seq else { return };
+        for i in self.instructions() {
+            // (LazySeq. (atom (fn [] body))): the record, its atom, its thunk.
+            let Some(dest) = i.dest() else { continue };
+            if !matches!(dest.ty(), Type::Record { tid, .. } if *tid == lazy_seq) {
+                continue;
+            }
+            let args = match i {
+                Instruction::Call { args, .. } | Instruction::DirectCall { args, .. }
+                | Instruction::MakeRecord { args, .. } => args,
+                _ => continue,
+            };
+            let Some(Instruction::PrimOp { op: Operator::AtomNew, args: held, .. }) =
+                args.first().and_then(|a| self.def(*a)) else { continue };
+            let Some(Instruction::MakeClosure { func, .. }) = held.first().and_then(|c| self.def(*c)) else { continue };
+            let Some(thunk) = self.cs.functions.get(func) else { continue };
+            let body = thunk.lowered_ir.as_ref().unwrap_or(&thunk.blocks);
+            let captures: HashSet<SsaId> = body.iter().flat_map(|bb| bb.instructions.iter())
+                .filter_map(|i| match i {
+                    Instruction::LoadCapture { dest, .. } => Some(dest.id),
+                    _ => None,
+                })
+                .collect();
+            let mut named: Vec<&str> = Vec::new();
+            for instr in body.iter().flat_map(|bb| bb.instructions.iter()) {
+                let operands = match instr {
+                    Instruction::MethodCall { method, args, .. } if self.tables.arithmetic.contains(method) => args,
+                    Instruction::PrimOp { op, args, .. }
+                        if op.name().is_some_and(|n| ARITHMETIC.contains(&n)) => args,
+                    _ => continue,
+                };
+                for operand in operands.iter().filter(|o| captures.contains(o)) {
+                    if let Some(name) = self.cs.capture_names.get(operand) {
+                        if !named.contains(&name.as_str()) {
+                            named.push(name);
+                        }
+                    }
+                }
+            }
+            for name in named {
+                found.push((Level::Hint, format!(
+                    "`{name}` is captured by a lazy-seq body, where it is untyped, so arithmetic on it is \
+                     dispatched at runtime. `(let [{name}@Int {name}] …)` inside the body types it.")));
+            }
+        }
     }
 
     /// A view nobody reads, and `doall` called for an effect it does not have.

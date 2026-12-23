@@ -1306,3 +1306,105 @@
     (if (> (.step r) 0)
       (into-range-up to (.i r) (.end r) (.step r))
       (into-range-down to (.i r) (.end r) (.step r)))))
+
+;; ---- lazy-seq: the memoized cell ----
+;;
+;; `(lazy-seq body)` (a prelude macro) is `(LazySeq. (atom (fn [] body)))`: a
+;; cell that runs `body` at most once, when first asked, and remembers the
+;; answer element by element. The atom's content IS the state:
+;;
+;;   a function     pending: the thunk, not yet run
+;;   nil            running: the thunk was taken out and is executing, or it
+;;                  trapped. Forcing the cell in this state is an error, which
+;;                  is what makes a body that forces its own cell an error
+;;                  and leaves a cell whose body trapped failed for good.
+;;   a LazySeq      forwarded: the body answered another lazy seq
+;;   anything else  done: the realized seq, in cached form
+;;
+;; THE CACHED FORM. A realized cell holds `()`, a List, or a Cons whose tail
+;; is a LazySeq or a List. So stepping through a lazy-seq never reaches a
+;; view that would compute again: a body that answers a view, a cursor, a
+;; vector or any other seq is stored as its first element consed onto a NEW
+;; cell for the rest. That is what makes `(lazy-seq (map f xs))` the cached
+;; form of `(map f xs)`, and what makes a sequence defined in terms of its own
+;; earlier elements linear.
+(deftype LazySeq [cell])
+
+(defprotocol CellValue
+  (lazy-seq? [x] Bool)
+  (cons? [x] Bool))
+(extend-type Any CellValue
+  (lazy-seq? [x] false)
+  (cons? [x] false))
+(extend-type Cons CellValue (cons? [x] true))
+
+;; What a cell stores for what its body answered.
+(def lazy-value (fn [r]
+  (if (nil? r)
+    '()
+    (if (lazy-seq? r)
+      r
+      (if (list? r)
+        r
+        (if (if (cons? r) (if (lazy-seq? (.tail r)) true (list? (.tail r))) false)
+          r
+          (let [s (seq r)]
+            (if (empty? s)
+              '()
+              (Cons. (first s) (LazySeq. (atom (fn [] (rest s)))))))))))))
+
+;; One step: run this cell's thunk if it has not run. Never recurses.
+(def lazy-step (fn [ls]
+  (let [c (.cell ls)
+        v (deref c)]
+    (if (fn? v)
+      (do (reset! c nil)
+          (reset! c (lazy-value (v))))
+      (if (nil? v)
+        (error "lazy seq forced while it was being realized, or its realization failed earlier")
+        v)))))
+
+;; The realized, non-lazy seq behind `ls`. A body that answers another lazy
+;; seq is followed in a loop, in constant stack; the outer cell is then
+;; pointed straight at the answer.
+(def lazy-force (fn [ls]
+  (loop [r (lazy-step ls)]
+    (if (lazy-seq? r)
+      (recur (lazy-step r))
+      (do (reset! (.cell ls) r) r)))))
+
+;; Reduce by stepping the realized cells: a Cons hands its head to `rf` and
+;; goes on with its tail, a List is reduced as a list.
+(def lazy-reduce (fn [s rf acc]
+  (if (lazy-seq? s)
+    (lazy-reduce (lazy-force s) rf acc)
+    (if (cons? s)
+      (let [a (rf acc (.head s))]
+        (if (reduced? a) (unreduced a) (lazy-reduce (.tail s) rf a)))
+      (reduce-internal s rf acc)))))
+
+;; Force every cell to the end.
+(def lazy-realize (fn [s]
+  (if (lazy-seq? s)
+    (lazy-realize (lazy-force s))
+    (if (cons? s) (lazy-realize (.tail s)) nil))))
+
+;; `(realized? x)`: has this lazy seq's body run. A view is never realized;
+;; anything that is not lazy is.
+(defprotocol Pending (realized? [x] Bool))
+(extend-type Any Pending (realized? [x] (if (lazy? x) false true)))
+
+(extend-type LazySeq
+  IsLazy (lazy? [s] true)
+  CellValue (lazy-seq? [s] true)
+  (Seqable Any) (seq [s] s)
+  (Seq Any)
+    (first  [s] (first (lazy-force s)))
+    (rest   [s] (rest (lazy-force s)))
+    (empty? [s] (empty? (lazy-force s)))
+  (Reducible Any)
+    (reduce-internal [s rf init] (lazy-reduce s rf init))
+  Doall
+    (doall [s] (do (lazy-realize s) s))
+  Pending
+    (realized? [s] (let [v (deref (.cell s))] (if (fn? v) false (if (nil? v) false true)))))

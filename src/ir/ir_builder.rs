@@ -2908,6 +2908,7 @@ impl<'n> IrLoweringContext<'n> {
             let dest_id = dest.id;
             let bb = self.current_block()?;
             bb.emit(Instruction::LoadCapture { dest, index: i as u32 });
+            self.compilation_state.capture_names.insert(dest_id, var_name.clone());
             self.env.insert(var_name.clone(), dest_id);
         }
         let last = params.len().saturating_sub(1);

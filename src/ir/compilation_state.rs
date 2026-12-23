@@ -110,6 +110,9 @@ pub struct CompilationState {
     /// The names `let` and `loop` gave to values, for diagnostics that name a
     /// local. A clone's values carry the names of the values they copy.
     pub local_names: HashMap<SsaId, String>,
+    /// The name of the variable each `LoadCapture` in a closure body loads,
+    /// for diagnostics that name a capture.
+    pub capture_names: HashMap<SsaId, String>,
     /// Functions with an id below this were defined by the standard library
     /// (core.tlsp and the prelude); the sequence lints read only what was
     /// defined after it.
@@ -180,6 +183,7 @@ impl CompilationState {
             seq_record_types: std::collections::HashSet::new(),
             reduced_type_id: None,
             local_names: HashMap::new(),
+            capture_names: HashMap::new(),
             library_fn_limit: 0,
             lints_reported: HashSet::new(),
             inspected_values: HashSet::new(),

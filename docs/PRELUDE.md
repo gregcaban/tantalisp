@@ -21,7 +21,7 @@ is deliberately out of scope live in `proposals/core-stdlib.md`.
 | --- | --- |
 | `'()` **is** `nil` | The empty list is falsey and identical to nil. `(if '() :y :n)` → `:n`. Nil-punning is the `Seq` protocol's law here. |
 | `rest` ≡ `next` | Both nil-pun at the end of a sequence. |
-| Lazy sources | `(range …)`, `(repeat x)`, `(iterate f x)` and `(cycle coll)` are lazy and may be infinite; see [Generate](#generate-lazy-sources). `repeat-n` is Clojure's `(repeat n x)`. `repeatedly` still takes a count first and builds a list. |
+| Lazy sources | `(range …)`, `(repeat x)`, `(iterate f x)` and `(cycle coll)` are lazy and may be infinite; see [Generate](#generate-lazy-sources). `repeat-n` and `repeatedly-n` are Clojure's `(repeat n x)` and `(repeatedly n f)`. |
 | `(= 2 2.0)` is `false` | `=` is type-strict. Use `==` for numeric comparison across Int/Float. |
 | `vec` is Clojure's `vector` | `(vec 1 2 3)` → `[1 2 3]`. To convert a collection, use `(into [] coll)`. `vector` is also defined as the same constructor. |
 | `case` is O(n) | It expands to a `cond` of `=` tests, not a jump table. Semantics are Clojure's. |
@@ -190,6 +190,7 @@ compiler names it where it can see it; a `warning:` is probably a mistake, a
 | `(doall s)` with its result unused, `s` a view | warning | `s` is still a view |
 | a sequence as a condition: `(if (filter p s) …)` | warning | always truthy; ask `(not (empty? …))` |
 | `rest` on a view inside a loop | hint | a runtime dispatch per layer per step; `reduce`, or `(doall …)` first |
+| arithmetic on a captured variable inside a `lazy-seq` body | hint | names the capture and `(let [i@Int i] …)` |
 
 They are decided from types within one function, so a pipeline split across
 two functions is not seen. A top-level `(def xs (range 3))` is known to be a
@@ -336,8 +337,9 @@ Merge sort, driven by `Ord`'s `<` — so it sorts anything with an `Ord` impl.
 (repeat-n 3 :x)                         ; => (:x :x :x)
 (iterate inc 0)                         ; 0 1 2 … ; f must be free of side effects
 (cycle [1 2])                           ; 1 2 1 2 … ; (cycle []) is ()
-(repeatedly 3 f)                        ; a list, built now
-(tree-seq branch? children node)
+(repeatedly f)                          ; (f) (f) … ; remembered, see lazy-seq
+(repeatedly-n 3 f)
+(tree-seq branch? children node)        ; always lazy
 ```
 
 A source is a small record (`Range`, `Naturals`, `Repeat`, `Iterate`,
@@ -354,6 +356,40 @@ type system. Take a bounded piece of an unbounded one with `take`.
   write `(take n (iterate f x))`.
 - Under `--interpreter`, `range` builds a list and the unbounded sources are
   an error.
+
+### lazy-seq: computed once, when asked
+
+```clojure
+(defn fib-seq [a b] (lazy-seq (cons a (fib-seq b (+ a b)))))
+(take 10 (fib-seq 0 1))                 ; => (0 1 1 2 3 5 8 13 21 34)
+
+(def fibs (lazy-cat [0 1] (map2 + fibs (rest fibs))))
+(nth fibs 60)                           ; => 1548008755920
+
+(def parsed (lazy-seq (map parse lines)))   ; a view, cached: parse runs once per line
+(realized? parsed)                      ; => false until something asks
+```
+
+`(lazy-seq body…)` is a `LazySeq`: a cell that runs `body` at most once, the
+first time it is asked for anything, and remembers the answer element by
+element. Where a view computes again on every walk, a lazy seq does not.
+
+- **Write the end test with `empty?`.** The Seq protocol is total, so the
+  Clojure body `(when-let [s (seq coll)] …)` becomes
+  `(if (empty? s) nil (cons (f (first s)) (my-map f (rest s))))`. A body
+  ported without that edit reaches `(first s)` on the empty seq and traps.
+- A body may answer nil, a list, any other seq or seqable collection, or
+  another lazy seq. Anything else is an error naming its type.
+- `(lazy-cat a b …)` concatenates without evaluating any of its arguments.
+- `repeatedly` and `tree-seq` are lazy seqs.
+- `(doall s)` forces a lazy seq to its end and answers it; `(realized? s)`
+  says whether its body has run.
+- **A body that forces its own cell is an error**, not a hang. **A body that
+  traps leaves its cell failed**: later uses report it, and the seq has to be
+  built again.
+- A lazy seq keeps what it has realized for as long as its head is held.
+- Arithmetic on a variable of the enclosing function is untyped inside the
+  body (the compiler hints): `(lazy-seq (let [i@Int i] …))` types it.
 
 ---
 

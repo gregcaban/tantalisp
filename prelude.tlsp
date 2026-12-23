@@ -929,10 +929,36 @@
 (defn cycle [coll]
   (let [s (seq coll)] (if (empty? s) '() (Cycle. coll s))))
 
-(defn repeatedly-helper [n@Int f]
-  (if (> n 0) (cons (f) (repeatedly-helper (- n 1) f)) '()))
+;; ---- lazy-seq: computed once, when asked ----
+;;
+;; `(lazy-seq body…)` runs `body` at most once and remembers what it answered,
+;; element by element (core.tlsp, LazySeq). Use it for a sequence defined by
+;; recursion, and to cache a view: `(lazy-seq (map f xs))` computes each
+;; element once however often it is walked.
+;;
+;; The Seq protocol is total, so a body tests for the end with `empty?`:
+;;
+;;   (defn my-map [f s]
+;;     (lazy-seq (if (empty? s) nil (cons (f (first s)) (my-map f (rest s))))))
+;;
+;; A body may answer nil, a list, any other seq or seqable collection, or
+;; another lazy seq.
+(defmacro lazy-seq [& body]
+  `(LazySeq. (atom (fn [] (do nil ~@body)))))
 
-(defn repeatedly [n@Int f] (repeatedly-helper n f))
+;; Clojure's own definition: nothing is evaluated until it is reached.
+(defmacro lazy-cat [& colls]
+  `(concat ~@(map (fn [c] `(lazy-seq ~c)) colls)))
+
+;; `f` is called for its effects, so its results are remembered: two walks of
+;; an uncached view would see different elements. `repeatedly-n` is Clojure's
+;; `(repeatedly n f)`.
+(defn repeatedly [f] (lazy-seq (cons (f) (repeatedly f))))
+
+;; `n` is a capture inside the body, and a capture is untyped: the `let`
+;; types it again.
+(defn repeatedly-n [n@Int f]
+  (lazy-seq (let [n@Int n] (if (> n 0) (cons (f) (repeatedly-n (- n 1) f)) nil))))
 
 ;; ---- Folds and traversal ----
 
@@ -1107,11 +1133,14 @@
 
 (defn zipmap [ks vs] (zipmap-helper (seq ks) (seq vs) {}))
 
+;; It has no collection argument to follow, so it is always lazy: nothing is
+;; asked of `branch?` or `children` until the node is reached.
 (defn tree-seq [branch? children node]
-  (cons node
-        (if (branch? node)
-          (mapcat (fn [c] (tree-seq branch? children c)) (children node))
-          '())))
+  (lazy-seq
+    (cons node
+          (if (branch? node)
+            (mapcat (fn [c] (tree-seq branch? children c)) (children node))
+            nil))))
 
 (defn juxt [& fs] (fn [x] (into [] (map (fn [f] (f x)) fs))))
 

@@ -4,4 +4,4 @@ expected = "200010000"
 warmup = 3
 iters = 10
 timeout_secs = 120
-status = "broken:needs lazy-seq (lazy-seqs V6)"
+status = "ok"

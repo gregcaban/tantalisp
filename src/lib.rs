@@ -221,6 +221,7 @@ impl<'l> Tantalisp<'l> {
         // declaration hits §14.3's same-namespace collision rule. Suppress it
         // here; --print-ir exists to show the USER's IR anyway.
         let saved_print_ir = std::mem::replace(&mut self.print_ir, false);
+        self.mark_library_loading();
         let result = self.eval_source(CORE_SOURCE);
         self.print_ir = saved_print_ir;
         self.namespaces.set_current(&saved);
@@ -413,6 +414,13 @@ impl<'l> Tantalisp<'l> {
         }
     }
 
+    /// While the standard library loads, nothing is user code.
+    fn mark_library_loading(&mut self) {
+        if let Backend::Jit { cs, .. } = &mut self.backend {
+            cs.library_fn_limit = u32::MAX;
+        }
+    }
+
     fn load_prelude(&mut self) -> Result<()> {
         self.load_prelude_filtered(None)
     }
@@ -438,6 +446,7 @@ impl<'l> Tantalisp<'l> {
                 // Same reason as load_core: the pre-pass would lower the
                 // prelude a second time, and --print-ir is for the user's IR.
                 let saved_print_ir = std::mem::replace(&mut self.print_ir, false);
+                self.mark_library_loading();
                 let result = match keep {
                     None => self.eval_source(&prelude_source).map(|_| ()),
                     Some(names) => self.eval_selected_forms(&prelude_source, names),
