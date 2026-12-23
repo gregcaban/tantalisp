@@ -3514,11 +3514,18 @@ mod codegen_test {
     }
 
     #[test]
-    fn test_string_is_its_own_seq() {
+    fn test_the_seq_of_a_string_is_a_cursor_over_its_chars() {
         let mut lisp = new_bare();
-        assert_eq!(lisp.eval(r#"(seq "abc")"#).unwrap(), "abc", "identity, no allocation");
-        // Total: an empty string is its own (empty) seq.
-        assert_eq!(lisp.eval(r#"(seq "")"#).unwrap(), "");
+        // As in Clojure: a seq of chars, `=` to the list of them, which the
+        // string itself is not.
+        assert_eq!(lisp.eval(r#"(seq "abc")"#).unwrap(), r"(\a \b \c)");
+        assert_eq!(lisp.eval(r#"(type (seq "abc"))"#).unwrap(), ":StrSeq");
+        assert_eq!(lisp.eval(r#"(= (seq "ab") (list \a \b))"#).unwrap(), "true");
+        assert_eq!(lisp.eval(r#"(= "ab" (list \a \b))"#).unwrap(), "false");
+        assert_eq!(lisp.eval(r#"(= (seq "ab") "ab")"#).unwrap(), "false");
+        // Total: the seq of an empty string is an empty seq.
+        assert_eq!(lisp.eval(r#"(seq "")"#).unwrap(), "()");
+        assert_eq!(lisp.eval(r#"(empty? (seq ""))"#).unwrap(), "true");
         assert_eq!(lisp.eval(r#"(empty? "")"#).unwrap(), "true");
         assert_eq!(lisp.eval(r#"(first "abc")"#).unwrap(), r"\a");
         // rest hands off to the StrSeq cursor, shown as remaining chars.

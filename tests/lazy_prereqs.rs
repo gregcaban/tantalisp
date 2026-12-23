@@ -280,7 +280,7 @@ fn p3_sequential_values_are_equal_when_their_elements_are() {
          (println (= (list) []))
          (println (= [] (list)))
          (println (= (rest (list 1)) (rest [1])))
-         (println (= (rest \"xab\") (list \\a \\b)))
+         (println (= (seq \"ab\") (list \\a \\b)))
          (println (= (list [1 2] (list 3)) [(list 1 2) [3]]))",
         &["true", "true", "true", "true", "true", "true", "true", "true", "true", "true"],
     );
