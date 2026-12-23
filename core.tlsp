@@ -204,9 +204,9 @@
 
 ;; ---- Strings as seqs (SP2): Char elements, byte-offset stepping ----
 ;;
-;; A string is its OWN seq (like a list): (seq s) is the string itself, so
-;; entry costs nothing and (first "ab") just works. Stepping hands off to
-;; StrSeq, a byte-offset cursor — (char-at s i) decodes the char at BYTE
+;; (seq s) is a StrSeq, a byte-offset cursor over the string's chars, and
+;; `first`, `rest` and `empty?` also work on the string itself, so
+;; (first "ab") just works. StrSeq steps by byte offset — (char-at s i) decodes the char at BYTE
 ;; offset i (it TRAPS past the end; (char-at s i nil) is the form that asks
 ;; rather than asserts), and the step size derives from the codepoint, so
 ;; stepping stays O(1) on multibyte text.
@@ -266,9 +266,11 @@
 
 ;; The flip: String replaces its builtin Intrinsic rows for seq/first/rest.
 (extend-type String (Seqable Char)
-  ;; A string is its own seq — total, so an empty string comes back as itself
-  ;; and `(empty? "")` is what reports it.
-  (seq [s] s))
+  ;; The seq of a string is a cursor over its chars, as in Clojure: it prints
+  ;; as `(\a \b)` and is `=` to the list of those chars, which the string
+  ;; itself is not. `first`, `rest` and `empty?` still work on the string
+  ;; directly (the rows below), so a walk need not allocate to start.
+  (seq [s] (StrSeq. s 0)))
 
 (extend-type String (Seq Char)
   (first [s] (char-at s 0))

@@ -160,6 +160,9 @@ A sequence function is lazy when its argument is.
   its function answers lazy seqs) are lazy when any collection is.
 - **`cons`** onto a list is a list. Onto any other sequence or collection it
   is a `Cons` record, which is lazy: `(map f (cons x a-vector))` is a view.
+- `(seq "ab")` is a seq of chars, `(\a \b)`, and is `=` to `(list \a \b)`;
+  the string `"ab"` itself is not, as in Clojure. A list, a vector and any
+  seq are `=` when their elements are.
 - A view prints, counts and compares (`=`) as the sequence of its elements.
   `(lazy? x)` and `(type x)` say what a value is; `(inferred-type expr)` says
   what the compiler knows.
