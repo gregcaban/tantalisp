@@ -384,6 +384,57 @@ fn bounded_generators() {
 }
 
 #[test]
+fn concat_and_mapcat_take_any_seqable_collection() {
+    evals(&[
+        ("(mapcat (fn [x] #{x}) (list 1 2))", "(1 2)"),
+        ("(count (mapcat (fn [x] \"ab\") (list 1 2)))", "4"),
+        ("(mapcat (fn [x] {x x}) (list 1 2))", "([1 1] [2 2])"),
+        ("(count (concat \"ab\" (list 1) #{2} {:k 3}))", "5"),
+        ("(first (concat \"ab\" (list 1)))", "\\a"),
+        ("(concat (seq [1 2]) (rest \"xab\") (list))", "(1 2 \\a \\b)"),
+        ("(list? (concat \"ab\" #{1}))", "true"),
+        // lazy when any argument is, whatever the others are
+        ("(count (take 4 (concat \"ab\" (range))))", "4"),
+        ("(count (take 3 (mapcat (fn [x] (if (= x 0) #{:s} (range))) (list 0 1))))", "3"),
+    ]);
+}
+
+#[test]
+fn seq_sequential_and_coll_answer_as_in_clojure() {
+    evals(&[
+        // a seq: a list, and anything that implements Seq as a record
+        ("(seq? (list 1))", "true"),
+        ("(seq? (range 3))", "true"),
+        ("(seq? (map inc (range 3)))", "true"),
+        ("(seq? (seq [1 2]))", "true"),
+        ("(seq? (seq \"ab\"))", "true"),
+        ("(seq? (cons 1 [2]))", "true"),
+        ("(seq? (lazy-seq (list 1)))", "true"),
+        // a collection that has a seq is not one
+        ("(seq? [1])", "false"),
+        ("(seq? \"ab\")", "false"),
+        ("(seq? {:a 1})", "false"),
+        ("(seq? #{1})", "false"),
+        ("(seq? nil)", "false"),
+        ("(seq? 5)", "false"),
+        ("(sequential? [1])", "true"),
+        ("(sequential? (range 3))", "true"),
+        ("(sequential? (filter even? (range 3)))", "true"),
+        ("(sequential? {:a 1})", "false"),
+        ("(sequential? \"ab\")", "false"),
+        ("(coll? (range 3))", "true"),
+        ("(coll? (lazy-seq nil))", "true"),
+        ("(coll? {:a 1})", "true"),
+        ("(coll? #{1})", "true"),
+        ("(coll? \"ab\")", "false"),
+        ("(coll? 5)", "false"),
+        ("(coll? nil)", "false"),
+        // a record that is not a sequence is none of them
+        ("(do (deftype Plain [a]) (list (seq? (Plain. 1)) (coll? (Plain. 1))))", "(false false)"),
+    ]);
+}
+
+#[test]
 fn folds_and_traversal() {
     evals(&[
         ("(reductions + 0 [1 2 3])", "(0 1 3 6)"),

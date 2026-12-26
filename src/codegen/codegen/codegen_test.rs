@@ -941,8 +941,11 @@ mod codegen_test {
         let mut lisp = new_bare();
         assert_eq!(lisp.eval("(concat (list 1) [2 3])").unwrap(), "(1 2 3)");
         assert_eq!(lisp.eval("(concat [1 2] (list 3) [])").unwrap(), "(1 2 3)");
-        let err = lisp.eval("(concat (list 1) \"ab\")").unwrap_err().to_string();
-        assert!(err.contains("concat") && err.contains("list or vector"), "{err}");
+        // a string, a map and a set contribute the elements of their seq
+        assert_eq!(lisp.eval("(concat (list 1) \"ab\")").unwrap(), r"(1 \a \b)");
+        assert_eq!(lisp.eval("(concat #{7} {:k 1})").unwrap(), "(7 [:k 1])");
+        let err = lisp.eval("(concat (list 1) 5)").unwrap_err().to_string();
+        assert!(err.contains("concat") && err.contains("found Int"), "{err}");
         assert_eq!(lisp.eval("(+ 1 2)").unwrap(), "3");
     }
 
