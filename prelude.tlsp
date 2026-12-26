@@ -467,9 +467,19 @@
 (defn indexed?   [x] (satisfies? Indexed x))
 (defn reducible? [x] (satisfies? Reducible x))
 
-(defn coll?       [x] (or (list? x) (vector? x) (map? x) (set? x)))
-(defn sequential? [x] (or (list? x) (vector? x)))
-(defn seq?        [x] (list? x))
+;; As in Clojure. A seq is a list or any record that implements Seq: a
+;; vector's or a string's seq, a range, a view, a Cons, a lazy-seq. A vector,
+;; a map, a set and a string are collections that HAVE a seq and are not one.
+(defn seq? [x]
+  (cond (list? x)   true
+        (nil? x)    false
+        (vector? x) false
+        (map? x)    false
+        (set? x)    false
+        (string? x) false
+        :else       (satisfies? Seq x)))
+(defn sequential? [x] (or (vector? x) (seq? x)))
+(defn coll?       [x] (or (vector? x) (map? x) (set? x) (seq? x)))
 (defn associative? [x] (or (map? x) (vector? x)))
 
 ;; ===========================================================================

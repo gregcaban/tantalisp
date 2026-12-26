@@ -1546,8 +1546,24 @@ fn list_concat(lists: *const *mut LispValLayout, count: u64) -> Result<*mut Lisp
                 }
                 break;
             }
+            // A map, a set or a string contributes the elements of its seq
+            // (entries, elements, chars), as it does to every other sequence
+            // function.
+            if matches!(tag, TAG_MAP | TAG_SET | TAG_STRING) {
+                let seq = call_core_method("seq", current)?;
+                let walked = (|| -> Result<(), Trapped> {
+                    let mut cursor = SeqCursor::of(seq)?;
+                    while let SeqStep::Elem(x) = cursor.step()? {
+                        elements.push(x);
+                    }
+                    Ok(())
+                })();
+                lisp_val_decref(seq);
+                walked?;
+                break;
+            }
             if tag != TAG_LIST {
-                return fail(format!("concat: expected a list or vector, found {}", tag_name(tag)));
+                return fail(format!("concat: expected a collection or a sequence, found {}", tag_name(tag)));
             }
             let cons = unsafe { (*current).data as *mut ConsCellLayout };
             if cons.is_null() {

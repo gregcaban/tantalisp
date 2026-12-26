@@ -158,6 +158,11 @@ A sequence function is lazy when its argument is.
   `group-by` step no cursor and build no intermediate sequence.
 - **Several collections**: `concat`, `interleave`, `map2` and `mapcat` (when
   its function answers lazy seqs) are lazy when any collection is.
+- `seq?`, `sequential?` and `coll?` answer as in Clojure: a range, a view, a
+  `Cons`, a lazy-seq and a vector's or string's seq are all three; a vector
+  is sequential and a collection but not a seq; a string is none of them.
+- `concat` and `mapcat` take any seqable collection: a set, a map and a
+  string contribute the elements of their seq.
 - **`cons`** onto a list is a list. Onto any other sequence or collection it
   is a `Cons` record, which is lazy: `(map f (cons x a-vector))` is a view.
 - `(seq "ab")` is a seq of chars, `(\a \b)`, and is `=` to `(list \a \b)`;

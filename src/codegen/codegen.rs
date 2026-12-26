@@ -3476,8 +3476,11 @@ the function batch was discarded and the session continues", f.name);
                     let arr_type = self.ptr_type.array_type(count as u32);
                     let alloca = self.entry_alloca(arr_type, "concat_lists")?;
                     for (i, elem_ssa) in args.iter().enumerate() {
-                        let elem_val = *self.lookup_ssa_id(elem_ssa)?;
-                        let elem_ptr = elem_val.into_pointer_value();
+                        // An argument that is a native scalar is boxed, so
+                        // that the runtime reports it as not a collection.
+                        let (TypeRep { ty, rep }, elem_val) = self.lookup_ssa_id_with_type(elem_ssa)?;
+                        let (ty, rep, elem_val) = (ty.clone(), *rep, *elem_val);
+                        let elem_ptr = self.box_value(elem_val, &ty, rep, BoxOwnership::Borrowed)?;
                         let gep = unsafe {
                             self.builder.build_gep(arr_type, alloca, &[
                                 self.ctx.i64_type().const_zero(),
