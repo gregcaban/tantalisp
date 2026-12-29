@@ -557,3 +557,15 @@ fn legacy_aliases_still_work() {
         ("(reverse (list 1 2 3))", "(3 2 1)"),
     ]);
 }
+
+#[test]
+fn a_sequence_prints_its_elements_as_a_list_prints_them() {
+    evals(&[
+        ("(str (list \\a nil \"s\" 1))", "(\\a nil s 1)"),
+        ("(str (cons \\a (seq \"bc\")))", "(\\a \\b \\c)"),
+        ("(str (map identity (lazy (list \\a nil \"s\" 1))))", "(\\a nil s 1)"),
+        ("(str (seq [\\a nil \"s\" 1]))", "(\\a nil s 1)"),
+        ("(str (cons nil (seq \"b\")))", "(nil \\b)"),
+        ("(str (take 2 (map (fn [c] (list c)) (seq \"ab\"))))", "((\\a) (\\b))"),
+    ]);
+}

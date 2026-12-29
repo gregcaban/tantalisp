@@ -4336,7 +4336,7 @@ mod codegen_test {
         // `(cons 1 2)` display as `(1)`, indistinguishable from a real list).
         assert_result("(cons 1 2)", "(1 . 2)");
         // A string or vector tail is a sequence, as in Clojure.
-        assert_result("(cons 1 \"a\")", "(1 a)");
+        assert_result("(cons 1 \"a\")", "(1 \\a)");
         assert_result("(cons 1 [2 3])", "(1 2 3)");
         assert_result("(cons 1 (cons 2 3))", "(1 2 . 3)");
         // Proper lists are unchanged.
