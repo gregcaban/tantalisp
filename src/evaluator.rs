@@ -316,6 +316,22 @@ fn builtin_bit_count(args: &[SExpr]) -> Result<SExpr> {
     Ok(SExpr::Int(a.count_ones() as i64))
 }
 
+// Parity with the JIT's `double`/`long`: `as` saturates and maps NaN to 0.
+fn builtin_to_float(args: &[SExpr]) -> Result<SExpr> {
+    match args {
+        [SExpr::Int(i)] => Ok(SExpr::Float(*i as f64)),
+        [SExpr::Float(f)] => Ok(SExpr::Float(*f)),
+        _ => bail!("double expects one number"),
+    }
+}
+fn builtin_to_int(args: &[SExpr]) -> Result<SExpr> {
+    match args {
+        [SExpr::Int(i)] => Ok(SExpr::Int(*i)),
+        [SExpr::Float(f)] => Ok(SExpr::Int(*f as i64)),
+        _ => bail!("long expects one number"),
+    }
+}
+
 fn builtin_nano_time(args: &[SExpr]) -> Result<SExpr> {
     if !args.is_empty() {
         bail!("nano-time expects no arguments");
@@ -537,6 +553,10 @@ impl Interpreter {
             ("bit-shift-right", builtin_bit_shift_right),
             ("unsigned-bit-shift-right", builtin_unsigned_bit_shift_right),
             ("bit-count", builtin_bit_count),
+            ("double", builtin_to_float),
+            ("float", builtin_to_float),
+            ("long", builtin_to_int),
+            ("int", builtin_to_int),
             ("symbol?", builtin_is_symbol),
             ("keyword?", builtin_is_keyword),
             ("string?", builtin_is_string),

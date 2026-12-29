@@ -7763,4 +7763,75 @@ mod codegen_test {
         assert_eq!(lisp.eval("(bit-test 5 1)").unwrap(), "false");
         assert_eq!(lisp.eval("(bit-test -1 63)").unwrap(), "true");
     }
+
+    #[test]
+    fn double_and_long_convert_between_int_and_float() {
+        assert_result("(double 3)", "3.0");
+        assert_result("(double 3.5)", "3.5");
+        assert_result("(float 2)", "2.0");
+        assert_result("(long 3.7)", "3");
+        assert_result("(long -3.7)", "-3");
+        assert_result("(int 4.9)", "4");
+        assert_result("(long 5)", "5");
+        // An Int above 2^53 survives `long` exactly.
+        assert_result("(long 9007199254740993)", "9007199254740993");
+        assert_result("(+ (double 1) 0.5)", "1.5");
+        assert_result("(bit-and (long 7.9) 3)", "3");
+    }
+
+    #[test]
+    fn long_saturates_out_of_range_and_answers_zero_for_nan() {
+        assert_result("(long 1.0e30)", "9223372036854775807");
+        assert_result("(long -1.0e30)", "-9223372036854775808");
+        assert_result("(long (/ 0.0 0.0))", "0");
+        let mut lisp = new_bare();
+        lisp.eval("(def l (fn [x] (long x)))").unwrap();
+        assert_eq!(lisp.eval("(l 1.0e30)").unwrap(), "9223372036854775807");
+        assert_eq!(lisp.eval("(l (/ 0.0 0.0))").unwrap(), "0");
+    }
+
+    #[test]
+    fn double_and_long_infer_native_results() {
+        let mut lisp = new_bare();
+        assert_eq!(lisp.eval("(get (inferred-type (double 3)) :type)").unwrap(), "Float");
+        assert_eq!(lisp.eval("(get (inferred-type (double 3)) :rep)").unwrap(), ":Native");
+        assert_eq!(lisp.eval("(get (inferred-type (long 3.7)) :type)").unwrap(), "Int");
+        assert_eq!(lisp.eval("(get (inferred-type (long 3.7)) :rep)").unwrap(), ":Native");
+    }
+
+    #[test]
+    fn double_and_long_on_a_value_of_unknown_type() {
+        let mut lisp = new_lisp();
+        lisp.eval(r#"(def xs (list 1 2.5 "a"))"#).unwrap();
+        lisp.eval("(def d (fn [x] (double x)))").unwrap();
+        lisp.eval("(def l (fn [x] (long x)))").unwrap();
+        assert_eq!(lisp.eval("(d (first xs))").unwrap(), "1.0");
+        assert_eq!(lisp.eval("(d (first (rest xs)))").unwrap(), "2.5");
+        assert_eq!(lisp.eval("(l (first xs))").unwrap(), "1");
+        assert_eq!(lisp.eval("(l (first (rest xs)))").unwrap(), "2");
+        assert_eq!(lisp.eval("(map double (list 1 2))").unwrap(), "(1.0 2.0)");
+        assert_eq!(lisp.eval("(map long (list 1.5 2 -2.5))").unwrap(), "(1 2 -2)");
+    }
+
+    #[test]
+    fn double_and_long_reject_a_non_number() {
+        let message = |source: &str| new_bare().eval(source).unwrap_err().to_string();
+        assert!(message(r#"(double "a")"#).contains("no method 'core/double' for (String)"), "{}", message(r#"(double "a")"#));
+        assert!(message(r#"(long "a")"#).contains("no method 'core/long' for (String)"), "{}", message(r#"(long "a")"#));
+        assert!(new_bare().eval("(double 1 2)").is_err());
+        assert!(new_bare().eval("(long nil)").is_err());
+    }
+
+    #[test]
+    fn double_and_long_interpreter_parity() {
+        let mut lisp = Tantalisp::new_without_prelude(DEBUG_MODE, true, false).expect("Failed Tantalisp::new_without_prelude");
+        for (source, expected) in [
+            ("(double 3)", "3.0"), ("(float 2)", "2.0"), ("(double 3.5)", "3.5"),
+            ("(long 3.7)", "3"), ("(long -3.7)", "-3"), ("(int 4.9)", "4"), ("(long 5)", "5"),
+            ("(long 1.0e30)", "9223372036854775807"),
+        ] {
+            assert_eq!(lisp.eval(source).unwrap(), expected, "\n  source: {}", source);
+        }
+        assert!(lisp.eval(r#"(double "a")"#).is_err());
+    }
 }
