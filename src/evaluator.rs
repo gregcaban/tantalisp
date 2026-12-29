@@ -272,6 +272,50 @@ fn builtin_char_int(args: &[SExpr]) -> Result<SExpr> {
     }
 }
 
+fn int_args<const N: usize>(name: &str, args: &[SExpr]) -> Result<[i64; N]> {
+    let ints: Vec<i64> = args.iter().map(|a| match a {
+        SExpr::Int(i) => Ok(*i),
+        other => bail!("{} expects Int arguments, got {:?}", name, other),
+    }).collect::<Result<_>>()?;
+    ints.try_into().map_err(|_| anyhow!("{} expects {} argument(s), got {}", name, N, args.len()))
+}
+
+fn fold_ints(name: &str, args: &[SExpr], f: fn(i64, i64) -> i64) -> Result<SExpr> {
+    if args.len() < 2 {
+        bail!("{} expects at least 2 arguments, got {}", name, args.len());
+    }
+    let mut acc = int_args::<1>(name, &args[..1])?[0];
+    for a in &args[1..] {
+        acc = f(acc, int_args::<1>(name, std::slice::from_ref(a))?[0]);
+    }
+    Ok(SExpr::Int(acc))
+}
+
+// Parity with the JIT's bit operators: a shift count is taken modulo 64.
+fn builtin_bit_and(args: &[SExpr]) -> Result<SExpr> { fold_ints("bit-and", args, |a, b| a & b) }
+fn builtin_bit_or(args: &[SExpr]) -> Result<SExpr> { fold_ints("bit-or", args, |a, b| a | b) }
+fn builtin_bit_xor(args: &[SExpr]) -> Result<SExpr> { fold_ints("bit-xor", args, |a, b| a ^ b) }
+fn builtin_bit_not(args: &[SExpr]) -> Result<SExpr> {
+    let [a] = int_args("bit-not", args)?;
+    Ok(SExpr::Int(!a))
+}
+fn builtin_bit_shift_left(args: &[SExpr]) -> Result<SExpr> {
+    let [a, n] = int_args("bit-shift-left", args)?;
+    Ok(SExpr::Int(a.wrapping_shl(n as u32)))
+}
+fn builtin_bit_shift_right(args: &[SExpr]) -> Result<SExpr> {
+    let [a, n] = int_args("bit-shift-right", args)?;
+    Ok(SExpr::Int(a.wrapping_shr(n as u32)))
+}
+fn builtin_unsigned_bit_shift_right(args: &[SExpr]) -> Result<SExpr> {
+    let [a, n] = int_args("unsigned-bit-shift-right", args)?;
+    Ok(SExpr::Int((a as u64).wrapping_shr(n as u32) as i64))
+}
+fn builtin_bit_count(args: &[SExpr]) -> Result<SExpr> {
+    let [a] = int_args("bit-count", args)?;
+    Ok(SExpr::Int(a.count_ones() as i64))
+}
+
 fn builtin_nano_time(args: &[SExpr]) -> Result<SExpr> {
     if !args.is_empty() {
         bail!("nano-time expects no arguments");
@@ -485,6 +529,14 @@ impl Interpreter {
             ("str", builtin_str),
             ("char-at", builtin_char_at),
             ("char-int", builtin_char_int),
+            ("bit-and", builtin_bit_and),
+            ("bit-or", builtin_bit_or),
+            ("bit-xor", builtin_bit_xor),
+            ("bit-not", builtin_bit_not),
+            ("bit-shift-left", builtin_bit_shift_left),
+            ("bit-shift-right", builtin_bit_shift_right),
+            ("unsigned-bit-shift-right", builtin_unsigned_bit_shift_right),
+            ("bit-count", builtin_bit_count),
             ("symbol?", builtin_is_symbol),
             ("keyword?", builtin_is_keyword),
             ("string?", builtin_is_string),

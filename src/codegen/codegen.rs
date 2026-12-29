@@ -3153,7 +3153,9 @@ the function batch was discarded and the session continues", f.name);
     fn is_binop(&self, op:&Operator) -> bool {
         matches!(op, Operator::Add | Operator::Sub | Operator::Mul | Operator::Div | Operator::Mod
             | Operator::Lt | Operator::Gt | Operator::Eq | Operator::Le | Operator::Ge | Operator::Ne
-            | Operator::Or)
+            | Operator::Or
+            | Operator::BitAnd | Operator::BitOr | Operator::BitXor
+            | Operator::BitShl | Operator::BitShr | Operator::BitUshr)
     }
 
     /// After Step 5's coercion pass a numeric binop's operands are homogeneous,
@@ -3269,9 +3271,26 @@ the function batch was discarded and the session continues", f.name);
         }
     }
 
+    /// A bit operator's operand whose type is known and is not `Int` is a
+    /// compile error naming the operator, worded as a failed method lookup is.
+    fn check_bit_operands(&mut self, op: &Operator, args: &[SsaId]) -> Result<()> {
+        let types = args.iter()
+            .map(|a| self.lookup_ssa_id_with_type(a).map(|(tr, _)| tr.ty.clone()))
+            .collect::<Result<Vec<Type>>>()?;
+        if types.iter().all(|t| matches!(t, Type::Int | Type::Any | Type::Union(_) | Type::Nil)) {
+            return Ok(());
+        }
+        let shown: Vec<String> = types.iter().map(|t| t.to_string()).collect();
+        bail!("no method 'core/{}' for ({})", op.name().unwrap_or("?"), shown.join(", "))
+    }
+
     fn emit_prim_op(&mut self, cs: &CompilationState, op: &Operator, args: &[SsaId], dest: &TypedValue) -> Result<BasicValueEnum<'ctx>> {
         if self.is_binop(op) && args.len() != 2 {
             bail!("{:?} required exactly 2 arguments, got: {}", op, args.len());
+        }
+        if matches!(op, Operator::BitAnd | Operator::BitOr | Operator::BitXor | Operator::BitNot
+            | Operator::BitShl | Operator::BitShr | Operator::BitUshr | Operator::BitCount) {
+            self.check_bit_operands(op, args)?;
         }
         match op {
             Operator::Add | Operator::Sub | Operator::Mul | Operator::Div | Operator::Mod
@@ -3280,6 +3299,37 @@ the function batch was discarded and the session continues", f.name);
             Operator::Eq => self.emit_equals(args, false),
             Operator::Ne => self.emit_equals(args, true),
             Operator::Or => emit_binop!(self, get_int_operand, args[0], args[1], build_or, "or"),
+            Operator::BitAnd => emit_binop!(self, get_int_operand, args[0], args[1], build_and, "bit_and"),
+            Operator::BitOr => emit_binop!(self, get_int_operand, args[0], args[1], build_or, "bit_or"),
+            Operator::BitXor => emit_binop!(self, get_int_operand, args[0], args[1], build_xor, "bit_xor"),
+            Operator::BitShl | Operator::BitShr | Operator::BitUshr => {
+                let value = self.get_int_operand(args[0])?;
+                let count = self.get_int_operand(args[1])?;
+                // An LLVM shift by 64 or more is poison: take the count modulo 64.
+                let count = self.builder.build_and(
+                    count, self.ctx.i64_type().const_int(63, false), "shift_count")?;
+                Ok(match op {
+                    Operator::BitShl => self.builder.build_left_shift(value, count, "bit_shl")?,
+                    Operator::BitShr => self.builder.build_right_shift(value, count, true, "bit_shr")?,
+                    _ => self.builder.build_right_shift(value, count, false, "bit_ushr")?,
+                }.into())
+            },
+            Operator::BitNot => {
+                if args.len() != 1 { bail!("bit-not expects 1 argument"); }
+                let value = self.get_int_operand(args[0])?;
+                Ok(self.builder.build_not(value, "bit_not")?.into())
+            },
+            Operator::BitCount => {
+                if args.len() != 1 { bail!("bit-count expects 1 argument"); }
+                let value = self.get_int_operand(args[0])?;
+                let i64_type = self.ctx.i64_type();
+                let ctpop = inkwell::intrinsics::Intrinsic::find("llvm.ctpop.i64")
+                    .and_then(|i| i.get_declaration(&self.module, &[i64_type.into()]))
+                    .ok_or_else(|| anyhow!("llvm.ctpop.i64 is not available"))?;
+                Ok(self.builder.build_call(ctpop, &[value.into()], "bit_count")?
+                    .try_as_basic_value().basic()
+                    .ok_or_else(|| anyhow!("llvm.ctpop.i64 returned void"))?)
+            },
             Operator::Not => {
                 let arg_val = self.lookup_ssa_id(&args[0])?;
                 let val = arg_val.into_int_value();

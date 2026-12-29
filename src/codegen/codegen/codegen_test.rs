@@ -7633,4 +7633,134 @@ mod codegen_test {
         assert_eq!(lisp.eval("(satisfies? Peek 5)").unwrap(), "false");
         assert_eq!(lisp.eval("(map peek (list (atom 7) (atom 8)))").unwrap(), "(7 8)");
     }
+
+    #[test]
+    fn bit_operators_answer_known_values() {
+        assert_result("(bit-and 12 10)", "8");
+        assert_result("(bit-or 12 10)", "14");
+        assert_result("(bit-xor 12 10)", "6");
+        assert_result("(bit-not 0)", "-1");
+        assert_result("(bit-not -1)", "0");
+        assert_result("(bit-and -1 255)", "255");
+        assert_result("(bit-or -256 255)", "-1");
+        assert_result("(bit-xor -1 -1)", "0");
+        assert_result("(bit-shift-left 1 10)", "1024");
+        assert_result("(bit-shift-left -1 1)", "-2");
+        assert_result("(bit-shift-right -8 1)", "-4");
+        assert_result("(bit-shift-right 8 1)", "4");
+        assert_result("(unsigned-bit-shift-right -8 1)", "9223372036854775804");
+        assert_result("(unsigned-bit-shift-right -1 63)", "1");
+        assert_result("(bit-count 0)", "0");
+        assert_result("(bit-count 255)", "8");
+        assert_result("(bit-count -1)", "64");
+    }
+
+    #[test]
+    fn a_shift_count_is_taken_modulo_64() {
+        let mut lisp = new_bare();
+        lisp.eval("(def shl (fn [x n] (bit-shift-left x n)))").unwrap();
+        lisp.eval("(def shr (fn [x n] (bit-shift-right x n)))").unwrap();
+        lisp.eval("(def ushr (fn [x n] (unsigned-bit-shift-right x n)))").unwrap();
+        for (count, shl, shr, ushr) in [
+            (0, "1", "-8", "-8"),
+            (63, "-9223372036854775808", "-1", "1"),
+            (64, "1", "-8", "-8"),
+            (65, "2", "-4", "9223372036854775804"),
+            (-1, "-9223372036854775808", "-1", "1"),
+        ] {
+            assert_eq!(lisp.eval(&format!("(shl 1 {count})")).unwrap(), shl, "shl by {count}");
+            assert_eq!(lisp.eval(&format!("(shr -8 {count})")).unwrap(), shr, "shr by {count}");
+            assert_eq!(lisp.eval(&format!("(ushr -8 {count})")).unwrap(), ushr, "ushr by {count}");
+            assert_eq!(lisp.eval(&format!("(bit-shift-left 1 {count})")).unwrap(), shl, "literal shl by {count}");
+        }
+    }
+
+    #[test]
+    fn nary_bit_operators_fold_left() {
+        assert_result("(bit-and 12 10 6)", "0");
+        assert_result("(bit-or 1 2 4 8)", "15");
+        assert_result("(bit-xor 1 3 7)", "5");
+        assert!(new_bare().eval("(bit-and 1)").is_err());
+        assert!(new_bare().eval("(bit-not 1 2)").is_err());
+        assert!(new_bare().eval("(bit-shift-left 1 2 3)").is_err());
+    }
+
+    #[test]
+    fn bit_operators_are_first_class_values() {
+        let mut lisp = new_lisp();
+        assert_eq!(lisp.eval("(reduce bit-or 0 (list 1 2 4))").unwrap(), "7");
+        assert_eq!(lisp.eval("(map bit-not (list 0 1))").unwrap(), "(-1 -2)");
+        assert_eq!(lisp.eval("(map bit-count (list 0 7 255))").unwrap(), "(0 3 8)");
+    }
+
+    #[test]
+    fn bit_operators_infer_a_native_int() {
+        let mut lisp = new_bare();
+        assert_eq!(lisp.eval("(get (inferred-type (bit-xor 1 2)) :type)").unwrap(), "Int");
+        assert_eq!(lisp.eval("(get (inferred-type (bit-xor 1 2)) :rep)").unwrap(), ":Native");
+        assert_eq!(lisp.eval("(get (inferred-type (bit-count 1)) :rep)").unwrap(), ":Native");
+        assert_eq!(lisp.eval("(get (inferred-type (bit-shift-left 1 2)) :rep)").unwrap(), ":Native");
+    }
+
+    #[test]
+    fn hexadecimal_literals_and_bit_operators_compute_splitmix64() {
+        let mut lisp = new_bare();
+        assert_eq!(lisp.eval("0xff").unwrap(), "255");
+        assert_eq!(lisp.eval("0xffffffffffffffff").unwrap(), "-1");
+        assert!(lisp.eval("0x12345678901234567").is_err());
+        lisp.eval("(def mix64 (fn [z@Int]
+            (let [z (* (bit-xor z (unsigned-bit-shift-right z 30)) 0xbf58476d1ce4e5b9)
+                  z (* (bit-xor z (unsigned-bit-shift-right z 27)) 0x94d049bb133111eb)]
+              (bit-xor z (unsigned-bit-shift-right z 31)))))").unwrap();
+        // SplitMix64 from seed 0: 0xe220a8397b1dcdaf, 0x6e789e6aa1b965f4.
+        assert_eq!(lisp.eval("(= (mix64 0x9e3779b97f4a7c15) 0xe220a8397b1dcdaf)").unwrap(), "true");
+        assert_eq!(lisp.eval("(= (mix64 (* 2 0x9e3779b97f4a7c15)) 0x6e789e6aa1b965f4)").unwrap(), "true");
+        assert_eq!(lisp.eval("(get (inferred-type (mix64 1)) :rep)").unwrap(), ":Native");
+    }
+
+    #[test]
+    fn a_bit_operator_rejects_a_non_int_operand() {
+        let message = |source: &str| new_bare().eval(source).unwrap_err().to_string();
+        assert!(message("(bit-and 1.5 2)").contains("no method 'core/bit-and' for (Float, Int)"), "{}", message("(bit-and 1.5 2)"));
+        assert!(message(r#"(bit-not "a")"#).contains("no method 'core/bit-not' for (String)"), "{}", message(r#"(bit-not "a")"#));
+        assert!(message("(bit-shift-left 1 2.0)").contains("no method 'core/bit-shift-left' for (Int, Float)"));
+        assert!(message(r#"((fn [x y] (bit-xor x y)) 6 "a")"#).contains("no method 'core/bit-xor' for (Int, String)"));
+        let mut lisp = new_bare();
+        lisp.eval(r#"(def xs (list 3 "a"))"#).unwrap();
+        lisp.eval("(def band (fn [x y] (bit-and x y)))").unwrap();
+        assert_eq!(lisp.eval("(band 6 (first xs))").unwrap(), "2");
+        assert!(lisp.eval("(band 6 (first (rest xs)))").is_err());
+        assert_eq!(lisp.eval("(band 6 3)").unwrap(), "2");
+    }
+
+    #[test]
+    fn bit_operators_interpreter_parity() {
+        let mut lisp = Tantalisp::new_without_prelude(DEBUG_MODE, true, false).expect("Failed Tantalisp::new_without_prelude");
+        for (source, expected) in [
+            ("(bit-and 12 10 6)", "0"), ("(bit-or 12 10)", "14"), ("(bit-xor 12 10)", "6"),
+            ("(bit-not 0)", "-1"), ("(bit-count -1)", "64"),
+            ("(bit-shift-left 1 64)", "1"), ("(bit-shift-left 1 65)", "2"),
+            ("(bit-shift-right -8 1)", "-4"), ("(unsigned-bit-shift-right -8 65)", "9223372036854775804"),
+            ("0xffffffffffffffff", "-1"),
+        ] {
+            assert_eq!(lisp.eval(source).unwrap(), expected, "\n  source: {}", source);
+        }
+        assert!(lisp.eval("(bit-and 1.5 2)").is_err());
+        assert!(lisp.eval("(bit-and 1)").is_err());
+    }
+
+    #[test]
+    fn single_bit_helpers_from_the_prelude() {
+        let keep = ["defn", "bit-and-not", "bit-set", "bit-clear", "bit-flip", "bit-test"];
+        let mut lisp = Tantalisp::new_with_prelude_subset(DEBUG_MODE, false, false, &keep).expect("Tantalisp init failed");
+        assert_eq!(lisp.eval("(bit-and-not 15 5)").unwrap(), "10");
+        assert_eq!(lisp.eval("(bit-set 8 0)").unwrap(), "9");
+        assert_eq!(lisp.eval("(bit-set 0 63)").unwrap(), "-9223372036854775808");
+        assert_eq!(lisp.eval("(bit-clear 15 0)").unwrap(), "14");
+        assert_eq!(lisp.eval("(bit-flip 5 0)").unwrap(), "4");
+        assert_eq!(lisp.eval("(bit-flip 4 0)").unwrap(), "5");
+        assert_eq!(lisp.eval("(bit-test 5 2)").unwrap(), "true");
+        assert_eq!(lisp.eval("(bit-test 5 1)").unwrap(), "false");
+        assert_eq!(lisp.eval("(bit-test -1 63)").unwrap(), "true");
+    }
 }
