@@ -2,21 +2,128 @@ name: Rust
 
 on:
   push:
-    branches: [ "main" ]
+    branches: [main]
   pull_request:
-    branches: [ "main" ]
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch, tag or SHA to test
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event_name }}-${{ inputs.ref || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
 
 jobs:
-  build:
-
-    runs-on: ubuntu-latest
-
+  test:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15-intel, macos-15] # macos-15 is Apple silicon
     steps:
-    - uses: actions/checkout@v4
-    - name: Build
-      run: cargo build --verbose
-    - name: Run tests
-      run: cargo test --verbose --lib -- --test-threads=1
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+
+      # inkwell's llvmXX-Y feature says which LLVM this commit needs
+      - name: Find the LLVM version
+        id: llvm
+        shell: bash
+        run: |
+          feature=$(grep -oE 'llvm[0-9]+-[0-9]+' Cargo.toml | head -1 || true)
+          version=${feature#llvm}
+          echo "major=${version%-*}" >> "$GITHUB_OUTPUT"
+          echo "prefix_var=LLVM_SYS_${version/-/}_PREFIX" >> "$GITHUB_OUTPUT"
+          echo "LLVM: ${version:-none}"
+
+      - name: Install LLVM (Linux)
+        if: runner.os == 'Linux' && steps.llvm.outputs.major != ''
+        env:
+          V: ${{ steps.llvm.outputs.major }}
+        run: |
+          sudo install -d -m 0755 /etc/apt/keyrings
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/keyrings/llvm.asc > /dev/null
+          echo "deb [signed-by=/etc/apt/keyrings/llvm.asc] https://apt.llvm.org/noble/ llvm-toolchain-noble-$V main" | sudo tee /etc/apt/sources.list.d/llvm.list
+          sudo apt-get update
+          sudo apt-get install -y "llvm-$V-dev" "libpolly-$V-dev" "libclang-$V-dev" "clang-$V" libffi-dev libzstd-dev zlib1g-dev libxml2-dev pkg-config
+          echo "${{ steps.llvm.outputs.prefix_var }}=/usr/lib/llvm-$V" >> "$GITHUB_ENV"
+          echo "LIBCLANG_PATH=/usr/lib/llvm-$V/lib" >> "$GITHUB_ENV"
+
+      - name: Install LLVM (Apple silicon)
+        if: runner.os == 'macOS' && runner.arch == 'ARM64' && steps.llvm.outputs.major != ''
+        env:
+          V: ${{ steps.llvm.outputs.major }}
+          HOMEBREW_NO_INSTALL_CLEANUP: 1
+        run: |
+          brew update --quiet
+          formula="llvm@$V"
+          if [ "$(brew info --json=v2 llvm | jq -r '.formulae[0].versions.stable' | cut -d. -f1)" = "$V" ]; then formula=llvm; fi
+          brew install --force-bottle "$formula"
+          echo "${{ steps.llvm.outputs.prefix_var }}=$(brew --prefix "$formula")" >> "$GITHUB_ENV"
+          echo "LIBCLANG_PATH=$(brew --prefix "$formula")/lib" >> "$GITHUB_ENV"
+
+      # Homebrew no longer builds LLVM for Intel Macs, conda-forge does
+      - name: Install LLVM (Intel macOS)
+        if: runner.os == 'macOS' && runner.arch == 'X64' && steps.llvm.outputs.major != ''
+        uses: mamba-org/setup-micromamba@v2
+        with:
+          environment-name: llvm
+          create-args: -c conda-forge llvmdev=${{ steps.llvm.outputs.major }} clang=${{ steps.llvm.outputs.major }} libclang=${{ steps.llvm.outputs.major }} libffi zlib zstd libxml2-devel
+          cache-environment: true
+
+      - name: Point the build at LLVM (Intel macOS)
+        if: runner.os == 'macOS' && runner.arch == 'X64' && steps.llvm.outputs.major != ''
+        run: |
+          prefix="$HOME/micromamba/envs/llvm"
+          "$prefix/bin/llvm-config" --version
+          {
+            echo "${{ steps.llvm.outputs.prefix_var }}=$prefix"
+            echo "LIBCLANG_PATH=$prefix/lib"
+            echo "LIBRARY_PATH=$prefix/lib"
+            echo "RUSTFLAGS=-C link-arg=-Wl,-rpath,$prefix/lib"
+          } >> "$GITHUB_ENV"
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: llvm-${{ steps.llvm.outputs.major }}
+
+      - name: Build
+        run: cargo build --workspace
+
+      - name: Build tests
+        id: build
+        run: cargo test --no-run
+
+      # LLVM is not thread-safe within a process: one test thread each, several processes
+      - name: Lib tests
+        shell: bash
+        run: |
+          if [ -x bin/test_lib_sharded.sh ]; then
+            bin/test_lib_sharded.sh 4
+          else
+            cargo test --lib -- --test-threads=1
+          fi
+
+      - name: Integration tests
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && hashFiles('tests/*.rs') != '' }}
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/it"
+          rc=0
+          for t in tests/*.rs; do basename "$t" .rs; done |
+            xargs -P 4 -I{} sh -c 'cargo test --test {} -- --test-threads=1 > "$RUNNER_TEMP/it/{}.log" 2>&1 || { echo "FAILED: {}"; exit 1; }' || rc=1
+          for f in "$RUNNER_TEMP"/it/*.log; do echo "::group::$(basename "$f" .log)"; cat "$f"; echo "::endgroup::"; done
+          grep -h '^test result' "$RUNNER_TEMP"/it/*.log
+          exit $rc
