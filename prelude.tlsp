@@ -375,6 +375,14 @@
 
 (defn abs [n] (if (< n 0) (- 0 n) n))
 
+;; Single-bit helpers over the bit operators; `n` is the bit index, taken
+;; modulo 64 as every shift count is.
+(defn bit-and-not [x@Int y@Int] (bit-and x (bit-not y)))
+(defn bit-set   [x@Int n@Int] (bit-or x (bit-shift-left 1 n)))
+(defn bit-clear [x@Int n@Int] (bit-and x (bit-not (bit-shift-left 1 n))))
+(defn bit-flip  [x@Int n@Int] (bit-xor x (bit-shift-left 1 n)))
+(defn bit-test  [x@Int n@Int] (!= 0 (bit-and x (bit-shift-left 1 n))))
+
 (defn max2 [a b] (if (> a b) a b))
 (defn min2 [a b] (if (< a b) a b))
 (defn max  [a b & more] (reduce max2 (max2 a b) more))

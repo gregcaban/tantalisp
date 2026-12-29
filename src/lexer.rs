@@ -70,6 +70,16 @@ impl<'a> Tokenizer<'a> {
             text.push(self.consume().ok_or_else(|| { anyhow!("Failed to consume number")})?); // consume leading '+' | '-' sign
         }
         let int_part = self.consume_while(|ch| ch.is_ascii_digit());
+        if int_part == "0" && matches!(self.peek(), Some(&'x') | Some(&'X')) {
+            self.consume(); // consume 'x'
+            let digits = self.consume_while(|c| is_symbol_char(&c));
+            if digits.is_empty() || digits.len() > 16 || !digits.chars().all(|c| c.is_ascii_hexdigit()) {
+                bail!("Invalid hexadecimal literal '{}0x{}': expected 1 to 16 hex digits", text, digits);
+            }
+            // The literal names a 64-bit pattern: 0xffffffffffffffff is -1.
+            let bits = u64::from_str_radix(&digits, 16)? as i64;
+            return Ok(Token::Int(if text == "-" { bits.wrapping_neg() } else { bits }));
+        }
         // if no digits folow sign
        
         if int_part.is_empty() {
@@ -492,6 +502,24 @@ mod lexer_tests {
     #[test]
     fn positive_signed_int() {
         assert_eq!(tokenize("+3").unwrap(), vec![Int(3)]);
+    }
+
+    #[test]
+    fn hexadecimal_int_is_a_64_bit_pattern() {
+        assert_eq!(tokenize("0xff 0XFF 0x0").unwrap(), vec![Int(255), Int(255), Int(0)]);
+        assert_eq!(tokenize("0x7fffffffffffffff").unwrap(), vec![Int(i64::MAX)]);
+        assert_eq!(tokenize("0xffffffffffffffff").unwrap(), vec![Int(-1)]);
+        assert_eq!(tokenize("0x8000000000000000").unwrap(), vec![Int(i64::MIN)]);
+        assert_eq!(tokenize("-0x10 +0x10").unwrap(), vec![Int(-16), Int(16)]);
+        assert_eq!(tokenize("(f 0x1f)").unwrap(),
+            vec![LeftParen, Token::symbol("f"), Int(31), RightParen]);
+    }
+
+    #[test]
+    fn malformed_hexadecimal_int_is_an_error() {
+        assert!(tokenize("0x").is_err());
+        assert!(tokenize("0xfg").is_err());
+        assert!(tokenize("0x12345678901234567").is_err());
     }
 
     #[test]
