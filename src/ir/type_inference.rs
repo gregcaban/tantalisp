@@ -43,15 +43,30 @@ pub fn infer_namespace(cs: &mut CompilationState, nss: &Namespaces) -> Result<()
     }; // ai drops here, releasing &mut namespace
 
     // Pass 3: Apply types to IR
+    let applied: Vec<FunctionId> = cs.functions.iter()
+        .filter(|(id, f)| f.is_entry_point() || !cs.finished_functions.contains(id))
+        .map(|(id, _)| *id)
+        .collect();
     TypeApplicator::apply_all(cs, nss, &spec_cache)?;
+
+    // What was just typed is read once for the sequence diagnostics.
+    crate::ir::seq_lints::lint(cs, nss, &applied);
 
     Ok(())
 }
 
 fn track_closures(cs: &mut CompilationState) -> Result<()> {
-    let func_ids: Vec<_> = cs.functions.keys().copied().collect();
+    let func_ids: Vec<_> = cs.functions.iter()
+        .filter(|(id, f)| f.is_entry_point() || !cs.closures_tracked.contains(id))
+        .map(|(id, _)| *id)
+        .collect();
 
     for func_id in &func_ids {
+        let f = cs.functions.get(func_id)
+            .ok_or(anyhow!("track_closures: FunctionId: {} not found!", func_id))?;
+        if !f.is_entry_point() {
+            cs.closures_tracked.insert(*func_id);
+        }
         let f = cs.functions.get(func_id)
             .ok_or(anyhow!("track_closures: FunctionId: {} not found!", func_id))?;
 
@@ -887,10 +902,11 @@ mod type_inference_tests {
         // so nothing else stops it from keying a clone whose param element type
         // is uninhabited; `SpecKey` sanitizes it to `List(Any)` instead. Both
         // sides of the call (analysis and rewrite_calls) key the same way.
+        // The empty VECTOR literal is the exception: it keys `Vector(Bottom)`.
         let source = r#"
 (def len (fn [xs] (count xs)))
 (len '())
-(len [])"#;
+(len {})"#;
 
         let mut ir = source_to_ir(source).expect("Failed");
 

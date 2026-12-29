@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use anyhow::{Context, Result, bail};
 use crate::ir::compilation_state::{CompilationState, SpecKey};
 use crate::ir::ir_types::SpecAbi;
@@ -69,6 +69,19 @@ impl TypeApplicator {
     ) {
         let self_original = ns.clone_origins.get(&f.id).copied().unwrap_or(f.id);
         let mut dead_func_ssas: Vec<SsaId> = Vec::new();
+        let self_results: HashSet<SsaId> = f.blocks.iter()
+            .flat_map(|bb| bb.instructions.iter())
+            .filter_map(|i| {
+                let (callee, dest) = match i {
+                    Instruction::Call { func, dest, .. } =>
+                        (ns.lookup_ssa_info(func).and_then(|si| si.function_id)?, dest),
+                    Instruction::DirectCall { func, dest, .. } => (*func, dest),
+                    _ => return None,
+                };
+                let original = ns.clone_origins.get(&callee).copied().unwrap_or(callee);
+                (original == self_original).then_some(dest.id)
+            })
+            .collect();
 
         for bb in &mut f.blocks {
             for i in &mut bb.instructions {
@@ -97,18 +110,21 @@ impl TypeApplicator {
                             // the general arm: concrete args find their own
                             // clone in the spec cache, abstract args stay an
                             // indirect Call for runtime tag dispatch.
-                            // A bare `Any` arg is different: it means the AI
-                            // DECLINED to type it (recursion fixpoint — tak's
-                            // outer call takes inner recursive results), not
-                            // that a foreign type flows. Keep the DirectCall +
-                            // checked coercion there — the pre-gate behavior;
-                            // sending it dynamic cost tak 2× in the A/B.
+                            // An `Any` arg that is itself the result of a
+                            // self-call is different: the AI DECLINED to type
+                            // it (recursion fixpoint — tak's outer call takes
+                            // inner recursive results), no foreign type flows.
+                            // Keep the DirectCall + checked coercion there;
+                            // sending it dynamic cost tak 2× in the A/B. Any
+                            // other `Any` (an untyped record field, a dynamic
+                            // call's result) can hold a value of another type
+                            // and takes the general arm.
                             let self_call_fits = is_self_recursive
                                 && args.len() == f.params.len()
                                 && args.iter().zip(f.params.iter()).all(|(a, p)| {
                                     let t = ns.lookup_ssa_type(a).cloned()
                                         .unwrap_or(Type::Any);
-                                    t == Type::Any || t.is_subtype_of(p.ty())
+                                    (t == Type::Any && self_results.contains(a)) || t.is_subtype_of(p.ty())
                                 });
                             if raw_variadic_call {
                                 // keep as-is
@@ -1199,6 +1215,7 @@ impl TypeApplicator {
         for bb in &mut f.blocks {
             for instr in &mut bb.instructions {
                 let Instruction::InferredType { dest, value, field } = instr else { continue };
+                ns.inspected_values.insert(*value);
                 let (ty, rep) = match ns.lookup_ssa_info(value) {
                     Some(info) => (info.ty.clone(), info.rep),
                     // No recorded info means nothing ever typed this SSA;

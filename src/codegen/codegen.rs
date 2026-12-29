@@ -156,6 +156,8 @@ pub(crate) struct RuntimeFns<'ctx> {
     retain_fn: FunctionValue<'ctx>,
     release_fn: FunctionValue<'ctx>,
     runtime_get_var_fn: FunctionValue<'ctx>,
+    runtime_get_var_checked_fn: FunctionValue<'ctx>,
+    runtime_is_record_of_fn: FunctionValue<'ctx>,
     runtime_set_var_fn: FunctionValue<'ctx>,
     runtime_specialize_and_call_fn: FunctionValue<'ctx>,
     value_not_a_function_error_handler_fn: FunctionValue<'ctx>,
@@ -167,6 +169,9 @@ pub(crate) struct RuntimeFns<'ctx> {
 
     // runtime equals
     runtime_equals_fn: FunctionValue<'ctx>,
+    runtime_cons_onto_fn: FunctionValue<'ctx>,
+    runtime_conj_owned_fn: FunctionValue<'ctx>,
+    runtime_nth_int_fn: FunctionValue<'ctx>,
 
     // runtime require
     runtime_require_fn: FunctionValue<'ctx>,
@@ -312,6 +317,11 @@ impl<'ctx> RuntimeFns<'ctx> {
         let get_var_type = ptr_type.fn_type(&[ptr_type.into(), ctx.i64_type().into()], false);
 
         let runtime_get_var_fn = module.add_function("runtime_get_var", get_var_type, None);
+        let get_var_checked_type = ptr_type.fn_type(
+            &[ptr_type.into(), ctx.i64_type().into(), ctx.i64_type().into(), ctx.i64_type().into()], false);
+        let runtime_get_var_checked_fn = module.add_function("runtime_get_var_checked", get_var_checked_type, None);
+        let is_record_of_type = ctx.i64_type().fn_type(&[ptr_type.into(), ctx.i64_type().into()], false);
+        let runtime_is_record_of_fn = module.add_function("runtime_is_record_of", is_record_of_type, None);
 
         // declare: void runtime_set_var(ptr env, u64 symbol_id, ptr value)
         let set_var_type =
@@ -322,6 +332,9 @@ impl<'ctx> RuntimeFns<'ctx> {
         // declare fn: runtime_equals(ptr lisp_val, ptr lisp_val)
         let runtime_equals_fn_type = ptr_type.fn_type(&[ptr_type.into(), ptr_type.into()], false);
         let runtime_equals_fn = module.add_function("runtime_equals", runtime_equals_fn_type, None);
+        let runtime_cons_onto_fn = module.add_function("runtime_cons_onto", runtime_equals_fn_type, None);
+        let runtime_conj_owned_fn = module.add_function("runtime_conj_owned", runtime_equals_fn_type, None);
+        let runtime_nth_int_fn = module.add_function("runtime_nth_int", ptr_type.fn_type(&[ptr_type.into(), ctx.i64_type().into()], false), None);
 
         // runtime_specialize_and_call(dispatch_cache, fn_table, compiler_handle, closure_ptr,
         //                             function_id, args_ptr, arg_count) -> ptr
@@ -482,6 +495,8 @@ impl<'ctx> RuntimeFns<'ctx> {
             release_fn: decref_fn,
             memcpy_fn: memcpy,
             runtime_get_var_fn,
+            runtime_get_var_checked_fn,
+            runtime_is_record_of_fn,
             runtime_set_var_fn,
             runtime_specialize_and_call_fn,
             value_not_a_function_error_handler_fn,
@@ -489,6 +504,9 @@ impl<'ctx> RuntimeFns<'ctx> {
             runtime_println_fn,
             runtime_nano_time_fn,
             runtime_equals_fn,
+            runtime_cons_onto_fn,
+            runtime_conj_owned_fn,
+            runtime_nth_int_fn,
             runtime_require_fn,
             runtime_list_concat_fn,
             runtime_str_fn,
@@ -575,6 +593,16 @@ pub struct CodeGen<'ctx> {
     callables_registered_below: u32,
     #[cfg(test)]
     pub(crate) fail_next_emission: bool,
+    /// The form being compiled is a `def`: its value is not traversed to
+    /// display it when it is a lazy seq.
+    pub(crate) result_is_a_def: bool,
+    /// `CompilationState::seq_record_types`, as of the batch being emitted.
+    seq_record_types: std::collections::HashSet<crate::ir::ir_types::TypeId>,
+    /// The globals in `CompilationState::top_level_value_types`, as of the
+    /// batch being emitted.
+    checked_globals: std::collections::HashSet<SymbolId>,
+    /// `CompilationState::reduced_type_id`, as of the batch being emitted.
+    reduced_type_id: Option<IrTypeId>,
     builder: Builder<'ctx>,
     // Middle-end pass target — LLVM runs no IR passes without one (the engine's
     // OptimizationLevel only tunes backend codegen).
@@ -805,7 +833,23 @@ impl<'ctx> CodeGen<'ctx> {
                 bail!("JIT returned null pointer");
             }
             // The form's result is ours (+1): display it, then release it.
-            let shown = lisp_val_to_string(lisp_val_ptr);
+            let shown = if !runtime::is_lazy_seq_record(lisp_val_ptr) {
+                lisp_val_to_string(lisp_val_ptr)
+            } else if self.result_is_a_def {
+                Ok("#<lazy seq>".to_string())
+            } else {
+                match runtime::repl_show_lazy(lisp_val_ptr) {
+                    Some(s) => {
+                        let shown = lisp_val_to_string(s);
+                        lisp_val_decref(s);
+                        shown
+                    }
+                    None => match runtime::take_runtime_error() {
+                        Some(err) => Err(anyhow!(err)),
+                        None => lisp_val_to_string(lisp_val_ptr),
+                    },
+                }
+            };
             lisp_val_decref(lisp_val_ptr);
             shown
             // let res = lisp_val_ptr ;
@@ -1003,6 +1047,10 @@ impl<'ctx> CodeGen<'ctx> {
             // differ on (one-abi-source-of-truth.md §4.3).
             TypeApplicator::run_pipeline(cs, nss, &mut clone_fn, *abi, &spec_cache)?;
             cs.functions.insert(*id, clone_fn);
+        }
+        {
+            let minted: Vec<FunctionId> = to_compile.iter().map(|(id, _)| *id).collect();
+            crate::ir::seq_lints::lint(cs, nss, &minted);
         }
 
         // SECOND SWEEP, for the same reason the emitter declares all
@@ -1251,6 +1299,10 @@ impl<'ctx> CodeGen<'ctx> {
             callables_registered_below: 0,
             #[cfg(test)]
             fail_next_emission: false,
+            result_is_a_def: false,
+            seq_record_types: std::collections::HashSet::new(),
+            checked_globals: std::collections::HashSet::new(),
+            reduced_type_id: None,
             builder,
             ptr_type,
             lisp_val_type,
@@ -1329,6 +1381,8 @@ impl<'ctx> CodeGen<'ctx> {
         }
         vec![
             sym!(runtime_get_var),
+            sym!(runtime_get_var_checked, runtime::runtime_get_var_checked),
+            sym!(runtime_is_record_of, runtime::runtime_is_record_of),
             sym!(runtime_set_var),
             sym!(lisp_val_incref),
             sym!(lisp_val_decref),
@@ -1357,6 +1411,9 @@ impl<'ctx> CodeGen<'ctx> {
             sym!(runtime_println),
             sym!(runtime_nano_time),
             sym!(runtime_equals),
+            sym!(runtime_cons_onto, runtime::runtime_cons_onto),
+            sym!(runtime_conj_owned, runtime::runtime_conj_owned),
+            sym!(runtime_nth_int, runtime::runtime_nth_int),
             sym!(runtime_require),
             sym!(runtime_list_concat),
             sym!(runtime_str),
@@ -1473,6 +1530,15 @@ impl<'ctx> CodeGen<'ctx> {
     /// when these didn't exist), and intra-batch references die together.
     fn emit_function_batch(&mut self, jit: &mut LLJit, cs: &mut CompilationState, batch: &[FunctionId]) -> Result<()> {
         self.begin_batch_module();
+        // What emission reads of the compilation state, as of this batch.
+        if self.seq_record_types.len() != cs.seq_record_types.len() {
+            self.seq_record_types = cs.seq_record_types.clone();
+        }
+        if self.checked_globals.len() != cs.top_level_value_types.len()
+            || !cs.top_level_value_types.keys().all(|k| self.checked_globals.contains(k)) {
+            self.checked_globals = cs.top_level_value_types.keys().copied().collect();
+        }
+        self.reduced_type_id = cs.reduced_type_id;
         cs.intern_atom_types(batch);
 
         let result = (|| -> Result<()> {
@@ -2270,10 +2336,38 @@ the function batch was discarded and the session continues", f.name);
             self.ptr_type,
                 "env_ptr")?;
 
-        let call_val = self.builder.build_call(func_val, &[
-            env_ptr.into(),
-            symbol_index_val.into()
-        ], "load_global")?;
+        // A read typed from what a top-level `def` was found to hold
+        // (`CompilationState::top_level_value_types`) checks what it loads.
+        // A read typed from the binding itself does not: that type is the
+        // build-time one, and code that only asks runtime questions of the
+        // value goes on working when the global is redefined.
+        let expected: Option<(u8, u64)> = match dest.ty() {
+            _ if !self.checked_globals.contains(sym_id) => None,
+            Type::Int => Some((runtime::TAG_INT, u64::MAX)),
+            Type::Float => Some((TAG_FLOAT, u64::MAX)),
+            Type::Char => Some((runtime::TAG_CHAR, u64::MAX)),
+            Type::Bool => Some((runtime::TAG_BOOL, u64::MAX)),
+            Type::String => Some((runtime::TAG_STRING, u64::MAX)),
+            Type::List(_) => Some((TAG_LIST, u64::MAX)),
+            Type::Vector(_) => Some((runtime::TAG_VECTOR, u64::MAX)),
+            Type::Map(..) => Some((runtime::TAG_MAP, u64::MAX)),
+            Type::Set(_) => Some((runtime::TAG_SET, u64::MAX)),
+            Type::Atom(_) => Some((runtime::TAG_ATOM, u64::MAX)),
+            Type::Record { tid, .. } => Some((TAG_RECORD, tid.0 as u64)),
+            _ => None,
+        };
+        let call_val = match expected {
+            Some((tag, type_id)) => self.builder.build_call(self.rt.runtime_get_var_checked_fn, &[
+                env_ptr.into(),
+                symbol_index_val.into(),
+                self.ctx.i64_type().const_int(tag as u64, false).into(),
+                self.ctx.i64_type().const_int(type_id, false).into(),
+            ], "load_global")?,
+            None => self.builder.build_call(func_val, &[
+                env_ptr.into(),
+                symbol_index_val.into()
+            ], "load_global")?,
+        };
         let call_result = call_val.try_as_basic_value().basic().ok_or(anyhow!("Failed to get call result as basic value"))?;
 
         self.bind_ssa(dest, call_result);
@@ -3382,8 +3476,11 @@ the function batch was discarded and the session continues", f.name);
                     let arr_type = self.ptr_type.array_type(count as u32);
                     let alloca = self.entry_alloca(arr_type, "concat_lists")?;
                     for (i, elem_ssa) in args.iter().enumerate() {
-                        let elem_val = *self.lookup_ssa_id(elem_ssa)?;
-                        let elem_ptr = elem_val.into_pointer_value();
+                        // An argument that is a native scalar is boxed, so
+                        // that the runtime reports it as not a collection.
+                        let (TypeRep { ty, rep }, elem_val) = self.lookup_ssa_id_with_type(elem_ssa)?;
+                        let (ty, rep, elem_val) = (ty.clone(), *rep, *elem_val);
+                        let elem_ptr = self.box_value(elem_val, &ty, rep, BoxOwnership::Borrowed)?;
                         let gep = unsafe {
                             self.builder.build_gep(arr_type, alloca, &[
                                 self.ctx.i64_type().const_zero(),
@@ -3452,6 +3549,23 @@ the function batch was discarded and the session continues", f.name);
             Operator::IsMap => self.emit_type_pred(&args[0], &[TAG_MAP]),
             Operator::IsVector => self.emit_type_pred(&args[0], &[TAG_VECTOR]),
             Operator::IsSet => self.emit_type_pred(&args[0], &[TAG_SET]),
+            Operator::IsReduced => {
+                let (TypeRep { rep, .. }, val) = self.lookup_ssa_id_with_type(&args[0])?;
+                let (rep, val) = (*rep, *val);
+                match (rep, self.reduced_type_id) {
+                    (Rep::Boxed, Some(tid)) => {
+                        let is = self.builder
+                            .build_call(self.rt.runtime_is_record_of_fn,
+                                &[val.into(), self.ctx.i64_type().const_int(tid.0 as u64, false).into()], "is_reduced")?
+                            .try_as_basic_value().basic()
+                            .ok_or(anyhow!("runtime_is_record_of returned void"))?
+                            .into_int_value();
+                        Ok(self.builder.build_int_compare(
+                            IntPredicate::NE, is, self.ctx.i64_type().const_zero(), "reduced_pred")?.into())
+                    }
+                    _ => Ok(self.ctx.bool_type().const_zero().into()),
+                }
+            }
             Operator::NanoTime => {
                 if !args.is_empty() { bail!("nano-time expects no arguments"); }
                 Ok(self.builder.build_call(self.rt.runtime_nano_time_fn, &[], "nano_time")?
@@ -3541,7 +3655,7 @@ the function batch was discarded and the session continues", f.name);
                         let lst_val = *lst_val;
                         let lst_ty = lst_ty.clone();
                             match lst_ty {
-                                Type::List(..) | Type::Nil | Type::Any | Type::Union(_) => {
+                                Type::List(..) | Type::Nil => {
                                     // box_value checks if it needs to box or not
                                     let new_elem_ptr = self.box_value(new_elem_val, &new_elem_ty, new_elem_rep, BoxOwnership::Borrowed)?;
 
@@ -3560,20 +3674,18 @@ the function batch was discarded and the session continues", f.name);
                                     }
 
                                 },
-                                // An IMPROPER tail. The runtime cons cell holds
-                                // a plain boxed LispVal and has never required
-                                // a list, so `(cons a b)` with a non-list `b`
-                                // already worked whenever the tail's type was
-                                // Any — rejecting it only when inference
-                                // happened to produce a CONCRETE type was an
-                                // inconsistency, not a safety property, and it
-                                // made improper pairs unwritable as literals
-                                // while remaining reachable dynamically. Box
-                                // the tail exactly as the head is boxed.
+                                // The tail is not statically a list: the
+                                // runtime picks a `Cons` record for a seq
+                                // tail and the list cell (a dotted pair for
+                                // a scalar) for anything else.
                                 _ => {
                                     let new_elem_ptr = self.box_value(new_elem_val, &new_elem_ty, new_elem_rep, BoxOwnership::Borrowed)?;
                                     let tail_ptr = self.box_value(lst_val, &lst_ty, lst_rep, BoxOwnership::Borrowed)?;
-                                    let new_lst_ptr = self.emit_cons(new_elem_ptr, tail_ptr)?;
+                                    let new_lst_ptr = self.builder
+                                        .build_call(self.rt.runtime_cons_onto_fn, &[new_elem_ptr.into(), tail_ptr.into()], "cons_onto")?
+                                        .try_as_basic_value().basic()
+                                        .ok_or(anyhow!("runtime_cons_onto returned void"))?
+                                        .into_pointer_value();
                                     if dest.rep() == Rep::Native {
                                         Ok(self.unbox_list(new_lst_ptr)?.as_basic_value_enum())
                                     } else {
@@ -3866,12 +3978,27 @@ the function batch was discarded and the session continues", f.name);
                 Ok(self.call_borrowing(self.rt.runtime_char_int_fn, &[], &[&args[0]], "char_int")?
                     .ok_or(anyhow!("runtime_char_int returned void"))?)
             }
-            Operator::Get | Operator::Nth | Operator::Conj | Operator::ContainsQ
+            Operator::Get | Operator::Nth | Operator::Conj | Operator::ConjOwned | Operator::ContainsQ
             | Operator::CharAt => {
+                if matches!(op, Operator::Nth) {
+                    let (TypeRep { ty, rep }, idx) = self.lookup_ssa_id_with_type(&args[1])?;
+                    if *ty == Type::Int && *rep == Rep::Native {
+                        let idx = *idx;
+                        let mut temps = Vec::new();
+                        let coll = self.borrowed_box(&args[0], &mut temps)?;
+                        let result = self.builder
+                            .build_call(self.rt.runtime_nth_int_fn, &[coll.into(), idx.into()], "nth")?
+                            .try_as_basic_value().basic()
+                            .ok_or(anyhow!("nth returned void"))?;
+                        self.release_temps(temps)?;
+                        return Ok(result);
+                    }
+                }
                 let func = match op {
                     Operator::Get => self.rt.runtime_poly_get_fn,
                     Operator::Nth => self.rt.runtime_poly_nth_fn,
                     Operator::Conj => self.rt.runtime_poly_conj_fn,
+                    Operator::ConjOwned => self.rt.runtime_conj_owned_fn,
                     Operator::ContainsQ => self.rt.runtime_poly_contains_fn,
                     Operator::CharAt => self.rt.runtime_char_at_fn,
                     _ => unreachable!(),
@@ -3879,7 +4006,7 @@ the function batch was discarded and the session continues", f.name);
                 let name = match op {
                     Operator::Get => "get",
                     Operator::Nth => "nth",
-                    Operator::Conj => "conj",
+                    Operator::Conj | Operator::ConjOwned => "conj",
                     Operator::CharAt => "char_at",
                     Operator::ContainsQ => "contains_q",
                     _ => unreachable!(),
@@ -4557,8 +4684,19 @@ the function batch was discarded and the session continues", f.name);
             Type::Int | Type::Float | Type::Char | Type::String | Type::Function { .. }
             // A SumT value is some record variant — records are never
             // nil/false, so a sum-typed value is statically truthy too.
-            | Type::Record { .. } | Type::SumT(_) | Type::Array(_) =>
+            | Type::SumT(_) | Type::Array(_) =>
                 Ok(self.ctx.bool_type().const_int(1, false)),
+            // A record that is a sequence (a range, a view, a lazy seq) in
+            // condition position is the same mistake as a bare collection.
+            Type::Record { tid, .. } if self.seq_record_types.contains(tid) => {
+                let msg = format!(
+                    "condition of type {ty} is always truthy — a sequence is \
+                     never nil/false, whether or not it has elements. If this \
+                     asks whether it has elements, use `(not (empty? …))`.");
+                self.warn(msg);
+                Ok(self.ctx.bool_type().const_int(1, false))
+            }
+            Type::Record { .. } => Ok(self.ctx.bool_type().const_int(1, false)),
             // An atom is truthy whatever it holds, so a bare atom in
             // condition position is almost always a missing deref.
             Type::Atom(_) => {

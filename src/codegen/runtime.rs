@@ -393,10 +393,14 @@ fn record_show_string(val: *mut LispValLayout) -> Option<String> {
         let rec_type = t.namespaces.record_type(TypeId(type_id));
         // Only a registered Function row counts — no impl means the default
         // form, silently (Show has no catch-all row by design).
-        match entry.resolve(&[rec_type]) {
-            Resolution::One(mi) if matches!(mi.body, MethodBody::Function(_)) => {}
+        // A record with no row of its own that is a sequence (it has its
+        // own `first`) displays as its elements, through `core/seq-show`.
+        let mid = match entry.resolve(&[rec_type]) {
+            Resolution::One(mi) if matches!(mi.body, MethodBody::Function(_)) => mid,
+            _ if is_seq_record(val) => t.namespaces.resolve_or_intern("core", "seq-show")
+                .filter(|m| t.namespaces.method_entry(*m).is_some())?,
             _ => return None,
-        }
+        };
         let crate::Backend::Jit { codegen, .. } = &t.backend else {
             return None;
         };
@@ -630,6 +634,50 @@ pub extern "C" fn runtime_get_var(
     }
 }
 
+/// Whether `val` is a record of the type `type_id`: 1 or 0.
+#[unsafe(no_mangle)]
+pub extern "C" fn runtime_is_record_of(val: *mut LispValLayout, type_id: u64) -> u64 {
+    unsafe {
+        (!val.is_null()
+            && (*val).tag == TAG_RECORD
+            && (*((*val).data as *const RecordLayout)).type_id as u64 == type_id) as u64
+    }
+}
+
+/// `runtime_get_var` for a read that was typed from what a top-level `def`
+/// was found to hold. Such a read is compiled anew for every form, so the
+/// value has that type unless something outside a top-level `def` replaced
+/// it; then the read is an error instead of a misread. `expected_type_id` is a record's type id, and
+/// `u64::MAX` for anything that is not a record.
+#[unsafe(no_mangle)]
+pub extern "C" fn runtime_get_var_checked(
+    env_ptr: *mut std::ffi::c_void,
+    symbol_id: u64,
+    expected_tag: u64,
+    expected_type_id: u64,
+) -> *mut LispValLayout {
+    let val = runtime_get_var(env_ptr, symbol_id);
+    unsafe {
+        let tag = (*val).tag;
+        let same = tag as u64 == expected_tag
+            && (tag != TAG_RECORD
+                || (*((*val).data as *const RecordLayout)).type_id as u64 == expected_type_id);
+        if !same {
+            let name = symbol_display_name(symbol_id).unwrap_or_else(|| format!("SymbolId {symbol_id}"));
+            let now = match tag {
+                TAG_RECORD => record_type_name(val).unwrap_or_else(|| "Record".to_string()),
+                tag => tag_name(tag).to_string(),
+            };
+            lisp_val_decref(val);
+            trap(format!(
+                "{name} now holds a value of type {now}, and this code was compiled when it held another type of value. \
+                 Redefine the functions that read {name} after redefining it"));
+            return alloc_lisp_val();
+        }
+    }
+    val
+}
+
 fn undefined_variable_message(symbol_id: u64) -> String {
     match symbol_display_name(symbol_id) {
         Some(name) => format!("Error: undefined variable: {name}!"),
@@ -831,6 +879,7 @@ unsafe fn method_dispatch(
     args: *const *mut LispValLayout,
     arg_count: u32,
 ) -> Result<*mut LispValLayout, Trapped> {
+    trap::check_stack_depth()?;
     unsafe {
         let cache = &mut *(cache_ptr as *mut MethodDispatchCache);
         let count = arg_count as usize;
@@ -932,6 +981,7 @@ unsafe fn specialize_and_call(
     args: *const *mut LispValLayout,
     arg_count: u32,
 ) -> Result<*mut LispValLayout, Trapped> {
+    trap::check_stack_depth()?;
     unsafe {
         let dispatch_cache = &mut *(dispatch_cache_ptr as *mut DispatchCache);
         let raw_count = arg_count as usize;
@@ -1071,10 +1121,45 @@ pub extern "C" fn lisp_val_decref(val: *mut LispValLayout) {
         }
         (*val).refcount -= 1;
         if (*val).refcount <= 0 {
+            // A value that holds no other value is freed on the spot.
+            if matches!((*val).tag, TAG_INT | TAG_BOOL | TAG_NIL | TAG_FLOAT | TAG_CHAR | TAG_STRING | TAG_SYMBOL | TAG_KEYWORD) {
+                free_lisp_val(val);
+                drop(Box::from_raw(val));
+                return;
+            }
+            // Freeing a value releases what it holds, which may free in
+            // turn. That nests a bounded number of frames; past the bound a
+            // value is queued, and the outermost call frees the queue in a
+            // loop, so a chain of any length is released in constant stack.
+            let state = FREE_STATE.with(|s| s.get());
+            if (*state).depth >= FREE_NESTING_LIMIT {
+                (*state).pending.push(val);
+                return;
+            }
+            (*state).depth += 1;
             free_lisp_val(val); // let the val free it's resources
             drop(Box::from_raw(val)); // free the val itself
+            if (*state).depth == 1 {
+                while let Some(v) = (*state).pending.pop() {
+                    free_lisp_val(v);
+                    drop(Box::from_raw(v));
+                }
+            }
+            (*state).depth -= 1;
         }
     }
+}
+
+const FREE_NESTING_LIMIT: u32 = 32;
+
+struct FreeState {
+    depth: u32,
+    pending: Vec<*mut LispValLayout>,
+}
+
+thread_local! {
+    static FREE_STATE: std::cell::UnsafeCell<FreeState> =
+        const { std::cell::UnsafeCell::new(FreeState { depth: 0, pending: Vec::new() }) };
 }
 
 #[unsafe(no_mangle)]
@@ -1223,6 +1308,72 @@ pub extern "C" fn runtime_record_new(
     lisp_val
 }
 
+/// `cons` onto a tail whose static type is not a list. A record, vector or
+/// string tail is a sequence, so the answer is a `core/Cons` record and a
+/// list cell's tail stays a list; any other tail builds the list cell
+/// (`(cons 1 2)` is the dotted pair). Owns the reference the caller holds on
+/// `head` and on `tail`, as the inline cell does.
+#[unsafe(no_mangle)]
+pub extern "C" fn runtime_cons_onto(head: *mut LispValLayout, tail: *mut LispValLayout) -> *mut LispValLayout {
+    let seq_tail = !tail.is_null()
+        && matches!(unsafe { (*tail).tag }, TAG_RECORD | TAG_VECTOR | TAG_STRING | TAG_MAP | TAG_SET);
+    if seq_tail {
+        if let Some(tid) = cons_record_type_id() {
+            let fields = [head, tail];
+            let rec = runtime_record_new(tid, 2, fields.as_ptr());
+            lisp_val_decref(head);
+            lisp_val_decref(tail);
+            return rec;
+        }
+    }
+    let cell = alloc_cons_cell();
+    let val = alloc_lisp_val();
+    unsafe {
+        (*cell).head = head;
+        (*cell).tail = tail;
+        (*val).tag = TAG_LIST;
+        (*val).data = cell as i64;
+    }
+    val
+}
+
+/// `concat` with a seq record among its arguments: nothing is walked, the
+/// answer is a chain of `core/ConcatView` records over the arguments.
+fn lazy_concat(args: &[*mut LispValLayout], view_tid: u32) -> *mut LispValLayout {
+    let mut acc: *mut LispValLayout = ptr::null_mut();
+    for &arg in args.iter().rev() {
+        if unsafe { (*arg).tag } == TAG_NIL {
+            continue;
+        }
+        if acc.is_null() {
+            lisp_val_incref(arg);
+            acc = arg;
+        } else {
+            let fields = [arg, acc];
+            let view = runtime_record_new(view_tid, 2, fields.as_ptr());
+            lisp_val_decref(acc);
+            acc = view;
+        }
+    }
+    if acc.is_null() { runtime_empty_list() } else { acc }
+}
+
+fn cons_record_type_id() -> Option<u32> {
+    core_record_type_id("Cons")
+}
+
+fn core_record_type_id(name: &str) -> Option<u32> {
+    let ptr = ACTIVE_TANTALISP.with(|slot| slot.get());
+    if ptr.is_null() {
+        return None;
+    }
+    let t = unsafe { &*(ptr as *const Tantalisp) };
+    match t.namespaces.resolve_type_fqn("core", name) {
+        Some(Type::Record { tid, .. }) => Some(tid.0),
+        _ => None,
+    }
+}
+
 /// The nominal identity, for `match` and dynamic dispatch. `u32::MAX` on a
 /// non-record — callers that can receive one must tag-check first.
 #[unsafe(no_mangle)]
@@ -1365,6 +1516,13 @@ pub extern "C" fn runtime_list_concat(lists: *const *mut LispValLayout, count: u
 }
 
 fn list_concat(lists: *const *mut LispValLayout, count: u64) -> Result<*mut LispValLayout, Trapped> {
+    let args: Vec<*mut LispValLayout> = (0..count as usize).map(|i| unsafe { *lists.add(i) }).collect();
+    // Lazy when any argument is: nothing is walked.
+    if args.iter().any(|a| is_lazy_seq_record(*a)) {
+        if let Some(tid) = core_record_type_id("Concat") {
+            return Ok(lazy_concat(&args, tid));
+        }
+    }
     // Collect all elements from all lists into a flat vec, then build a single list
     let mut elements: Vec<*mut LispValLayout> = Vec::new();
     for i in 0..count as usize {
@@ -1379,8 +1537,33 @@ fn list_concat(lists: *const *mut LispValLayout, count: u64) -> Result<*mut Lisp
                 elements.extend(tl_vec.0.iter().map(|rc| rc.share_out()));
                 break;
             }
+            // A seq record that is not lazy (a vector's or a string's seq,
+            // a user seq type) is walked like the collection it stands for.
+            if tag == TAG_RECORD && is_seq_record(current) {
+                let mut cursor = SeqCursor::of(current)?;
+                while let SeqStep::Elem(x) = cursor.step()? {
+                    elements.push(x);
+                }
+                break;
+            }
+            // A map, a set or a string contributes the elements of its seq
+            // (entries, elements, chars), as it does to every other sequence
+            // function.
+            if matches!(tag, TAG_MAP | TAG_SET | TAG_STRING) {
+                let seq = call_core_method("seq", current)?;
+                let walked = (|| -> Result<(), Trapped> {
+                    let mut cursor = SeqCursor::of(seq)?;
+                    while let SeqStep::Elem(x) = cursor.step()? {
+                        elements.push(x);
+                    }
+                    Ok(())
+                })();
+                lisp_val_decref(seq);
+                walked?;
+                break;
+            }
             if tag != TAG_LIST {
-                return fail(format!("concat: expected a list or vector, found {}", tag_name(tag)));
+                return fail(format!("concat: expected a collection or a sequence, found {}", tag_name(tag)));
             }
             let cons = unsafe { (*current).data as *mut ConsCellLayout };
             if cons.is_null() {
@@ -1827,6 +2010,212 @@ fn alloc_bool_lisp_val(v: bool) -> *mut LispValLayout {
     lisp_val
 }
 
+/// The function a record's own row of the one-argument method `core/<name>`
+/// runs, when it has one: an `extend-type` row for the record itself, not
+/// the `Any` row and not a builtin.
+fn own_core_row(val: *mut LispValLayout, name: &str) -> Option<crate::ir::ir_types::FunctionId> {
+    use crate::ir::method_table::{MethodBody, Resolution};
+
+    if val.is_null() || unsafe { (*val).tag } != TAG_RECORD {
+        return None;
+    }
+    let ptr = ACTIVE_TANTALISP.with(|slot| slot.get());
+    if ptr.is_null() {
+        return None;
+    }
+    let type_id = unsafe { (*((*val).data as *const RecordLayout)).type_id };
+    let t = unsafe { &mut *(ptr as *mut Tantalisp) };
+    let mid = t.namespaces.resolve_or_intern("core", name)?;
+    let entry = t.namespaces.method_entry(mid)?;
+    let rec_type = t.namespaces.record_type(TypeId(type_id));
+    match entry.resolve(&[rec_type]) {
+        Resolution::One(mi) => match mi.body {
+            MethodBody::Function(f) => Some(f),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// A record that is a sequence: its type has its own `first` row.
+fn is_seq_record(val: *mut LispValLayout) -> bool {
+    own_core_row(val, "first").is_some()
+}
+
+/// A record whose type says it is lazy: it has its own `lazy?` row.
+pub fn is_lazy_seq_record(val: *mut LispValLayout) -> bool {
+    own_core_row(val, "lazy?").is_some()
+}
+
+/// Call the one-argument method `core/<name>` on `val` through runtime
+/// dispatch. The caller owns the result.
+fn call_core_method(name: &str, val: *mut LispValLayout) -> Result<*mut LispValLayout, Trapped> {
+    let ptr = ACTIVE_TANTALISP.with(|slot| slot.get());
+    if ptr.is_null() {
+        return fail(format!("{name}: no active session"));
+    }
+    let (mid, cache_ptr, handle_ptr) = {
+        let t = unsafe { &mut *(ptr as *mut Tantalisp) };
+        let Some(mid) = t.namespaces.resolve_or_intern("core", name) else {
+            return fail(format!("no method core/{name}"));
+        };
+        let crate::Backend::Jit { codegen, .. } = &t.backend else {
+            return fail(format!("{name}: not available in interpreter mode"));
+        };
+        let (cache, handle) = codegen.method_dispatch_raw_parts();
+        (mid, cache, handle)
+    };
+    let args = [val];
+    let result = unsafe {
+        method_dispatch(
+            cache_ptr as *mut std::ffi::c_void,
+            handle_ptr as *mut std::ffi::c_void,
+            mid.0,
+            args.as_ptr(),
+            1,
+        )
+    }?;
+    if result.is_null() {
+        return fail(format!("core/{name} answered nothing"));
+    }
+    Ok(result)
+}
+
+/// A lazy seq as the REPL echoes it: its first hundred elements, through
+/// `core/repl-show`.
+pub fn repl_show_lazy(val: *mut LispValLayout) -> Option<*mut LispValLayout> {
+    call_core_method("repl-show", val).ok()
+}
+
+/// A position in a sequential value. A list and a vector are walked in
+/// place; a seq record is stepped through its own `empty?`/`first`/`rest`.
+enum SeqCursor {
+    List(*mut LispValLayout),
+    Vector(*const TlVector, usize),
+    /// Owned.
+    Record(*mut LispValLayout),
+}
+
+enum SeqStep {
+    /// Owned.
+    Elem(*mut LispValLayout),
+    End,
+    /// A list cell whose tail is not a list.
+    Improper,
+}
+
+impl SeqCursor {
+    fn of(val: *mut LispValLayout) -> Result<SeqCursor, Trapped> {
+        unsafe {
+            match (*val).tag {
+                TAG_VECTOR => Ok(SeqCursor::Vector((*val).data as *const TlVector, 0)),
+                TAG_RECORD => Ok(SeqCursor::Record(call_core_method("seq", val)?)),
+                _ => Ok(SeqCursor::List(val)),
+            }
+        }
+    }
+
+    fn step(&mut self) -> Result<SeqStep, Trapped> {
+        unsafe {
+            match self {
+                SeqCursor::List(cur) => {
+                    if is_list_end(*cur) {
+                        return Ok(SeqStep::End);
+                    }
+                    if (**cur).tag != TAG_LIST {
+                        return Ok(SeqStep::Improper);
+                    }
+                    let cell = (**cur).data as *mut ConsCellLayout;
+                    let head = (*cell).head;
+                    lisp_val_incref(head);
+                    *cur = (*cell).tail;
+                    Ok(SeqStep::Elem(head))
+                }
+                SeqCursor::Vector(vec, idx) => match (**vec).0.get(*idx) {
+                    Some(elem) => {
+                        *idx += 1;
+                        lisp_val_incref(elem.ptr());
+                        Ok(SeqStep::Elem(elem.ptr()))
+                    }
+                    None => Ok(SeqStep::End),
+                },
+                SeqCursor::Record(cur) => {
+                    let empty = call_core_method("empty?", *cur)?;
+                    let is_empty = (*empty).tag != TAG_BOOL || (*empty).data != 0;
+                    lisp_val_decref(empty);
+                    if is_empty {
+                        return Ok(SeqStep::End);
+                    }
+                    let head = call_core_method("first", *cur)?;
+                    let next = match call_core_method("rest", *cur) {
+                        Ok(next) => next,
+                        Err(t) => {
+                            lisp_val_decref(head);
+                            return Err(t);
+                        }
+                    };
+                    lisp_val_decref(*cur);
+                    *cur = next;
+                    Ok(SeqStep::Elem(head))
+                }
+            }
+        }
+    }
+}
+
+impl Drop for SeqCursor {
+    fn drop(&mut self) {
+        if let SeqCursor::Record(cur) = self {
+            lisp_val_decref(*cur);
+        }
+    }
+}
+
+/// Two sequential values compared element by element, stopping at the first
+/// difference, so a finite sequence against an infinite one answers. A trap
+/// in a seq record's own code is raised from here.
+fn seq_equal(a: *mut LispValLayout, b: *mut LispValLayout) -> bool {
+    match seq_equal_stepwise(a, b) {
+        Ok(equal) => equal,
+        Err(Trapped) => {
+            raise();
+            false
+        }
+    }
+}
+
+fn seq_equal_stepwise(a: *mut LispValLayout, b: *mut LispValLayout) -> Result<bool, Trapped> {
+    let mut ca = SeqCursor::of(a)?;
+    let mut cb = SeqCursor::of(b)?;
+    loop {
+        match (ca.step()?, cb.step()) {
+            (SeqStep::Elem(x), Ok(SeqStep::Elem(y))) => {
+                let equal = lisp_val_equal(x, y);
+                lisp_val_decref(x);
+                lisp_val_decref(y);
+                if !equal {
+                    return Ok(false);
+                }
+            }
+            (SeqStep::End, Ok(SeqStep::End)) => return Ok(true),
+            (SeqStep::Elem(x), Ok(_)) => {
+                lisp_val_decref(x);
+                return Ok(false);
+            }
+            (_, Ok(SeqStep::Elem(y))) => {
+                lisp_val_decref(y);
+                return Ok(false);
+            }
+            (SeqStep::Elem(x), Err(t)) => {
+                lisp_val_decref(x);
+                return Err(t);
+            }
+            (_, Err(t)) => return Err(t),
+            (_, Ok(_)) => return Ok(false),
+        }
+    }
+}
+
 /// Structural list equality, over every spelling of a cons chain.
 ///
 /// The END test comes FIRST, before anything looks at tags or cells: three
@@ -1916,6 +2305,13 @@ fn lisp_val_equal(a: *mut LispValLayout, b: *mut LispValLayout) -> bool {
                                 lisp_val_equal(va.ptr(), vb.ptr())))
             },
             (TAG_LAMBDA, TAG_LAMBDA) => (*a).data == (*b).data, // lambdas are equal if data pointer refers to the same object
+            // Sequential equality: a list, a vector and a seq record are
+            // equal when their elements are, pairwise and in order.
+            (TAG_LIST, TAG_VECTOR) | (TAG_VECTOR, TAG_LIST) => seq_equal(a, b),
+            (TAG_RECORD, TAG_LIST | TAG_VECTOR) if is_seq_record(a) => seq_equal(a, b),
+            (TAG_LIST | TAG_VECTOR, TAG_RECORD) if is_seq_record(b) => seq_equal(a, b),
+            (TAG_RECORD, TAG_RECORD) if is_seq_record(a) || is_seq_record(b) =>
+                is_seq_record(a) && is_seq_record(b) && seq_equal(a, b),
             // Nominal-then-structural: same type_id, then fields pairwise.
             // (= (Point 1 2) (Pair 1 2)) is false even with identical fields.
             (TAG_RECORD, TAG_RECORD) => {
@@ -1981,6 +2377,9 @@ pub extern "C" fn runtime_poly_count(coll: *mut LispValLayout) -> *mut LispValLa
                 }
             }
             TAG_ARRAY => (*((*coll).data as *const ArrayLayout)).len as i64,
+            // A record that is a sequence counts its elements, by walking
+            // (`core/seq-count`); any other record counts its fields.
+            TAG_RECORD if is_seq_record(coll) => return or_raise(call_core_method("seq-count", coll)),
             TAG_RECORD => (*((*coll).data as *const RecordLayout)).field_count as i64,
             _ => 0,
         }
@@ -2027,6 +2426,7 @@ fn poly_first_opt(coll: *mut LispValLayout) -> Option<*mut LispValLayout> {
                 let tl_set = &*((*coll).data as *const TlSet);
                 tl_set.0.iter().next().map(map_key_to_lisp_val)
             }
+            TAG_RECORD if is_seq_record(coll) => seq_record_nth(coll, 0),
             _ => None,
         }
     }
@@ -2291,7 +2691,34 @@ fn poly_nth_opt(coll: *mut LispValLayout, index: *mut LispValLayout)
                 lisp_val_incref(head);
                 Some(head)
             }
+            TAG_RECORD if is_seq_record(coll) => seq_record_nth(coll, idx),
             _ => None,
+        }
+    }
+}
+
+/// Element `idx` of a seq record, by stepping it; `None` when it ends first.
+/// A trap in the record's own code is raised from here.
+fn seq_record_nth(coll: *mut LispValLayout, idx: usize) -> Option<*mut LispValLayout> {
+    let walk = || -> Result<Option<*mut LispValLayout>, Trapped> {
+        let mut cursor = SeqCursor::of(coll)?;
+        let mut left = idx;
+        loop {
+            match cursor.step()? {
+                SeqStep::Elem(x) if left == 0 => return Ok(Some(x)),
+                SeqStep::Elem(x) => {
+                    lisp_val_decref(x);
+                    left -= 1;
+                }
+                _ => return Ok(None),
+            }
+        }
+    };
+    match walk() {
+        Ok(found) => found,
+        Err(Trapped) => {
+            raise();
+            None
         }
     }
 }
@@ -2308,6 +2735,25 @@ pub extern "C" fn runtime_poly_nth(coll: *mut LispValLayout, index: *mut LispVal
         access_miss(format!(
             "nth: index {idx} out of range for {what} of length {}", receiver_len(coll)))
     })
+}
+
+/// `nth` with an index the caller holds unboxed.
+#[unsafe(no_mangle)]
+pub extern "C" fn runtime_nth_int(coll: *mut LispValLayout, index: i64) -> *mut LispValLayout {
+    unsafe {
+        if !coll.is_null() && (*coll).tag == TAG_VECTOR && index >= 0 {
+            let tl_vec = &*((*coll).data as *const TlVector);
+            if let Some(rc) = tl_vec.0.get(index as usize) {
+                return rc.share_out();
+            }
+        }
+        let boxed = alloc_lisp_val();
+        (*boxed).tag = TAG_INT;
+        (*boxed).data = index;
+        let result = runtime_poly_nth(coll, boxed);
+        lisp_val_decref(boxed);
+        result
+    }
 }
 
 /// `(nth xs i d)` — the defaulted arity (§3.1's escape hatch).
@@ -2407,6 +2853,22 @@ pub extern "C" fn runtime_poly_conj(coll: *mut LispValLayout, elem: *mut LispVal
         }
     };
     // coll and elem are borrowed: released by the RefCountOptimizer at last use.
+    result
+}
+
+/// `conj` for a collection the caller hands over: a vector nobody else holds
+/// is appended to in place.
+#[unsafe(no_mangle)]
+pub extern "C" fn runtime_conj_owned(coll: *mut LispValLayout, elem: *mut LispValLayout) -> *mut LispValLayout {
+    unsafe {
+        if (*coll).tag == TAG_VECTOR && (*coll).refcount == 1 {
+            let tl_vec = &mut *((*coll).data as *mut TlVector);
+            tl_vec.0.push_back(RcLispVal::acquire(elem));
+            return coll;
+        }
+    }
+    let result = runtime_poly_conj(coll, elem);
+    lisp_val_decref(coll);
     result
 }
 

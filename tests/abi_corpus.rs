@@ -81,10 +81,16 @@ const WORKLOAD: &str = r#"
 "#;
 
 /// Frozen under fix (a). See the module docs before changing a line.
+///
+/// `map-helper` was re-recorded when `map` over a vector stopped walking a
+/// `VecSeq`: the old row was the clone minted by `trs` mapping over the
+/// `:params` vector, not by the workload's own `(map … (list 1 2 3))`. With
+/// vectors on an index loop the only clone left is the list walk the row is
+/// named for.
 const EXPECTED: &[&str] = &[
     "CORPUS fib          n=1 (Int^:Native) -> Int^:Native self=2/0 calls=2/0/0",
     "CORPUS twice        n=1 ((Any) -> Any^:Boxed,Int^:Native) -> Int^:Native self=0/0 calls=2/0/0",
-    "CORPUS map-helper   n=2 ((Any) -> Any^:Boxed,VecSeq^:Boxed) -> List<Any>^:Boxed self=1/0 calls=4/1/0",
+    "CORPUS map-helper   n=1 ((Any) -> Any^:Boxed,List<Int>^:Boxed) -> List<Int>^:Boxed self=1/0 calls=2/0/0",
     "CORPUS bump.stub    (Any^:Boxed) -> Any^:Boxed self=0/0 calls=0/0/1",
     "CORPUS bump.declret Int^:Boxed",
     "CORPUS bump.impl    (Cell^:Boxed) -> Int^:Native self=0/0 calls=0/0/0",

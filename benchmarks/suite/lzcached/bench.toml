@@ -1,0 +1,7 @@
+name = "lzcached"
+tags = ["lazyseq"]
+expected = "200010000"
+warmup = 3
+iters = 10
+timeout_secs = 120
+status = "ok"

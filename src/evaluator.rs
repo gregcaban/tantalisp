@@ -700,6 +700,8 @@ impl Interpreter {
                 ns.set_current(ns_name);
                 Ok(nil_value())
             }
+            // (def-arities name f …) only steers the compiler's call lowering.
+            [SExpr::Symbol(_, s), ..] if s == crate::ir::special_forms::DEF_ARITIES => Ok(nil_value()),
             [SExpr::Symbol(_, s), ..] if s == DEFNATIVE || s == DEFNATIVESTRUCT || s == NATIVE_LOAD || s == PTR_DEREF || s == PTR_SET || s == SET_BANG || s == "native-decls" => {
                 Err(anyhow!("{s}: FFI is JIT-only (not available in --interpreter mode)"))
             }

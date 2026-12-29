@@ -941,8 +941,11 @@ mod codegen_test {
         let mut lisp = new_bare();
         assert_eq!(lisp.eval("(concat (list 1) [2 3])").unwrap(), "(1 2 3)");
         assert_eq!(lisp.eval("(concat [1 2] (list 3) [])").unwrap(), "(1 2 3)");
-        let err = lisp.eval("(concat (list 1) \"ab\")").unwrap_err().to_string();
-        assert!(err.contains("concat") && err.contains("list or vector"), "{err}");
+        // a string, a map and a set contribute the elements of their seq
+        assert_eq!(lisp.eval("(concat (list 1) \"ab\")").unwrap(), r"(1 \a \b)");
+        assert_eq!(lisp.eval("(concat #{7} {:k 1})").unwrap(), "(7 [:k 1])");
+        let err = lisp.eval("(concat (list 1) 5)").unwrap_err().to_string();
+        assert!(err.contains("concat") && err.contains("found Int"), "{err}");
         assert_eq!(lisp.eval("(+ 1 2)").unwrap(), "3");
     }
 
@@ -1608,21 +1611,17 @@ mod codegen_test {
         assert!(typed_coll_clones > 0, "no clone was specialized on List<Int>");
     }
 
-    /// The prelude's own `range` must fixpoint, not just a recursion written in
-    /// a test. Nothing about the VALUES changes when it stops — `(range 5)`
-    /// still counts 5 — so this is the only place a regression would show.
+    /// `(range n)` is a lazy source whose elements are Ints to the type
+    /// system, and `(doall (range n))` is the typed list it used to be.
     #[test]
-    fn test_prelude_range_fixpoints_to_a_typed_list() {
+    fn test_prelude_range_is_a_lazy_source_with_int_elements() {
         let mut lisp = new_lisp();
         assert_eq!(lisp.eval("(count (range 5))").unwrap(), "5");
-
-        let Backend::Jit { cs, .. } = &lisp.backend else {
-            panic!("JIT backend expected");
-        };
-
-        assert!(cs.functions.values().any(|f| f.return_type == Type::list(Type::Int)),
-            "range should return List<Int>, got {:?}",
-            cs.functions.values().map(|f| f.return_type.to_string()).collect::<Vec<_>>());
+        assert_eq!(lisp.eval("(type (range 5))").unwrap(), ":Range");
+        assert_eq!(lisp.eval("(get (inferred-type (first (range 5))) :type)").unwrap(), "Int");
+        assert_eq!(lisp.eval("(get (inferred-type (doall (range 5))) :type)").unwrap(), "List<Int>");
+        assert_eq!(lisp.eval("(doall (range 5 0 -2))").unwrap(), "(5 3 1)");
+        assert_eq!(lisp.eval("(doall (range 0))").unwrap(), "()");
     }
 
     /// Consuming position: `coerce((Int, Boxed) → (Int, Native))` must insert
@@ -3518,11 +3517,18 @@ mod codegen_test {
     }
 
     #[test]
-    fn test_string_is_its_own_seq() {
+    fn test_the_seq_of_a_string_is_a_cursor_over_its_chars() {
         let mut lisp = new_bare();
-        assert_eq!(lisp.eval(r#"(seq "abc")"#).unwrap(), "abc", "identity, no allocation");
-        // Total: an empty string is its own (empty) seq.
-        assert_eq!(lisp.eval(r#"(seq "")"#).unwrap(), "");
+        // As in Clojure: a seq of chars, `=` to the list of them, which the
+        // string itself is not.
+        assert_eq!(lisp.eval(r#"(seq "abc")"#).unwrap(), r"(\a \b \c)");
+        assert_eq!(lisp.eval(r#"(type (seq "abc"))"#).unwrap(), ":StrSeq");
+        assert_eq!(lisp.eval(r#"(= (seq "ab") (list \a \b))"#).unwrap(), "true");
+        assert_eq!(lisp.eval(r#"(= "ab" (list \a \b))"#).unwrap(), "false");
+        assert_eq!(lisp.eval(r#"(= (seq "ab") "ab")"#).unwrap(), "false");
+        // Total: the seq of an empty string is an empty seq.
+        assert_eq!(lisp.eval(r#"(seq "")"#).unwrap(), "()");
+        assert_eq!(lisp.eval(r#"(empty? (seq ""))"#).unwrap(), "true");
         assert_eq!(lisp.eval(r#"(empty? "")"#).unwrap(), "true");
         assert_eq!(lisp.eval(r#"(first "abc")"#).unwrap(), r"\a");
         // rest hands off to the StrSeq cursor, shown as remaining chars.
@@ -3851,6 +3857,17 @@ mod codegen_test {
     }
 
     #[test]
+    fn a_self_call_whose_any_argument_is_not_a_self_call_result_stays_dynamic() {
+        let mut lisp = new_bare();
+        lisp.eval("(deftype Link [head tail])").unwrap();
+        lisp.eval("(extend-type Link (Seq Any) (first [c] (.head c)) (rest [c] (.tail c)) (empty? [c] false))").unwrap();
+        lisp.eval("(def walk-list (fn [s] (if (empty? s) '() (cons (first s) (walk-list (rest s))))))").unwrap();
+        assert_eq!(lisp.eval("(walk-list (Link. 1 (Link. 2 (list 3 4))))").unwrap(), "(1 2 3 4)");
+        lisp.eval("(def tak (fn [x y z] (if (< y x) (tak (tak (- x 1) y z) (tak (- y 1) z x) (tak (- z 1) x y)) z)))").unwrap();
+        assert_eq!(lisp.eval("(tak 6 4 2)").unwrap(), "3");
+    }
+
+    #[test]
     fn test_self_recursive_call_with_widened_arg_stays_dynamic() {
         // Regression (found by the flip, pre-existing): a record-monomorphized
         // clone's SELF-recursive call whose arg widened to `(? Record)` was
@@ -4003,14 +4020,8 @@ mod codegen_test {
         {
             let Tantalisp { namespaces, backend, .. } = &mut lisp;
             let Backend::Jit { codegen, cs, jit } = backend else { panic!("JIT expected") };
-            let fid = *cs.functions.iter()
-                .find(|(id, f)| !f.is_entry_point()
-                    && !cs.clone_origins.contains_key(id)
-                    && f.blocks.iter().flat_map(|bb| bb.instructions.iter())
-                        .any(|i| matches!(i,
-                            crate::ir::instructions::Instruction::PrimOp {
-                                op: crate::ir::ir_types::Operator::ListCons, .. })))
-                .map(|(id, _)| id)
+            let fid = cs.lookup_global_binding(&namespaces.resolve("brk").unwrap())
+                .and_then(|b| b.function_id)
                 .expect("brk's function must exist");
             let fn_ty = Type::Function { params: vec![], return_type: Box::new(Type::Any) };
             codegen.fail_next_emission = true;
@@ -4324,7 +4335,9 @@ mod codegen_test {
         // dotted notation instead of silently dropping the tail (which made
         // `(cons 1 2)` display as `(1)`, indistinguishable from a real list).
         assert_result("(cons 1 2)", "(1 . 2)");
-        assert_result("(cons 1 \"a\")", "(1 . a)");
+        // A string or vector tail is a sequence, as in Clojure.
+        assert_result("(cons 1 \"a\")", "(1 \\a)");
+        assert_result("(cons 1 [2 3])", "(1 2 3)");
         assert_result("(cons 1 (cons 2 3))", "(1 2 . 3)");
         // Proper lists are unchanged.
         assert_result("(cons 1 nil)", "(1)");
@@ -5688,10 +5701,14 @@ mod codegen_test {
         // Both kinds report, and the ORDER is sorted by dispatch type — the
         // `impls` vec itself is resolution-ordered (most-specific-wins),
         // which is a fact about dispatch, not a stable reporting order.
-        assert_eq!(lisp.eval("(first (get (first (get (fn-type count) :impls)) :dispatch))")
-            .unwrap(), "VecSeq");
-        assert_eq!(lisp.eval("(get (nth (get (fn-type count) :impls) 2) :intrinsic)")
-            .unwrap(), ":Count", "a builtin row names its operator, and has no function");
+        let rows: usize = lisp.eval("(count (get (fn-type count) :impls))").unwrap().parse().unwrap();
+        let row = |lisp: &mut Tantalisp, i: usize, form: &str|
+            lisp.eval(&format!("(let [r (nth (get (fn-type count) :impls) {i})] {form})")).unwrap();
+        let dispatches: Vec<String> = (0..rows).map(|i| row(&mut lisp, i, "(first (get r :dispatch))")).collect();
+        assert!(dispatches.iter().any(|d| d == "VecSeq"), "a user Function row reports: {dispatches:?}");
+        let intrinsics: Vec<String> = (0..rows).map(|i| row(&mut lisp, i, "(get r :intrinsic)")).collect();
+        assert!(intrinsics.iter().any(|k| k == ":Count"),
+            "a builtin row names its operator, and has no function: {intrinsics:?}");
         // A plain function has no rows, so the key is always present and a
         // corpus assertion never branches on what kind of name it was given.
         lisp.eval("(def plain (fn [x] x))").unwrap();
@@ -7833,5 +7850,243 @@ mod codegen_test {
             assert_eq!(lisp.eval(source).unwrap(), expected, "\n  source: {}", source);
         }
         assert!(lisp.eval(r#"(double "a")"#).is_err());
+    }
+
+    // ===== Lazy sequences: what holds a reference (lazy-seqs.md §7, §11; gate 17) =====
+    //
+    // Here, not in tests/lazy_*.rs, because `global_refcount` is crate-private.
+    // These fail until the lazy-seq phases land (docs/lazy-seqs-test-plan.md).
+
+    #[test]
+    fn lazy_seq_releases_its_thunk_once_realized() {
+        // Gate 17: "After (first s), a string captured by s's body has the
+        // refcount it had before s was created". Clojure's `fn = null`,
+        // Lean's closure release: a realized cell holds its value and
+        // nothing of its producer.
+        let mut lisp = new_full_lisp();
+        lisp.eval(r#"(def big (str "a" "b"))"#).unwrap();
+        let s0 = lisp.global_refcount("big").unwrap();
+        lisp.eval("(def s (let [x big] (lazy-seq (list (count x)))))").unwrap();
+        assert_eq!(lisp.global_refcount("big").unwrap(), s0 + 1, "the pending thunk captures x");
+        assert_eq!(lisp.eval("(first s)").unwrap(), "2");
+        assert_eq!(lisp.global_refcount("big").unwrap(), s0, "the realized cell still holds its thunk");
+        for form in ["(first s)", "(rest s)", "(empty? s)", "(count s)", "(into [] s)", "(realized? s)", "(str s)"] {
+            lisp.eval(form).unwrap();
+            assert_eq!(lisp.global_refcount("big").unwrap(), s0, "{form} moved big's refcount");
+        }
+    }
+
+    #[test]
+    fn lazy_seq_holds_what_its_value_holds_until_it_is_dropped() {
+        // Gate 17's positive control: the same shape, but the realized VALUE
+        // retains the string, so the count must stay up. If this reads s0 the
+        // probe is not seeing references at all.
+        let mut lisp = new_full_lisp();
+        lisp.eval(r#"(def big (str "a" "b"))"#).unwrap();
+        let s0 = lisp.global_refcount("big").unwrap();
+        lisp.eval("(def s (let [x big] (lazy-seq (list x))))").unwrap();
+        assert_eq!(lisp.global_refcount("big").unwrap(), s0 + 1);
+        assert_eq!(lisp.eval("(count (first s))").unwrap(), "2");
+        assert_eq!(lisp.global_refcount("big").unwrap(), s0 + 1, "the realized list holds the string");
+        lisp.eval("(def s nil)").unwrap();
+        assert_eq!(lisp.global_refcount("big").unwrap(), s0, "dropping the cell releases what it realized");
+    }
+
+    #[test]
+    fn a_pending_lazy_seq_that_is_dropped_releases_its_captures() {
+        let mut lisp = new_full_lisp();
+        lisp.eval(r#"(def big (str "a" "b"))"#).unwrap();
+        let s0 = lisp.global_refcount("big").unwrap();
+        lisp.eval("(def s (let [x big] (lazy-seq (list x))))").unwrap();
+        assert_eq!(lisp.global_refcount("big").unwrap(), s0 + 1);
+        lisp.eval("(def s nil)").unwrap();
+        assert_eq!(lisp.global_refcount("big").unwrap(), s0, "a never-forced cell leaked its thunk");
+    }
+
+    #[test]
+    fn every_cell_of_a_cached_view_releases_its_producer() {
+        // The cells `lazy-value` makes (§7, "the cached form") are lazy-seqs
+        // too: once the chain is realized to its end, nothing of the view or
+        // of the function it held is left alive.
+        let mut lisp = new_full_lisp();
+        lisp.eval(r#"(def big (str "a" "b"))"#).unwrap();
+        let s0 = lisp.global_refcount("big").unwrap();
+        lisp.eval("(def s (let [x big] (lazy-seq (map (fn [e] (+ e (count x))) (lazy (list 1 2 3))))))").unwrap();
+        assert_eq!(lisp.global_refcount("big").unwrap(), s0 + 1);
+        assert_eq!(lisp.eval("(first s)").unwrap(), "3");
+        assert_eq!(lisp.global_refcount("big").unwrap(), s0 + 1, "the unrealized tail still needs the function");
+        assert_eq!(lisp.eval("(into [] s)").unwrap(), "[3 4 5]");
+        assert_eq!(lisp.eval("(empty? (rest (rest (rest s))))").unwrap(), "true");
+        assert_eq!(lisp.global_refcount("big").unwrap(), s0, "a fully realized chain still holds its view");
+    }
+
+    #[test]
+    fn a_view_holds_its_function_and_source_and_nothing_it_produced() {
+        // §11 "Views retain nothing": traversing a view, any number of times
+        // and by any consumer, neither leaks nor drops a reference.
+        let mut lisp = new_full_lisp();
+        lisp.eval(r#"(def big (str "a" "b"))"#).unwrap();
+        lisp.eval(r#"(def src (list (str "c" "d") (str "e" "f")))"#).unwrap();
+        let s0 = lisp.global_refcount("big").unwrap();
+        lisp.eval("(def v (let [x big] (map (fn [e] (str e x)) (lazy src))))").unwrap();
+        assert_eq!(lisp.global_refcount("big").unwrap(), s0 + 1, "the view's function captures x");
+        for form in ["(first v)", "(rest v)", "(count v)", "(into [] v)", "(reduce (fn [a e] (+ a (count e))) 0 v)",
+                     "(str v)", "(doall v)", "(first (rest v))", "(= v v)", "(into [] (filter string? v))",
+                     "(into [] (take 1 v))", "(last v)", "(seq v)", "(empty? v)"] {
+            for _ in 0..3 {
+                lisp.eval(form).unwrap();
+            }
+            assert_eq!(lisp.global_refcount("big").unwrap(), s0 + 1, "{form} moved big's refcount");
+        }
+        lisp.eval("(def v nil)").unwrap();
+        assert_eq!(lisp.global_refcount("big").unwrap(), s0, "dropping the view releases its function");
+    }
+
+    #[test]
+    fn reduced_is_checked_only_where_the_accumulator_can_be_one() {
+        let mut lisp = new_lisp();
+        // decided during inference for a value that cannot be a Reduced
+        assert_eq!(lisp.eval("(get (inferred-type (reduced? 5)) :type)").unwrap(), "Bool");
+        for (form, want) in [
+            ("(reduced? 5)", "false"), ("(reduced? (list 1))", "false"), ("(reduced? nil)", "false"),
+            ("(reduced? (reduced 5))", "true"), ("(reduced? (reduced nil))", "true"),
+            ("(unreduced (reduced 5))", "5"), ("(unreduced 5)", "5"),
+            // an untyped value takes the runtime test
+            ("(reduced? (first (list (reduced 1) 2)))", "true"),
+            ("(reduced? (first (rest (list (reduced 1) 2))))", "false"),
+            // another record is not a Reduced
+            ("(do (deftype Box1 [val]) (reduced? (Box1. 1)))", "false"),
+        ] {
+            assert_eq!(lisp.eval(form).unwrap(), want, "{form}");
+        }
+        // a typed reduce keeps its number; one that can stop still answers the value
+        assert_eq!(lisp.eval("(get (inferred-type (reduce + 0 (list 1 2 3))) :type)").unwrap(), "Int");
+        assert_eq!(lisp.eval("(get (inferred-type (reduce + 0.5 [1.5 2.5])) :type)").unwrap(), "Float");
+        assert_eq!(lisp.eval("(reduce (fn [a x] (if (> x 2) (reduced a) (+ a x))) 0 (list 1 2 3 4))").unwrap(), "3");
+        assert_eq!(lisp.eval("(reduce (fn [a x] (if (> x 2) (reduced a) (+ a x))) 0 [1 2 3 4])").unwrap(), "3");
+        assert_eq!(lisp.eval("(reduce (fn [a x] (reduced :stop)) 0 \"ab\")").unwrap(), ":stop");
+    }
+
+    #[test]
+    fn def_arities_sends_a_direct_call_to_the_function_for_its_argument_count() {
+        let mut lisp = new_lisp();
+        lisp.eval("(deftype A0 [x])").unwrap();
+        lisp.eval("(deftype A1 [x])").unwrap();
+        lisp.eval("(defn mk0 [] (A0. 0))").unwrap();
+        lisp.eval("(defn mk1 [n] (A1. n))").unwrap();
+        lisp.eval("(defn mk [& args] (if (empty? args) (mk0) (mk1 (first args))))").unwrap();
+        lisp.eval("(def-arities mk mk0 mk1)").unwrap();
+        // each arity keeps its own static type
+        assert_eq!(lisp.eval("(get (inferred-type (mk)) :type)").unwrap(), "A0");
+        assert_eq!(lisp.eval("(get (inferred-type (mk 5)) :type)").unwrap(), "A1");
+        // an argument count with no entry is the variadic function
+        assert_eq!(lisp.eval("(type (mk 1 2))").unwrap(), ":A1");
+        // as a value it is the variadic function
+        assert_eq!(lisp.eval("(type ((fn [f] (f)) mk))").unwrap(), ":A0");
+        // a local of the same name is not rewritten
+        assert_eq!(lisp.eval("(let [mk (fn [x] :local)] (mk 1))").unwrap(), ":local");
+        // redefining the name drops its table
+        lisp.eval("(defn mk [& args] :redefined)").unwrap();
+        assert_eq!(lisp.eval("(mk 5)").unwrap(), ":redefined");
+        // every entry must be a fixed-arity function, one per argument count
+        let err = lisp.eval("(def-arities mk mk0 mk0)").unwrap_err().to_string();
+        assert!(err.contains("two functions take 0"), "{err}");
+        let err = lisp.eval("(def-arities mk mk)").unwrap_err().to_string();
+        assert!(err.contains("not a fixed-arity function"), "{err}");
+    }
+
+    #[test]
+    fn a_top_level_form_reads_a_global_at_the_type_its_def_was_found_to_hold() {
+        let mut lisp = new_lisp();
+        lisp.eval("(def ys (range 3))").unwrap();
+        assert_eq!(lisp.eval("(get (inferred-type ys) :type)").unwrap(), "Range");
+        assert_eq!(lisp.eval("(get (inferred-type (first ys)) :type)").unwrap(), "Int");
+        // a function reads it untyped, so it survives a redefinition
+        lisp.eval("(defn head [] (first ys))").unwrap();
+        assert_eq!(lisp.eval("(head)").unwrap(), "0");
+        lisp.eval("(def ys (list 7 8))").unwrap();
+        assert_eq!(lisp.eval("(head)").unwrap(), "7");
+        assert_eq!(lisp.eval("(get (inferred-type ys) :type)").unwrap(), "List<Int>");
+        lisp.eval("(def ys (range 5 9))").unwrap();
+        assert_eq!(lisp.eval("(head)").unwrap(), "5");
+        assert_eq!(lisp.eval("(get (inferred-type ys) :type)").unwrap(), "Range");
+        // a def that traps leaves the global, and what is known of it, alone
+        assert!(lisp.eval("(def ys (map inc (first (list))))").is_err());
+        assert_eq!(lisp.eval("(first ys)").unwrap(), "5");
+        // a global also defined inside a function body is never typed this way
+        lisp.eval("(def zs (range 2))").unwrap();
+        lisp.eval("(defn reset-zs [] (def zs (list :a)))").unwrap();
+        lisp.eval("(def zs (range 2))").unwrap();
+        assert_eq!(lisp.eval("(get (inferred-type zs) :type)").unwrap(), "Any");
+        lisp.eval("(reset-zs)").unwrap();
+        assert_eq!(lisp.eval("(first zs)").unwrap(), ":a");
+    }
+
+    #[test]
+    fn a_record_constructor_called_with_untyped_arguments_still_answers_its_record() {
+        let mut lisp = new_lisp();
+        lisp.eval("(deftype Pair [a b])").unwrap();
+        lisp.eval("(deftype Holder [p])").unwrap();
+        lisp.eval("(defn swap-pair [h] (Pair. (.b (.p h)) (.a (.p h))))").unwrap();
+        assert_eq!(lisp.eval("(get (inferred-type (swap-pair (Holder. (Pair. 1 2)))) :type)").unwrap(), "Pair");
+        assert_eq!(lisp.eval("(.a (swap-pair (Holder. (Pair. 1 2))))").unwrap(), "2");
+    }
+
+    #[test]
+    fn a_call_chain_that_nearly_fills_the_stack_is_a_trap_and_the_session_goes_on() {
+        let mut lisp = new_lisp();
+        lisp.eval("(deftype Wrap [inner])").unwrap();
+        lisp.eval("(extend-type Wrap (Seq Any) (first [w] (first (.inner w))) (rest [w] w) (empty? [w] false))").unwrap();
+        lisp.eval("(defn wrap-n [n@Int acc] (if (> n 0) (recur (- n 1) (Wrap. acc)) acc))").unwrap();
+        assert_eq!(lisp.eval("(first (wrap-n 300 (list 7)))").unwrap(), "7");
+        let err = lisp.eval("(first (wrap-n 500000 (list 7)))").unwrap_err().to_string();
+        assert!(err.contains("stack depth exceeded") && err.contains("doall"), "{err}");
+        assert_eq!(lisp.eval("(first (wrap-n 300 (list 7)))").unwrap(), "7");
+    }
+
+    #[test]
+    fn comparing_a_seq_record_leaves_its_elements_refcounts_unchanged() {
+        let mut lisp = new_lisp();
+        lisp.eval("(def k (str \"a\" \"b\"))").unwrap();
+        lisp.eval("(def v [k k])").unwrap();
+        let k0 = lisp.global_refcount("k").unwrap();
+        for (form, expected) in [
+            ("(= (seq v) (list k k))", "true"),
+            ("(= (list k k) (seq v))", "true"),
+            ("(= (seq v) (seq v))", "true"),
+            ("(= (seq v) v)", "true"),
+            ("(= (list k k) v)", "true"),
+            ("(= (seq v) (list k))", "false"),
+            ("(= (cons k (seq v)) (list k k))", "false"),
+            ("(= (cons k (seq v)) [k k k])", "true"),
+        ] {
+            assert_eq!(lisp.eval(form).unwrap(), expected, "{form}");
+            assert_eq!(lisp.global_refcount("k").unwrap(), k0, "{form} moved k's refcount");
+        }
+    }
+
+    #[test]
+    fn a_cons_record_holds_its_head_and_tail_once() {
+        // P2 (§8): the new `Cons` path through `cons`, for a typed tail and
+        // for the runtime choice on an `Any` tail.
+        let mut lisp = new_full_lisp();
+        lisp.eval(r#"(def h (str "a" "b"))"#).unwrap();
+        lisp.eval("(def tail [1 2 3])").unwrap();
+        let h0 = lisp.global_refcount("h").unwrap();
+        let t0 = lisp.global_refcount("tail").unwrap();
+        lisp.eval("(def c (cons h (seq tail)))").unwrap();
+        assert_eq!(lisp.global_refcount("h").unwrap(), h0 + 1);
+        assert_eq!(lisp.global_refcount("tail").unwrap(), t0 + 1);
+        for form in ["(first c)", "(rest c)", "(count c)", "(into [] c)", "(str c)", "(empty? c)", "(= c c)",
+                     "(first (cons h tail))", "(count (cons h (seq tail)))", "((fn [x t] (count (cons x t))) h tail)"] {
+            for _ in 0..3 {
+                lisp.eval(form).unwrap();
+            }
+            assert_eq!(lisp.global_refcount("h").unwrap(), h0 + 1, "{form} moved h's refcount");
+            assert_eq!(lisp.global_refcount("tail").unwrap(), t0 + 1, "{form} moved tail's refcount");
+        }
+        lisp.eval("(def c nil)").unwrap();
+        assert_eq!(lisp.global_refcount("h").unwrap(), h0);
+        assert_eq!(lisp.global_refcount("tail").unwrap(), t0);
     }
 }

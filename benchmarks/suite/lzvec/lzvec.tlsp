@@ -1,0 +1,5 @@
+;; lzvec — the typed eager collection the range hint recommends, built and
+;; consumed (lazy-seqs.md §6 "The eager arm", gate 23). Today the vector is
+;; a Vector<Any> copied once per element as it is built. With the eager arm
+;; of §6: a Vector<Int> appended to in place and read by index.
+(def main (fn [] (reduce + 0 (filter even? (map inc (into [] (range 20000)))))))

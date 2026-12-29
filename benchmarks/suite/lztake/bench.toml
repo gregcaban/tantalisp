@@ -1,0 +1,7 @@
+name = "lztake"
+tags = ["lazyseq"]
+expected = "110"
+warmup = 3
+iters = 10
+timeout_secs = 120
+status = "ok"

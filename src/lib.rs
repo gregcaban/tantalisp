@@ -40,16 +40,16 @@ use crate::{macro_expander::{MacroExpander, MacroFunction}, parser::SExpr};
 pub const MINIMAL_PRELUDE: &[&str] = &[
     // S0 — the base seq walk
     "defn", "swap!", "typed-atom",
-    "map-helper", "map",
-    "filter-helper", "filter",
+    "map-helper", "vec-map-loop", "map",
+    "filter-helper", "vec-filter-loop", "filter",
     "reduce", "length", "sum",
     "reverse-helper", "reverse",
     "append-helper", "append",
-    "take-helper", "take",
+    "take-helper", "vec-take-loop", "take",
     "drop-helper", "drop",
     "any-helper", "any",
     "all-helper", "all",
-    "range-helper", "range",
+    "range-all", "range-to", "range-from", "range-step", "range",
     // the later one-liners tests reach for
     "not", "inc", "dec",
     "second", "ffirst", "fnext",
@@ -221,10 +221,12 @@ impl<'l> Tantalisp<'l> {
         // declaration hits §14.3's same-namespace collision rule. Suppress it
         // here; --print-ir exists to show the USER's IR anyway.
         let saved_print_ir = std::mem::replace(&mut self.print_ir, false);
+        self.mark_library_loading();
         let result = self.eval_source(CORE_SOURCE);
         self.print_ir = saved_print_ir;
         self.namespaces.set_current(&saved);
         result.expect("core.tlsp failed to load — a build-level bug, not a user error");
+        self.mark_library_loaded();
     }
 
    pub fn repl(&mut self) -> Result<()> {
@@ -347,9 +349,18 @@ impl<'l> Tantalisp<'l> {
                 if defines_macro && expanded == SExpr::quoted(SExpr::empty()) {
                     return Ok(SExpr::empty().to_string());
                 }
+                cs.lints_reported.clear();
+                let is_def = matches!(&expanded,
+                    SExpr::List(xs) if matches!(xs.first(), Some(SExpr::Symbol(_, head)) if head == "def"));
                 lower_to_ir(cs, &mut self.namespaces, &[expanded], self.debug_mode)?;
 
-                codegen.repl_compile(jit, cs, tantalisp_ptr)
+                codegen.result_is_a_def = is_def;
+
+                let result = codegen.repl_compile(jit, cs, tantalisp_ptr);
+                if is_def && result.is_ok() {
+                    cs.promote_def_types();
+                }
+                result
             }
         }
 
@@ -395,6 +406,21 @@ impl<'l> Tantalisp<'l> {
         }
     }
 
+    /// Everything defined so far is the standard library: the sequence
+    /// lints leave it alone.
+    fn mark_library_loaded(&mut self) {
+        if let Backend::Jit { cs, .. } = &mut self.backend {
+            cs.library_fn_limit = cs.next_function_id;
+        }
+    }
+
+    /// While the standard library loads, nothing is user code.
+    fn mark_library_loading(&mut self) {
+        if let Backend::Jit { cs, .. } = &mut self.backend {
+            cs.library_fn_limit = u32::MAX;
+        }
+    }
+
     fn load_prelude(&mut self) -> Result<()> {
         self.load_prelude_filtered(None)
     }
@@ -420,13 +446,24 @@ impl<'l> Tantalisp<'l> {
                 // Same reason as load_core: the pre-pass would lower the
                 // prelude a second time, and --print-ir is for the user's IR.
                 let saved_print_ir = std::mem::replace(&mut self.print_ir, false);
+                self.mark_library_loading();
                 let result = match keep {
                     None => self.eval_source(&prelude_source).map(|_| ()),
                     Some(names) => self.eval_selected_forms(&prelude_source, names),
                 };
+                // The interpreter has no records (core.tlsp is JIT-only), so
+                // it keeps eager definitions of what the prelude builds on them.
+                let result = result.and_then(|_| match self.backend {
+                    Backend::Interpreted(_) => {
+                        const INTERPRETER_PRELUDE: &str = include_str!("../prelude-interp.tlsp");
+                        self.eval_source(INTERPRETER_PRELUDE).map(|_| ())
+                    }
+                    Backend::Jit { .. } => Ok(()),
+                });
                 self.print_ir = saved_print_ir;
                 self.namespaces.set_current(&saved);
                 result?;
+                self.mark_library_loaded();
                 println!("Loaded standard library from {}", prelude_path);
                 return Ok(());
             }
@@ -467,7 +504,7 @@ impl<'l> Tantalisp<'l> {
         let SExpr::List(items) = form else { return None };
         match &items[..] {
             [SExpr::Symbol(_, head), SExpr::Symbol(_, name), ..]
-                if head == "def" || head == "defn" || head == "defmacro" => Some(name),
+                if head == "def" || head == "defn" || head == "defmacro" || head == "def-arities" => Some(name),
             _ => None,
         }
     }

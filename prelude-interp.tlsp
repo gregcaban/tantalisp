@@ -1,0 +1,30 @@
+;; Interpreter mode keeps eager lists. core.tlsp does not load there, so the
+;; records behind the lazy sources and views do not exist: these definitions
+;; replace the ones in prelude.tlsp that would build them. Loaded after the
+;; prelude, under --interpreter only.
+(in-ns core)
+
+(defn lazy? [s] false)
+
+(defn doall [coll] coll)
+
+(defn range-step [start@Int end@Int step@Int]
+  (if (> step 0)
+    (if (>= start end) '() (cons start (range-step (+ start step) end step)))
+    (if (<= start end) '() (cons start (range-step (+ start step) end step)))))
+
+(defn range-from [start@Int end@Int] (range-step start end 1))
+
+(defn range-to [n@Int] (range-step 0 n 1))
+
+(defn into [to from] (into-helper to (seq from)))
+
+(defn map [f coll] (map-helper f (seq coll)))
+
+(defn filter [pred coll] (filter-helper pred (seq coll)))
+
+(defn take [n@Int coll] (take-helper n (seq coll)))
+
+(defn lazy [coll] coll)
+
+(defn unreduced [x] x)

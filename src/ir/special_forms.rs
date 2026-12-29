@@ -18,6 +18,10 @@ pub(crate) const PTR_SET: &str = "ptr-set!";
 pub(crate) const SET_BANG: &str = "set!";
 pub(crate) const NULL_PTR: &str = "NULL";
 pub(crate) const IN_NS: &str = "in-ns";
+/// `(def-arities name f0 f1 …)` — a direct call `(name a b)` is a call of
+/// whichever listed fixed-arity function takes that many arguments. `name`
+/// itself stays an ordinary (variadic) function for every other use.
+pub(crate) const DEF_ARITIES: &str = "def-arities";
 pub(crate) const NIL: &str = "nil";
 pub(crate) const AT_OP: &str = "@";
 pub(crate) const DEFTYPE: &str = "deftype";
@@ -57,7 +61,7 @@ pub(crate) const LOOP: &str = "loop";
 pub(crate) const RECUR: &str = "recur";
 /// `(deref a)`, which the reader also spells `@a`.
 pub(crate) const DEREF: &str = "deref";
-pub(crate) const SPECIAL_FORMS: &[&str] = &[IF, FN, DEF, LET, DO, LOOP, RECUR, DEFMACRO, IN_NS, NIL, QUOTE, AT_OP, DEFTYPE, DEFSUM, MATCH, DEFPROTOCOL, EXTEND_TYPE, NEW, SATISFIES, INFERRED_TYPE, FN_TYPE, MAKE_ARRAY, ARRAY, AGET, ASET, ALENGTH, DEFNATIVE, DEFNATIVESTRUCT, NATIVE_LOAD, PTR_DEREF, PTR_SET, SET_BANG, NULL_PTR];
+pub(crate) const SPECIAL_FORMS: &[&str] = &[IF, FN, DEF, LET, DO, LOOP, RECUR, DEFMACRO, IN_NS, DEF_ARITIES, NIL, QUOTE, AT_OP, DEFTYPE, DEFSUM, MATCH, DEFPROTOCOL, EXTEND_TYPE, NEW, SATISFIES, INFERRED_TYPE, FN_TYPE, MAKE_ARRAY, ARRAY, AGET, ASET, ALENGTH, DEFNATIVE, DEFNATIVESTRUCT, NATIVE_LOAD, PTR_DEREF, PTR_SET, SET_BANG, NULL_PTR];
 pub(crate) fn is_special_form(s: &str) -> bool {SPECIAL_FORMS.contains(&s)}
 pub(crate) fn is_quote(e: &SExpr) -> bool { matches!(e, SExpr::Symbol(_, q) if q == QUOTE)}
 pub(crate) fn is_if(e: &SExpr) -> bool { matches!(e, SExpr::Symbol(_, n) if n == IF)}
@@ -75,6 +79,7 @@ pub(crate) fn is_ptr_set(e: &SExpr) -> bool { matches!(e, SExpr::Symbol(_, n) if
 pub(crate) fn is_set_bang(e: &SExpr) -> bool { matches!(e, SExpr::Symbol(_, n) if n == SET_BANG)}
 pub(crate) fn is_null_ptr(e: &SExpr) -> bool { matches!(e, SExpr::Symbol(_, n) if n == NULL_PTR)}
 pub(crate) fn is_defmacro(e: &SExpr) -> bool { matches!(e, SExpr::Symbol(_, n) if n == DEFMACRO)}
+pub(crate) fn is_def_arities(e: &SExpr) -> bool { matches!(e, SExpr::Symbol(_, n) if n == DEF_ARITIES)}
 pub(crate) fn is_in_ns(e: &SExpr) -> bool { matches!(e, SExpr::Symbol(_, n) if n == IN_NS)}
 pub(crate) fn is_at_op(e: &SExpr) -> bool { matches!(e, SExpr::Symbol(_, at) if at == AT_OP)}
 pub(crate) fn is_nil(e: &SExpr) -> bool { matches!(e, SExpr::Symbol(_, n) if n == NIL)}

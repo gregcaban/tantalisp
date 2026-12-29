@@ -1,0 +1,5 @@
+;; lzfused — a full pass over a lazy source that ends in reduce
+;; (lazy-seqs.md §3.2, §10, gate 21). Today `(range n)` is a list and the
+;; pipeline builds two more. With the lazy arm: one loop over the range, no
+;; cursor, and untyped elements.
+(def main (fn [] (reduce + 0 (filter even? (map inc (range 20000))))))

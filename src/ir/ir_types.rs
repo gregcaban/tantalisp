@@ -1230,6 +1230,7 @@ pub enum Operator {
         // Polymorphic collection operations (runtime tag dispatch)
         Count,       // count: any collection or string → Int
         Conj,        // conj: add element (type-aware)
+        ConjOwned,
         First,       // first: first element or nil
         Rest,        // rest: remaining elements as list
         Get,         // get: by key/index, nil if missing
@@ -1254,6 +1255,9 @@ pub enum Operator {
         IsMap,
         IsVector,
         IsSet,
+        /// `(reduced? x)`: is `x` a `core/Reduced` record, the wrapper a
+        /// reducing function answers to stop its reduction.
+        IsReduced,
         // I/O
         Println,
         // `(type x)` — the runtime TAG of a value as a keyword (`:Int`,
@@ -1355,6 +1359,7 @@ pub(crate) const PRIMOP_NAMES: &[(&str, Operator)] = &[
     ("map?", Operator::IsMap),
     ("vector?", Operator::IsVector),
     ("set?", Operator::IsSet),
+    ("reduced?", Operator::IsReduced),
     // I/O
     ("println", Operator::Println),
     ("type", Operator::TypeName),
@@ -1519,11 +1524,11 @@ impl Operator {
             SetDifference => vec![Type::set_of_any(), Type::set_of_any()],
             // Polymorphic ops: first arg is any collection, no backward narrowing
             Count | EmptyQ | Seq | First | Rest => vec![Type::Any],
-            Conj => vec![Type::Any, Type::Any],
+            Conj | ConjOwned => vec![Type::Any, Type::Any],
             Get | ContainsQ | Nth => vec![Type::Any, Type::Any],
             Assoc => vec![Type::Any, Type::Any, Type::Any],
             IsSymbol | IsKeyword | IsString | IsList | IsNil | IsNumber | IsInt
-            | IsFloat | IsChar | IsBool | IsFn | IsMap | IsVector | IsSet => vec![Type::Any],
+            | IsFloat | IsChar | IsBool | IsFn | IsMap | IsVector | IsSet | IsReduced => vec![Type::Any],
             Println => vec![Type::Any],
             TypeName => vec![Type::Any],
             NanoTime => vec![],
@@ -1680,6 +1685,7 @@ impl Operator {
             "map?" => Some(Operator::IsMap),
             "vector?" => Some(Operator::IsVector),
             "set?" => Some(Operator::IsSet),
+            "reduced?" => Some(Operator::IsReduced),
             // I/O
             "println" => Some(Operator::Println),
             "type" => Some(Operator::TypeName),
@@ -1853,10 +1859,13 @@ impl Operator {
                     _ => Type::map_of_any(),
             },
             // WIDEN — note `cons`'s container is arg 1; every other op's is arg 0.
-            ListCons => arg(1).map(|c| c.with_elem(arg_or_any(0))).unwrap_or(Type::Any),
+            ListCons => match arg(1) {
+                Some(c @ (Type::List(_) | Type::Nil | Type::Bottom)) => c.with_elem(arg_or_any(0)),
+                _ => Type::Any,
+            },
 
             // WIDEN, Map explicit 
-            Conj => match arg(0) {
+            Conj | ConjOwned => match arg(0) {
                 Some(Type::Map(..)) => Type::map_of_any(),
                 Some(coll) => coll.with_elem(arg_or_any(1)),
                 None => Type::Any,
@@ -1877,7 +1886,9 @@ impl Operator {
             SetNew => Type::set(Type::join_all(arg_types.iter())),
             // concat/union take COLLECTIONS, so they fold their args' elements
             // rather than the args themselves. Erased inputs fold to `Any`, 
-            ListConcat => Type::list(Type::join_all(arg_types.iter().filter_map(Type::elem))),
+            ListConcat if arg_types.iter().all(|t| matches!(t, Type::List(_) | Type::Vector(_) | Type::Nil | Type::Bottom)) =>
+                Type::list(Type::join_all(arg_types.iter().filter_map(Type::elem))),
+            ListConcat => Type::Any,
             SetUnion | SetIntersection => Type::set(Type::join_all(arg_types.iter().filter_map(Type::elem))),
             MapNew => Type::map_type_from_elems(arg_types),
             MapKeys => arg(0).and_then(Type::map_key).cloned().map(Type::list)
@@ -1903,6 +1914,13 @@ impl Operator {
             IsSymbol | IsKeyword | IsString | IsList | IsNil | IsNumber | IsInt
             | IsFloat | IsChar | IsBool | IsFn | IsMap | IsVector | IsSet =>
                 arg(0).and_then(|ty| self.static_type_pred(ty)).map_or(Type::Bool, Type::BoolConst),
+            // A value that cannot be a record is not a Reduced. Which record
+            // a record is, is decided where the type table is at hand
+            // (`AbstractInterpreter::method_result_type`).
+            IsReduced => match arg(0).and_then(Type::possible_tags) {
+                Some(tags) if !tags.contains(&RuntimeTag::Record) => Type::BoolConst(false),
+                _ => Type::Bool,
+            },
             Println => Type::Any, // returns nil
             // A keyword. There is no `Type::Keyword` — keywords are `Any`
             // everywhere (`Constant::Keyword::ty()` says so too).
@@ -1933,7 +1951,7 @@ impl Operator {
         use Operator::*;
         match self {
             // -> *mut LispValLayout
-            Count | First | Rest | Seq | Get | Nth | Conj | ContainsQ
+            Count | First | Rest | Seq | Get | Nth | Conj | ConjOwned | ContainsQ
             | ListHead | RecordGetDyn | CharAt | TypeName
             | AtomNew | AtomDeref | AtomReset => Rep::Boxed,
             // everything else: rep follows the type

@@ -1,0 +1,4 @@
+;; lztake — take 10 from a long lazy pipeline, consumed by reduce
+;; (lazy-seqs.md §3.4, §6 "Early termination"). Today: the whole pass. With
+;; views: ten elements; with `reduced` (V4) the take is fused as well.
+(def main (fn [] (reduce + 0 (take 10 (filter even? (map inc (range 20000)))))))

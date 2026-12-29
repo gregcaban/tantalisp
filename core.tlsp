@@ -186,10 +186,17 @@
 
 ;; A seq PRINTS as the sequence of its remaining elements, not as a record —
 ;; the Show impl that unblocked the (seq vector) flip.
+;; An element inside a printed sequence, as a list prints it: a char in
+;; reader form and nil by name, where `str` gives the bare char and "".
+(def show-elem (fn [x]
+  (if (char? x)
+    (str "\\" x)
+    (if (nil? x) "nil" (str x)))))
+
 (def vecseq-elems-str (fn [s]
   (if (< (+ (.idx s) 1) (count (.v s)))
-    (str (nth (.v s) (.idx s)) " " (vecseq-elems-str (VecSeq. (.v s) (+ (.idx s) 1))))
-    (str (nth (.v s) (.idx s))))))
+    (str (show-elem (nth (.v s) (.idx s))) " " (vecseq-elems-str (VecSeq. (.v s) (+ (.idx s) 1))))
+    (show-elem (nth (.v s) (.idx s))))))
 
 (extend-type VecSeq Show
   (show [s] (if (< (.idx s) (count (.v s)))
@@ -204,9 +211,9 @@
 
 ;; ---- Strings as seqs (SP2): Char elements, byte-offset stepping ----
 ;;
-;; A string is its OWN seq (like a list): (seq s) is the string itself, so
-;; entry costs nothing and (first "ab") just works. Stepping hands off to
-;; StrSeq, a byte-offset cursor — (char-at s i) decodes the char at BYTE
+;; (seq s) is a StrSeq, a byte-offset cursor over the string's chars, and
+;; `first`, `rest` and `empty?` also work on the string itself, so
+;; (first "ab") just works. StrSeq steps by byte offset — (char-at s i) decodes the char at BYTE
 ;; offset i (it TRAPS past the end; (char-at s i nil) is the form that asks
 ;; rather than asserts), and the step size derives from the codepoint, so
 ;; stepping stays O(1) on multibyte text.
@@ -266,9 +273,11 @@
 
 ;; The flip: String replaces its builtin Intrinsic rows for seq/first/rest.
 (extend-type String (Seqable Char)
-  ;; A string is its own seq — total, so an empty string comes back as itself
-  ;; and `(empty? "")` is what reports it.
-  (seq [s] s))
+  ;; The seq of a string is a cursor over its chars, as in Clojure: it prints
+  ;; as `(\a \b)` and is `=` to the list of those chars, which the string
+  ;; itself is not. `first`, `rest` and `empty?` still work on the string
+  ;; directly (the rows below), so a walk need not allocate to start.
+  (seq [s] (StrSeq. s 0)))
 
 (extend-type String (Seq Char)
   (first [s] (char-at s 0))
@@ -277,6 +286,37 @@
                  (StrSeq. s (char-width c))
                  (StrSeq. s 0))))
   (empty? [s] (nil? (char-at s 0 nil))))
+
+;; ---- reduced: stopping a reduction early ----
+;;
+;; A reducing function answers `(reduced x)` to say "stop, the answer is x".
+;; EVERY `reduce-internal` loop, the ones below and the ones a user type
+;; brings, must check what the reducing function answered and stop on it:
+;;
+;;   (let [a (rf acc x)]
+;;     (if (reduced? a) (unreduced a) <go on with a>))
+;;
+;; and answer the value inside, never the wrapper. A loop that does not check
+;; runs to the end of its collection, which is forever under
+;; `(take 5 (map f an-infinite-seq))`.
+;;
+;; `reduced?` is a builtin predicate, like `int?`. In a loop whose accumulator
+;; type is known not to be a Reduced (`(reduce + 0 xs)`) it is decided during
+;; inference and nothing of it is compiled; on an untyped accumulator it is a
+;; tag and type-id compare.
+;;
+;; A row that reduces in two steps (first one part, then another with the
+;; same reducing function) has to know whether the first was stopped. It
+;; hands `(preserving-reduced rf)` to the first part: a stop comes back still
+;; wrapped once.
+(deftype Reduced [val])
+
+(def reduced (fn [x] (Reduced. x)))
+
+(def unreduced (fn [x] (if (reduced? x) (.val x) x)))
+
+(def preserving-reduced (fn [rf]
+  (fn [acc x] (let [r (rf acc x)] (if (reduced? r) (reduced r) r)))))
 
 ;; ---- Reducible impls (SP3): internal iteration, THE perf backbone ----
 ;;
@@ -290,7 +330,8 @@
 (def reduce-seq-walk (fn [f acc s]
   (if (empty? s)
     acc
-    (reduce-seq-walk f (f acc (first s)) (rest s)))))
+    (let [a (f acc (first s))]
+      (if (reduced? a) (unreduced a) (reduce-seq-walk f a (rest s)))))))
 
 (extend-type Any (Reducible Any)
   (reduce-internal [c f init] (reduce-seq-walk f init (seq c))))
@@ -302,7 +343,8 @@
 ;; Vector: index loop — no VecSeq allocation per step.
 (def vec-reduce-loop (fn [v f acc i n]
   (if (< i n)
-    (vec-reduce-loop v f (f acc (nth v i)) (+ i 1) n)
+    (let [a (f acc (nth v i))]
+      (if (reduced? a) (unreduced a) (vec-reduce-loop v f a (+ i 1) n)))
     acc)))
 
 (extend-type Vector (Reducible Any)
@@ -312,7 +354,8 @@
 (def str-reduce-loop (fn [s f acc i]
   (let [ch (char-at s i nil)]
     (if ch
-      (str-reduce-loop s f (f acc ch) (+ i (char-width ch)))
+      (let [a (f acc ch)]
+        (if (reduced? a) (unreduced a) (str-reduce-loop s f a (+ i (char-width ch)))))
       acc))))
 
 (extend-type String (Reducible Char)
@@ -324,7 +367,8 @@
 ;; element type — Array is invariant.
 (def arr-reduce-loop (fn [a f acc i n]
   (if (< i n)
-    (arr-reduce-loop a f (f acc (aget a i)) (+ i 1) n)
+    (let [r (f acc (aget a i))]
+      (if (reduced? r) (unreduced r) (arr-reduce-loop a f r (+ i 1) n)))
     acc)))
 
 (extend-type (Array Int) (Reducible Int)
@@ -335,3 +379,1041 @@
   (reduce-internal [c f init] (arr-reduce-loop c f init 0 (alength c))))
 (extend-type (Array Bool) (Reducible Bool)
   (reduce-internal [c f init] (arr-reduce-loop c f init 0 (alength c))))
+
+(deftype Cons [head tail])
+
+(extend-type Cons (Seq Any)
+  (first  [c] (.head c))
+  (rest   [c] (seq (.tail c)))
+  (empty? [c] false))
+
+(extend-type Cons (Seqable Any)
+  (seq [c] c))
+
+;; ===========================================================================
+;; Sequences that are records (proposals/lazy-seqs.md)
+;; ===========================================================================
+;;
+;; A record whose type has its own `first` row is a SEQUENCE to the runtime:
+;;
+;;   - it prints as its elements, through `seq-show` below, unless the type
+;;     has a Show row of its own;
+;;   - `(count r)` is its number of elements, through `seq-count` below,
+;;     unless the type has a Counted row of its own (deftype's automatic row
+;;     answers the field count for every other record);
+;;   - `=` compares it element by element with a list, a vector or another
+;;     sequence record;
+;;   - `(nth r i)` walks it (the Indexed row of Any above).
+;;
+;; The three protocols below exist so that the runtime can call these walks
+;; by name; they are not meant to be extended.
+
+;; `limit` stops the walk early (the REPL's echo of a result); -1 walks to
+;; the end.
+(def seq-show-loop (fn [s n@Int limit@Int acc]
+  (if (empty? s)
+    (str acc ")")
+    (if (= n limit)
+      (str acc " ...)")
+      (seq-show-loop (rest s) (+ n 1) limit (if (= n 0) (str acc (show-elem (first s))) (str acc " " (show-elem (first s)))))))))
+
+(defprotocol SeqShow (seq-show [s] String))
+(extend-type Any SeqShow (seq-show [s] (seq-show-loop (seq s) 0 -1 "(")))
+
+(defprotocol ReplShow (repl-show [s] String))
+(extend-type Any ReplShow (repl-show [s] (seq-show-loop (seq s) 0 100 "(")))
+
+(defprotocol SeqCount (seq-count [s] Int))
+(extend-type Any SeqCount (seq-count [s] (reduce-internal s (fn [n x] (+ n 1)) 0)))
+
+;; ---- Which sequences are lazy ----
+;;
+;; A sequence function is lazy when its argument is: handed a value whose
+;; type answers true here it builds a view and does no work; handed anything
+;; else it runs at once and answers a list. Every row's body is a literal, so
+;; when the argument's type is known the question is decided during inference
+;; and the arm not taken is pruned. A user type becomes lazy with one row:
+;;
+;;   (extend-type MySeq IsLazy (lazy? [s] true))
+(defprotocol IsLazy (lazy? [s] Bool))
+(extend-type Any IsLazy (lazy? [s] false))
+
+;; A Cons is lazy, because its tail may be.
+(extend-type Cons IsLazy (lazy? [s] true))
+
+;; `nth` on anything without an Indexed row of its own walks its seq. A lazy
+;; seq is reduced instead, stopping at the element: over a view that is the
+;; source's own loop.
+(def nth-walk (fn [s i@Int]
+  (if (empty? s)
+    (error "nth: index out of range")
+    (if (<= i 0) (first s) (nth-walk (rest s) (- i 1))))))
+
+;; The countdown atom doubles as the "nothing found" answer: no element is it.
+(def nth-reduce (fn [c i@Int]
+  (if (< i 0)
+    (error "nth: index out of range")
+    (let [k (atom i)
+          r (reduce-internal c
+              (fn [acc x]
+                (let [j (deref k)]
+                  (if (= j 0) (reduced x) (do (reset! k (- j 1)) acc))))
+              k)]
+      (if (= r k) (error "nth: index out of range") r)))))
+
+(extend-type Any (Indexed Any)
+  (nth [c i] (if (lazy? c) (nth-reduce c i) (nth-walk (seq c) i))))
+
+;; ---- doall: a realized sequence ----
+;;
+;; A collection is itself. Anything else that can be reduced (a view, a
+;; cursor, a source) answers a new list of its elements, built by one
+;; reduction: a view cannot be realized in place, so `(doall v)` is used for
+;; its result.
+(def seq-list-reverse (fn [s acc]
+  (if (empty? s) acc (seq-list-reverse (rest s) (cons (first s) acc)))))
+
+(def seq-list (fn [c]
+  (seq-list-reverse (reduce-internal c (fn [acc x] (cons x acc)) '()) '())))
+
+(defprotocol Doall (doall [s] Any))
+(extend-type Any Doall
+  (doall [c]
+    (if (list? c) c
+      (if (vector? c) c
+        (if (map? c) c
+          (if (set? c) c
+            (if (string? c) c
+              (if (nil? c) c
+                (seq-list c)))))))))
+
+;; ---- Sources: cursors with their own types ----
+;;
+;; A source is its own seq. `rest` builds the next cursor; `reduce` does not
+;; touch the record and runs a counted loop.
+
+;; (range n), (range a b), (range a b step)
+(deftype Range [i@Int end@Int step@Int])
+
+(def range-up (fn [i@Int end@Int step@Int rf acc]
+  (if (< i end)
+    (let [a (rf acc i)]
+      (if (reduced? a) (unreduced a) (range-up (+ i step) end step rf a)))
+    acc)))
+
+(def range-down (fn [i@Int end@Int step@Int rf acc]
+  (if (> i end)
+    (let [a (rf acc i)]
+      (if (reduced? a) (unreduced a) (range-down (+ i step) end step rf a)))
+    acc)))
+
+(extend-type Range
+  IsLazy (lazy? [s] true)
+  (Seqable Int) (seq [s] s)
+  (Seq Int)
+    ;; `error` does not return, but its type is Any, which would make this
+    ;; row answer Any: the arm ends in the Int it never reaches.
+    (first  [s] (if (if (> (.step s) 0) (>= (.i s) (.end s)) (<= (.i s) (.end s)))
+                  (do (error "first: the sequence is empty") (.i s))
+                  (.i s)))
+    (rest   [s] (Range. (+ (.i s) (.step s)) (.end s) (.step s)))
+    (empty? [s] (if (> (.step s) 0) (>= (.i s) (.end s)) (<= (.i s) (.end s))))
+  (Reducible Int)
+    (reduce-internal [r rf init]
+      (if (> (.step r) 0)
+        (range-up (.i r) (.end r) (.step r) rf init)
+        (range-down (.i r) (.end r) (.step r) rf init)))
+  (Counted Any)
+    (count [r]
+      (if (> (.step r) 0)
+        (if (< (.i r) (.end r)) (/ (+ (- (.end r) (.i r)) (- (.step r) 1)) (.step r)) 0)
+        (if (> (.i r) (.end r)) (/ (- (- (.i r) (.end r)) (+ (.step r) 1)) (- 0 (.step r))) 0))))
+
+;; (doall (range n)) is a List<Int>: consed from the last element back, so
+;; the loop is typed and uses constant stack.
+(def range-list (fn [x@Int n@Int step@Int acc@'(Int)]
+  (if (> n 0) (range-list (- x step) (- n 1) step (cons x acc)) acc)))
+
+(extend-type Range Doall
+  (doall [r]
+    (let [n (count r)]
+      (range-list (+ (.i r) (* (- n 1) (.step r))) n (.step r) '()))))
+
+;; (range): 0, 1, 2, …
+(deftype Naturals [i@Int step@Int])
+
+(def naturals-loop (fn [i@Int step@Int rf acc]
+  (let [a (rf acc i)]
+    (if (reduced? a) (unreduced a) (naturals-loop (+ i step) step rf a)))))
+
+(extend-type Naturals
+  IsLazy (lazy? [s] true)
+  (Seqable Int) (seq [s] s)
+  (Seq Int)
+    (first  [s] (.i s))
+    (rest   [s] (Naturals. (+ (.i s) (.step s)) (.step s)))
+    (empty? [s] false)
+  (Reducible Int)
+    (reduce-internal [r rf init] (naturals-loop (.i r) (.step r) rf init)))
+
+;; (iterate f x): x, (f x), (f (f x)), … `f` must be free of side effects:
+;; nothing is remembered, so `rest` on one cursor twice calls `f` twice.
+(deftype Iterate [f x])
+
+(def iterate-loop (fn [f x rf acc]
+  (let [a (rf acc x)]
+    (if (reduced? a) (unreduced a) (iterate-loop f (f x) rf a)))))
+
+(extend-type Iterate
+  IsLazy (lazy? [s] true)
+  (Seqable Any) (seq [s] s)
+  (Seq Any)
+    (first  [s] (.x s))
+    (rest   [s] (Iterate. (.f s) ((.f s) (.x s))))
+    (empty? [s] false)
+  (Reducible Any)
+    (reduce-internal [r rf init] (iterate-loop (.f r) (.x r) rf init)))
+
+;; (repeat x) and (repeat-n n x). `n` is the number of elements left; a
+;; negative `n` is the unbounded one.
+(deftype Repeat [x n@Int])
+
+(def repeat-loop (fn [x n@Int rf acc]
+  (if (= n 0)
+    acc
+    (let [a (rf acc x)]
+      (if (reduced? a) (unreduced a) (repeat-loop x (if (> n 0) (- n 1) n) rf a))))))
+
+(extend-type Repeat
+  IsLazy (lazy? [s] true)
+  (Seqable Any) (seq [s] s)
+  (Seq Any)
+    (first  [s] (if (= (.n s) 0) (error "first: the sequence is empty") (.x s)))
+    (rest   [s] (Repeat. (.x s) (if (> (.n s) 0) (- (.n s) 1) (.n s))))
+    (empty? [s] (= (.n s) 0))
+  (Reducible Any)
+    (reduce-internal [r rf init] (repeat-loop (.x r) (.n r) rf init))
+  (Counted Any)
+    (count [r] (if (< (.n r) 0) (error "count: (repeat x) has no end") (.n r))))
+
+;; (cycle coll). `s` is where the cursor stands in `coll`'s seq and is never
+;; empty: `rest` starts again from `coll` when it runs out.
+(deftype Cycle [coll s])
+
+;; `rf` here is a preserving one: a pass that was stopped answers a Reduced.
+(def cycle-loop (fn [coll rf acc]
+  (let [a (reduce-internal coll rf acc)]
+    (if (reduced? a) (unreduced a) (cycle-loop coll rf a)))))
+
+(extend-type Cycle
+  IsLazy (lazy? [s] true)
+  (Seqable Any) (seq [s] s)
+  (Seq Any)
+    (first  [c] (first (.s c)))
+    (rest   [c] (let [r (rest (.s c))]
+                  (if (empty? r)
+                    (Cycle. (.coll c) (seq (.coll c)))
+                    (Cycle. (.coll c) r))))
+    (empty? [c] false)
+  (Reducible Any)
+    (reduce-internal [c rf init]
+      (let [rf2 (preserving-reduced rf)
+            a (reduce-internal (.s c) rf2 init)]
+        (if (reduced? a) (unreduced a) (cycle-loop (.coll c) rf2 a)))))
+
+;; ---- Views: what a sequence function answers for a lazy seq ----
+;;
+;; A view is a small immutable record holding the function and the source.
+;; Building one calls nothing, not even `(seq source)`. It does not remember:
+;; walking it computes each element as it goes, and walking it twice computes
+;; twice. `(doall v)` is the realized list; `(lazy-seq v)` remembers lazily.
+;;
+;; A view is a description and its seq is a CURSOR, the relationship Vector
+;; and VecSeq have. `(seq view)` builds the cursor; the view's own
+;; first/rest/empty? rows go through a fresh one, so a hand-written walk
+;; should start from `(seq coll)`, as every consumer in the prelude does.
+;;
+;; `reduce` over a view is a loop over its SOURCE: the Reducible row composes
+;; the view's function into the reducing function and hands the reduction
+;; on, so a pipeline that ends in reduce, into, count, doall or doseq steps
+;; no cursor and builds no intermediate sequence. A view with no Reducible
+;; row of its own (two sources, or a stop that needs `reduced`) is reduced by
+;; stepping its cursor, through the row of Any.
+
+;; Whether `(count s)` is known to end: false for a lazy seq unless its type
+;; says otherwise.
+(defprotocol CountKnown (count-known? [s] Bool))
+(extend-type Any CountKnown (count-known? [s] (if (lazy? s) false true)))
+(extend-type Range CountKnown (count-known? [s] true))
+(extend-type Repeat CountKnown (count-known? [s] (>= (.n s) 0)))
+
+;; A VecSeq reduces by index from where it stands.
+(extend-type VecSeq (Reducible Any)
+  (reduce-internal [s f init] (vec-reduce-loop (.v s) f init (.idx s) (count (.v s)))))
+
+;; A Cons hands the reduction on to its tail.
+(extend-type Cons (Reducible Any)
+  (reduce-internal [c rf init]
+    (let [a (rf init (.head c))]
+      (if (reduced? a) (unreduced a) (reduce-internal (.tail c) rf a)))))
+
+;; (lazy coll): a pass-through view over an eager collection's seq. Its only
+;; job is to answer true to `lazy?`, so what is built on it is a view.
+(deftype Lazy [s])
+
+(extend-type Lazy
+  IsLazy (lazy? [l] true)
+  CountKnown (count-known? [l] true)
+  (Seqable Any) (seq [l] l)
+  (Seq Any)
+    (first  [l] (first (.s l)))
+    (rest   [l] (Lazy. (rest (.s l))))
+    (empty? [l] (empty? (.s l)))
+  (Reducible Any)
+    (reduce-internal [l rf init] (reduce-internal (.s l) rf init))
+  (Counted Any)
+    (count [l] (count (.s l))))
+
+;; ---- map ----
+
+(deftype Mapped [f coll])
+(deftype MappedSeq [f s])
+
+(extend-type MappedSeq
+  IsLazy (lazy? [c] true)
+  CountKnown (count-known? [c] (count-known? (.s c)))
+  (Seqable Any) (seq [c] c)
+  (Seq Any)
+    (first  [c] ((.f c) (first (.s c))))
+    (rest   [c] (MappedSeq. (.f c) (rest (.s c))))
+    (empty? [c] (empty? (.s c)))
+  (Reducible Any)
+    (reduce-internal [c rf init]
+      (let [f (.f c)] (reduce-internal (.s c) (fn [acc x] (rf acc (f x))) init)))
+  (Counted Any)
+    (count [c] (count (.s c))))
+
+(extend-type Mapped
+  IsLazy (lazy? [m] true)
+  CountKnown (count-known? [m] (count-known? (.coll m)))
+  (Seqable Any) (seq [m] (MappedSeq. (.f m) (seq (.coll m))))
+  (Seq Any)
+    (first  [m] ((.f m) (first (seq (.coll m)))))
+    (rest   [m] (MappedSeq. (.f m) (rest (seq (.coll m)))))
+    (empty? [m] (empty? (seq (.coll m))))
+  (Reducible Any)
+    (reduce-internal [m rf init]
+      (let [f (.f m)] (reduce-internal (.coll m) (fn [acc x] (rf acc (f x))) init)))
+  (Counted Any)
+    (count [m] (count (.coll m))))
+
+;; (map2 f a b): two collections, stopping at the shorter.
+(deftype Mapped2 [f a b])
+(deftype Mapped2Seq [f a b])
+
+(extend-type Mapped2Seq
+  IsLazy (lazy? [c] true)
+  (Seqable Any) (seq [c] c)
+  (Seq Any)
+    (first  [c] ((.f c) (first (.a c)) (first (.b c))))
+    (rest   [c] (Mapped2Seq. (.f c) (rest (.a c)) (rest (.b c))))
+    (empty? [c] (if (empty? (.a c)) true (empty? (.b c)))))
+
+(extend-type Mapped2
+  IsLazy (lazy? [m] true)
+  (Seqable Any) (seq [m] (Mapped2Seq. (.f m) (seq (.a m)) (seq (.b m))))
+  (Seq Any)
+    (first  [m] (first (seq m)))
+    (rest   [m] (rest (seq m)))
+    (empty? [m] (empty? (seq m))))
+
+;; (map-indexed f coll)
+(deftype MapIndexed [f coll])
+(deftype MapIndexedSeq [f i@Int s])
+
+(extend-type MapIndexedSeq
+  IsLazy (lazy? [c] true)
+  (Seqable Any) (seq [c] c)
+  (Seq Any)
+    (first  [c] ((.f c) (.i c) (first (.s c))))
+    (rest   [c] (MapIndexedSeq. (.f c) (+ (.i c) 1) (rest (.s c))))
+    (empty? [c] (empty? (.s c))))
+
+(extend-type MapIndexed
+  IsLazy (lazy? [m] true)
+  (Seqable Any) (seq [m] (MapIndexedSeq. (.f m) 0 (seq (.coll m))))
+  (Seq Any)
+    (first  [m] (first (seq m)))
+    (rest   [m] (rest (seq m)))
+    (empty? [m] (empty? (seq m)))
+  (Reducible Any)
+    (reduce-internal [m rf init]
+      (let [f (.f m)
+            k (atom 0)]
+        (reduce-internal (.coll m)
+          (fn [acc x] (let [i (deref k)] (reset! k (+ i 1)) (rf acc (f i x))))
+          init))))
+
+;; ---- filter ----
+;;
+;; The `(@ … FilteredSeq)` on the calls of filter-skip below says what it
+;; always answers: called with a record's fields its arguments are untyped,
+;; and the result of such a call would otherwise be unknown too.
+;;
+;; A FilteredSeq holds the element it stands on: `x` passed `pred`, and `s`
+;; is the source cursor at that element. So a walk calls `pred` once per
+;; source element and never asks the source for the same `first` twice.
+;; Positioning (filter-skip) happens in `seq` and in `rest`, never in
+;; `filter`, and is a loop: a long run of rejected elements uses no stack.
+
+(deftype Filtered [pred coll])
+(deftype FilteredSeq [pred x s live@Bool])
+
+(def filter-skip (fn [pred s]
+  (if (empty? s)
+    (FilteredSeq. pred nil s false)
+    (let [x (first s)]
+      (if (pred x)
+        (FilteredSeq. pred x s true)
+        (filter-skip pred (rest s)))))))
+
+(extend-type FilteredSeq
+  IsLazy (lazy? [c] true)
+  (Seqable Any) (seq [c] c)
+  (Seq Any)
+    (first  [c] (if (.live c) (.x c) (error "first: the sequence is empty")))
+    (rest   [c] (if (.live c) (@ (filter-skip (.pred c) (rest (.s c))) FilteredSeq) c))
+    (empty? [c] (if (.live c) false true))
+  (Reducible Any)
+    (reduce-internal [c rf init]
+      (if (.live c)
+        (let [pred (.pred c)
+              a (rf init (.x c))]
+          (if (reduced? a)
+            (unreduced a)
+            (reduce-internal (rest (.s c)) (fn [acc x] (if (pred x) (rf acc x) acc)) a)))
+        init)))
+
+(extend-type Filtered
+  IsLazy (lazy? [v] true)
+  (Seqable Any) (seq [v] (@ (filter-skip (.pred v) (seq (.coll v))) FilteredSeq))
+  (Seq Any)
+    (first  [v] (first (seq v)))
+    (rest   [v] (rest (seq v)))
+    (empty? [v] (empty? (seq v)))
+  (Reducible Any)
+    (reduce-internal [v rf init]
+      (let [pred (.pred v)]
+        (reduce-internal (.coll v) (fn [acc x] (if (pred x) (rf acc x) acc)) init))))
+
+;; ---- take, drop ----
+;;
+;; A TakenSeq never steps its source past the last element it yields:
+;; `(take 1 (filter p (range)))` answers although `p` holds only once.
+
+(deftype Taken [n@Int coll])
+(deftype TakenSeq [n@Int s])
+
+(extend-type TakenSeq
+  IsLazy (lazy? [c] true)
+  CountKnown (count-known? [c] true)
+  (Seqable Any) (seq [c] c)
+  (Seq Any)
+    (first  [c] (if (> (.n c) 0) (first (.s c)) (error "first: the sequence is empty")))
+    (rest   [c] (if (> (.n c) 1)
+                  (TakenSeq. (- (.n c) 1) (rest (.s c)))
+                  (TakenSeq. 0 (.s c))))
+    (empty? [c] (if (> (.n c) 0) (empty? (.s c)) true))
+  (Counted Any)
+    (count [c]
+      (if (> (.n c) 0)
+        (if (count-known? (.s c))
+          (let [k (count (.s c))] (if (< k (.n c)) k (.n c)))
+          (seq-count c))
+        0)))
+
+(extend-type Taken
+  IsLazy (lazy? [t] true)
+  CountKnown (count-known? [t] true)
+  (Seqable Any) (seq [t] (TakenSeq. (.n t) (seq (.coll t))))
+  (Seq Any)
+    (first  [t] (first (seq t)))
+    (rest   [t] (rest (seq t)))
+    (empty? [t] (empty? (seq t)))
+  ;; A countdown threaded through the reducing function: the element that
+  ;; brings it to zero is the last one the source's loop hands out.
+  (Reducible Any)
+    (reduce-internal [t rf init]
+      (if (> (.n t) 0)
+        (let [left (atom (.n t))]
+          (reduce-internal (.coll t)
+            (fn [acc x]
+              (let [k (deref left)
+                    r (rf acc x)]
+                (reset! left (- k 1))
+                (if (> k 1) r (if (reduced? r) r (reduced r)))))
+            init))
+        init))
+  (Counted Any)
+    (count [t]
+      (if (> (.n t) 0)
+        (if (count-known? (.coll t))
+          (let [k (count (.coll t))] (if (< k (.n t)) k (.n t)))
+          (reduce-internal t (fn [n x] (+ n 1)) 0))
+        0)))
+
+(def drop-loop (fn [n@Int s]
+  (if (> n 0)
+    (if (empty? s) s (drop-loop (- n 1) (rest s)))
+    s)))
+
+;; The seq of a Dropped is its source's cursor, n steps on.
+(deftype Dropped [n@Int coll])
+
+(extend-type Dropped
+  IsLazy (lazy? [d] true)
+  (Seqable Any) (seq [d] (drop-loop (.n d) (seq (.coll d))))
+  (Seq Any)
+    (first  [d] (first (seq d)))
+    (rest   [d] (rest (seq d)))
+    (empty? [d] (empty? (seq d)))
+  (Reducible Any)
+    (reduce-internal [d rf init]
+      (let [left (atom (.n d))]
+        (reduce-internal (.coll d)
+          (fn [acc x]
+            (let [k (deref left)]
+              (if (> k 0) (do (reset! left (- k 1)) acc) (rf acc x))))
+          init))))
+
+;; ---- take-while, drop-while, take-nth ----
+
+(deftype TakenWhile [pred coll])
+(deftype TakenWhileSeq [pred x s live@Bool])
+
+(def take-while-at (fn [pred s]
+  (if (empty? s)
+    (TakenWhileSeq. pred nil s false)
+    (let [x (first s)]
+      (if (pred x)
+        (TakenWhileSeq. pred x s true)
+        (TakenWhileSeq. pred nil s false))))))
+
+(extend-type TakenWhileSeq
+  IsLazy (lazy? [c] true)
+  (Seqable Any) (seq [c] c)
+  (Seq Any)
+    (first  [c] (if (.live c) (.x c) (error "first: the sequence is empty")))
+    (rest   [c] (if (.live c) (@ (take-while-at (.pred c) (rest (.s c))) TakenWhileSeq) c))
+    (empty? [c] (if (.live c) false true)))
+
+(extend-type TakenWhile
+  IsLazy (lazy? [t] true)
+  (Seqable Any) (seq [t] (@ (take-while-at (.pred t) (seq (.coll t))) TakenWhileSeq))
+  (Seq Any)
+    (first  [t] (first (seq t)))
+    (rest   [t] (rest (seq t)))
+    (empty? [t] (empty? (seq t)))
+  (Reducible Any)
+    (reduce-internal [t rf init]
+      (let [pred (.pred t)]
+        (reduce-internal (.coll t) (fn [acc x] (if (pred x) (rf acc x) (reduced acc))) init))))
+
+(deftype DroppedWhile [pred coll])
+
+;; The first element that fails `pred` has been computed to test it, so it
+;; is kept: the answer is that element consed onto the rest of the source.
+(def drop-while-skip (fn [pred s]
+  (if (empty? s)
+    s
+    (let [x (first s)]
+      (if (pred x)
+        (drop-while-skip pred (rest s))
+        (Cons. x (Dropped. 1 s)))))))
+
+(extend-type DroppedWhile
+  IsLazy (lazy? [d] true)
+  (Seqable Any) (seq [d] (drop-while-skip (.pred d) (seq (.coll d))))
+  (Seq Any)
+    (first  [d] (first (seq d)))
+    (rest   [d] (rest (seq d)))
+    (empty? [d] (empty? (seq d)))
+  (Reducible Any)
+    (reduce-internal [d rf init]
+      (let [pred (.pred d)
+            dropping (atom true)]
+        (reduce-internal (.coll d)
+          (fn [acc x]
+            (if (deref dropping)
+              (if (pred x) acc (do (reset! dropping false) (rf acc x)))
+              (rf acc x)))
+          init))))
+
+(deftype TakeNth [n@Int coll])
+(deftype TakeNthSeq [n@Int s])
+
+(extend-type TakeNthSeq
+  IsLazy (lazy? [c] true)
+  (Seqable Any) (seq [c] c)
+  (Seq Any)
+    (first  [c] (first (.s c)))
+    (rest   [c] (TakeNthSeq. (.n c) (drop-loop (.n c) (.s c))))
+    (empty? [c] (empty? (.s c))))
+
+(extend-type TakeNth
+  IsLazy (lazy? [t] true)
+  (Seqable Any) (seq [t] (TakeNthSeq. (.n t) (seq (.coll t))))
+  (Seq Any)
+    (first  [t] (first (seq t)))
+    (rest   [t] (rest (seq t)))
+    (empty? [t] (empty? (seq t)))
+  (Reducible Any)
+    (reduce-internal [t rf init]
+      (let [n (.n t)
+            k (atom 0)]
+        (reduce-internal (.coll t)
+          (fn [acc x]
+            (let [i (deref k)]
+              (reset! k (+ i 1))
+              (if (= (mod i n) 0) (rf acc x) acc)))
+          init))))
+
+;; ---- concat, mapcat ----
+;;
+;; `concat` is a primop: with a lazy seq among its arguments the runtime
+;; answers a right-nested chain of Concat records and walks nothing.
+
+(deftype Concat [a b])
+(deftype ConcatSeq [s b])
+
+;; `s` is never empty in a ConcatSeq: when it runs out the answer is the seq
+;; of `b`.
+(def concat-at (fn [s b]
+  (if (empty? s) (seq b) (ConcatSeq. s b))))
+
+(extend-type ConcatSeq
+  IsLazy (lazy? [c] true)
+  (Seqable Any) (seq [c] c)
+  (Seq Any)
+    (first  [c] (first (.s c)))
+    (rest   [c] (concat-at (rest (.s c)) (.b c)))
+    (empty? [c] false)
+  (Reducible Any)
+    (reduce-internal [c rf init]
+      (let [a (reduce-internal (.s c) (preserving-reduced rf) init)]
+        (if (reduced? a) (unreduced a) (reduce-internal (.b c) rf a)))))
+
+(extend-type Concat
+  IsLazy (lazy? [c] true)
+  (Seqable Any) (seq [c] (concat-at (seq (.a c)) (.b c)))
+  (Seq Any)
+    (first  [c] (first (seq c)))
+    (rest   [c] (rest (seq c)))
+    (empty? [c] (empty? (seq c)))
+  (Reducible Any)
+    (reduce-internal [c rf init]
+      (let [a (reduce-internal (.a c) (preserving-reduced rf) init)]
+        (if (reduced? a) (unreduced a) (reduce-internal (.b c) rf a)))))
+
+;; A MapcatSeq stands in `inner`, the seq of `(f (first outer))`. `outer` is
+;; stepped only when `inner` runs out, so both may be without end.
+(deftype Mapcat [f coll])
+(deftype MapcatSeq [f inner outer])
+
+(def mapcat-at (fn [f inner outer]
+  (if (empty? inner)
+    (let [o (rest outer)]
+      (if (empty? o)
+        (MapcatSeq. f inner o)
+        (mapcat-at f (seq (f (first o))) o)))
+    (MapcatSeq. f inner outer))))
+
+(extend-type MapcatSeq
+  IsLazy (lazy? [c] true)
+  (Seqable Any) (seq [c] c)
+  (Seq Any)
+    (first  [c] (first (.inner c)))
+    (rest   [c] (@ (mapcat-at (.f c) (rest (.inner c)) (.outer c)) MapcatSeq))
+    (empty? [c] (empty? (.inner c))))
+
+(extend-type Mapcat
+  IsLazy (lazy? [m] true)
+  (Seqable Any)
+    (seq [m]
+      (let [outer (seq (.coll m))]
+        (if (empty? outer)
+          (MapcatSeq. (.f m) '() outer)
+          (mapcat-at (.f m) (seq ((.f m) (first outer))) outer))))
+  (Seq Any)
+    (first  [m] (first (seq m)))
+    (rest   [m] (rest (seq m)))
+    (empty? [m] (empty? (seq m)))
+  (Reducible Any)
+    (reduce-internal [m rf init]
+      (let [f (.f m)
+            rf2 (preserving-reduced rf)]
+        (reduce-internal (.coll m) (fn [acc x] (reduce-internal (f x) rf2 acc)) init))))
+
+;; ---- interleave, interpose ----
+
+(deftype Interleaved [a b])
+(deftype InterleavedSeq [a b second@Bool])
+
+(extend-type InterleavedSeq
+  IsLazy (lazy? [c] true)
+  (Seqable Any) (seq [c] c)
+  (Seq Any)
+    (first  [c] (if (.second c) (first (.b c)) (first (.a c))))
+    (rest   [c] (if (.second c)
+                  (InterleavedSeq. (rest (.a c)) (rest (.b c)) false)
+                  (InterleavedSeq. (.a c) (.b c) true)))
+    (empty? [c] (if (.second c) false (if (empty? (.a c)) true (empty? (.b c))))))
+
+(extend-type Interleaved
+  IsLazy (lazy? [v] true)
+  (Seqable Any) (seq [v] (InterleavedSeq. (seq (.a v)) (seq (.b v)) false))
+  (Seq Any)
+    (first  [v] (first (seq v)))
+    (rest   [v] (rest (seq v)))
+    (empty? [v] (empty? (seq v))))
+
+(deftype Interposed [sep coll])
+(deftype InterposedSeq [sep s at-sep@Bool])
+
+(extend-type InterposedSeq
+  IsLazy (lazy? [c] true)
+  (Seqable Any) (seq [c] c)
+  (Seq Any)
+    (first  [c] (if (.at-sep c) (.sep c) (first (.s c))))
+    (rest   [c] (if (.at-sep c)
+                  (InterposedSeq. (.sep c) (.s c) false)
+                  (InterposedSeq. (.sep c) (rest (.s c)) true)))
+    (empty? [c] (empty? (.s c))))
+
+(extend-type Interposed
+  IsLazy (lazy? [v] true)
+  (Seqable Any) (seq [v] (InterposedSeq. (.sep v) (seq (.coll v)) false))
+  (Seq Any)
+    (first  [v] (first (seq v)))
+    (rest   [v] (rest (seq v)))
+    (empty? [v] (empty? (seq v)))
+  (Reducible Any)
+    (reduce-internal [v rf init]
+      (let [sep (.sep v)
+            started (atom false)]
+        (reduce-internal (.coll v)
+          (fn [acc x]
+            (if (deref started)
+              (let [a (rf acc sep)] (if (reduced? a) a (rf a x)))
+              (do (reset! started true) (rf acc x))))
+          init))))
+
+;; ---- partition, partition-all, partition-by ----
+;;
+;; Each element of these is a list, built when the cursor is positioned.
+
+(def take-list-rev (fn [n@Int s acc]
+  (if (> n 0)
+    (if (empty? s) acc (take-list-rev (- n 1) (rest s) (cons (first s) acc)))
+    acc)))
+
+(def take-list (fn [n@Int s] (seq-list-reverse (take-list-rev n s '()) '())))
+
+(deftype Partitioned [n@Int step@Int coll all@Bool])
+(deftype PartitionedSeq [n@Int step@Int chunk s all@Bool])
+
+;; An empty `chunk` marks the end: `partition` ends at the first chunk that
+;; is short, `partition-all` at the first that is empty.
+(def partition-at (fn [n@Int step@Int s all@Bool]
+  (let [chunk (take-list n s)]
+    (if all
+      (PartitionedSeq. n step chunk s all)
+      (if (= (count chunk) n)
+        (PartitionedSeq. n step chunk s all)
+        (PartitionedSeq. n step '() s all))))))
+
+(extend-type PartitionedSeq
+  IsLazy (lazy? [c] true)
+  (Seqable Any) (seq [c] c)
+  (Seq Any)
+    (first  [c] (if (empty? (.chunk c)) (error "first: the sequence is empty") (.chunk c)))
+    (rest   [c] (partition-at (.n c) (.step c) (drop-loop (.step c) (.s c)) (.all c)))
+    (empty? [c] (empty? (.chunk c))))
+
+(extend-type Partitioned
+  IsLazy (lazy? [p] true)
+  (Seqable Any) (seq [p] (partition-at (.n p) (.step p) (seq (.coll p)) (.all p)))
+  (Seq Any)
+    (first  [p] (first (seq p)))
+    (rest   [p] (rest (seq p)))
+    (empty? [p] (empty? (seq p))))
+
+(deftype PartitionedBy [f coll])
+(deftype PartitionedBySeq [f run s])
+
+(def partition-by-run (fn [f k s acc]
+  (if (empty? s)
+    (PartitionedBySeq. f (seq-list-reverse acc '()) s)
+    (let [y (first s)]
+      (if (= (f y) k)
+        (partition-by-run f k (rest s) (cons y acc))
+        (PartitionedBySeq. f (seq-list-reverse acc '()) s))))))
+
+(def partition-by-at (fn [f s]
+  (if (empty? s)
+    (PartitionedBySeq. f '() s)
+    (let [x (first s)]
+      (partition-by-run f (f x) (rest s) (cons x '()))))))
+
+(extend-type PartitionedBySeq
+  IsLazy (lazy? [c] true)
+  (Seqable Any) (seq [c] c)
+  (Seq Any)
+    (first  [c] (if (empty? (.run c)) (error "first: the sequence is empty") (.run c)))
+    (rest   [c] (partition-by-at (.f c) (.s c)))
+    (empty? [c] (empty? (.run c))))
+
+(extend-type PartitionedBy
+  IsLazy (lazy? [p] true)
+  (Seqable Any) (seq [p] (partition-by-at (.f p) (seq (.coll p))))
+  (Seq Any)
+    (first  [p] (first (seq p)))
+    (rest   [p] (rest (seq p)))
+    (empty? [p] (empty? (seq p))))
+
+;; ---- distinct, dedupe ----
+;;
+;; What has been seen is state of ONE traversal: it lives in the cursor (and,
+;; under reduce, in the reduction), so two traversals do not share it.
+;; Membership is a linear `=` scan, as in the eager arm.
+
+(def seen? (fn [x seen]
+  (if (empty? seen) false (if (= (first seen) x) true (seen? x (rest seen))))))
+
+(deftype Distinct [coll])
+(deftype DistinctSeq [x s seen live@Bool])
+
+(def distinct-skip (fn [s seen]
+  (if (empty? s)
+    (DistinctSeq. nil s seen false)
+    (let [x (first s)]
+      (if (seen? x seen)
+        (distinct-skip (rest s) seen)
+        (DistinctSeq. x s seen true))))))
+
+(extend-type DistinctSeq
+  IsLazy (lazy? [c] true)
+  (Seqable Any) (seq [c] c)
+  (Seq Any)
+    (first  [c] (if (.live c) (.x c) (error "first: the sequence is empty")))
+    (rest   [c] (if (.live c) (distinct-skip (rest (.s c)) (cons (.x c) (.seen c))) c))
+    (empty? [c] (if (.live c) false true)))
+
+(extend-type Distinct
+  IsLazy (lazy? [d] true)
+  (Seqable Any) (seq [d] (distinct-skip (seq (.coll d)) '()))
+  (Seq Any)
+    (first  [d] (first (seq d)))
+    (rest   [d] (rest (seq d)))
+    (empty? [d] (empty? (seq d)))
+  (Reducible Any)
+    (reduce-internal [d rf init]
+      (let [seen (atom '())]
+        (reduce-internal (.coll d)
+          (fn [acc x]
+            (if (seen? x (deref seen))
+              acc
+              (do (reset! seen (cons x (deref seen))) (rf acc x))))
+          init))))
+
+(deftype Deduped [coll])
+(deftype DedupedSeq [x s live@Bool])
+
+(def dedupe-skip (fn [x s]
+  (if (empty? s)
+    (DedupedSeq. nil s false)
+    (let [y (first s)]
+      (if (= y x) (dedupe-skip x (rest s)) (DedupedSeq. y s true))))))
+
+(extend-type DedupedSeq
+  IsLazy (lazy? [c] true)
+  (Seqable Any) (seq [c] c)
+  (Seq Any)
+    (first  [c] (if (.live c) (.x c) (error "first: the sequence is empty")))
+    (rest   [c] (if (.live c) (dedupe-skip (.x c) (rest (.s c))) c))
+    (empty? [c] (if (.live c) false true)))
+
+(extend-type Deduped
+  IsLazy (lazy? [d] true)
+  (Seqable Any)
+    (seq [d]
+      (let [s (seq (.coll d))]
+        (if (empty? s) (DedupedSeq. nil s false) (DedupedSeq. (first s) s true))))
+  (Seq Any)
+    (first  [d] (first (seq d)))
+    (rest   [d] (rest (seq d)))
+    (empty? [d] (empty? (seq d)))
+  (Reducible Any)
+    (reduce-internal [d rf init]
+      (let [started (atom false)
+            prev (atom nil)]
+        (reduce-internal (.coll d)
+          (fn [acc x]
+            (if (if (deref started) (= x (deref prev)) false)
+              acc
+              (do (reset! started true) (reset! prev x) (rf acc x))))
+          init))))
+
+;; ---- reductions ----
+
+;; A ReductionsSeq stands on `acc`, which is already computed.
+(deftype Reductions [f init coll])
+(deftype ReductionsSeq [f acc s])
+
+(extend-type ReductionsSeq
+  IsLazy (lazy? [c] true)
+  (Seqable Any) (seq [c] c)
+  (Seq Any)
+    (first  [c] (.acc c))
+    (rest   [c] (if (empty? (.s c))
+                  '()
+                  (ReductionsSeq. (.f c) ((.f c) (.acc c) (first (.s c))) (rest (.s c)))))
+    (empty? [c] false))
+
+(extend-type Reductions
+  IsLazy (lazy? [r] true)
+  (Seqable Any) (seq [r] (ReductionsSeq. (.f r) (.init r) (seq (.coll r))))
+  (Seq Any)
+    (first  [r] (.init r))
+    (rest   [r] (rest (seq r)))
+    (empty? [r] false))
+
+;; ---- into ----
+;;
+;; `into` asks its source: a lazy seq is reduced, a Range is a counted loop
+;; with no cursor, and anything else is walked, which keeps the element type
+;; of a list.
+(def into-walk (fn [to s]
+  (if (empty? s) to (into-walk (conj to (first s)) (rest s)))))
+
+(defprotocol IntoSource (into-from [from to] Any))
+
+(extend-type Any IntoSource
+  (into-from [from to]
+    (if (lazy? from)
+      (reduce-internal from (fn [acc x] (conj acc x)) to)
+      (into-walk to (seq from)))))
+
+(def into-range-up (fn [to i@Int end@Int step@Int]
+  (if (< i end) (into-range-up (conj to i) (+ i step) end step) to)))
+
+(def into-range-down (fn [to i@Int end@Int step@Int]
+  (if (> i end) (into-range-down (conj to i) (+ i step) end step) to)))
+
+(extend-type Range IntoSource
+  (into-from [r to]
+    (if (> (.step r) 0)
+      (into-range-up to (.i r) (.end r) (.step r))
+      (into-range-down to (.i r) (.end r) (.step r)))))
+
+;; ---- lazy-seq: the memoized cell ----
+;;
+;; `(lazy-seq body)` (a prelude macro) is `(LazySeq. (atom (fn [] body)))`: a
+;; cell that runs `body` at most once, when first asked, and remembers the
+;; answer element by element. The atom's content IS the state:
+;;
+;;   a function     pending: the thunk, not yet run
+;;   nil            running: the thunk was taken out and is executing, or it
+;;                  trapped. Forcing the cell in this state is an error, which
+;;                  is what makes a body that forces its own cell an error
+;;                  and leaves a cell whose body trapped failed for good.
+;;   a LazySeq      forwarded: the body answered another lazy seq
+;;   anything else  done: the realized seq, in cached form
+;;
+;; THE CACHED FORM. A realized cell holds `()`, a List, or a Cons whose tail
+;; is a LazySeq or a List. So stepping through a lazy-seq never reaches a
+;; view that would compute again: a body that answers a view, a cursor, a
+;; vector or any other seq is stored as its first element consed onto a NEW
+;; cell for the rest. That is what makes `(lazy-seq (map f xs))` the cached
+;; form of `(map f xs)`, and what makes a sequence defined in terms of its own
+;; earlier elements linear.
+(deftype LazySeq [cell])
+
+(defprotocol CellValue
+  (lazy-seq? [x] Bool)
+  (cons? [x] Bool))
+(extend-type Any CellValue
+  (lazy-seq? [x] false)
+  (cons? [x] false))
+(extend-type Cons CellValue (cons? [x] true))
+
+;; What a cell stores for what its body answered.
+(def lazy-value (fn [r]
+  (if (nil? r)
+    '()
+    (if (lazy-seq? r)
+      r
+      (if (list? r)
+        r
+        (if (if (cons? r) (if (lazy-seq? (.tail r)) true (list? (.tail r))) false)
+          r
+          (let [s (seq r)]
+            (if (empty? s)
+              '()
+              (Cons. (first s) (LazySeq. (atom (fn [] (rest s)))))))))))))
+
+;; One step: run this cell's thunk if it has not run. Never recurses.
+(def lazy-step (fn [ls]
+  (let [c (.cell ls)
+        v (deref c)]
+    (if (fn? v)
+      (do (reset! c nil)
+          (reset! c (lazy-value (v))))
+      (if (nil? v)
+        (error "lazy seq forced while it was being realized, or its realization failed earlier")
+        v)))))
+
+;; The realized, non-lazy seq behind `ls`. A body that answers another lazy
+;; seq is followed in a loop, in constant stack; the outer cell is then
+;; pointed straight at the answer.
+(def lazy-force (fn [ls]
+  (loop [r (lazy-step ls)]
+    (if (lazy-seq? r)
+      (recur (lazy-step r))
+      (do (reset! (.cell ls) r) r)))))
+
+;; Reduce by stepping the realized cells: a Cons hands its head to `rf` and
+;; goes on with its tail, a List is reduced as a list.
+(def lazy-reduce (fn [s rf acc]
+  (if (lazy-seq? s)
+    (lazy-reduce (lazy-force s) rf acc)
+    (if (cons? s)
+      (let [a (rf acc (.head s))]
+        (if (reduced? a) (unreduced a) (lazy-reduce (.tail s) rf a)))
+      (reduce-internal s rf acc)))))
+
+;; Force every cell to the end.
+(def lazy-realize (fn [s]
+  (if (lazy-seq? s)
+    (lazy-realize (lazy-force s))
+    (if (cons? s) (lazy-realize (.tail s)) nil))))
+
+;; `(realized? x)`: has this lazy seq's body run. A view is never realized;
+;; anything that is not lazy is.
+(defprotocol Pending (realized? [x] Bool))
+(extend-type Any Pending (realized? [x] (if (lazy? x) false true)))
+
+(extend-type LazySeq
+  IsLazy (lazy? [s] true)
+  CellValue (lazy-seq? [s] true)
+  (Seqable Any) (seq [s] s)
+  (Seq Any)
+    (first  [s] (first (lazy-force s)))
+    (rest   [s] (rest (lazy-force s)))
+    (empty? [s] (empty? (lazy-force s)))
+  (Reducible Any)
+    (reduce-internal [s rf init] (lazy-reduce s rf init))
+  Doall
+    (doall [s] (do (lazy-realize s) s))
+  Pending
+    (realized? [s] (let [v (deref (.cell s))] (if (fn? v) false (if (nil? v) false true)))))

@@ -72,3 +72,23 @@ fn an_owned_local_used_then_returned_is_not_released_early() {
     assert_evals(r#"(let [s (str "a" "b")] (str s "!") s)"#, "ab");
     assert_evals(r#"(do (def f (fn [n] (let [s (str "a" n)] (str s "!") s))) (f 1))"#, "a1");
 }
+
+#[test]
+fn conj_in_place_never_changes_a_vector_someone_else_holds() {
+    assert_evals("(let [a [1] b (conj a 2)] (list a b))", "([1] [1 2])");
+    assert_evals("(let [a [1] b (conj a 2) c (conj a 3)] (list a b c))", "([1] [1 2] [1 3])");
+    assert_evals("(do (def v [1 2]) (def w (conj v 3)) (list v w))", "([1 2] [1 2 3])");
+    assert_evals(
+        "(do (defn build [n@Int] (loop [i 0 acc []] (if (< i n) (recur (+ i 1) (conj acc i)) acc))) (def kept (build 3)) (list (conj kept 9) kept (count (build 100000))))",
+        "([0 1 2 9] [0 1 2] 100000)");
+    assert_evals("(let [inner [1] outer [inner]] (list (conj (nth outer 0) 2) outer))", "([1 2] [[1]])");
+    assert_evals("(let [a [1] f (fn [] a)] (list (conj (f) 2) (f)))", "([1 2] [1])");
+    assert_evals("(let [a (atom [1])] (list (conj @a 2) @a))", "([1 2] [1])");
+    assert_evals("(list (conj (list 1 2) 0) (conj #{1} 1) (conj nil 1) (count (conj {:a 1} [:b 2])))", "((0 1 2) #{1} (1) 2)");
+}
+
+#[test]
+fn nth_with_a_native_index_answers_like_the_boxed_path() {
+    assert_evals("(let [v [10 20 30] i 1] (list (nth v i) (nth (list 1 2 3) i) (nth \"abc\" i)))", "(20 2 \\b)");
+    assert_evals("(do (defn at [v i@Int] (nth v i)) (list (at [1 2] 0) (at (list 7 8) 1)))", "(1 8)");
+}

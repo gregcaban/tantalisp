@@ -1,0 +1,7 @@
+name = "lzrange"
+tags = ["lazyseq"]
+expected = "199990000"
+warmup = 3
+iters = 10
+timeout_secs = 120
+status = "ok"

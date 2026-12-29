@@ -50,14 +50,32 @@
 ;;
 ;; Every one of these is driven by (seq coll) + first/rest, so they work on
 ;; lists, vectors, strings, maps, sets and any user type with a Seqable impl.
+;;
+;; A SEQUENCE FUNCTION IS LAZY WHEN ITS ARGUMENT IS (proposals/lazy-seqs.md).
+;; Handed a list, vector, string, map or set it runs at once and answers a
+;; list, whose element type is inferred. Handed a lazy seq (a range or another
+;; source, a view, a Cons, a lazy-seq, or `(lazy coll)`) it answers a VIEW, a
+;; record from core.tlsp, and does no work. `(lazy? coll)` is decided during
+;; inference when the argument's type is known, so each call compiles to one
+;; arm and keeps that arm's return type.
+;;
+;; In the eager arm a vector is read by index: walking its seq reads every
+;; element as Any, an index loop over `nth` keeps the element type.
 
 (defn map-helper [f s]
   (if (empty? s)
     '()
     (cons (f (first s)) (map-helper f (rest s)))))
 
+(defn vec-map-loop [f v i@Int n@Int]
+  (if (< i n) (cons (f (nth v i)) (vec-map-loop f v (+ i 1) n)) '()))
+
 (defn map [f coll]
-  (map-helper f (seq coll)))
+  (if (lazy? coll)
+    (Mapped. f coll)
+    (if (vector? coll)
+      (vec-map-loop f coll 0 (count coll))
+      (map-helper f (seq coll)))))
 
 (defn filter-helper [pred s]
   (if (empty? s)
@@ -66,8 +84,20 @@
       (cons (first s) (filter-helper pred (rest s)))
       (filter-helper pred (rest s)))))
 
+(defn vec-filter-loop [pred v i@Int n@Int]
+  (if (< i n)
+    (let [x (nth v i)]
+      (if (pred x)
+        (cons x (vec-filter-loop pred v (+ i 1) n))
+        (vec-filter-loop pred v (+ i 1) n)))
+    '()))
+
 (defn filter [pred coll]
-  (filter-helper pred (seq coll)))
+  (if (lazy? coll)
+    (Filtered. pred coll)
+    (if (vector? coll)
+      (vec-filter-loop pred coll 0 (count coll))
+      (filter-helper pred (seq coll)))))
 
 (defn reduce-helper [f acc s]
   (if (empty? s)
@@ -78,8 +108,13 @@
 ;; Types without a registered impl land on the Top-type (extend-type Any)
 ;; seq-walk in core.tlsp, so this is total; registered impls (Vector,
 ;; String, arrays) iterate internally with no per-step seq allocation.
+;;
+;; `f` may answer `(reduced x)` to stop: every reduce-internal loop checks for
+;; it and answers the value inside. The `unreduced` here is for a user
+;; Reducible row that does not check; for a typed result it compiles to
+;; nothing.
 (defn reduce [f acc coll]
-  (reduce-internal coll f acc))
+  (unreduced (reduce-internal coll f acc)))
 
 (defn length [coll]
   (count coll))
@@ -116,8 +151,15 @@
       '()
       (cons (first s) (take-helper (- n 1) (rest s))))))
 
+(defn vec-take-loop [v i@Int n@Int]
+  (if (< i n) (cons (nth v i) (vec-take-loop v (+ i 1) n)) '()))
+
 (defn take [n@Int coll]
-  (take-helper n (seq coll)))
+  (if (lazy? coll)
+    (Taken. n coll)
+    (if (vector? coll)
+      (vec-take-loop coll 0 (if (< n (count coll)) n (count coll)))
+      (take-helper n (seq coll)))))
 
 (defn drop-helper [n s]
   (if (<= n 0)
@@ -127,7 +169,9 @@
       (drop-helper (- n 1) (rest s)))))
 
 (defn drop [n@Int coll]
-  (drop-helper n (seq coll)))
+  (if (lazy? coll)
+    (Dropped. n coll)
+    (drop-helper n (seq coll))))
 
 (defn any-helper [pred s]
   (if (empty? s)
@@ -146,16 +190,11 @@
       (all-helper pred (rest s))
       false)))
 
+;; Over a lazy seq it is a reduction that stops at the first failure.
 (defn all [pred coll]
-  (all-helper pred (seq coll)))
-
-(defn range-helper [current end]
-  (if (>= current end)
-    '()
-    (cons current (range-helper (+ current 1) end))))
-
-(defn range [n@Int]
-  (range-helper 0 n))
+  (if (lazy? coll)
+    (reduce (fn [acc x] (if (pred x) acc (reduced false))) true coll)
+    (all-helper pred (seq coll))))
 
 ;; ===========================================================================
 ;; L1 — logic and control flow  (proposals/core-stdlib.md §5.1)
@@ -428,9 +467,19 @@
 (defn indexed?   [x] (satisfies? Indexed x))
 (defn reducible? [x] (satisfies? Reducible x))
 
-(defn coll?       [x] (or (list? x) (vector? x) (map? x) (set? x)))
-(defn sequential? [x] (or (list? x) (vector? x)))
-(defn seq?        [x] (list? x))
+;; As in Clojure. A seq is a list or any record that implements Seq: a
+;; vector's or a string's seq, a range, a view, a Cons, a lazy-seq. A vector,
+;; a map, a set and a string are collections that HAVE a seq and are not one.
+(defn seq? [x]
+  (cond (list? x)   true
+        (nil? x)    false
+        (vector? x) false
+        (map? x)    false
+        (set? x)    false
+        (string? x) false
+        :else       (satisfies? Seq x)))
+(defn sequential? [x] (or (vector? x) (seq? x)))
+(defn coll?       [x] (or (vector? x) (map? x) (set? x) (seq? x)))
 (defn associative? [x] (or (map? x) (vector? x)))
 
 ;; ===========================================================================
@@ -529,7 +578,9 @@
 (defn into-helper [to s]
   (if (empty? s) to (into-helper (conj to (first s)) (rest s))))
 
-(defn into [to from] (into-helper to (seq from)))
+;; `into` asks its source (core.tlsp, IntoSource): a lazy seq is reduced, a
+;; Range poured by a counted loop, anything else walked.
+(defn into [to from] (into-from from to))
 
 (defn vector [& xs] (into [] xs))
 (defn set    [coll] (into #{} coll))
@@ -542,6 +593,30 @@
 
 (defn remove [pred coll] (filter (fn [x] (not (pred x))) coll))
 
+;; `(lazy coll)` opts an eager collection in: what is built on the answer is
+;; a view, so `(first (filter p (lazy v)))` stops at the first match. It is
+;; the collection itself when that is already lazy.
+(defn lazy [coll] (if (lazy? coll) coll (Lazy. (seq coll))))
+
+;; Clojure's `(map f c1 c2)`, under its own name until `defn` takes several
+;; arities. It stops at the shorter collection, and is lazy when either is.
+(defn map2-helper [f a b]
+  (if (empty? a)
+    '()
+    (if (empty? b)
+      '()
+      (cons (f (first a) (first b)) (map2-helper f (rest a) (rest b))))))
+
+(defn map2 [f xs ys]
+  (if (lazy? xs)
+    (Mapped2. f xs ys)
+    (if (lazy? ys)
+      (Mapped2. f xs ys)
+      (map2-helper f (seq xs) (seq ys)))))
+
+;; There are no chunked seqs: a lazy seq yields one element at a time.
+(defn chunked-seq? [x] false)
+
 (defn mapv    [f coll]    (into [] (map f coll)))
 (defn filterv [pred coll] (into [] (filter pred coll)))
 
@@ -550,16 +625,25 @@
     '()
     (cons (f i (first s)) (map-indexed-helper f (+ i 1) (rest s)))))
 
-(defn map-indexed [f coll] (map-indexed-helper f 0 (seq coll)))
+(defn map-indexed [f coll]
+  (if (lazy? coll)
+    (MapIndexed. f coll)
+    (map-indexed-helper f 0 (seq coll))))
 
 (defn keep [f coll] (remove (fn [x] (nil? x)) (map f coll)))
 
 (defn keep-indexed [f coll] (remove (fn [x] (nil? x)) (map-indexed f coll)))
 
+;; Joined with `concat`, which answers a view when either side is lazy: an
+;; eager outer collection whose function answers lazy seqs gives a lazy
+;; result.
 (defn mapcat-helper [f s]
-  (if (empty? s) '() (append (f (first s)) (mapcat-helper f (rest s)))))
+  (if (empty? s) '() (concat (f (first s)) (mapcat-helper f (rest s)))))
 
-(defn mapcat [f coll] (mapcat-helper f (seq coll)))
+(defn mapcat [f coll]
+  (if (lazy? coll)
+    (Mapcat. f coll)
+    (mapcat-helper f (seq coll))))
 
 ;; ---- Slicing ----
 
@@ -570,14 +654,20 @@
       (cons (first s) (take-while-helper pred (rest s)))
       '())))
 
-(defn take-while [pred coll] (take-while-helper pred (seq coll)))
+(defn take-while [pred coll]
+  (if (lazy? coll)
+    (TakenWhile. pred coll)
+    (take-while-helper pred (seq coll))))
 
 (defn drop-while-helper [pred s]
   (if (empty? s)
     '()
     (if (pred (first s)) (drop-while-helper pred (rest s)) s)))
 
-(defn drop-while [pred coll] (drop-while-helper pred (seq coll)))
+(defn drop-while [pred coll]
+  (if (lazy? coll)
+    (DroppedWhile. pred coll)
+    (drop-while-helper pred (seq coll))))
 
 (defn take-last [n@Int coll] (drop (- (count coll) n) coll))
 (defn drop-last [n@Int coll] (take (- (count coll) n) coll))
@@ -589,7 +679,10 @@
       (cons (first s) (take-nth-helper n (+ i 1) (rest s)))
       (take-nth-helper n (+ i 1) (rest s)))))
 
-(defn take-nth [n@Int coll] (take-nth-helper n 0 (seq coll)))
+(defn take-nth [n@Int coll]
+  (if (lazy? coll)
+    (TakeNth. n coll)
+    (take-nth-helper n 0 (seq coll))))
 
 (defn nthrest [coll n@Int] (drop n coll))
 (defn nthnext [coll n@Int] (seq (drop n coll)))
@@ -626,10 +719,18 @@
 ;; Real multi-arity dispatch is the actual fix; see the variadic-arity-branch
 ;; row in CLAUDE.md.
 (defn partition [n@Int & more]
-  (partition-step n (if (empty? (rest more)) n (first more)) (seq (last more))))
+  (let [step (if (empty? (rest more)) n (first more))
+        coll (last more)]
+    (if (lazy? coll)
+      (Partitioned. n step coll false)
+      (partition-step n step (seq coll)))))
 
 (defn partition-all [n@Int & more]
-  (partition-all-step n (if (empty? (rest more)) n (first more)) (seq (last more))))
+  (let [step (if (empty? (rest more)) n (first more))
+        coll (last more)]
+    (if (lazy? coll)
+      (Partitioned. n step coll true)
+      (partition-all-step n step (seq coll)))))
 
 (defn partition-by-helper [f s]
   (if (empty? s)
@@ -639,7 +740,10 @@
           left  (drop (count run) s)]
       (cons run (partition-by-helper f left)))))
 
-(defn partition-by [f coll] (partition-by-helper f (seq coll)))
+(defn partition-by [f coll]
+  (if (lazy? coll)
+    (PartitionedBy. f coll)
+    (partition-by-helper f (seq coll))))
 
 ;; ---- Interleaving ----
 
@@ -649,7 +753,9 @@
     (cons (first s) (cons sep (interpose-helper sep (rest s))))))
 
 (defn interpose [sep coll]
-  (let [s (seq coll)] (if (empty? s) '() (interpose-helper sep s))))
+  (if (lazy? coll)
+    (Interposed. sep coll)
+    (let [s (seq coll)] (if (empty? s) '() (interpose-helper sep s)))))
 
 (defn interleave-helper [a b]
   (if (empty? a)
@@ -658,7 +764,13 @@
       '()
       (cons (first a) (cons (first b) (interleave-helper (rest a) (rest b)))))))
 
-(defn interleave [xs ys] (interleave-helper (seq xs) (seq ys)))
+;; Several collections: lazy when ANY of them is.
+(defn interleave [xs ys]
+  (if (lazy? xs)
+    (Interleaved. xs ys)
+    (if (lazy? ys)
+      (Interleaved. xs ys)
+      (interleave-helper (seq xs) (seq ys)))))
 
 ;; ---- Distinctness ----
 ;;
@@ -680,7 +792,10 @@
       (distinct-helper (rest s) seen)
       (cons (first s) (distinct-helper (rest s) (cons (first s) seen))))))
 
-(defn distinct [coll] (distinct-helper (seq coll) '()))
+(defn distinct [coll]
+  (if (lazy? coll)
+    (Distinct. coll)
+    (distinct-helper (seq coll) '())))
 
 (defn distinct? [coll] (= (count (distinct coll)) (count coll)))
 
@@ -692,8 +807,10 @@
       (cons (first s) (dedupe-helper (rest s) (first s))))))
 
 (defn dedupe [coll]
-  (let [s (seq coll)]
-    (if (empty? s) '() (cons (first s) (dedupe-helper (rest s) (first s))))))
+  (if (lazy? coll)
+    (Deduped. coll)
+    (let [s (seq coll)]
+      (if (empty? s) '() (cons (first s) (dedupe-helper (rest s) (first s)))))))
 
 ;; ---- Flattening ----
 
@@ -704,28 +821,26 @@
       (append (flatten-helper (seq (first s))) (flatten-helper (rest s)))
       (cons (first s) (flatten-helper (rest s))))))
 
-(defn flatten [coll] (flatten-helper (seq coll)))
+;; The lazy arm is a mapcat that flattens each element when it is reached.
+(defn flatten-lazy [coll]
+  (Mapcat. (fn [x] (if (if (coll? x) true (lazy? x)) (flatten-lazy x) (list x))) coll))
+
+(defn flatten [coll]
+  (if (lazy? coll)
+    (flatten-lazy coll)
+    (flatten-helper (seq coll))))
 
 ;; ---- Grouping ----
 
-(defn frequencies-helper [s acc]
-  (if (empty? s)
-    acc
-    (let [k (first s)
-          n (get acc k)]
-      (frequencies-helper (rest s) (assoc acc k (if n (+ n 1) 1))))))
+(defn frequencies [coll]
+  (reduce (fn [acc k] (let [n (get acc k)] (assoc acc k (if n (+ n 1) 1)))) {} coll))
 
-(defn frequencies [coll] (frequencies-helper (seq coll) {}))
-
-(defn group-by-helper [f s acc]
-  (if (empty? s)
-    acc
-    (let [k    (f (first s))
-          cur  (get acc k)]
-      (group-by-helper f (rest s)
-                       (assoc acc k (append (if cur cur '()) (list (first s))))))))
-
-(defn group-by [f coll] (group-by-helper f (seq coll) {}))
+(defn group-by [f coll]
+  (reduce (fn [acc x]
+            (let [k   (f x)
+                  cur (get acc k)]
+              (assoc acc k (append (if cur cur '()) (list x)))))
+          {} coll))
 
 ;; ---- Sorting ----
 ;;
@@ -773,56 +888,87 @@
     (let [r (pred (first s))]
       (if r r (some-helper pred (rest s))))))
 
-(defn some [pred coll] (some-helper pred (seq coll)))
+;; Over a lazy seq it is a reduction that stops at the first truthy result.
+(defn some [pred coll]
+  (if (lazy? coll)
+    (reduce (fn [acc x] (let [r (pred x)] (if r (reduced r) acc))) nil coll)
+    (some-helper pred (seq coll))))
 
 (defn every?     [pred coll] (all pred coll))
 (defn not-any?   [pred coll] (not (any pred coll)))
 (defn not-every? [pred coll] (not (all pred coll)))
 
-;; ---- Generators (bounded — no laziness, core-stdlib.md §3.4) ----
+;; ---- Sources ----
+;;
+;; Each answers a cursor record (core.tlsp) and does no work: `(range n)` is
+;; O(1) whatever `n` is. They are lazy seqs, so a sequence function handed one
+;; answers a view. `(into [] (range n))` and `(doall (range n))` are the typed
+;; eager collections.
 
-(defn repeat-helper [n@Int x]
-  (if (> n 0) (cons x (repeat-helper (- n 1) x)) '()))
+(defn range-all  [] (Naturals. 0 1))
+(defn range-to   [n@Int] (Range. 0 n 1))
+(defn range-from [start@Int end@Int] (Range. start end 1))
+;; `error` does not return, but its type is Any: the arm ends in the Range it
+;; never reaches, so that the function's return type is Range.
+(defn range-step [start@Int end@Int step@Int]
+  (if (= step 0)
+    (do (error "range: the step must not be zero") (Range. start end step))
+    (Range. start end step)))
 
-(defn repeat [n@Int x] (repeat-helper n x))
+;; (range), (range n), (range start end), (range start end step). A direct
+;; call goes to the function for its argument count (`def-arities`), so each
+;; arity keeps its own return type; this variadic body serves `range` passed
+;; as a value.
+(defn range [& args]
+  (cond (empty? args)                      (range-all)
+        (empty? (rest args))               (range-to (first args))
+        (empty? (rest (rest args)))        (range-from (first args) (first (rest args)))
+        (empty? (rest (rest (rest args)))) (range-step (first args) (first (rest args)) (first (rest (rest args))))
+        :else                              (error "range takes at most 3 arguments")))
 
-(defn repeatedly-helper [n@Int f]
-  (if (> n 0) (cons (f) (repeatedly-helper (- n 1) f)) '()))
+(def-arities range range-all range-to range-from range-step)
 
-(defn repeatedly [n@Int f] (repeatedly-helper n f))
+;; `repeat-n` is Clojure's `(repeat n x)`, under its own name until `defn`
+;; takes several arities.
+(defn repeat   [x] (Repeat. x -1))
+(defn repeat-n [n@Int x] (Repeat. x (if (< n 0) 0 n)))
 
-(defn iterate-helper [n@Int f x]
-  (if (> n 0) (cons x (iterate-helper (- n 1) f (f x))) '()))
+(defn iterate [f x] (Iterate. f x))
 
-(defn iterate [n@Int f x] (iterate-helper n f x))
+;; An empty collection cycles to the empty list.
+(defn cycle [coll]
+  (let [s (seq coll)] (if (empty? s) '() (Cycle. coll s))))
 
-(defn cycle-helper [n@Int s orig]
-  (if (> n 0)
-    (if (empty? s)
-      (cons (first orig) (cycle-helper (- n 1) (rest orig) orig))
-      (cons (first s) (cycle-helper (- n 1) (rest s) orig)))
-    '()))
+;; ---- lazy-seq: computed once, when asked ----
+;;
+;; `(lazy-seq body…)` runs `body` at most once and remembers what it answered,
+;; element by element (core.tlsp, LazySeq). Use it for a sequence defined by
+;; recursion, and to cache a view: `(lazy-seq (map f xs))` computes each
+;; element once however often it is walked.
+;;
+;; The Seq protocol is total, so a body tests for the end with `empty?`:
+;;
+;;   (defn my-map [f s]
+;;     (lazy-seq (if (empty? s) nil (cons (f (first s)) (my-map f (rest s))))))
+;;
+;; A body may answer nil, a list, any other seq or seqable collection, or
+;; another lazy seq.
+(defmacro lazy-seq [& body]
+  `(LazySeq. (atom (fn [] (do nil ~@body)))))
 
-;; `append` materializes to a LIST first. Handing one let-bound VecSeq to two
-;; parameters of a recursive function double-frees it ("Attempted to free
-;; LispVal with unknown tag N") — see the aliased-argument bug row in
-;; CLAUDE.md; a list is immune because cons cells are not records.
-(defn cycle [n@Int coll]
-  (let [s (append coll '())] (if (empty? s) '() (cycle-helper n s s))))
+;; Clojure's own definition: nothing is evaluated until it is reached.
+(defmacro lazy-cat [& colls]
+  `(concat ~@(map (fn [c] `(lazy-seq ~c)) colls)))
 
-;; range with Clojure's 2- and 3-arity forms. The 1-arity `range` above is
-;; left non-variadic on purpose — it is on the benchmark hot path.
-(defn range-step-helper [current@Int end@Int step@Int]
-  (if (> step 0)
-    (if (>= current end)
-      '()
-      (cons current (range-step-helper (+ current step) end step)))
-    (if (<= current end)
-      '()
-      (cons current (range-step-helper (+ current step) end step)))))
+;; `f` is called for its effects, so its results are remembered: two walks of
+;; an uncached view would see different elements. `repeatedly-n` is Clojure's
+;; `(repeatedly n f)`.
+(defn repeatedly [f] (lazy-seq (cons (f) (repeatedly f))))
 
-(defn range-from [start@Int end@Int] (range-step-helper start end 1))
-(defn range-step [start@Int end@Int step@Int] (range-step-helper start end step))
+;; `n` is a capture inside the body, and a capture is untyped: the `let`
+;; types it again.
+(defn repeatedly-n [n@Int f]
+  (lazy-seq (let [n@Int n] (if (> n 0) (cons (f) (repeatedly-n (- n 1) f)) nil))))
 
 ;; ---- Folds and traversal ----
 
@@ -832,16 +978,145 @@
     (let [nxt (f acc (first s))]
       (cons nxt (reductions-helper f nxt (rest s))))))
 
-(defn reductions [f init coll] (cons init (reductions-helper f init (seq coll))))
+(defn reductions [f init coll]
+  (if (lazy? coll)
+    (Reductions. f init coll)
+    (cons init (reductions-helper f init (seq coll)))))
 
 (defn run! [f coll] (reduce (fn [_ x] (do (f x) nil)) nil coll))
 
-;; Eager evaluation makes these no-ops; kept so ported code runs unchanged.
-(defn doall [coll] coll)
-(defn dorun [coll] nil)
+;; `doall` is a protocol method (core.tlsp): a collection answers itself, a
+;; lazy seq a new list of its elements. `dorun` traverses for effect.
+(defn dorun [coll] (reduce (fn [acc x] nil) nil coll))
+
+;; ---- for, doseq ----
+;;
+;;   (for [x (range) :when (odd? x) :let [y (* x x)] :while (< y 100)] y)
+;;
+;; `for` expands to the sequence functions it describes, so it is lazy
+;; exactly when they are: when its first collection is lazy, or an inner one.
+;;
+;;   - the last binding is a `map`; with only `:when` after it, a `map` over a
+;;     `filter`, so `(for [x xs] (f x))` IS `(map (fn [x] (f x)) xs)`;
+;;   - every other binding is a `mapcat`, whose element function answers the
+;;     sequence of the bindings inside it: `:when` answers the empty list for
+;;     an element it rejects, `:let` is a `let` around the rest;
+;;   - `:while` ends the binding it follows: that binding's collection is
+;;     wrapped in a `take-while` whose predicate is the `:while` test, reached
+;;     through the `:when`s and `:let`s written before it. Those are evaluated
+;;     again for the elements that get through.
+;;
+;; The helpers below run at macro-expansion time and work on forms. `mods` is
+;; the flat list of keyword/form pairs that follows one binding.
+
+(defn for-mods [bs]
+  (if (empty? bs)
+    '()
+    (if (keyword? (first bs))
+      (cons (first bs) (cons (first (rest bs)) (for-mods (rest (rest bs)))))
+      '())))
+
+(defn for-after-mods [bs]
+  (if (empty? bs)
+    '()
+    (if (keyword? (first bs)) (for-after-mods (rest (rest bs))) bs)))
+
+(defn for-before-while [mods]
+  (if (empty? mods)
+    '()
+    (if (= (first mods) :while)
+      '()
+      (cons (first mods) (cons (first (rest mods)) (for-before-while (rest (rest mods))))))))
+
+(defn for-from-while [mods]
+  (if (empty? mods)
+    '()
+    (if (= (first mods) :while) mods (for-from-while (rest (rest mods))))))
+
+(defn for-without-whiles [mods]
+  (if (empty? mods)
+    '()
+    (if (= (first mods) :while)
+      (for-without-whiles (rest (rest mods)))
+      (cons (first mods) (cons (first (rest mods)) (for-without-whiles (rest (rest mods))))))))
+
+;; The `:while` test as a predicate body: an element an earlier `:when`
+;; rejects never reaches the test, so it does not end the binding.
+(defn for-while-test [mods test]
+  (if (empty? mods)
+    test
+    (if (= (first mods) :when)
+      `(if ~(first (rest mods)) ~(for-while-test (rest (rest mods)) test) true)
+      `(let ~(first (rest mods)) ~(for-while-test (rest (rest mods)) test)))))
+
+;; `coll` wrapped in one `take-while` per `:while` in `mods`.
+(defn for-coll [x coll mods]
+  (let [w (for-from-while mods)]
+    (if (empty? w)
+      coll
+      (let [pre (for-before-while mods)]
+        (for-coll x
+                  `(take-while (fn [~x] ~(for-while-test pre (first (rest w)))) ~coll)
+                  (append pre (rest (rest w))))))))
+
+(defn for-only-whens? [mods]
+  (if (empty? mods)
+    true
+    (if (= (first mods) :when) (for-only-whens? (rest (rest mods))) false)))
+
+(defn for-filtered [x coll mods]
+  (if (empty? mods)
+    coll
+    (for-filtered x `(filter (fn [~x] ~(first (rest mods))) ~coll) (rest (rest mods)))))
+
+;; The element function's body: `inner` is a form answering a sequence.
+(defn for-element [mods inner]
+  (if (empty? mods)
+    inner
+    (cond (= (first mods) :when) `(if ~(first (rest mods)) ~(for-element (rest (rest mods)) inner) (list))
+          (= (first mods) :let)  `(let ~(first (rest mods)) ~(for-element (rest (rest mods)) inner))
+          :else (error (str "for: " (first mods) " is not :when, :let or :while")))))
+
+(defn for-form [bs body]
+  (let [x     (first bs)
+        tail  (rest (rest bs))
+        mods0 (for-mods tail)
+        more  (for-after-mods tail)
+        coll  (for-coll x (first (rest bs)) mods0)
+        mods  (for-without-whiles mods0)]
+    (if (empty? more)
+      (if (for-only-whens? mods)
+        `(map (fn [~x] ~body) ~(for-filtered x coll mods))
+        `(mapcat (fn [~x] ~(for-element mods `(list ~body))) ~coll))
+      `(mapcat (fn [~x] ~(for-element mods (for-form more body))) ~coll))))
+
+(defmacro for [bindings & body]
+  (for-form (append bindings '()) `(do ~@body)))
+
+;; `doseq` takes the same bindings and builds nothing: each binding is a
+;; reduction for effect over its collection, so a lazy collection is consumed
+;; by its source's own loop and no cursor is stepped. `:while` ends its
+;; binding's reduction with `reduced`.
+(defn doseq-element [mods inner]
+  (if (empty? mods)
+    inner
+    (cond (= (first mods) :when)  `(if ~(first (rest mods)) ~(doseq-element (rest (rest mods)) inner) nil)
+          (= (first mods) :let)   `(let ~(first (rest mods)) ~(doseq-element (rest (rest mods)) inner))
+          (= (first mods) :while) `(if ~(first (rest mods)) ~(doseq-element (rest (rest mods)) inner) (reduced nil))
+          :else (error (str "doseq: " (first mods) " is not :when, :let or :while")))))
+
+(defn doseq-form [bs body]
+  (let [x    (first bs)
+        tail (rest (rest bs))
+        more (for-after-mods tail)]
+    `(reduce (fn [_ ~x]
+               ~(doseq-element (for-mods tail)
+                               (if (empty? more) body `(do ~(doseq-form more body) nil))))
+             nil
+             ~(first (rest bs)))))
 
 (defmacro doseq [bindings & body]
-  `(run! (fn [~(first bindings)] (do ~@body)) ~(first (rest bindings))))
+  (doseq-form (append bindings '()) `(do ~@body nil)))
 
 (defmacro dotimes [bindings & body]
   `(run! (fn [~(first bindings)] (do ~@body)) (range ~(first (rest bindings)))))
@@ -868,11 +1143,14 @@
 
 (defn zipmap [ks vs] (zipmap-helper (seq ks) (seq vs) {}))
 
+;; It has no collection argument to follow, so it is always lazy: nothing is
+;; asked of `branch?` or `children` until the node is reached.
 (defn tree-seq [branch? children node]
-  (cons node
-        (if (branch? node)
-          (mapcat (fn [c] (tree-seq branch? children c)) (children node))
-          '())))
+  (lazy-seq
+    (cons node
+          (if (branch? node)
+            (mapcat (fn [c] (tree-seq branch? children c)) (children node))
+            nil))))
 
 (defn juxt [& fs] (fn [x] (into [] (map (fn [f] (f x)) fs))))
 

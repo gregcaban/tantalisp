@@ -21,7 +21,7 @@ is deliberately out of scope live in `proposals/core-stdlib.md`.
 | --- | --- |
 | `'()` **is** `nil` | The empty list is falsey and identical to nil. `(if '() :y :n)` → `:n`. Nil-punning is the `Seq` protocol's law here. |
 | `rest` ≡ `next` | Both nil-pun at the end of a sequence. |
-| No laziness | `repeat`, `repeatedly`, `iterate` and `cycle` all take a **count** first: `(repeat 3 :x)`, `(iterate 4 inc 0)`. Infinite sequences are not expressible. |
+| Lazy sources | `(range …)`, `(repeat x)`, `(iterate f x)` and `(cycle coll)` are lazy and may be infinite; see [Generate](#generate-lazy-sources). `repeat-n` and `repeatedly-n` are Clojure's `(repeat n x)` and `(repeatedly n f)`. |
 | `(= 2 2.0)` is `false` | `=` is type-strict. Use `==` for numeric comparison across Int/Float. |
 | `vec` is Clojure's `vector` | `(vec 1 2 3)` → `[1 2 3]`. To convert a collection, use `(into [] coll)`. `vector` is also defined as the same constructor. |
 | `case` is O(n) | It expands to a `cond` of `=` tests, not a jump table. Semantics are Clojure's. |
@@ -130,6 +130,80 @@ All returned functions take one argument.
 Every function below accepts anything `Seqable` — list, vector, string, map,
 set, or your own type.
 
+### Eager or lazy: it follows the argument
+
+A sequence function is lazy when its argument is.
+
+| the argument is… | the function… | the answer is… |
+| --- | --- | --- |
+| a list, vector, string, map or set | runs at once | a list, with its element type inferred (`(map inc [1 2 3])` is a `List<Int>`) |
+| a lazy seq: a source (`range`, `repeat`, `iterate`, `cycle`), a view, a `Cons`, or `(lazy coll)` | does no work | a *view*: a small record (`Mapped`, `Filtered`, `Taken`, `Concat`, …) holding the function and the source |
+
+```clojure
+(map inc (list 1 2 3))                  ; => (2 3 4), a list, built now
+(map inc (range))                       ; a view; nothing has run
+(take 3 (map inc (range)))              ; => (1 2 3)
+(first (filter big? (lazy v)))          ; stops at the first match
+(first (filter big? v))                 ; same answer, filters all of v first
+(reduce + 0 (filter even? (map inc (range 1000000))))   ; one loop, no intermediate seq
+```
+
+- **`(lazy coll)`** opts an eager collection in. It is the collection itself
+  when that is already lazy.
+- **A view does not remember.** Walking it computes each element; walking it
+  twice computes twice, and calls the function twice. `(doall v)` is the
+  realized list.
+- **`reduce` over a view is a loop over its source.** `reduce`, `into`,
+  `count`, `mapv`, `filterv`, `doall`, `dorun`, `run!`, `frequencies` and
+  `group-by` step no cursor and build no intermediate sequence.
+- **Several collections**: `concat`, `interleave`, `map2` and `mapcat` (when
+  its function answers lazy seqs) are lazy when any collection is.
+- `seq?`, `sequential?` and `coll?` answer as in Clojure: a range, a view, a
+  `Cons`, a lazy-seq and a vector's or string's seq are all three; a vector
+  is sequential and a collection but not a seq; a string is none of them.
+- `concat` and `mapcat` take any seqable collection: a set, a map and a
+  string contribute the elements of their seq.
+- **`cons`** onto a list is a list. Onto any other sequence or collection it
+  is a `Cons` record, which is lazy: `(map f (cons x a-vector))` is a view.
+- `(seq "ab")` is a seq of chars, `(\a \b)`, and is `=` to `(list \a \b)`;
+  the string `"ab"` itself is not, as in Clojure. A list, a vector and any
+  seq are `=` when their elements are.
+- A view prints, counts and compares (`=`) as the sequence of its elements.
+  `(lazy? x)` and `(type x)` say what a value is; `(inferred-type expr)` says
+  what the compiler knows.
+- The elements of a view are untyped (`Any`) to the compiler. A pipeline that
+  wants typed elements starts from a collection: `(into [] (range n))` is a
+  `Vector<Int>`, `(doall (range n))` a `List<Int>`.
+- A user sequence type is eager until it says otherwise:
+  `(extend-type MySeq IsLazy (lazy? [s] true))`.
+- Stacking views without end (a loop that wraps its accumulator in one more
+  `concat` or `filter` each time) is an error that names `doall`, not a crash.
+- `map2` is Clojure's two-collection `map`. `chunked-seq?` is always false:
+  there is no chunking.
+- Under `--interpreter` everything is eager and `lazy?` is always false.
+
+### What the compiler says about the choice
+
+Each arm has one behaviour that is correct and silently expensive. The
+compiler names it where it can see it; a `warning:` is probably a mistake, a
+`hint:` is a cost.
+
+| written | level | says |
+| --- | --- | --- |
+| `(first (filter p v))`, `(take 2 (map f xs))`, and `second`, `nth`, `some`, `take-while` over a transformer of a list, vector, string, map or set | hint | the transformer processes every element first; `(lazy coll)` avoids it |
+| `(reduce + 0 (map f (range n)))`: a reducing consumer over a pipeline that starts from `(range …)` with a bound of 1000 or more, or a bound that is not a literal | hint | the elements are untyped; `(into [] (range n))` is the typed collection |
+| a view whose result is not used: `(do (map f xs) …)` | warning | nothing runs; use `doseq` or `run!` |
+| a local bound to a view and read twice | warning | it is traversed twice; bind `(doall …)` or `(lazy-seq …)` |
+| `(def name <view>)`, unless the view's source has no end | hint | every use recomputes it; `(def name (doall …))` |
+| `(doall s)` with its result unused, `s` a view | warning | `s` is still a view |
+| a sequence as a condition: `(if (filter p s) …)` | warning | always truthy; ask `(not (empty? …))` |
+| `rest` on a view inside a loop | hint | a runtime dispatch per layer per step; `reduce`, or `(doall …)` first |
+| arithmetic on a captured variable inside a `lazy-seq` body | hint | names the capture and `(let [i@Int i] …)` |
+
+They are decided from types within one function, so a pipeline split across
+two functions is not seen. A top-level `(def xs (range 3))` is known to be a
+range by the forms after it.
+
 ### Access
 
 ```clojure
@@ -191,7 +265,50 @@ set, or your own type.
 (dotimes [i 3] (println i))
 ```
 
-`doall` and `dorun` exist and are no-ops — evaluation is eager.
+`for` and `doseq` take Clojure's bindings: several collections, the
+rightmost varying fastest, and `:when`, `:let` and `:while` after any of them.
+
+```clojure
+(for [x [1 2] y [:a :b]] [x y])         ; => ([1 :a] [1 :b] [2 :a] [2 :b])
+(for [x (range 6) :when (even? x)] x)   ; => (0 2 4)
+(for [x (range) :when (odd? x) :let [y (* x x)] :while (< y 100)] y)
+                                        ; => (1 9 25 49 81)
+(doseq [x (range 3) y (range x) :when (odd? (+ x y))] (println x y))
+```
+
+- `for` *is* the sequence functions it describes (`map`, `mapcat`, `filter`,
+  `take-while`), so it follows its collections: a list over lists and vectors,
+  a view when its first collection is lazy or an inner one is.
+  `(take 3 (for [x [1 2] y (range)] [x y]))` answers.
+- `:while` ends the binding it follows. The `:when` and `:let` forms written
+  before it in that binding are evaluated twice for the elements that pass.
+- `doseq` builds nothing: each binding is a reduction for effect, so a lazy
+  collection is consumed by its source's own loop. It answers nil.
+
+A reducing function stops its reduction by answering `(reduced x)`; `reduce`
+then answers `x`. Every collection, source and view stops on it, so a
+reduction over a sequence without end can end:
+
+```clojure
+(reduce (fn [acc x] (if (> x 3) (reduced acc) (+ acc x))) 0 (range))   ; => 6
+(reduced? (reduced 1))                  ; => true
+(unreduced (reduced 5))                 ; => 5 ; (unreduced 5) is 5
+```
+
+- `take`, `take-while`, `some`, `every?` and `nth` over a lazy seq use it:
+  `(reduce + 0 (take 5 (map inc (range))))` is one loop over the range that
+  stops after five elements.
+- An ordinary reduce pays nothing for it: where the reducing function cannot
+  answer a `Reduced` (`(reduce + 0 xs)`), no check is compiled.
+- A `Reducible` row of your own must make the check after each step:
+  `(let [a (rf acc x)] (if (reduced? a) (unreduced a) …))`. A row that does
+  not runs to the end of its collection.
+- `reduced?` is a builtin predicate like `int?`: call it, do not pass it.
+
+`(doall coll)` answers a realized sequence: a list, vector, string, map or
+set is itself, and a lazy source is a new list of its elements
+(`(doall (range 5))` is a `List<Int>`). `(dorun coll)` traverses for effect
+and answers nil.
 
 ### Search and test
 
@@ -216,16 +333,71 @@ set, or your own type.
 
 Merge sort, driven by `Ord`'s `<` — so it sorts anything with an `Ord` impl.
 
-### Generate (count first — no laziness)
+### Generate (lazy sources)
 
 ```clojure
+(range)                                 ; 0 1 2 … without end
 (range 5)                               ; => (0 1 2 3 4)
-(range-from 2 5)                        ; => (2 3 4)
-(range-step 0 10 3)                     ; => (0 3 6 9)
-(repeat 3 :x)                           ; => (:x :x :x)
-(repeatedly 3 f) (iterate 4 inc 0) (cycle 5 [1 2])
-(tree-seq branch? children node)
+(range 2 5)                             ; => (2 3 4)
+(range 0 10 3)                          ; => (0 3 6 9)
+(range 5 0 -2)                          ; => (5 3 1)
+(repeat :x)                             ; :x :x :x … without end
+(repeat-n 3 :x)                         ; => (:x :x :x)
+(iterate inc 0)                         ; 0 1 2 … ; f must be free of side effects
+(cycle [1 2])                           ; 1 2 1 2 … ; (cycle []) is ()
+(repeatedly f)                          ; (f) (f) … ; remembered, see lazy-seq
+(repeatedly-n 3 f)
+(tree-seq branch? children node)        ; always lazy
 ```
+
+A source is a small record (`Range`, `Naturals`, `Repeat`, `Iterate`,
+`Cycle`), not a list: creating one does no work, whatever its length, and
+`(count (range 1000000000))` answers at once. It prints, counts and compares
+as the sequence of its elements, and `(first (range n))` is an `Int` to the
+type system. Take a bounded piece of an unbounded one with `take`.
+
+- `(into [] (range n))` and `(doall (range n))` are the eager collections.
+- `(lazy? x)` says whether a value is a lazy seq.
+- `range-from` and `range-step` are the functions behind the two- and
+  three-argument calls and still work under those names.
+- The counted forms `(iterate n f x)` and `(cycle n coll)` are gone:
+  write `(take n (iterate f x))`.
+- Under `--interpreter`, `range` builds a list and the unbounded sources are
+  an error.
+
+### lazy-seq: computed once, when asked
+
+```clojure
+(defn fib-seq [a b] (lazy-seq (cons a (fib-seq b (+ a b)))))
+(take 10 (fib-seq 0 1))                 ; => (0 1 1 2 3 5 8 13 21 34)
+
+(def fibs (lazy-cat [0 1] (map2 + fibs (rest fibs))))
+(nth fibs 60)                           ; => 1548008755920
+
+(def parsed (lazy-seq (map parse lines)))   ; a view, cached: parse runs once per line
+(realized? parsed)                      ; => false until something asks
+```
+
+`(lazy-seq body…)` is a `LazySeq`: a cell that runs `body` at most once, the
+first time it is asked for anything, and remembers the answer element by
+element. Where a view computes again on every walk, a lazy seq does not.
+
+- **Write the end test with `empty?`.** The Seq protocol is total, so the
+  Clojure body `(when-let [s (seq coll)] …)` becomes
+  `(if (empty? s) nil (cons (f (first s)) (my-map f (rest s))))`. A body
+  ported without that edit reaches `(first s)` on the empty seq and traps.
+- A body may answer nil, a list, any other seq or seqable collection, or
+  another lazy seq. Anything else is an error naming its type.
+- `(lazy-cat a b …)` concatenates without evaluating any of its arguments.
+- `repeatedly` and `tree-seq` are lazy seqs.
+- `(doall s)` forces a lazy seq to its end and answers it; `(realized? s)`
+  says whether its body has run.
+- **A body that forces its own cell is an error**, not a hang. **A body that
+  traps leaves its cell failed**: later uses report it, and the seq has to be
+  built again.
+- A lazy seq keeps what it has realized for as long as its head is held.
+- Arithmetic on a variable of the enclosing function is untyped inside the
+  body (the compiler hints): `(lazy-seq (let [i@Int i] …))` types it.
 
 ---
 

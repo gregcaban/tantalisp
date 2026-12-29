@@ -19,6 +19,7 @@ pub mod abstract_interpreter;
 mod constraint_solver;
 mod type_inference;
 pub mod type_applicator;
+pub(crate) mod seq_lints;
 pub mod ref_count_optimizer;
 
 #[cfg(test)]
