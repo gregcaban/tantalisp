@@ -1187,6 +1187,10 @@ pub enum Operator {
         BitAnd, BitOr, BitXor, BitNot,
         BitShl, BitShr, BitUshr,
         BitCount,
+        // Numeric conversions. `double`: an Int as the nearest Float, a Float
+        // unchanged. `long`: a Float truncated toward zero, saturating at the
+        // Int range and 0 for NaN; an Int unchanged.
+        ToFloat, ToInt,
         // Comparisons
         Lt, Gt, Eq, Le, Ge, Ne,
         // Logical
@@ -1308,6 +1312,10 @@ pub(crate) const PRIMOP_NAMES: &[(&str, Operator)] = &[
     ("bit-shift-right", Operator::BitShr),
     ("unsigned-bit-shift-right", Operator::BitUshr),
     ("bit-count", Operator::BitCount),
+    ("double", Operator::ToFloat),
+    ("float", Operator::ToFloat),
+    ("long", Operator::ToInt),
+    ("int", Operator::ToInt),
     ("<", Operator::Lt),
     (">", Operator::Gt),
     ("=", Operator::Eq),
@@ -1487,6 +1495,7 @@ impl Operator {
             Add | Sub | Mul | Div | Mod => vec![Type::Numeric, Type::Numeric],
             BitAnd | BitOr | BitXor | BitShl | BitShr | BitUshr => vec![Type::Int, Type::Int],
             BitNot | BitCount => vec![Type::Int],
+            ToFloat | ToInt => vec![Type::Numeric],
             Lt | Gt | Le | Ge => vec![Type::Numeric, Type::Numeric],
             Eq | Ne => vec![Type::Any, Type::Any],
             Or => vec![Type::Bool, Type::Bool],
@@ -1634,6 +1643,8 @@ impl Operator {
             "bit-shift-right" => Some(Operator::BitShr),
             "unsigned-bit-shift-right" => Some(Operator::BitUshr),
             "bit-count" => Some(Operator::BitCount),
+            "double" | "float" => Some(Operator::ToFloat),
+            "long" | "int" => Some(Operator::ToInt),
             "<" => Some(Operator::Lt),
             ">" => Some(Operator::Gt),
             "=" => Some(Operator::Eq),
@@ -1753,6 +1764,8 @@ impl Operator {
         match self {
             Add | Sub | Mul | Div | Mod => Operator::numeric_flavor(arg_types),
             BitAnd | BitOr | BitXor | BitNot | BitShl | BitShr | BitUshr | BitCount => Type::Int,
+            ToFloat => Type::Float,
+            ToInt => Type::Int,
             Lt | Gt | Eq | Le | Ge | Ne => Type::Bool,
             Or => Type::Bool,
             Not => {

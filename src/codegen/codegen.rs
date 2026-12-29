@@ -3319,6 +3319,28 @@ the function batch was discarded and the session continues", f.name);
                 let value = self.get_int_operand(args[0])?;
                 Ok(self.builder.build_not(value, "bit_not")?.into())
             },
+            Operator::ToFloat | Operator::ToInt => {
+                let name = op.name().unwrap_or("?");
+                if args.len() != 1 { bail!("{} expects 1 argument", name); }
+                let (TypeRep { ty, rep }, value) = self.lookup_ssa_id_with_type(&args[0])?;
+                let (ty, rep, value) = (ty.clone(), *rep, *value);
+                let to_float = *op == Operator::ToFloat;
+                Ok(match (rep, &ty) {
+                    (Rep::Native, Type::Int) | (Rep::Boxed, Type::Int) => {
+                        let i = self.get_int_operand(args[0])?;
+                        if to_float { self.int_to_f64(i)?.into() } else { i.into() }
+                    }
+                    (Rep::Native, Type::Float) | (Rep::Boxed, Type::Float) => {
+                        let f = self.get_float_operand(args[0])?;
+                        if to_float { f.into() } else { self.f64_to_int_saturating(f)?.into() }
+                    }
+                    (Rep::Boxed, Type::Any | Type::Union(_) | Type::Numeric | Type::Nil) => {
+                        let ptr = value.into_pointer_value();
+                        if to_float { self.boxed_number_to_f64(ptr)?.into() } else { self.boxed_number_to_i64(ptr)?.into() }
+                    }
+                    _ => bail!("no method 'core/{}' for ({})", name, ty),
+                })
+            },
             Operator::BitCount => {
                 if args.len() != 1 { bail!("bit-count expects 1 argument"); }
                 let value = self.get_int_operand(args[0])?;
@@ -4341,6 +4363,53 @@ the function batch was discarded and the session continues", f.name);
         let phi = self.builder.build_phi(self.ctx.f64_type(), "num_f64")?;
         phi.add_incoming(&[(&promoted, int_bb), (&f, float_end)]);
         Ok(phi.as_basic_value().into_float_value())
+    }
+
+    fn int_to_f64(&mut self, i: IntValue<'ctx>) -> Result<FloatValue<'ctx>> {
+        Ok(self.builder.build_signed_int_to_float(i, self.ctx.f64_type(), "to_float")?)
+    }
+
+    /// Truncation toward zero that saturates at the i64 range and answers 0
+    /// for NaN; a plain `fptosi` is poison outside the range.
+    fn f64_to_int_saturating(&mut self, f: FloatValue<'ctx>) -> Result<IntValue<'ctx>> {
+        let fptosi = inkwell::intrinsics::Intrinsic::find("llvm.fptosi.sat")
+            .and_then(|i| i.get_declaration(&self.module, &[self.ctx.i64_type().into(), self.ctx.f64_type().into()]))
+            .ok_or_else(|| anyhow!("llvm.fptosi.sat is not available"))?;
+        Ok(self.builder.build_call(fptosi, &[f.into()], "to_int")?
+            .try_as_basic_value().basic()
+            .ok_or_else(|| anyhow!("llvm.fptosi.sat returned void"))?
+            .into_int_value())
+    }
+
+    /// A boxed number as an i64: an Int's payload, a Float truncated. Any
+    /// other tag traps in the Float unbox.
+    fn boxed_number_to_i64(&mut self, lisp_val_ptr: PointerValue<'ctx>) -> Result<IntValue<'ctx>> {
+        let current_fn = self.current_function
+            .ok_or(anyhow!("boxed_number_to_i64 called without current_function set"))?;
+        let int_bb = self.ctx.append_basic_block(current_fn, "num_int");
+        let float_bb = self.ctx.append_basic_block(current_fn, "num_float");
+        let merge_bb = self.ctx.append_basic_block(current_fn, "num_merge");
+
+        let tag = self.lisp_val_tag(lisp_val_ptr)?;
+        let int_tag = self.ctx.i8_type().const_int(TAG_INT as u64, false);
+        let is_int = self.builder.build_int_compare(IntPredicate::EQ, tag, int_tag, "num_is_int")?;
+        self.builder.build_conditional_branch(is_int, int_bb, float_bb)?;
+
+        self.builder.position_at_end(int_bb);
+        let bits = self.lisp_val_data(lisp_val_ptr)?;
+        self.builder.build_unconditional_branch(merge_bb)?;
+
+        self.builder.position_at_end(float_bb);
+        let f = self.unbox_float(lisp_val_ptr)?;
+        let truncated = self.f64_to_int_saturating(f)?;
+        let float_end = self.builder.get_insert_block()
+            .ok_or(anyhow!("boxed_number_to_i64: no insertion block after the float unbox"))?;
+        self.builder.build_unconditional_branch(merge_bb)?;
+
+        self.builder.position_at_end(merge_bb);
+        let phi = self.builder.build_phi(self.ctx.i64_type(), "num_i64")?;
+        phi.add_incoming(&[(&bits, int_bb), (&truncated, float_end)]);
+        Ok(phi.as_basic_value().into_int_value())
     }
 
     fn unbox_float(&mut self, lisp_val_ptr: PointerValue<'ctx>) -> Result<FloatValue<'ctx>> {
