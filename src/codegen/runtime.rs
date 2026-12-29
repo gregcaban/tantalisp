@@ -1011,7 +1011,7 @@ unsafe fn specialize_and_call(
                     handle.tantalisp_ptr,
                     function_id,
                     arg_tags.as_ptr(),
-                    arg_count,
+                    count as u32,
                 );
                 if !ptr.is_null() { ptr } else {
                     runtime_lookup_fn(fn_table_ptr, function_id)
@@ -3984,6 +3984,33 @@ mod record_tests {
 mod tests {
     use super::*;
     use std::ffi::CString;
+
+    #[test]
+    fn a_variadic_call_is_specialized_on_its_packed_arguments() {
+        static TAG_COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        extern "C" fn callee(_env: *mut LispValLayout, _a: *mut LispValLayout, _rest: *mut LispValLayout) -> *mut LispValLayout {
+            runtime_empty_list()
+        }
+        fn specialize(_: *mut std::ffi::c_void, _: u32, _: *const u8, tag_count: u32) -> *const u8 {
+            TAG_COUNT.store(tag_count, std::sync::atomic::Ordering::SeqCst);
+            callee as *const u8
+        }
+        let mut handle = JitCompilerHandle {
+            specialize_fn: Some(specialize),
+            resolve_method_fn: None,
+            tantalisp_ptr: std::ptr::null_mut(),
+        };
+        for raw_count in 1..=4 {
+            let mut cache = DispatchCache::new();
+            cache.register_vararg(7, 1);
+            let args: Vec<_> = (0..raw_count).map(|_| alloc_lisp_val()).collect();
+            runtime_specialize_and_call(
+                &mut cache as *mut _ as *mut _, std::ptr::null_mut(), &mut handle as *mut _ as *mut _,
+                std::ptr::null_mut(), 7, args.as_ptr(), raw_count);
+            assert_eq!(TAG_COUNT.load(std::sync::atomic::Ordering::SeqCst), 2, "{raw_count} raw arguments");
+            args.into_iter().for_each(|a| lisp_val_decref(a));
+        }
+    }
 
     #[test]
     fn empty_list_is_one_immortal_value() {
