@@ -186,10 +186,17 @@
 
 ;; A seq PRINTS as the sequence of its remaining elements, not as a record —
 ;; the Show impl that unblocked the (seq vector) flip.
+;; An element inside a printed sequence, as a list prints it: a char in
+;; reader form and nil by name, where `str` gives the bare char and "".
+(def show-elem (fn [x]
+  (if (char? x)
+    (str "\\" x)
+    (if (nil? x) "nil" (str x)))))
+
 (def vecseq-elems-str (fn [s]
   (if (< (+ (.idx s) 1) (count (.v s)))
-    (str (nth (.v s) (.idx s)) " " (vecseq-elems-str (VecSeq. (.v s) (+ (.idx s) 1))))
-    (str (nth (.v s) (.idx s))))))
+    (str (show-elem (nth (.v s) (.idx s))) " " (vecseq-elems-str (VecSeq. (.v s) (+ (.idx s) 1))))
+    (show-elem (nth (.v s) (.idx s))))))
 
 (extend-type VecSeq Show
   (show [s] (if (< (.idx s) (count (.v s)))
@@ -408,7 +415,7 @@
     (str acc ")")
     (if (= n limit)
       (str acc " ...)")
-      (seq-show-loop (rest s) (+ n 1) limit (if (= n 0) (str acc (first s)) (str acc " " (first s))))))))
+      (seq-show-loop (rest s) (+ n 1) limit (if (= n 0) (str acc (show-elem (first s))) (str acc " " (show-elem (first s)))))))))
 
 (defprotocol SeqShow (seq-show [s] String))
 (extend-type Any SeqShow (seq-show [s] (seq-show-loop (seq s) 0 -1 "(")))
