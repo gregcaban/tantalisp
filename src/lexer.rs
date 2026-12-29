@@ -88,31 +88,34 @@ impl<'a> Tokenizer<'a> {
             return Ok(Token::Symbol(text));
         }
         text.push_str(&int_part);
+        let mut is_float = false;
         if self.peek() == Some(&'.') {
             self.consume(); // consume '.'
-            let frac_part = self.consume_while(|ch| ch.is_ascii_digit()); 
+            let frac_part = self.consume_while(|ch| ch.is_ascii_digit());
             text.push('.');
             text.push_str(&frac_part);
-
-            if matches!(self.peek(), Some(&'e') | Some(&'E')) {
-                self.consume(); // consume 'e'|'E'
-                let mut exp_sign = String::new();
-                if matches!(self.peek(), Some(&'-') | Some(&'+')) {
-                    exp_sign.push(self.consume()
-                        .ok_or_else(|| {anyhow!("Invalid float exponent, '{}e'", text)})?); // consume '+' | '-' exp sign 
-                }
-                let digits = self.consume_while(|ch| {ch.is_ascii_digit()});
-                if digits.is_empty() {
-                    bail!("Invalid float exponent, '{}e{}'", text, exp_sign);
-                }
-                text.push('e');
-                text.push_str(&exp_sign);
-                text.push_str(&digits);
+            is_float = true;
+        }
+        if matches!(self.peek(), Some(&'e') | Some(&'E')) {
+            self.consume(); // consume 'e'|'E'
+            let mut exp_sign = String::new();
+            if matches!(self.peek(), Some(&'-') | Some(&'+')) {
+                exp_sign.push(self.consume()
+                    .ok_or_else(|| {anyhow!("Invalid float exponent, '{}e'", text)})?); // consume '+' | '-' exp sign
             }
+            let digits = self.consume_while(|ch| {ch.is_ascii_digit()});
+            if digits.is_empty() {
+                bail!("Invalid float exponent, '{}e{}'", text, exp_sign);
+            }
+            text.push('e');
+            text.push_str(&exp_sign);
+            text.push_str(&digits);
+            is_float = true;
+        }
 
+        if is_float {
             Ok(Token::Float(text.parse()?))
-        } 
-        else {
+        } else {
             Ok(Token::Int(text.parse()?))
         }
     }
@@ -520,6 +523,20 @@ mod lexer_tests {
         assert!(tokenize("0x").is_err());
         assert!(tokenize("0xfg").is_err());
         assert!(tokenize("0x12345678901234567").is_err());
+    }
+
+    #[test]
+    fn float_with_an_exponent_and_no_point() {
+        assert_eq!(tokenize("1e30").unwrap(), vec![Float(1e30)]);
+        assert_eq!(tokenize("1E3 -2e3 +2e3").unwrap(), vec![Float(1000.0), Float(-2000.0), Float(2000.0)]);
+        assert_eq!(tokenize("5e-1 5e+1").unwrap(), vec![Float(0.5), Float(50.0)]);
+        assert_eq!(tokenize("(f 1e3)").unwrap(),
+            vec![LeftParen, Token::symbol("f"), Float(1000.0), RightParen]);
+        assert!(tokenize("1e").is_err());
+        assert!(tokenize("1ex").is_err());
+        assert!(tokenize("1e-").is_err());
+        // Not numbers: a symbol that merely contains digits and an `e`.
+        assert_eq!(tokenize("e30 x1e3").unwrap(), vec![Token::symbol("e30"), Token::symbol("x1e3")]);
     }
 
     #[test]
