@@ -3656,6 +3656,43 @@ pub extern "C" fn runtime_abort_to_prompt(tag: *mut LispValLayout, value: *mut L
     alloc_nil()
 }
 
+/// `(unwind-protect thunk cleanup)`.
+#[unsafe(no_mangle)]
+pub extern "C" fn runtime_unwind_protect(
+    dispatch_cache_ptr: *mut std::ffi::c_void,
+    fn_table_ptr: *mut std::ffi::c_void,
+    compiler_handle_ptr: *mut std::ffi::c_void,
+    thunk: *mut LispValLayout,
+    cleanup: *mut LispValLayout,
+) -> *mut LispValLayout {
+    or_raise(unsafe {
+        let returned = call_function_value(dispatch_cache_ptr, fn_table_ptr, compiler_handle_ptr, thunk, &[]);
+        let pending = if returned.is_err() { take_exit() } else { None };
+        let cleaned = call_function_value(dispatch_cache_ptr, fn_table_ptr, compiler_handle_ptr, cleanup, &[]);
+        match (returned, cleaned) {
+            (Ok(value), Ok(ignored)) => {
+                lisp_val_decref(ignored);
+                Ok(value)
+            }
+            (Ok(value), Err(Trapped)) => {
+                lisp_val_decref(value);
+                Err(Trapped)
+            }
+            (Err(Trapped), Ok(ignored)) => {
+                lisp_val_decref(ignored);
+                set_exit(pending);
+                Err(Trapped)
+            }
+            (Err(Trapped), Err(Trapped)) => {
+                if let Some(replaced) = pending {
+                    replaced.release();
+                }
+                Err(Trapped)
+            }
+        }
+    })
+}
+
 static GENSYM_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// A symbol name no reader can produce twice: `prefix__N`, with `N` drawn

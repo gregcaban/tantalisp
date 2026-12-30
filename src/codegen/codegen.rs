@@ -5,7 +5,7 @@ use std::{
 
 use crate::{
     Backend, Tantalisp, codegen::{orc_jit::LLJit, runtime::{
-        self, DispatchCache, JitCompilerHandle, TAG_FLOAT, TAG_KEYWORD, TAG_LIST, TAG_PTR, TAG_RECORD, TAG_SYMBOL, alloc_closure, alloc_cons_cell, alloc_lisp_val, alloc_string, lisp_val_decref, lisp_val_incref, lisp_val_print_refcount, cstruct_type_error_handler, null_pointer_error_handler, runtime_atom_deref, runtime_atom_deref_as, runtime_atom_new, runtime_atom_reset, runtime_cstr_dup, runtime_cstruct_alloc, runtime_equals, runtime_error, runtime_error_with_data, runtime_call_with_prompt, runtime_abort_to_prompt, runtime_gensym, runtime_native_decls, runtime_spit, runtime_get_var, runtime_list_concat, runtime_lookup_fn, runtime_map_assoc, runtime_map_contains, runtime_map_dissoc, runtime_map_get, runtime_map_keys, runtime_map_len, runtime_map_merge, runtime_map_new, runtime_map_vals, runtime_nano_time, runtime_poly_assoc, runtime_poly_conj, runtime_poly_contains, runtime_poly_count, runtime_poly_empty_q, runtime_poly_first, runtime_poly_get, runtime_poly_get_default, runtime_poly_nth, runtime_poly_nth_default, runtime_poly_rest, runtime_poly_seq, runtime_println, runtime_register_fn, runtime_require, runtime_set_add, runtime_set_contains, runtime_set_difference, runtime_set_intersection, runtime_set_len, runtime_set_new, runtime_set_remove, runtime_set_union, runtime_set_var, runtime_specialize_and_call, runtime_str, runtime_string_from_cstr, runtime_type_keyword, runtime_vector_get, runtime_vector_len, runtime_vector_new, runtime_vector_push, runtime_vector_set, type_assert_error_handler, value_not_a_function_error_handler
+        self, DispatchCache, JitCompilerHandle, TAG_FLOAT, TAG_KEYWORD, TAG_LIST, TAG_PTR, TAG_RECORD, TAG_SYMBOL, alloc_closure, alloc_cons_cell, alloc_lisp_val, alloc_string, lisp_val_decref, lisp_val_incref, lisp_val_print_refcount, cstruct_type_error_handler, null_pointer_error_handler, runtime_atom_deref, runtime_atom_deref_as, runtime_atom_new, runtime_atom_reset, runtime_cstr_dup, runtime_cstruct_alloc, runtime_equals, runtime_error, runtime_error_with_data, runtime_call_with_prompt, runtime_abort_to_prompt, runtime_unwind_protect, runtime_gensym, runtime_native_decls, runtime_spit, runtime_get_var, runtime_list_concat, runtime_lookup_fn, runtime_map_assoc, runtime_map_contains, runtime_map_dissoc, runtime_map_get, runtime_map_keys, runtime_map_len, runtime_map_merge, runtime_map_new, runtime_map_vals, runtime_nano_time, runtime_poly_assoc, runtime_poly_conj, runtime_poly_contains, runtime_poly_count, runtime_poly_empty_q, runtime_poly_first, runtime_poly_get, runtime_poly_get_default, runtime_poly_nth, runtime_poly_nth_default, runtime_poly_rest, runtime_poly_seq, runtime_println, runtime_register_fn, runtime_require, runtime_set_add, runtime_set_contains, runtime_set_difference, runtime_set_intersection, runtime_set_len, runtime_set_new, runtime_set_remove, runtime_set_union, runtime_set_var, runtime_specialize_and_call, runtime_str, runtime_string_from_cstr, runtime_type_keyword, runtime_vector_get, runtime_vector_len, runtime_vector_new, runtime_vector_push, runtime_vector_set, type_assert_error_handler, value_not_a_function_error_handler
     }}, ffi::{ffi_types::CType, layout::FieldSlot}, ir::{
         abstract_interpreter::AbstractInterpreter, compilation_state::{CompilationState, NativeFunction, SpecKey}, instructions::{self, Function, Instruction, Terminator}, ir_types::{BlockId, Constant, FunctionId, FunctionSpecializationInterner, Operator, Rep, SpecAbi, SpecializationKey, SsaId, SymbolId, Type, TypeId as IrTypeId, TypeRep, TypedValue}, ref_count_optimizer::RefCountOptimizer, type_applicator::{CoerceAction, TypeApplicator, coerce}
     }, parser::SExpr
@@ -188,6 +188,7 @@ pub(crate) struct RuntimeFns<'ctx> {
     runtime_error_with_data_fn: FunctionValue<'ctx>,
     runtime_call_with_prompt_fn: FunctionValue<'ctx>,
     runtime_abort_to_prompt_fn: FunctionValue<'ctx>,
+    runtime_unwind_protect_fn: FunctionValue<'ctx>,
     runtime_gensym_fn: FunctionValue<'ctx>,
     runtime_spit_fn: FunctionValue<'ctx>,
     ffi_call_fn: FunctionValue<'ctx>,
@@ -407,6 +408,8 @@ impl<'ctx> RuntimeFns<'ctx> {
             ptr_type.fn_type(&[ptr_type.into(); 6], false), None);
         let runtime_abort_to_prompt_fn = module.add_function("runtime_abort_to_prompt",
             ptr_type.fn_type(&[ptr_type.into(), ptr_type.into()], false), None);
+        let runtime_unwind_protect_fn = module.add_function("runtime_unwind_protect",
+            ptr_type.fn_type(&[ptr_type.into(); 5], false), None);
         let runtime_spit_fn = module.add_function("runtime_spit",
             ptr_type.fn_type(&[ptr_type.into(), ptr_type.into()], false), None);
         let ffi_call_fn = module.add_function("ffi_call",
@@ -529,6 +532,7 @@ impl<'ctx> RuntimeFns<'ctx> {
             runtime_error_with_data_fn,
             runtime_call_with_prompt_fn,
             runtime_abort_to_prompt_fn,
+            runtime_unwind_protect_fn,
             runtime_gensym_fn,
             runtime_spit_fn,
             ffi_call_fn,
@@ -1444,6 +1448,7 @@ impl<'ctx> CodeGen<'ctx> {
             sym!(runtime_error_with_data),
             sym!(runtime_call_with_prompt),
             sym!(runtime_abort_to_prompt),
+            sym!(runtime_unwind_protect),
             sym!(runtime_gensym),
             sym!(runtime_spit),
             sym!(ffi_call, libffi::raw::ffi_call),
@@ -4010,6 +4015,13 @@ the function batch was discarded and the session continues", f.name);
                 if args.len() != 2 { bail!("abort-to-prompt expects 2 arguments: a tag and a value"); }
                 Ok(self.call_borrowing(self.rt.runtime_abort_to_prompt_fn, &[], &[&args[0], &args[1]], "abort_to_prompt")?
                     .ok_or(anyhow!("runtime_abort_to_prompt returned void"))?)
+            }
+            Operator::UnwindProtect => {
+                if args.len() != 2 { bail!("unwind-protect expects 2 arguments: a thunk and a cleanup thunk"); }
+                let leading = self.dynamic_call_context()?;
+                Ok(self.call_borrowing(self.rt.runtime_unwind_protect_fn, &leading,
+                        &[&args[0], &args[1]], "unwind_protect")?
+                    .ok_or(anyhow!("runtime_unwind_protect returned void"))?)
             }
             Operator::Spit => {
                 if args.len() != 2 { bail!("spit expects 2 arguments"); }

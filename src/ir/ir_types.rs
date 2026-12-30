@@ -1289,10 +1289,11 @@ pub enum Operator {
         // (gensym "t") — a fresh symbol `t__N`
         Gensym,
         Error,
-        // (call-with-prompt tag thunk handler), (abort-to-prompt tag value):
-        // proposals/non-local-exit.md
+        // (call-with-prompt tag thunk handler), (abort-to-prompt tag value),
+        // (unwind-protect thunk cleanup): proposals/non-local-exit.md
         CallWithPrompt,
         AbortToPrompt,
+        UnwindProtect,
         Spit,
         // require ns
         Require,
@@ -1378,6 +1379,7 @@ pub(crate) const PRIMOP_NAMES: &[(&str, Operator)] = &[
     ("error", Operator::Error),
     ("call-with-prompt", Operator::CallWithPrompt),
     ("abort-to-prompt", Operator::AbortToPrompt),
+    ("unwind-protect", Operator::UnwindProtect),
     ("gensym", Operator::Gensym),
     ("spit", Operator::Spit),
     // require ns
@@ -1549,7 +1551,7 @@ impl Operator {
             Spit => vec![Type::Any, Type::Any],
             Error => vec![Type::Any],
             CallWithPrompt => vec![Type::Any, Type::Any, Type::Any],
-            AbortToPrompt => vec![Type::Any, Type::Any],
+            AbortToPrompt | UnwindProtect => vec![Type::Any, Type::Any],
             Gensym => vec![Type::String],
             Require => vec![Type::Any],
             RecordGetDyn => vec![Type::Any, Type::String],
@@ -1709,6 +1711,7 @@ impl Operator {
             "error" => Some(Operator::Error),
             "call-with-prompt" => Some(Operator::CallWithPrompt),
             "abort-to-prompt" => Some(Operator::AbortToPrompt),
+            "unwind-protect" => Some(Operator::UnwindProtect),
             "gensym" => Some(Operator::Gensym),
             "spit" => Some(Operator::Spit),
             // require ns
@@ -1954,7 +1957,7 @@ impl Operator {
             PtrAdd => Type::CPtr(None),
             NativeDecls | Spit | Gensym => Type::Any,
             Error | AbortToPrompt => Type::Bottom,
-            CallWithPrompt => Type::Any,
+            CallWithPrompt | UnwindProtect => Type::Any,
             Require => Type::Any, // returns nil
             RecordGetDyn => Type::Any, // unknown field of an unknown record
         }
@@ -1967,7 +1970,7 @@ impl Operator {
             Count | First | Rest | Seq | Get | Nth | Conj | ConjOwned | ContainsQ
             | ListHead | RecordGetDyn | CharAt | TypeName
             | AtomNew | AtomDeref | AtomReset
-            | CallWithPrompt => Rep::Boxed,
+            | CallWithPrompt | UnwindProtect => Rep::Boxed,
             // everything else: rep follows the type
             _ => Rep::canonical(ty),
         }

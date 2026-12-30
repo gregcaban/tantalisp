@@ -1,5 +1,5 @@
-//! Non-local exit, phase N1 (`non-local-exit.md` §5, gates 1–9):
-//! `call-with-prompt`, `abort-to-prompt`, and runtime
+//! Non-local exit, phases N1 and N2 (`non-local-exit.md` §5, gates 1–12):
+//! `call-with-prompt`, `abort-to-prompt`, `unwind-protect`, and runtime
 //! errors as aborts to `:core/trap` carrying a `Trap` record.
 //!
 //!     cargo test --test non_local_exit -- --test-threads=1
@@ -272,6 +272,85 @@ fn gate_8_a_prompt_has_the_join_of_its_thunk_and_its_handler() {
     s.is("(get (inferred-type (call-with-prompt :core/trap (fn [] (error \"x\")) (fn [t] \"s\"))) :type)", "String");
     s.is("(+ 1 (call-with-prompt ::t (fn [] 1) (fn [v] 2)))", "2");
     s.is("(+ 1 (call-with-prompt ::t (fn [] (abort-to-prompt ::t 5)) (fn [v] 2)))", "3");
+}
+
+// ============================================================================
+// unwind-protect (gates 10–12)
+// ============================================================================
+
+#[test]
+fn gate_10_the_cleanup_runs_once_when_the_thunk_returns() {
+    let mut s = minimal();
+    s.run("(def n (atom 0))");
+    s.is("(unwind-protect (fn [] 7) (fn [] (swap! n inc)))", "7");
+    s.is("@n", "1");
+}
+
+#[test]
+fn gate_10_the_cleanup_runs_once_when_the_thunk_traps() {
+    let mut s = minimal();
+    s.run("(def n (atom 0))");
+    s.is(
+        "(call-with-prompt :core/trap
+           (fn [] (unwind-protect (fn [] (error \"x\")) (fn [] (swap! n inc))))
+           (fn [t] (list (.message t) @n)))",
+        "(x 1)",
+    );
+    s.err_has("(unwind-protect (fn [] (error \"y\")) (fn [] (swap! n inc)))", &["y"]);
+    s.is("@n", "2");
+}
+
+#[test]
+fn gate_10_the_cleanup_runs_once_when_the_thunk_aborts_past_the_form() {
+    let mut s = minimal();
+    s.run("(def n (atom 0))");
+    s.is(
+        "(call-with-prompt ::out
+           (fn [] (unwind-protect (fn [] (abort-to-prompt ::out 1)) (fn [] (swap! n inc))))
+           (fn [v] (list v @n)))",
+        "(1 1)",
+    );
+}
+
+#[test]
+fn gate_10_nested_cleanups_run_innermost_first() {
+    let mut s = minimal();
+    s.run("(def log (atom (list)))");
+    s.is(
+        "(call-with-prompt ::out
+           (fn [] (unwind-protect
+                    (fn [] (unwind-protect (fn [] (abort-to-prompt ::out 1)) (fn [] (swap! log conj :inner))))
+                    (fn [] (swap! log conj :outer))))
+           (fn [v] @log))",
+        "(:outer :inner)",
+    );
+}
+
+#[test]
+fn gate_11_a_cleanup_that_aborts_replaces_the_exit_in_progress() {
+    minimal().is(
+        "(call-with-prompt ::b
+           (fn [] (call-with-prompt ::a
+                    (fn [] (unwind-protect (fn [] (abort-to-prompt ::a 1)) (fn [] (abort-to-prompt ::b 2))))
+                    (fn [v] (list :a v))))
+           (fn [v] (list :b v)))",
+        "(:b 2)",
+    );
+}
+
+#[test]
+fn gate_11_a_cleanup_that_traps_replaces_the_exit_in_progress() {
+    minimal().is(
+        "(call-with-prompt :core/trap
+           (fn [] (unwind-protect (fn [] (error \"body\")) (fn [] (error \"cleanup\"))))
+           (fn [t] (.message t)))",
+        "cleanup",
+    );
+}
+
+#[test]
+fn gate_12_the_cleanup_value_is_discarded() {
+    minimal().is("(unwind-protect (fn [] :body) (fn [] :cleanup))", ":body");
 }
 
 // ============================================================================

@@ -702,7 +702,7 @@ impl<'n> AbstractInterpreter<'n> {
     }
 
     /// `call-with-prompt` answers what its thunk returns or what its handler
-    /// returns.
+    /// returns; `unwind-protect` answers what its thunk returns.
     fn prompt_result_type(&mut self, op: &Operator, args: &[SsaId]) -> Result<Option<Type>> {
         let ty = match (op, args) {
             (Operator::CallWithPrompt, [_, thunk, handler]) => {
@@ -710,6 +710,7 @@ impl<'n> AbstractInterpreter<'n> {
                 let handled = self.function_value_result_type(handler, &[Type::Any])?;
                 returned.join(&handled)
             }
+            (Operator::UnwindProtect, [thunk, _]) => self.function_value_result_type(thunk, &[])?,
             _ => return Ok(None),
         };
         Ok(Some(match ty.widen_consts() {
