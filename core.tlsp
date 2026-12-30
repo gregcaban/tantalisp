@@ -311,6 +311,11 @@
 ;; wrapped once.
 (deftype Reduced [val])
 
+;; What a `:core/trap` prompt's handler receives: `kind` is a keyword for the
+;; class of failure, `message` is the text an uncaught trap prints, and
+;; `data` is the second argument of `(error msg data)`, or nil.
+(deftype Trap [kind message data])
+
 (def reduced (fn [x] (Reduced. x)))
 
 (def unreduced (fn [x] (if (reduced? x) (.val x) x)))
@@ -511,10 +516,8 @@
   IsLazy (lazy? [s] true)
   (Seqable Int) (seq [s] s)
   (Seq Int)
-    ;; `error` does not return, but its type is Any, which would make this
-    ;; row answer Any: the arm ends in the Int it never reaches.
     (first  [s] (if (if (> (.step s) 0) (>= (.i s) (.end s)) (<= (.i s) (.end s)))
-                  (do (error "first: the sequence is empty") (.i s))
+                  (error "first: the sequence is empty")
                   (.i s)))
     (rest   [s] (Range. (+ (.i s) (.step s)) (.end s) (.step s)))
     (empty? [s] (if (> (.step s) 0) (>= (.i s) (.end s)) (<= (.i s) (.end s))))

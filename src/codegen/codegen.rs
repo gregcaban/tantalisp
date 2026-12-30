@@ -5,7 +5,7 @@ use std::{
 
 use crate::{
     Backend, Tantalisp, codegen::{orc_jit::LLJit, runtime::{
-        self, DispatchCache, JitCompilerHandle, TAG_FLOAT, TAG_KEYWORD, TAG_LIST, TAG_PTR, TAG_RECORD, TAG_SYMBOL, alloc_closure, alloc_cons_cell, alloc_lisp_val, alloc_string, lisp_val_decref, lisp_val_incref, lisp_val_print_refcount, cstruct_type_error_handler, null_pointer_error_handler, runtime_atom_deref, runtime_atom_deref_as, runtime_atom_new, runtime_atom_reset, runtime_cstr_dup, runtime_cstruct_alloc, runtime_equals, runtime_error, runtime_gensym, runtime_native_decls, runtime_spit, runtime_get_var, runtime_list_concat, runtime_lookup_fn, runtime_map_assoc, runtime_map_contains, runtime_map_dissoc, runtime_map_get, runtime_map_keys, runtime_map_len, runtime_map_merge, runtime_map_new, runtime_map_vals, runtime_nano_time, runtime_poly_assoc, runtime_poly_conj, runtime_poly_contains, runtime_poly_count, runtime_poly_empty_q, runtime_poly_first, runtime_poly_get, runtime_poly_get_default, runtime_poly_nth, runtime_poly_nth_default, runtime_poly_rest, runtime_poly_seq, runtime_println, runtime_register_fn, runtime_require, runtime_set_add, runtime_set_contains, runtime_set_difference, runtime_set_intersection, runtime_set_len, runtime_set_new, runtime_set_remove, runtime_set_union, runtime_set_var, runtime_specialize_and_call, runtime_str, runtime_string_from_cstr, runtime_type_keyword, runtime_vector_get, runtime_vector_len, runtime_vector_new, runtime_vector_push, runtime_vector_set, type_assert_error_handler, value_not_a_function_error_handler
+        self, DispatchCache, JitCompilerHandle, TAG_FLOAT, TAG_KEYWORD, TAG_LIST, TAG_PTR, TAG_RECORD, TAG_SYMBOL, alloc_closure, alloc_cons_cell, alloc_lisp_val, alloc_string, lisp_val_decref, lisp_val_incref, lisp_val_print_refcount, cstruct_type_error_handler, null_pointer_error_handler, runtime_atom_deref, runtime_atom_deref_as, runtime_atom_new, runtime_atom_reset, runtime_cstr_dup, runtime_cstruct_alloc, runtime_equals, runtime_error, runtime_error_with_data, runtime_call_with_prompt, runtime_abort_to_prompt, runtime_gensym, runtime_native_decls, runtime_spit, runtime_get_var, runtime_list_concat, runtime_lookup_fn, runtime_map_assoc, runtime_map_contains, runtime_map_dissoc, runtime_map_get, runtime_map_keys, runtime_map_len, runtime_map_merge, runtime_map_new, runtime_map_vals, runtime_nano_time, runtime_poly_assoc, runtime_poly_conj, runtime_poly_contains, runtime_poly_count, runtime_poly_empty_q, runtime_poly_first, runtime_poly_get, runtime_poly_get_default, runtime_poly_nth, runtime_poly_nth_default, runtime_poly_rest, runtime_poly_seq, runtime_println, runtime_register_fn, runtime_require, runtime_set_add, runtime_set_contains, runtime_set_difference, runtime_set_intersection, runtime_set_len, runtime_set_new, runtime_set_remove, runtime_set_union, runtime_set_var, runtime_specialize_and_call, runtime_str, runtime_string_from_cstr, runtime_type_keyword, runtime_vector_get, runtime_vector_len, runtime_vector_new, runtime_vector_push, runtime_vector_set, type_assert_error_handler, value_not_a_function_error_handler
     }}, ffi::{ffi_types::CType, layout::FieldSlot}, ir::{
         abstract_interpreter::AbstractInterpreter, compilation_state::{CompilationState, NativeFunction, SpecKey}, instructions::{self, Function, Instruction, Terminator}, ir_types::{BlockId, Constant, FunctionId, FunctionSpecializationInterner, Operator, Rep, SpecAbi, SpecializationKey, SsaId, SymbolId, Type, TypeId as IrTypeId, TypeRep, TypedValue}, ref_count_optimizer::RefCountOptimizer, type_applicator::{CoerceAction, TypeApplicator, coerce}
     }, parser::SExpr
@@ -50,7 +50,7 @@ fn specialize_trampoline(
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             codegen.runtime_specialize(jit, cs, namespaces, function_id, arg_tags)
         })).unwrap_or_else(|payload| {
-            runtime::set_runtime_error(format!(
+            runtime::set_runtime_error_if_unset(format!(
                 "internal compiler panic during runtime specialization of function {}: {}",
                 function_id, panic_message(&payload)));
             std::ptr::null()
@@ -120,7 +120,7 @@ fn method_resolve_trampoline(
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             codegen.runtime_resolve_method(jit, cs, namespaces, method_id, keys)
         })).unwrap_or_else(|payload| {
-            runtime::set_runtime_error(format!(
+            runtime::set_runtime_error_if_unset(format!(
                 "internal compiler panic during method dispatch of method {}: {}",
                 method_id, panic_message(&payload)));
             std::ptr::null()
@@ -185,6 +185,9 @@ pub(crate) struct RuntimeFns<'ctx> {
     runtime_cstr_dup_fn: FunctionValue<'ctx>,
     runtime_native_decls_fn: FunctionValue<'ctx>,
     runtime_error_fn: FunctionValue<'ctx>,
+    runtime_error_with_data_fn: FunctionValue<'ctx>,
+    runtime_call_with_prompt_fn: FunctionValue<'ctx>,
+    runtime_abort_to_prompt_fn: FunctionValue<'ctx>,
     runtime_gensym_fn: FunctionValue<'ctx>,
     runtime_spit_fn: FunctionValue<'ctx>,
     ffi_call_fn: FunctionValue<'ctx>,
@@ -398,6 +401,12 @@ impl<'ctx> RuntimeFns<'ctx> {
             ptr_type.fn_type(&[ptr_type.into()], false), None);
         let runtime_error_fn = module.add_function("runtime_error",
             ptr_type.fn_type(&[ptr_type.into()], false), None);
+        let runtime_error_with_data_fn = module.add_function("runtime_error_with_data",
+            ptr_type.fn_type(&[ptr_type.into(), ptr_type.into()], false), None);
+        let runtime_call_with_prompt_fn = module.add_function("runtime_call_with_prompt",
+            ptr_type.fn_type(&[ptr_type.into(); 6], false), None);
+        let runtime_abort_to_prompt_fn = module.add_function("runtime_abort_to_prompt",
+            ptr_type.fn_type(&[ptr_type.into(), ptr_type.into()], false), None);
         let runtime_spit_fn = module.add_function("runtime_spit",
             ptr_type.fn_type(&[ptr_type.into(), ptr_type.into()], false), None);
         let ffi_call_fn = module.add_function("ffi_call",
@@ -517,6 +526,9 @@ impl<'ctx> RuntimeFns<'ctx> {
             runtime_cstr_dup_fn,
             runtime_native_decls_fn,
             runtime_error_fn,
+            runtime_error_with_data_fn,
+            runtime_call_with_prompt_fn,
+            runtime_abort_to_prompt_fn,
             runtime_gensym_fn,
             runtime_spit_fn,
             ffi_call_fn,
@@ -821,7 +833,9 @@ impl<'ctx> CodeGen<'ctx> {
 
             // Guard restores the previous handle on drop (success, `?`, or panic).
             let _handle_scope = self.setup_compiler_handle(tantalisp_ptr);
+            let outer_prompts = runtime::trap::hide_prompts();
             let lisp_val_ptr = runtime::trap::protected(|| main_fn());
+            runtime::trap::restore_prompts(outer_prompts);
 
             if let Some(err) = runtime::take_runtime_error() {
                 bail!(err);
@@ -925,7 +939,10 @@ impl<'ctx> CodeGen<'ctx> {
             let _handle_scope = self.setup_compiler_handle(tantalisp_ptr);
             unsafe { (*self.dispatch_cache).purge_failures(); }
             let env = unsafe { (*closure).data as *mut LispValLayout };
-            runtime::call_boxed(entry as *const u8, env, &values)
+            let outer_prompts = runtime::trap::hide_prompts();
+            let result = runtime::call_boxed(entry as *const u8, env, &values);
+            runtime::trap::restore_prompts(outer_prompts);
+            result
         };
         for value in values {
             lisp_val_decref(value);
@@ -1161,7 +1178,7 @@ impl<'ctx> CodeGen<'ctx> {
                     } else {
                         ""
                     };
-                    runtime::set_runtime_error_if_unset(format!(
+                    runtime::set_trap_if_unset("no-method", format!(
                         "no method '{}' for ({}){deref_hint}",
                         method_name,
                         arg_types.iter().map(|t| nss.display_type(t)).collect::<Vec<_>>().join(", ")));
@@ -1173,7 +1190,7 @@ impl<'ctx> CodeGen<'ctx> {
         match self.specialize_for_types(jit, cs, nss, impl_fid, arg_types) {
             Ok(addr) => addr as *const u8,
             Err(e) => {
-                runtime::set_runtime_error_if_unset(format!(
+                runtime::set_trap_if_unset("compile", format!(
                     "method dispatch: failed to compile impl of '{method_name}': {e}"));
                 std::ptr::null()
             }
@@ -1190,7 +1207,7 @@ impl<'ctx> CodeGen<'ctx> {
                 // Null tells the caller to fall back to the all-Any function-table
                 // entry; the error itself would otherwise vanish, so record it —
                 // the caller's generic "no function found" defers to it.
-                runtime::set_runtime_error_if_unset(e.to_string());
+                runtime::set_trap_if_unset("compile", e.to_string());
                 std::ptr::null()
             },
         }
@@ -1424,6 +1441,9 @@ impl<'ctx> CodeGen<'ctx> {
             sym!(runtime_cstr_dup),
             sym!(runtime_native_decls),
             sym!(runtime_error),
+            sym!(runtime_error_with_data),
+            sym!(runtime_call_with_prompt),
+            sym!(runtime_abort_to_prompt),
             sym!(runtime_gensym),
             sym!(runtime_spit),
             sym!(ffi_call, libffi::raw::ffi_call),
@@ -2444,6 +2464,15 @@ the function batch was discarded and the session continues", f.name);
         )?)
     }
 
+    /// The three pointers a runtime helper needs to call a function value.
+    fn dynamic_call_context(&mut self) -> Result<[BasicMetadataValueEnum<'ctx>; 3]> {
+        Ok([
+            self.dispatch_cache_as_ptr()?.into(),
+            self.function_table_as_ptr()?.into(),
+            self.compiler_handle_as_ptr()?.into(),
+        ])
+    }
+
     fn compiler_handle_as_ptr(&mut self) -> Result<PointerValue<'ctx>> {
         let addr = self.compiler_handle as u64;
         Ok(self.builder.build_int_to_ptr(
@@ -3224,7 +3253,7 @@ the function batch was discarded and the session continues", f.name);
             // a compile-time bail on it would fail the whole specialization —
             // the c907b58 ListCons/Nil trap, int-flavored. The unbox traps
             // gracefully at runtime in the impossible case it ever executes.
-            (Rep::Boxed, Type::Int | Type::Any | Type::Union(_) | Type::Nil) => {
+            (Rep::Boxed, Type::Int | Type::Any | Type::Union(_) | Type::Nil | Type::Bottom) => {
                 self.unbox_int(op_val.into_pointer_value())
             },
             _ => bail!("Unexpected value {}{} in get_int_operand — cannot produce an i64 from it", ty, rep)
@@ -3237,7 +3266,7 @@ the function batch was discarded and the session continues", f.name);
             (Rep::Native, Type::Float) => Ok(op_val.into_float_value()),
             // Nil: dead-branch operand, same rationale as get_int_operand.
             (Rep::Boxed, Type::Float) => self.unbox_float(op_val.into_pointer_value()),
-            (Rep::Boxed, Type::Any | Type::Union(_) | Type::Nil) => {
+            (Rep::Boxed, Type::Any | Type::Union(_) | Type::Nil | Type::Bottom) => {
                 self.boxed_number_to_f64(op_val.into_pointer_value())
             },
             _ => bail!("Unexpected value {}{} in get_float_operand — cannot produce an f64 from it", ty, rep)
@@ -3963,10 +3992,24 @@ the function batch was discarded and the session continues", f.name);
                 Ok(self.call_borrowing(self.rt.runtime_gensym_fn, &[], &[&args[0]], "gensym")?
                     .ok_or(anyhow!("runtime_gensym returned void"))?)
             }
-            Operator::Error => {
-                if args.len() != 1 { bail!("error expects 1 argument"); }
-                Ok(self.call_borrowing(self.rt.runtime_error_fn, &[], &[&args[0]], "error")?
-                    .ok_or(anyhow!("runtime_error returned void"))?)
+            Operator::Error => match &args[..] {
+                [msg] => Ok(self.call_borrowing(self.rt.runtime_error_fn, &[], &[msg], "error")?
+                    .ok_or(anyhow!("runtime_error returned void"))?),
+                [msg, data] => Ok(self.call_borrowing(self.rt.runtime_error_with_data_fn, &[], &[msg, data], "error")?
+                    .ok_or(anyhow!("runtime_error_with_data returned void"))?),
+                _ => bail!("error expects 1 or 2 arguments"),
+            },
+            Operator::CallWithPrompt => {
+                if args.len() != 3 { bail!("call-with-prompt expects 3 arguments: a tag, a thunk and a handler"); }
+                let leading = self.dynamic_call_context()?;
+                Ok(self.call_borrowing(self.rt.runtime_call_with_prompt_fn, &leading,
+                        &[&args[0], &args[1], &args[2]], "call_with_prompt")?
+                    .ok_or(anyhow!("runtime_call_with_prompt returned void"))?)
+            }
+            Operator::AbortToPrompt => {
+                if args.len() != 2 { bail!("abort-to-prompt expects 2 arguments: a tag and a value"); }
+                Ok(self.call_borrowing(self.rt.runtime_abort_to_prompt_fn, &[], &[&args[0], &args[1]], "abort_to_prompt")?
+                    .ok_or(anyhow!("runtime_abort_to_prompt returned void"))?)
             }
             Operator::Spit => {
                 if args.len() != 2 { bail!("spit expects 2 arguments"); }
