@@ -63,7 +63,7 @@ pub const MINIMAL_PRELUDE: &[&str] = &[
 /// ~300 tests that never touch them must not pay. The import-native tests
 /// build a session with `new_with_prelude_subset` and both lists.
 pub const IMPORT_NATIVE_PRELUDE: &[&str] = &[
-    "kw-opts", "seq->list", "native-decl-form", "native-find", "native-refer-forms", "import-native",
+    "and", "kw-opts", "seq->list", "native-decl-form", "native-find", "native-named", "native-refer-forms", "import-native",
     "gen-native-bindings",
 ];
 
@@ -316,6 +316,17 @@ impl<'l> Tantalisp<'l> {
     /// Drain the compile-time warnings raised since the last call (the
     /// statically-true-condition lint and friends). JIT-only — the
     /// interpreter has no compile step to warn from.
+    /// The refcount of a global's value — the deterministic leak probe for
+    /// tests: a helper that only BORROWS the value must leave it unchanged.
+    #[cfg(test)]
+    pub(crate) fn global_refcount(&self, name: &str) -> Option<i32> {
+        let sym = self.namespaces.resolve(name)?;
+        match &self.backend {
+            Backend::Jit { codegen, .. } => codegen.global_refcount(sym),
+            Backend::Interpreted(_) => None,
+        }
+    }
+
     pub fn take_warnings(&mut self) -> Vec<String> {
         match &mut self.backend {
             Backend::Jit { codegen, cs, .. } => {

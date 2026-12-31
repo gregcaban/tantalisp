@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use crate::ir::compilation_state::CompilationState;
 
 use super::ir_types::{BlockId, Constant, FunctionId, Operator, Rep, SsaId, SymbolId, Type, TypeId, TypedValue};
-use crate::ffi::ffi_types::CType;
+use crate::ffi::layout::FieldSlot;
 
 
 
@@ -55,10 +55,22 @@ pub enum Instruction {
         func: SymbolId, 
         args: Vec<SsaId>
     },
-    // Load a C value of `ctype` from the address held by a TAG_PTR value.
-    PtrLoad { dest: TypedValue, ptr: SsaId, ctype: CType },
-    // Store `value` as a C `ctype` at the address held by a TAG_PTR value.
-    PtrStore { ptr: SsaId, ctype: CType, value: SsaId },
+    // Load the C value in `slot` (a ctype at a byte offset) from the address
+    // held by a TAG_PTR value. `guard` is the struct the pointer must be
+    // stamped with — `Some` for a field access, `None` for `ptr-deref` —
+    // and an unstamped pointer (a void* narrowed by declaration) passes.
+    // A `Struct` slot does not load: it yields a stamped pointer INTO the
+    // memory, C's array-decay reading of an embedded struct.
+    PtrLoad { dest: TypedValue, ptr: SsaId, slot: FieldSlot, guard: Option<TypeId> },
+    // Store `value` into `slot` at the address held by a TAG_PTR value; an
+    // embedded `Struct` slot is memcpy'd from the value's memory.
+    PtrStore { ptr: SsaId, slot: FieldSlot, value: SsaId, guard: Option<TypeId> },
+    // A `defnativestruct` constructor body: zeroed C memory of `size`
+    // bytes, each arg stored at its slot (scalars copied in, a pointer's
+    // address copied, an embedded struct memcpy'd from the arg's memory),
+    // boxed as a TAG_PTR stamped with `type_id`. Args are borrowed. The
+    // memory is owned by nobody until step 19.
+    MakeCStruct { dest: TypedValue, type_id: TypeId, size: u64, slots: Vec<FieldSlot>, args: Vec<SsaId> },
     // Make closure (create lambda) - captures environment
     MakeClosure {
         dest: TypedValue,
@@ -299,7 +311,8 @@ impl Instruction {
                     | Instruction::MatchFail { dest, .. }
                     | Instruction::Coerce { dest, ..  }
                     | Instruction::NativeCall { dest, ..}
-                    | Instruction::PtrLoad { dest, .. } => Some(dest),
+                    | Instruction::PtrLoad { dest, .. }
+                    | Instruction::MakeCStruct { dest, .. } => Some(dest),
             Instruction::Retain { .. } | Instruction::Release { .. }
                     | Instruction::ArraySet { .. }
                     | Instruction::PtrStore { .. } => None
@@ -338,7 +351,8 @@ impl Instruction {
             | Instruction::MatchFail { dest, .. }
             | Instruction::Coerce { dest, ..  } 
             | Instruction::NativeCall { dest, .. }
-            | Instruction::PtrLoad { dest, .. } => Some(dest),
+            | Instruction::PtrLoad { dest, .. }
+            | Instruction::MakeCStruct { dest, .. } => Some(dest),
             Instruction::Retain { .. } | Instruction::Release { .. }
             | Instruction::ArraySet { .. }
             | Instruction::PtrStore { .. } => None,
@@ -418,11 +432,13 @@ impl Instruction {
     /// ```
     pub fn consumes(&self) -> Vec<SsaId> {
         match self {
-            // Containers take ownership of their elements
+            // Containers take ownership of their elements — EXCEPT map keys
+            // and set elements, which the runtime copies into a `MapKey` and
+            // never adopts (a consumed key was retained by this pass and
+            // released by nobody: one leaked key box per literal).
             Instruction::MakeList {  elements, .. } => elements.clone(),
             Instruction::MakeVector { elements , ..} => elements.clone(),
-            Instruction::MakeMap { elements, .. } => elements.clone(),
-            Instruction::MakeSet { elements, .. } => elements.clone(),
+            Instruction::MakeMap { elements, .. } => elements.iter().skip(1).step_by(2).copied().collect(),
             Instruction::MakeClosure { captures, .. } => captures.clone(),
 
             // PrimOps that consume their arguments
@@ -430,9 +446,8 @@ impl Instruction {
                 // List/Vector construction takes ownership of elements
                 Operator::ListNew |
                 Operator::ListCons |
-                Operator::VectorNew |
-                Operator::MapNew |
-                Operator::SetNew => args.clone(),
+                Operator::VectorNew => args.clone(),
+                Operator::MapNew => args.iter().skip(1).step_by(2).copied().collect(),
 
                 // These operations BORROW (don't consume):
                 // - ListHead: returns a reference to the head, doesn't own the list
@@ -440,8 +455,8 @@ impl Instruction {
                 _ => vec![]
             }
 
-            // StoreGlobal transfers ownership to the global environment
-            Instruction::StoreGlobal { val_id, .. } => vec![*val_id],
+            // StoreGlobal BORROWS its value: runtime_set_var takes the slot's
+            // own reference (and returns another for the dest).
 
             // MakeRecord BORROWS its args (runtime_record_new increfs each
             // field itself), RecordGet borrows its receiver — both covered by
@@ -489,10 +504,15 @@ impl Instruction {
                     func: *func,
                     args: args.iter().map(&remap_ssa).collect(),
                 },
-            Instruction::PtrLoad { dest, ptr, ctype } =>
-                Instruction::PtrLoad { dest: remap_tv(dest), ptr: remap_ssa(ptr), ctype: ctype.clone() },
-            Instruction::PtrStore { ptr, ctype, value } =>
-                Instruction::PtrStore { ptr: remap_ssa(ptr), ctype: ctype.clone(), value: remap_ssa(value) },
+            Instruction::PtrLoad { dest, ptr, slot, guard } =>
+                Instruction::PtrLoad { dest: remap_tv(dest), ptr: remap_ssa(ptr), slot: slot.clone(), guard: *guard },
+            Instruction::PtrStore { ptr, slot, value, guard } =>
+                Instruction::PtrStore { ptr: remap_ssa(ptr), slot: slot.clone(), value: remap_ssa(value), guard: *guard },
+            Instruction::MakeCStruct { dest, type_id, size, slots, args } =>
+                Instruction::MakeCStruct {
+                    dest: remap_tv(dest), type_id: *type_id, size: *size, slots: slots.clone(),
+                    args: args.iter().map(&remap_ssa).collect(),
+                },
             Instruction::Call { dest, func, args, packed } =>
                 Instruction::Call {
                     packed: *packed,
@@ -669,6 +689,7 @@ impl Instruction {
             Instruction::NativeCall { args, .. } => args.clone(),
             Instruction::PtrLoad { ptr, .. } => vec![*ptr],
             Instruction::PtrStore { ptr, value, .. } => vec![*ptr, *value],
+            Instruction::MakeCStruct { args, .. } => args.clone(),
             Instruction::Call { func, args, .. } => {
                         let mut uses = args.clone();
                         uses.push(*func);
@@ -977,10 +998,18 @@ impl fmt::Display for Instruction {
                 }
                 write!(f, ")")
             },
-            Instruction::PtrLoad { dest, ptr, ctype } =>
-                write!(f, "  {} = ptrload {:?} {}", dest, ctype, ptr),
-            Instruction::PtrStore { ptr, ctype, value } =>
-                write!(f, "  ptrstore {:?} {} <- {}", ctype, ptr, value),
+            Instruction::PtrLoad { dest, ptr, slot, .. } =>
+                write!(f, "  {} = ptrload {} @{} {}", dest, slot.ctype, slot.offset, ptr),
+            Instruction::PtrStore { ptr, slot, value, .. } =>
+                write!(f, "  ptrstore {} @{} {} <- {}", slot.ctype, slot.offset, ptr, value),
+            Instruction::MakeCStruct { dest, type_id, args, .. } => {
+                write!(f, "  {} = makecstruct #{}(", dest, type_id.0)?;
+                for (i, arg) in args.iter().enumerate() {
+                    if i > 0 { write!(f, ", ")?; }
+                    write!(f, "{}", arg)?;
+                }
+                write!(f, ")")
+            }
             Instruction::Call { dest, func, args, .. } => {
                 write!(f, "  {} = call {}(", dest, func)?;
                 for (i, arg) in args.iter().enumerate() {

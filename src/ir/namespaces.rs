@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use crate::ffi::ffi_types::CType;
 
 use crate::{ir::{ir_types::{Operator, SymbolId, Type, TypeId, ground_types}, method_table::{MethodEntry, MethodId}}, macro_expander::MacroDef};
 
@@ -20,6 +21,10 @@ pub enum TypeDef {
     Protocol { name: String, params: Vec<String>, methods: Vec<(String, MethodId)> },
     /// A sum type (`defsum`) — the closed set of variant record `TypeId`s.
     Sum { name: String, variants: Vec<TypeId> },
+    /// A `defnativestruct`: C memory, not boxed lisp fields. `offsets` are
+    /// byte offsets computed once at definition (ffi::layout) so every access
+    /// site reads the same numbers. Zero fields is the opaque handle form.
+    CStruct { name: String, fields: Vec<(String, CType)>, offsets: Vec<u64>, size: u64, align: u64 },
 }
 
 impl TypeDef {
@@ -28,6 +33,7 @@ impl TypeDef {
             TypeDef::Record { name, .. } => name,
             TypeDef::Protocol { name, .. } => name,
             TypeDef::Sum { name, .. } => name,
+            TypeDef::CStruct { name, .. } => name,
         }
     }
 }
@@ -451,6 +457,9 @@ impl Namespaces {
             Type::SumT(tid) => self.type_def(*tid)
                 .map(|d| d.name().to_string())
                 .unwrap_or_else(|| format!("#<sum:{}>", tid.0)),
+            Type::CPtr(Some(tid)) => self.type_def(*tid)
+                .map(|d| format!("(Ptr {})", d.name()))
+                .unwrap_or_else(|| format!("#<cptr:{}>", tid.0)),
             Type::Protocol(tid, args) => {
                 let name = self.type_def(*tid)
                     .map(|d| d.name().to_string())

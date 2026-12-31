@@ -1,9 +1,11 @@
 use std::collections::{HashMap, HashSet};
 
 use anyhow::{anyhow, bail, Result};
-use crate::ffi::ffi_types::{CType, read_cparam, read_ctype};
+use crate::ffi::ffi_types::{CType, read_cbinding, read_cparam, read_ctype};
+use crate::ffi::layout::{FieldSlot, size_align, struct_layout};
+use crate::ffi::call_interface::by_value_cif;
 use crate::ir::compilation_state::CompilationState;
-use crate::ir::special_forms::{is_aget, is_alength, is_array, is_aset, is_at_op, is_def, is_defmacro, is_defnative, is_defprotocol, is_defsum, is_deftype, is_do, is_extend_type, is_fn, is_fn_type, is_if, is_in_ns, is_inferred_type, is_let, is_make_array, is_match, is_native_load, is_new, is_nil, is_null_ptr, is_prim_op, is_ptr_deref, is_ptr_set, is_quote, is_satisfies, is_special_form};
+use crate::ir::special_forms::{is_aget, is_alength, is_array, is_aset, is_at_op, is_def, is_defmacro, is_defnative, is_defnativestruct, is_defprotocol, is_defsum, is_deftype, is_do, is_extend_type, is_fn, is_fn_type, is_if, is_in_ns, is_inferred_type, is_let, is_make_array, is_match, is_native_load, is_new, is_nil, is_null_ptr, is_prim_op, is_ptr_deref, is_ptr_set, is_quote, is_satisfies, is_set_bang, is_special_form};
 use crate::ir::type_applicator::{coerce, CoerceAction};
 use crate::ir::type_reader::read_type_in_scope;
 use crate::ir::ir_types::{Rep, TypeId, TypeRep};
@@ -273,6 +275,13 @@ impl<'n> IrLoweringContext<'n> {
             [e, SExpr::Symbol(_, var_sym), val] if is_def(e) => self.lower_def(var_sym, val),
             [e, SExpr::Symbol(_, ty_name), SExpr::Vector(fields)] if is_deftype(e) =>
                 self.lower_deftype(ty_name, fields),
+            [e, SExpr::Symbol(_, name), SExpr::Vector(fields)] if is_defnativestruct(e) =>
+                self.lower_native_struct_def(name, fields),
+            [e, SExpr::Symbol(_, name)] if is_defnativestruct(e) =>
+                self.lower_native_struct_def(name, &[]),
+            [e, ..] if is_defnativestruct(e) =>
+                bail!("defnativestruct: expected (defnativestruct Name [field@CType …]) or the opaque (defnativestruct Name), found {}",
+                    SExpr::List(items.to_vec())),
             [e, SExpr::Symbol(_, sum_name), variant_forms @ ..] if is_defsum(e) => {
                 let sum_name = sum_name.clone();
                 self.lower_defsum(&sum_name, variant_forms)
@@ -322,6 +331,20 @@ impl<'n> IrLoweringContext<'n> {
             [SExpr::Symbol(_, dot), receiver]
                 if dot.len() > 1 && dot.starts_with('.') && !dot.starts_with("..") =>
                 self.lower_field_access(&dot[1..], receiver),
+            // (set! (.x p) v) — assignment to a defnativestruct field, and to
+            // nothing else: the target shape is checked before anything is
+            // lowered, so a record field or a bare symbol is a read-time error.
+            [e, target, val_e] if is_set_bang(e) => match target {
+                SExpr::List(t) => match t.as_slice() {
+                    [SExpr::Symbol(_, dot), receiver]
+                        if dot.len() > 1 && dot.starts_with('.') && !dot.starts_with("..") =>
+                        self.lower_field_set(&dot[1..], receiver, val_e),
+                    _ => bail!("set!: the target must be a struct field (.x p), found {target}"),
+                },
+                _ => bail!("set!: the target must be a struct field (.x p), found {target}"),
+            },
+            [e, ..] if is_set_bang(e) =>
+                bail!("set!: expected (set! (.field struct) value), found {}", SExpr::List(items.to_vec())),
             // (Point. 1 2) — the Clojure constructor-call surface; (new Point
             // 1 2) below is the explicit form. Both validate the name as a
             // record type, then lower as a call to the constructor global the
@@ -418,20 +441,20 @@ impl<'n> IrLoweringContext<'n> {
                 if is_let(e) => self.emit_let(bindings, body),
             [e, ptr_e, ty_form] if is_ptr_deref(e) => {
                 let ptr = self.lower_expr(ptr_e)?;
-                let ctype = read_pointee_ctype("ptr-deref", ty_form)?;
-                let dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, Type::from(&ctype));
+                let slot = read_pointee_slot("ptr-deref", ty_form, self.namespaces)?;
+                let dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, Type::from(&slot.ctype));
                 let dest_id = dest.id;
                 let bb = self.current_block()?;
-                bb.emit(Instruction::PtrLoad { dest, ptr, ctype });
+                bb.emit(Instruction::PtrLoad { dest, ptr, slot, guard: None });
                 Ok(dest_id)
             }
             [e, ..] if is_ptr_deref(e) => bail!("ptr-deref: expected (ptr-deref ptr CType)"),
             [e, ptr_e, ty_form, val_e] if is_ptr_set(e) => {
                 let ptr = self.lower_expr(ptr_e)?;
-                let ctype = read_pointee_ctype("ptr-set!", ty_form)?;
+                let slot = read_pointee_slot("ptr-set!", ty_form, self.namespaces)?;
                 let value = self.lower_expr(val_e)?;
                 let bb = self.current_block()?;
-                bb.emit(Instruction::PtrStore { ptr, ctype, value });
+                bb.emit(Instruction::PtrStore { ptr, slot, value, guard: None });
                 self.emit_nil()
             }
             [e, ..] if is_ptr_set(e) => bail!("ptr-set!: expected (ptr-set! ptr CType value)"),
@@ -475,8 +498,15 @@ impl<'n> IrLoweringContext<'n> {
         } else {
             self.namespaces.resolve_type_fqn(ns, ty_name)
         };
+        if let Some(Type::CPtr(Some(tid))) = ty {
+            if let Some(TypeDef::CStruct { fields, .. }) = self.namespaces.type_def(tid) {
+                if fields.is_empty() {
+                    bail!("{form}: '{ty_name}' is an opaque struct and has no constructor");
+                }
+            }
+        }
         match ty {
-            Some(Type::Record { .. }) => {
+            Some(Type::Record { .. } | Type::CPtr(Some(_))) => {
                 let mut items = Vec::with_capacity(args.len() + 1);
                 items.push(if ns.is_empty() {
                     SExpr::symbol(ty_name)
@@ -486,7 +516,7 @@ impl<'n> IrLoweringContext<'n> {
                 items.extend(args.iter().cloned());
                 self.emit_call(&items)
             }
-            Some(_) => bail!("{form}: '{ty_name}' is not a record type"),
+            Some(_) => bail!("{form}: '{ty_name}' is not a record or struct type"),
             None => bail!("{form}: unknown type '{ty_name}'"),
         }
     }
@@ -530,10 +560,18 @@ impl<'n> IrLoweringContext<'n> {
             };
             self.compilation_state.warn(format!("defnative {fn_name} replaces {previous}"));
         }
-        let param_ctypes = params.iter().map(read_cparam).collect::<Result<Vec<_>>>()?;
-        let return_ctype = read_ctype(return_type)?;
+        let param_ctypes = params.iter().map(|p| read_cparam(p, self.namespaces)).collect::<Result<Vec<_>>>()?;
+        let return_ctype = read_ctype(return_type, self.namespaces)?;
+        if let Some((pname, _)) = param_ctypes.iter().find(|(_, ct)| matches!(ct, CType::Array(..))) {
+            bail!("defnative {fn_name}: parameter '{pname}' is a C array, which decays to a pointer — declare it Ptr");
+        }
+        if let CType::Array(..) = return_ctype {
+            bail!("defnative {fn_name}: a C function cannot return an array");
+        }
+        let cif = by_value_cif(&param_ctypes, &return_ctype, self.namespaces)
+            .map_err(|e| anyhow!("defnative {fn_name}: {e}"))?;
 
-        self.compilation_state.add_native_function(sym_id, fn_name, param_ctypes, return_ctype, lib_name)?;
+        self.compilation_state.add_native_function(sym_id, fn_name, param_ctypes, return_ctype, lib_name, cif)?;
 
         self.emit_nil()
     }
@@ -600,7 +638,7 @@ impl<'n> IrLoweringContext<'n> {
                     let flat: Vec<SExpr> = pairs.iter()
                         .flat_map(|(k, v)| [SExpr::quoted(k.clone()), SExpr::quoted(v.clone())])
                         .collect();
-                    let elements = self.lower_sequence(&flat)?;
+                    let elements = flat.iter().map(|e| self.lower_expr(e)).collect::<Result<Vec<_>>>()?;
                     let element_types = elements.iter()
                             .map(|id| self.get_ssa_type(*id).map(|tr| tr.ty))
                             .collect::<Result<Vec<Type>>>()?;
@@ -654,7 +692,10 @@ impl<'n> IrLoweringContext<'n> {
                 let flat: Vec<SExpr> = pairs.iter()
                     .flat_map(|(k, v)| [k.clone(), v.clone()])
                     .collect();
-                let elements = self.lower_sequence(&flat)?;
+                // Not `lower_sequence`: its empty-body nil is a block's value,
+                // and a nil element in `{}` would be retained as consumed and
+                // never adopted.
+                let elements = flat.iter().map(|e| self.lower_expr(e)).collect::<Result<Vec<_>>>()?;
                 let element_type = elements
                     .iter().map(|&id| self.get_ssa_type(id).map(|tr| tr.ty))
                     .collect::<Result<Vec<Type>>>()?;
@@ -1428,6 +1469,57 @@ impl<'n> IrLoweringContext<'n> {
         self.lower_record_def(name, fields, None).map(|(_, store_id)| store_id)
     }
 
+    /// `(defnativestruct Point [x@F64 y@F64])` — a nominal C struct. Unlike
+    /// `deftype` there is no register-then-patch: a struct cannot embed
+    /// itself by value, and a self-pointer is a plain `Ptr`. The Lisp-side
+    /// type name is the POINTER (`p@Point` is `CPtr(Some(tid))`) because a
+    /// Lisp value can only ever hold a handle; the C-side reader spells the
+    /// same thing `(Ptr Point)` and reserves bare `Point` for by-value.
+    /// `(defnativestruct sqlite3)` with no fields is the opaque handle form.
+    fn lower_native_struct_def(&mut self, name: &str, fields: &[SExpr]) -> Result<SsaId> {
+        let form = format!("defnativestruct {name}");
+        let mut seen = HashSet::new();
+        let field_defs = fields.iter().map(|f| {
+            let (fname, ct) = read_cbinding(f, self.namespaces, &form, "field")?;
+            if !seen.insert(fname.clone()) {
+                bail!("defnativestruct {name}: duplicate field '{fname}'");
+            }
+            Ok((fname, ct))
+        }).collect::<Result<Vec<_>>>()?;
+        if let Some(Type::CPtr(Some(existing))) = self.namespaces.resolve_type(name) {
+            if let Some(TypeDef::CStruct { fields, .. }) = self.namespaces.type_def(existing) {
+                if *fields == field_defs {
+                    return self.emit_nil();
+                }
+            }
+        }
+        let layout = struct_layout(&field_defs, self.namespaces)
+            .map_err(|e| anyhow!("defnativestruct {name}: {e}"))?;
+        let slots = field_defs.iter().zip(&layout.offsets).map(|((_, ct), off)| {
+            let (size, _) = size_align(ct, self.namespaces)?;
+            Ok(FieldSlot { offset: *off, size, ctype: ct.clone() })
+        }).collect::<Result<Vec<_>>>()?;
+        // A float field takes an Int too — C's implicit conversion, which a
+        // native call already grants — so the constructor declares Numeric
+        // and the store promotes.
+        let param_types: Vec<Type> = field_defs.iter().map(|(_, ct)| match ct {
+            CType::F32 | CType::F64 => Type::Numeric,
+            ct => Type::from(ct),
+        }).collect();
+        let has_array_field = field_defs.iter().any(|(_, ct)| matches!(ct, CType::Array(..)));
+        let tid = self.namespaces.add_type_def(TypeDef::CStruct {
+            name: name.to_string(), fields: field_defs,
+            offsets: layout.offsets, size: layout.size, align: layout.align });
+        let struct_ty = Type::CPtr(Some(tid));
+        self.namespaces.define_type(name, struct_ty.clone());
+        if slots.is_empty() || has_array_field {
+            return self.emit_nil();
+        }
+        let size = layout.size;
+        self.synthesize_constructor(name, param_types, struct_ty,
+            move |dest, args| Instruction::MakeCStruct { dest, type_id: tid, size, slots, args })
+    }
+
     /// The shared registration/constructor machinery behind `deftype` and each
     /// `defsum` variant — the only difference is the owning sum recorded on
     /// the `TypeDef` (from which `record_type` derives `Type::Record.sum`).
@@ -1479,11 +1571,20 @@ impl<'n> IrLoweringContext<'n> {
             }
         }
 
-        // Synthesize the constructor: a real IR function with the DECLARED
-        // signature `(field types) -> Record(tid)` and a one-instruction body.
-        // It participates in analyze_function/clone-on-refine like any
-        // function, and the declared param types give backward inference its
-        // constructor-argument constraints without a call site.
+        let param_types: Vec<Type> = field_defs.iter().map(|(_, t)| t.clone()).collect();
+        let store_id = self.synthesize_constructor(name, param_types, record_ty,
+            |dest, args| Instruction::MakeRecord { dest, type_id: tid, args })?;
+        Ok((tid, store_id))
+    }
+
+    /// Synthesize a constructor: a real IR function with the DECLARED
+    /// signature `(param_types) -> ret_ty` and a one-instruction body from
+    /// `make`, bound to the type name (value position: the name IS the
+    /// constructor). It participates in analyze_function/clone-on-refine
+    /// like any function, and the declared param types give backward
+    /// inference its constructor-argument constraints without a call site.
+    fn synthesize_constructor(&mut self, name: &str, param_types: Vec<Type>, ret_ty: Type,
+                              make: impl FnOnce(TypedValue, Vec<SsaId>) -> Instruction) -> Result<SsaId> {
         let old_builder = std::mem::replace(&mut self.builder, FunctionIrBuilder::new());
         let old_env = std::mem::replace(&mut self.env, HashMap::new());
         let old_params = std::mem::replace(&mut self.current_params, vec![]);
@@ -1492,16 +1593,16 @@ impl<'n> IrLoweringContext<'n> {
         self.compilation_state.next_function_id += 1;
         self.current_function_id = fun_id;
 
-        let typed_params: Vec<TypedValue> = field_defs.iter()
-            .map(|(_, ty)| self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, ty.clone()))
+        let typed_params: Vec<TypedValue> = param_types.iter()
+            .map(|ty| self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, ty.clone()))
             .collect();
         self.current_params = typed_params.clone();
 
-        let dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, record_ty.clone());
+        let dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, ret_ty.clone());
         let dest_id = dest.id;
         let args = typed_params.iter().map(|p| p.id).collect();
         let bb = self.current_block()?;
-        bb.emit(Instruction::MakeRecord { dest, type_id: tid, args });
+        bb.emit(make(dest, args));
         let bb = self.current_block()?;
         bb.terminate(Terminator::Return { value: dest_id });
 
@@ -1514,18 +1615,14 @@ impl<'n> IrLoweringContext<'n> {
             fun_id,
             name.to_string(),
             typed_params,
-            record_ty.clone(),
+            ret_ty.clone(),
             false,
         );
         self.compilation_state.add_function(func);
 
-        // The type name IS the constructor (value position).
         let sym_id = self.namespaces.resolve_or_intern("", name)
-            .ok_or_else(|| anyhow!("deftype: current namespace missing for '{name}'"))?;
-        let func_type = Type::Function {
-            params: field_defs.iter().map(|(_, t)| t.clone()).collect(),
-            return_type: Box::new(record_ty),
-        };
+            .ok_or_else(|| anyhow!("current namespace missing for '{name}'"))?;
+        let func_type = Type::Function { params: param_types, return_type: Box::new(ret_ty) };
         let closure_dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, func_type.clone());
         let closure_id = closure_dest.id;
         let bb = self.current_block()?;
@@ -1537,7 +1634,7 @@ impl<'n> IrLoweringContext<'n> {
         let store_id = store_dest.id;
         let bb = self.current_block()?;
         bb.emit(Instruction::StoreGlobal { dest: store_dest, sym_id, val_id: closure_id, expected_type: Some(func_type) });
-        Ok((tid, store_id))
+        Ok(store_id)
     }
 
     /// `(defsum Shape (Circle [r@Float]) (Rect [w@Float h@Float]))` — a
@@ -1857,6 +1954,20 @@ impl<'n> IrLoweringContext<'n> {
                 bb.emit(Instruction::RecordGet { dest, value: recv_id, type_id: tid, field_index: index });
                 Ok(dest_id)
             }
+            // A struct field is a guarded load at a byte offset with a native
+            // result — `(.x p)` on an F64 field is `Float^Native`. An embedded
+            // struct field answers a stamped pointer into the parent.
+            Type::CPtr(Some(tid)) => {
+                let slot = self.struct_field_slot(tid, field)?;
+                let dest = self.builder.fresh_ssa(
+                    &mut self.compilation_state.next_ssa_id, Type::from(&slot.ctype));
+                let dest_id = dest.id;
+                let bb = self.current_block()?;
+                bb.emit(Instruction::PtrLoad { dest, ptr: recv_id, slot, guard: Some(tid) });
+                Ok(dest_id)
+            }
+            Type::CPtr(None) =>
+                bail!("field access .{field} on a void* — annotate the receiver with its struct type (p@Point)"),
             ty @ (Type::Any | Type::Union(_) | Type::Bottom) => {
                 let name_id = self.emit_constant(Type::String, Constant::String(field.to_string()))?;
                 let ret = Operator::RecordGetDyn.result_type_rep(&[ty, Type::String]);
@@ -1864,6 +1975,38 @@ impl<'n> IrLoweringContext<'n> {
             }
             ty => bail!("field access .{field} on non-record type {ty}"),
         }
+    }
+
+    fn lower_field_set(&mut self, field: &str, receiver: &SExpr, val_e: &SExpr) -> Result<SsaId> {
+        let recv_id = self.lower_expr(receiver)?;
+        let tid = match self.get_ssa_type(recv_id)?.ty {
+            Type::CPtr(Some(tid)) => tid,
+            Type::CPtr(None) =>
+                bail!("set! .{field}: on a void* — annotate the receiver with its struct type (p@Point)"),
+            Type::Record { .. } =>
+                bail!("set! .{field}: records are immutable — assoc yields an updated copy; only a defnativestruct field can be assigned"),
+            ty => bail!("set! .{field}: not a struct field, the receiver is {}", self.namespaces.display_type(&ty)),
+        };
+        let slot = self.struct_field_slot(tid, field)?;
+        let value = self.lower_expr(val_e)?;
+        let bb = self.current_block()?;
+        bb.emit(Instruction::PtrStore { ptr: recv_id, slot, value, guard: Some(tid) });
+        Ok(value)
+    }
+
+    fn struct_field_slot(&self, tid: TypeId, field: &str) -> Result<FieldSlot> {
+        let Some(TypeDef::CStruct { name, fields, offsets, .. }) = self.namespaces.type_def(tid) else {
+            bail!("field access .{field}: unregistered struct type");
+        };
+        let Some(i) = fields.iter().position(|(n, _)| n == field) else {
+            bail!("no field :{field} on {name}");
+        };
+        let ctype = fields[i].1.clone();
+        if let CType::Array(..) = ctype {
+            bail!("field .{field} of {name} is a C array {ctype} — array field access is not supported yet");
+        }
+        let (size, _) = size_align(&ctype, self.namespaces)?;
+        Ok(FieldSlot { offset: offsets[i], size, ctype })
     }
 
     fn lower_def(&mut self,  sym: &str,  val_expr: &SExpr) -> Result<SsaId> {
@@ -1987,7 +2130,31 @@ impl<'n> IrLoweringContext<'n> {
             .collect()
     }
     
+    /// The SSA a `Branch` tests: a native Bool as is, anything else through
+    /// `Operator::Truthy` so the (possibly boxed, owned) condition has an
+    /// instruction use and is released after the test, not never.
+    fn branch_condition(&mut self, cond: SsaId) -> Result<SsaId> {
+        let tr = self.get_ssa_type(cond)?;
+        if tr.ty == Type::Bool && tr.rep == Rep::Native {
+            return Ok(cond);
+        }
+        let ret = Operator::Truthy.result_type_rep(&[Type::Any]);
+        self.lower_primop(Operator::Truthy, vec![cond], &ret)
+    }
+
+    fn literal_truthiness(e: &SExpr) -> Option<bool> {
+        match e {
+            SExpr::Bool(b) => Some(*b),
+            SExpr::Int(_) | SExpr::Float(_) | SExpr::Char(_) | SExpr::String(_) | SExpr::Keyword(..) => Some(true),
+            e if is_nil(e) => Some(false),
+            _ => None,
+        }
+    }
+
     fn emit_if(&mut self, pred: &SExpr, truthy_exprs: &SExpr, falsy_exprs: &SExpr) -> Result<SsaId> {
+        if let Some(truthy) = Self::literal_truthiness(pred) {
+            return self.lower_expr(if truthy { truthy_exprs } else { falsy_exprs });
+        }
         let cond_val = self.lower_expr(pred)?;
 
         // Occurrence narrowing (SP1): a bare-symbol scrutinee bound to a LOCAL
@@ -2007,8 +2174,9 @@ impl<'n> IrLoweringContext<'n> {
         let falsy_bb = self.builder.fresh_bloc();
         let merge_bb = self.builder.fresh_bloc();
 
+        let test = self.branch_condition(cond_val)?;
         let entry_bb = self.current_block()?;
-        entry_bb.terminate(Terminator::Branch { condition: cond_val, truthy_block: truthy_bb, falsy_block: falsy_bb });
+        entry_bb.terminate(Terminator::Branch { condition: test, truthy_block: truthy_bb, falsy_block: falsy_bb });
 
         // truthy (then) block
         self.builder.switch_block(truthy_bb);
@@ -2094,9 +2262,10 @@ impl<'n> IrLoweringContext<'n> {
 
         // Branches are ordered (empty → default, else → first), so the
         // TRUTHY arm is the default and the FALSY arm does the read.
+        let test = self.branch_condition(is_empty)?;
         let entry_bb = self.current_block()?;
         entry_bb.terminate(Terminator::Branch {
-            condition: is_empty, truthy_block: falsy_bb, falsy_block: truthy_bb });
+            condition: test, truthy_block: falsy_bb, falsy_block: truthy_bb });
 
         self.builder.switch_block(truthy_bb);
         let seq_ty = self.get_ssa_type(seq_val)?.ty;
@@ -2758,11 +2927,15 @@ fn create_primop_wrapper(namespace: &mut CompilationState, op: &Operator, arity:
 
 /// The CTypes a pointer can be read or written as: every scalar, `CStr`, `Ptr`.
 /// `Void` has no size, and structs/arrays/fn pointers wait on their phases.
-fn read_pointee_ctype(op: &str, ty_form: &SExpr) -> Result<CType> {
-    let ctype = read_ctype(ty_form)?;
+/// Answers the slot at offset 0.
+fn read_pointee_slot(op: &str, ty_form: &SExpr, nss: &Namespaces) -> Result<FieldSlot> {
+    let ctype = read_ctype(ty_form, nss)?;
     match ctype {
         CType::Void | CType::Struct(_) | CType::Array(..) | CType::FnPtr { .. } =>
-            bail!("{op}: cannot access memory as {ctype:?}"),
-        _ => Ok(ctype),
+            bail!("{op}: cannot access memory as {ctype}"),
+        _ => {
+            let (size, _) = size_align(&ctype, nss)?;
+            Ok(FieldSlot { offset: 0, size, ctype })
+        }
     }
 }

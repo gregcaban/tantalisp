@@ -302,6 +302,30 @@ mod codegen_test {
         assert_result("(if (= 3 1) 1 42)", "42");
     }
 
+    #[test]
+    fn a_literal_if_condition_lowers_only_the_live_branch() {
+        let mut lisp = new_bare();
+        assert_eq!(itype(&mut lisp, "(if :else 1 nil)"), "Int^Native");
+        assert_eq!(itype(&mut lisp, "(if nil nil 2)"), "Int^Native");
+        assert_eq!(itype(&mut lisp, "(if \"s\" 1.5 nil)"), "Float^Native");
+        assert_eq!(itype(&mut lisp, "(if false nil 0)"), "Int^Native");
+        assert_eq!(lisp.eval("(if 0 :zero-is-truthy nil)").unwrap(), ":zero-is-truthy");
+        let mut lisp = new_lisp();
+        lisp.eval("(defn pick [y by] (cond (< y by) 1 (> y by) 2 :else 3))").unwrap();
+        assert_eq!(itype(&mut lisp, "(pick 1 1)"), "Int^Native");
+        assert_eq!(lisp.eval("(pick 1 1)").unwrap(), "3");
+    }
+
+    #[test]
+    fn a_dynamic_call_takes_more_than_four_arguments() {
+        let mut lisp = new_bare();
+        lisp.eval("(def maybe (fn [x] (if (> x 0) x nil)))").unwrap();
+        lisp.eval("(def f5 (fn [a b c d e] (+ a b c d e)))").unwrap();
+        lisp.eval("(def f8 (fn [a b c d e g h i] (+ (f5 (maybe a) b c d e) g h i)))").unwrap();
+        assert_eq!(lisp.eval("(f5 (maybe 1) 2 3 4 5)").unwrap(), "15");
+        assert_eq!(lisp.eval("(f8 (maybe 1) 2 3 4 5 6 7 8)").unwrap(), "36");
+    }
+
     // ============================================================================
     // Global Variables (REPL persistence)
     // ============================================================================
@@ -910,6 +934,16 @@ mod codegen_test {
     #[test]
     fn test_primop_concat() {
         assert_eq!(new_lisp().eval("(concat (list 1 2) (list 3 4) (list 5))").unwrap(), "(1 2 3 4 5)");
+    }
+
+    #[test]
+    fn concat_walks_vectors_and_rejects_what_it_cannot_walk() {
+        let mut lisp = new_bare();
+        assert_eq!(lisp.eval("(concat (list 1) [2 3])").unwrap(), "(1 2 3)");
+        assert_eq!(lisp.eval("(concat [1 2] (list 3) [])").unwrap(), "(1 2 3)");
+        let err = lisp.eval("(concat (list 1) \"ab\")").unwrap_err().to_string();
+        assert!(err.contains("concat") && err.contains("list or vector"), "{err}");
+        assert_eq!(lisp.eval("(+ 1 2)").unwrap(), "3");
     }
 
     #[test]
@@ -3569,7 +3603,7 @@ mod codegen_test {
         let e = lisp.eval("(new Nope 1)").unwrap_err().to_string();
         assert!(e.contains("unknown type 'Nope'"), "got: {e}");
         let e = lisp.eval("(Int. 1)").unwrap_err().to_string();
-        assert!(e.contains("not a record type"), "got: {e}");
+        assert!(e.contains("not a record or struct type"), "got: {e}");
         let e = lisp.eval("(new 5 1)").unwrap_err().to_string();
         assert!(e.contains("expected (new TypeName"), "got: {e}");
     }
@@ -4559,7 +4593,7 @@ mod codegen_test {
             ("(list 1 2)",        "List<Int>",        ":Boxed"),
             ("[1 2]",             "Vector<Int>",      ":Boxed"),
             // a phi over two branches is where a union actually shows up
-            ("(if true 1 \"s\")",  "(Int | String)",   ":Boxed"),
+            ("(if (= 1 1) 1 \"s\")",  "(Int | String)",   ":Boxed"),
         ] {
             assert_eq!(lisp.eval(&format!("(get (inferred-type {expr}) :type)")).unwrap(), ty,
                 ":type of {expr}");
@@ -5599,6 +5633,11 @@ mod codegen_test {
         assert_eq!(lisp.eval("(ptr-deref buf I8)").unwrap(), "-56");
         assert_eq!(lisp.eval("(= (ptr+ buf 8) (ptr+ (ptr+ buf 4) 4))").unwrap(), "true");
         assert_eq!(itype(&mut lisp, "(ptr+ buf 8)"), "CPtr^Boxed");
+        // A CStr store copies the bytes into C memory: the temporary Lisp
+        // string is released after the form, and the read must still work.
+        lisp.eval(r#"(ptr-set! buf CStr (str "se" "ven"))"#).unwrap();
+        lisp.eval("(def junk (str \"abc\" \"def\"))").unwrap();
+        assert_eq!(lisp.eval("(ptr-deref buf CStr)").unwrap(), "seven");
     }
 
     #[test]
@@ -5617,6 +5656,466 @@ mod codegen_test {
         let err = lisp.eval("(ptr-deref dead Void)").unwrap_err().to_string();
         assert!(err.contains("Void"), "{err}");
         assert_eq!(lisp.eval("(+ 1 2)").unwrap(), "3");
+    }
+
+    #[test]
+    fn defnativestruct_registers_a_nominal_pointer_type() {
+        let mut lisp = new_bare();
+        // Like deftype, the form evaluates to the constructor it binds.
+        assert_eq!(lisp.eval("(defnativestruct Point [x@F64 y@F64])").unwrap(), "#<lambda>");
+        assert_eq!(lisp.eval("(defnativestruct Other [n@I32])").unwrap(), "#<lambda>");
+        assert_eq!(lisp.eval("(defnativestruct Opaque)").unwrap(), "nil");
+        // The Lisp-side name is the POINTER type, usable in any annotation.
+        lisp.eval("(def id (fn [p@Point] p))").unwrap();
+        assert_eq!(itype(&mut lisp, "(id NULL)"), "(Ptr Point)^Boxed");
+        // C's rules: a void* narrows to Point* by declaration…
+        assert_eq!(lisp.eval("(null? (id NULL))").unwrap(), "true");
+        // …a Point* is not an Other*, and never an Int.
+        lisp.eval("(def other (fn [o@Other] o))").unwrap();
+        let err = lisp.eval("(other (id NULL))").unwrap_err().to_string();
+        assert!(err.contains("Point") && err.contains("Other"), "{err}");
+        let err = lisp.eval("(id 42)").unwrap_err().to_string();
+        assert!(err.contains("Point") && err.contains("Int"), "{err}");
+        // …and a Point* IS a void* where one is declared (free(NULL) is a no-op).
+        lisp.eval("(defnative free [p@Ptr] Void)").unwrap();
+        assert_eq!(lisp.eval("(free (id NULL))").unwrap(), "nil");
+        assert_eq!(lisp.eval("(+ 1 2)").unwrap(), "3");
+    }
+
+    #[test]
+    fn defnativestruct_opaque_handle_types_a_native_signature() {
+        let mut lisp = new_bare();
+        lisp.eval("(defnativestruct sqlite3)").unwrap();
+        lisp.eval("(defnative malloc [n@USize] Ptr)").unwrap();
+        lisp.eval("(defnative free [p@Ptr] Void)").unwrap();
+        lisp.eval(r#"(native-load "sqlite3")"#).unwrap();
+        lisp.eval("(defnative sqlite3_open [filename@CStr ppDb@Ptr] I32)").unwrap();
+        lisp.eval("(defnative sqlite3_close [db@(Ptr sqlite3)] I32)").unwrap();
+        lisp.eval("(def cell (malloc 8))").unwrap();
+        assert_eq!(lisp.eval(r#"(sqlite3_open ":memory:" cell)"#).unwrap(), "0");
+        // The out-param cell holds a sqlite3*: read it back typed.
+        assert_eq!(itype(&mut lisp, "(ptr-deref cell (Ptr sqlite3))"), "(Ptr sqlite3)^Boxed");
+        assert_eq!(lisp.eval("(type (ptr-deref cell (Ptr sqlite3)))").unwrap(), ":sqlite3");
+        assert_eq!(lisp.eval("(sqlite3_close (ptr-deref cell (Ptr sqlite3)))").unwrap(), "0");
+        // A struct pointer is a void* where the native declares Ptr.
+        lisp.eval("(ptr-set! cell Ptr (malloc 8))").unwrap();
+        assert_eq!(lisp.eval("(free (ptr-deref cell (Ptr sqlite3)))").unwrap(), "nil");
+        assert_eq!(lisp.eval("(free cell)").unwrap(), "nil");
+        // A void* is accepted by a typed parameter (C's implicit conversion).
+        lisp.eval("(defnative sqlite3_libversion_number [] I32)").unwrap();
+        lisp.eval("(def db2 (malloc 8))").unwrap();
+        assert_eq!(lisp.eval(r#"(sqlite3_open ":memory:" db2)"#).unwrap(), "0");
+        assert_eq!(lisp.eval("(sqlite3_close (ptr-deref db2 Ptr))").unwrap(), "0");
+    }
+
+    #[test]
+    fn defnativestruct_rejects_what_it_cannot_lay_out() {
+        let mut lisp = new_bare();
+        let err = lisp.eval("(defnativestruct P [x@Void])").unwrap_err().to_string();
+        assert!(err.contains("'x'") && err.contains("Void"), "{err}");
+        let err = lisp.eval("(defnativestruct P [x@F64 x@F64])").unwrap_err().to_string();
+        assert!(err.contains("duplicate") && err.contains("'x'"), "{err}");
+        let err = lisp.eval("(defnativestruct P [x@Widget])").unwrap_err().to_string();
+        assert!(err.contains("Widget"), "{err}");
+        let err = lisp.eval("(defnativestruct P [x])").unwrap_err().to_string();
+        assert!(err.contains("'x'") && err.contains("x@CType"), "{err}");
+        let err = lisp.eval("(defnativestruct P x)").unwrap_err().to_string();
+        assert!(err.contains("defnativestruct"), "{err}");
+        // A field of a Lisp-only type is not C memory.
+        let err = lisp.eval("(defnativestruct P [xs@(list Int)])").unwrap_err().to_string();
+        assert!(err.contains("CType"), "{err}");
+        assert_eq!(lisp.eval("(+ 1 2)").unwrap(), "3");
+    }
+
+    #[repr(C)] pub struct TlColor { r: u8, g: u8, b: u8, a: u8 }
+    #[repr(C)] pub struct TlVec2 { x: f32, y: f32 }
+    #[repr(C)] pub struct TlRect { x: f32, y: f32, w: f32, h: f32 }
+    #[repr(C)] pub struct TlTex { id: u32, w: i32, h: i32, mipmaps: i32, format: i32 }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn tl_test_color_code(c: TlColor) -> i32 {
+        c.r as i32 + 2 * c.g as i32 + 3 * c.b as i32 + 4 * c.a as i32
+    }
+    #[unsafe(no_mangle)]
+    pub extern "C" fn tl_test_vec2_dot(a: TlVec2, b: TlVec2) -> f32 { a.x * b.x + a.y * b.y }
+    #[unsafe(no_mangle)]
+    pub extern "C" fn tl_test_rect_score(scale: f32, r: TlRect, bias: i32) -> f32 {
+        scale * (r.x + 2.0 * r.y + 3.0 * r.w + 4.0 * r.h) + bias as f32
+    }
+    #[unsafe(no_mangle)]
+    pub extern "C" fn tl_test_tex_code(t: TlTex) -> i64 {
+        t.id as i64 + 10 * t.w as i64 + 100 * t.h as i64 + 1000 * t.mipmaps as i64 + 10000 * t.format as i64
+    }
+    #[unsafe(no_mangle)]
+    pub extern "C" fn tl_test_vec2_make(x: f32, y: f32) -> TlVec2 { TlVec2 { x, y } }
+    #[unsafe(no_mangle)]
+    pub extern "C" fn tl_test_rect_grow(r: TlRect, d: f32) -> TlRect {
+        TlRect { x: r.x - d, y: r.y - d, w: r.w + 2.0 * d, h: r.h + 2.0 * d }
+    }
+    #[unsafe(no_mangle)]
+    pub extern "C" fn tl_test_tex_make(id: u32) -> TlTex { TlTex { id, w: 2, h: 3, mipmaps: 4, format: 5 } }
+    #[unsafe(no_mangle)]
+    pub extern "C" fn tl_test_color_invert(c: TlColor) -> TlColor {
+        TlColor { r: 255 - c.r, g: 255 - c.g, b: 255 - c.b, a: c.a }
+    }
+
+    #[repr(C)] pub struct TlArr { id: i32, params: [f32; 4], flag: u8 }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn tl_test_arr_make(id: i32) -> TlArr { TlArr { id, params: [1.5, 2.5, 3.5, 4.5], flag: 7 } }
+    #[unsafe(no_mangle)]
+    pub extern "C" fn tl_test_arr_sum(a: TlArr) -> f32 { a.id as f32 + a.params.iter().sum::<f32>() + a.flag as f32 }
+
+    struct Fixtures(#[allow(dead_code)] [*const (); 10]);
+    unsafe impl Sync for Fixtures {}
+    #[used]
+    static BY_VALUE_FIXTURES: Fixtures = Fixtures([
+        tl_test_color_code as *const (), tl_test_vec2_dot as *const (), tl_test_rect_score as *const (),
+        tl_test_tex_code as *const (), tl_test_vec2_make as *const (), tl_test_rect_grow as *const (),
+        tl_test_tex_make as *const (), tl_test_color_invert as *const (),
+        tl_test_arr_make as *const (), tl_test_arr_sum as *const (),
+    ]);
+
+    fn new_by_value_lisp() -> Tantalisp<'static> {
+        let mut lisp = new_bare();
+        for form in [
+            "(defnativestruct Color [r@U8 g@U8 b@U8 a@U8])",
+            "(defnativestruct Vector2 [x@F32 y@F32])",
+            "(defnativestruct Rectangle [x@F32 y@F32 width@F32 height@F32])",
+            "(defnativestruct Texture [id@U32 width@I32 height@I32 mipmaps@I32 format@I32])",
+        ] {
+            lisp.eval(form).unwrap();
+        }
+        lisp
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_struct_passes_by_value_in_every_abi_class() {
+        let mut lisp = new_by_value_lisp();
+        lisp.eval("(defnative tl_test_color_code [c@Color] I32)").unwrap();
+        assert_eq!(lisp.eval("(tl_test_color_code (Color. 1 2 3 4))").unwrap(), "30");
+        lisp.eval("(defnative tl_test_vec2_dot [a@Vector2 b@Vector2] F32)").unwrap();
+        assert_eq!(lisp.eval("(tl_test_vec2_dot (Vector2. 1.5 2) (Vector2. 4 0.25))").unwrap(), "6.5");
+        lisp.eval("(defnative tl_test_rect_score [scale@F32 r@Rectangle bias@I32] F32)").unwrap();
+        assert_eq!(lisp.eval("(tl_test_rect_score 2 (Rectangle. 1 2 3 4) 7)").unwrap(), "67.0");
+        lisp.eval("(defnative tl_test_tex_code [t@Texture] I64)").unwrap();
+        assert_eq!(lisp.eval("(tl_test_tex_code (Texture. 1 2 3 4 5))").unwrap(), "54321");
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_struct_returns_by_value_into_a_fresh_handle() {
+        let mut lisp = new_by_value_lisp();
+        lisp.eval("(defnative tl_test_vec2_make [x@F32 y@F32] Vector2)").unwrap();
+        lisp.eval("(def v (tl_test_vec2_make 3 4))").unwrap();
+        assert_eq!(lisp.eval("(type v)").unwrap(), ":Vector2");
+        assert_eq!(lisp.eval("(.y v)").unwrap(), "4.0");
+        assert_eq!(itype(&mut lisp, "(tl_test_vec2_make 3 4)"), "(Ptr Vector2)^Boxed");
+        lisp.eval("(defnative tl_test_rect_grow [r@Rectangle d@F32] Rectangle)").unwrap();
+        lisp.eval("(def r (tl_test_rect_grow (Rectangle. 1 2 3 4) 0.5))").unwrap();
+        assert_eq!(lisp.eval("(.x r)").unwrap(), "0.5");
+        assert_eq!(lisp.eval("(.height r)").unwrap(), "5.0");
+        lisp.eval("(defnative tl_test_tex_make [id@U32] Texture)").unwrap();
+        assert_eq!(lisp.eval("(.id (tl_test_tex_make 9))").unwrap(), "9");
+        assert_eq!(lisp.eval("(.format (tl_test_tex_make 9))").unwrap(), "5");
+        lisp.eval("(defnative tl_test_color_invert [c@Color] Color)").unwrap();
+        assert_eq!(lisp.eval("(.g (tl_test_color_invert (Color. 0 10 200 255)))").unwrap(), "245");
+        lisp.eval("(defnative tl_test_vec2_dot [a@Vector2 b@Vector2] F32)").unwrap();
+        assert_eq!(lisp.eval("(tl_test_vec2_dot (tl_test_vec2_make 1 2) (tl_test_vec2_make 3 4))").unwrap(), "11.0");
+    }
+
+    #[test]
+    fn libc_div_returns_its_struct_by_value() {
+        let mut lisp = new_bare();
+        lisp.eval("(defnativestruct div_t [quot@I32 rem@I32])").unwrap();
+        lisp.eval("(defnative div [n@I32 d@I32] div_t)").unwrap();
+        assert_eq!(lisp.eval("(.quot (div 17 5))").unwrap(), "3");
+        assert_eq!(lisp.eval("(.rem (div 17 5))").unwrap(), "2");
+        lisp.eval("(defnativestruct ldiv_t [quot@I64 rem@I64])").unwrap();
+        lisp.eval("(defnative ldiv [n@I64 d@I64] ldiv_t)").unwrap();
+        assert_eq!(lisp.eval("(.quot (ldiv 100000000000 7))").unwrap(), "14285714285");
+        assert_eq!(lisp.eval("(.rem (ldiv 100000000000 7))").unwrap(), "5");
+    }
+
+    #[test]
+    fn a_self_recursive_loop_through_a_by_value_native_does_not_grow_the_stack() {
+        let mut lisp = new_bare();
+        lisp.eval("(defnativestruct div_t [quot@I32 rem@I32])").unwrap();
+        lisp.eval("(defnative div [n@I32 d@I32] div_t)").unwrap();
+        lisp.eval("(def spin (fn [n acc] (if (> n 0) (spin (- n 1) (+ acc (.rem (div n 7)))) acc)))").unwrap();
+        assert_eq!(lisp.eval("(spin 200000 0)").unwrap(), "599997");
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_by_value_native_checks_its_struct_and_works_as_a_value() {
+        let mut lisp = new_by_value_lisp();
+        lisp.eval("(defnative tl_test_color_code [c@Color] I32)").unwrap();
+        assert_eq!(lisp.eval("((fn [f c] (f c)) tl_test_color_code (Color. 1 1 1 1))").unwrap(), "10");
+        let err = lisp.eval("(tl_test_color_code (Vector2. 1 2))").unwrap_err().to_string();
+        assert!(err.contains("Color") && err.contains("Vector2"), "{err}");
+        let err = lisp.eval("(tl_test_color_code NULL)").unwrap_err().to_string();
+        assert!(err.contains("NULL pointer"), "{err}");
+        assert_eq!(lisp.eval("(+ 1 2)").unwrap(), "3");
+
+        lisp.eval("(defnativestruct sqlite3)").unwrap();
+        let err = lisp.eval("(defnative sqlite3_close [db@sqlite3] I32)").unwrap_err().to_string();
+        assert!(err.contains("opaque") && err.contains("(Ptr sqlite3)"), "{err}");
+        lisp.eval("(defnative free [v@(Ptr Vector2)] Void)").unwrap();
+        lisp.eval("(defnativestruct Camera2D [offset@Vector2 target@Vector2 rotation@F32 zoom@F32])").unwrap();
+        lisp.eval("(def f (fn [c@Camera2D] c))").unwrap();
+        assert_eq!(itype(&mut lisp, "(f NULL)"), "(Ptr Camera2D)^Boxed");
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_struct_with_an_array_field_lays_out_and_crosses_by_value() {
+        let mut lisp = new_bare();
+        lisp.eval("(defnativestruct Arr [id@I32 params@(Array F32 4) flag@U8])").unwrap();
+        lisp.eval("(defnative tl_test_arr_make [id@I32] Arr)").unwrap();
+        lisp.eval("(defnative tl_test_arr_sum [a@Arr] F32)").unwrap();
+        lisp.eval("(def a (tl_test_arr_make 10))").unwrap();
+        assert_eq!(lisp.eval("(.id a)").unwrap(), "10");
+        assert_eq!(lisp.eval("(.flag a)").unwrap(), "7");
+        assert_eq!(lisp.eval("(tl_test_arr_sum a)").unwrap(), "29.0");
+        let err = lisp.eval("(.params a)").unwrap_err().to_string();
+        assert!(err.contains("params") && err.contains("array"), "{err}");
+        let err = lisp.eval("(set! (.params a) 1)").unwrap_err().to_string();
+        assert!(err.contains("params") && err.contains("array"), "{err}");
+        assert!(lisp.eval("(Arr. 1 2 3)").is_err());
+        let err = lisp.eval("(defnative free [xs@(Array F32 4)] Void)").unwrap_err().to_string();
+        assert!(err.contains("decays"), "{err}");
+        assert_eq!(lisp.eval("(+ 1 2)").unwrap(), "3");
+    }
+
+    #[test]
+    fn a_struct_constructor_lays_fields_out_in_c_memory() {
+        let mut lisp = new_bare();
+        lisp.eval("(defnativestruct Point [x@F64 y@F64])").unwrap();
+        lisp.eval("(def p (Point. 1.5 2.5))").unwrap();
+        assert_eq!(itype(&mut lisp, "(Point. 1 2)"), "(Ptr Point)^Boxed");
+        let shown = lisp.eval("p").unwrap();
+        assert!(shown.starts_with("#<Point 0x"), "{shown}");
+        assert_eq!(lisp.eval("(type p)").unwrap(), ":Point");
+        assert_eq!(lisp.eval("(null? p)").unwrap(), "false");
+        // The layout, observed through the raw pointer ops.
+        assert_eq!(lisp.eval("(ptr-deref p F64)").unwrap(), "1.5");
+        assert_eq!(lisp.eval("(ptr-deref (ptr+ p 8) F64)").unwrap(), "2.5");
+        // An Int promotes into a float field, as at a native call.
+        assert_eq!(lisp.eval("(= (ptr-deref (Point. 3 4) F64) 3.0)").unwrap(), "true");
+        // `new` is the same constructor; a wrong field type is a compile error.
+        assert_eq!(lisp.eval("(type (new Point 1 2))").unwrap(), ":Point");
+        let err = lisp.eval(r#"(Point. "a" 2)"#).unwrap_err().to_string();
+        assert!(err.contains("Point") && err.contains("String"), "{err}");
+        // The {i8, i64} padding case, live.
+        lisp.eval("(defnativestruct Mixed [c@I8 n@I64])").unwrap();
+        lisp.eval("(def m (Mixed. -3 7))").unwrap();
+        assert_eq!(lisp.eval("(ptr-deref m I8)").unwrap(), "-3");
+        assert_eq!(lisp.eval("(ptr-deref (ptr+ m 8) I64)").unwrap(), "7");
+        assert_eq!(lisp.eval("(+ 1 2)").unwrap(), "3");
+    }
+
+    #[test]
+    fn an_embedded_struct_is_copied_into_its_parent() {
+        let mut lisp = new_bare();
+        lisp.eval("(defnativestruct V2 [x@F32 y@F32])").unwrap();
+        lisp.eval("(defnativestruct Cam [offset@V2 zoom@F32])").unwrap();
+        lisp.eval("(def c (Cam. (V2. 1 2) 3))").unwrap();
+        assert_eq!(lisp.eval("(= (ptr-deref c F32) 1.0)").unwrap(), "true");
+        assert_eq!(lisp.eval("(= (ptr-deref (ptr+ c 4) F32) 2.0)").unwrap(), "true");
+        assert_eq!(lisp.eval("(= (ptr-deref (ptr+ c 8) F32) 3.0)").unwrap(), "true");
+        // A copy, not a reference: writing the source afterwards changes nothing.
+        lisp.eval("(def v (V2. 5 6))").unwrap();
+        lisp.eval("(def c2 (Cam. v 0))").unwrap();
+        lisp.eval("(ptr-set! v F32 9)").unwrap();
+        assert_eq!(lisp.eval("(= (ptr-deref c2 F32) 5.0)").unwrap(), "true");
+        // The embedded slot wants a V2*, not a scalar.
+        let err = lisp.eval("(Cam. 1 2)").unwrap_err().to_string();
+        assert!(err.contains("Cam") && err.contains("Int"), "{err}");
+    }
+
+    #[test]
+    fn a_typed_pointer_keeps_its_struct_where_the_static_type_is_gone() {
+        let mut lisp = new_bare();
+        lisp.eval("(defnativestruct Point [x@F64 y@F64])").unwrap();
+        lisp.eval("(defnativestruct Other [n@I32])").unwrap();
+        lisp.eval("(defprotocol Describe (describe [x]))").unwrap();
+        lisp.eval(r#"(extend-type Point Describe (describe [p] "a point"))"#).unwrap();
+        lisp.eval(r#"(extend-type Other Describe (describe [o] "an other"))"#).unwrap();
+        assert_eq!(lisp.eval("(describe (Point. 1 2))").unwrap(), "a point");
+        assert_eq!(lisp.eval("(describe (Other. 1))").unwrap(), "an other");
+        // Through a tag-typed specialization the static type is only "a
+        // pointer"; the header's type id still picks the impl.
+        lisp.eval("(def d (fn [x] (describe x)))").unwrap();
+        assert_eq!(lisp.eval("(d (Other. 1))").unwrap(), "an other");
+        assert_eq!(lisp.eval("(d (Point. 1 2))").unwrap(), "a point");
+        lisp.eval("(def xs (list (Point. 1 2) (Other. 3)))").unwrap();
+        assert_eq!(lisp.eval("(type (car xs))").unwrap(), ":Point");
+        assert_eq!(lisp.eval("(type (car (cdr xs)))").unwrap(), ":Other");
+        // A void* stays a void*, and an opaque struct has no constructor.
+        assert_eq!(lisp.eval("(type NULL)").unwrap(), ":Ptr");
+        lisp.eval("(defnativestruct H)").unwrap();
+        let err = lisp.eval("(H.)").unwrap_err().to_string();
+        assert!(err.contains("opaque"), "{err}");
+    }
+
+    #[test]
+    fn a_struct_field_read_is_a_native_load_at_its_offset() {
+        let mut lisp = new_bare();
+        lisp.eval("(defnativestruct Point [x@F64 y@F64])").unwrap();
+        lisp.eval("(def p (Point. 1.5 2.5))").unwrap();
+        assert_eq!(lisp.eval("(.x p)").unwrap(), "1.5");
+        assert_eq!(lisp.eval("(.y p)").unwrap(), "2.5");
+        assert_eq!(itype(&mut lisp, "(.x p)"), "Float^Native");
+        assert_eq!(lisp.eval("(+ (.x p) (.y p))").unwrap(), "4.0");
+        lisp.eval("(defnativestruct Mixed [c@I8 n@I64 s@CStr])").unwrap();
+        lisp.eval(r#"(def m (Mixed. -3 7 "seven"))"#).unwrap();
+        assert_eq!(lisp.eval("(.c m)").unwrap(), "-3");
+        assert_eq!(lisp.eval("(.n m)").unwrap(), "7");
+        assert_eq!(itype(&mut lisp, "(.n m)"), "Int^Native");
+        assert_eq!(lisp.eval("(.s m)").unwrap(), "seven");
+        // Field names are checked against the definition, statically.
+        let err = lisp.eval("(.z p)").unwrap_err().to_string();
+        assert!(err.contains(":z") && err.contains("Point"), "{err}");
+        // A void* has no fields: the fix is an annotation, and the error says so.
+        let err = lisp.eval("(.x NULL)").unwrap_err().to_string();
+        assert!(err.contains("void*") && err.contains("p@Point"), "{err}");
+        // A NULL struct pointer traps gracefully.
+        lisp.eval("(def fx (fn [p@Point] (.x p)))").unwrap();
+        let err = lisp.eval("(fx NULL)").unwrap_err().to_string();
+        assert!(err.contains("NULL"), "{err}");
+        assert_eq!(lisp.eval("(fx p)").unwrap(), "1.5");
+    }
+
+    #[test]
+    fn an_embedded_struct_field_is_a_pointer_into_its_parent() {
+        let mut lisp = new_bare();
+        lisp.eval("(defnativestruct V2 [x@F32 y@F32])").unwrap();
+        lisp.eval("(defnativestruct Cam [offset@V2 zoom@F32])").unwrap();
+        lisp.eval("(def c (Cam. (V2. 1 2) 3))").unwrap();
+        assert_eq!(itype(&mut lisp, "(.offset c)"), "(Ptr V2)^Boxed");
+        assert_eq!(lisp.eval("(type (.offset c))").unwrap(), ":V2");
+        assert_eq!(lisp.eval("(= (.y (.offset c)) 2.0)").unwrap(), "true");
+        assert_eq!(lisp.eval("(= (.zoom c) 3.0)").unwrap(), "true");
+        // Into the parent, not a copy: a write through it is visible in the parent.
+        lisp.eval("(ptr-set! (.offset c) F32 9)").unwrap();
+        assert_eq!(lisp.eval("(= (.x (.offset c)) 9.0)").unwrap(), "true");
+        assert_eq!(lisp.eval("(= (ptr-deref c F32) 9.0)").unwrap(), "true");
+    }
+
+    #[test]
+    fn a_field_read_on_a_pointer_stamped_with_another_struct_traps_gracefully() {
+        let mut lisp = new_bare();
+        lisp.eval("(defnativestruct Point [x@F64 y@F64])").unwrap();
+        lisp.eval("(defnativestruct Other [n@I32])").unwrap();
+        lisp.eval("(def n-of (fn [o@Other] (.n o)))").unwrap();
+        // Statically a Point* never reaches an Other param (that is a
+        // compile error). A phi over two struct pointers is a void*, which a
+        // declared Other* accepts (C's rule) — so the header decides.
+        let err = lisp.eval("(n-of (Point. 1 2))").unwrap_err().to_string();
+        assert!(err.contains("(Ptr Other)") && err.contains("(Ptr Point)"), "{err}");
+        lisp.eval("(def pick (fn [c] (if c (Point. 1 2) (Other. 5))))").unwrap();
+        assert_eq!(itype(&mut lisp, "(pick true)"), "CPtr^Boxed");
+        lisp.eval("(def relay (fn [x] (n-of x)))").unwrap();
+        assert_eq!(lisp.eval("(relay (pick false))").unwrap(), "5");
+        let err = lisp.eval("(relay (pick true))").unwrap_err().to_string();
+        assert!(err.contains("expected a Other") && err.contains("found a Point"), "{err}");
+        // An unstamped void* is the programmer's word, and passes.
+        lisp.eval("(defnative malloc [n@USize] Ptr)").unwrap();
+        lisp.eval("(def raw (malloc 8))").unwrap();
+        lisp.eval("(ptr-set! raw I32 11)").unwrap();
+        assert_eq!(lisp.eval("(relay raw)").unwrap(), "11");
+        assert_eq!(lisp.eval("(+ 1 2)").unwrap(), "3");
+    }
+
+    #[test]
+    fn set_bang_writes_a_struct_field_in_place() {
+        let mut lisp = new_bare();
+        lisp.eval("(defnativestruct Point [x@F64 y@F64])").unwrap();
+        lisp.eval("(def p (Point. 1.5 2.5))").unwrap();
+        lisp.eval("(def q p)").unwrap();
+        // The form yields the stored value; an Int promotes into a float field.
+        assert_eq!(lisp.eval("(set! (.x p) 9.25)").unwrap(), "9.25");
+        assert_eq!(lisp.eval("(.x p)").unwrap(), "9.25");
+        assert_eq!(lisp.eval("(set! (.y p) 3)").unwrap(), "3");
+        assert_eq!(lisp.eval("(= (.y p) 3.0)").unwrap(), "true");
+        // Pointer semantics: the write is visible through every alias.
+        assert_eq!(lisp.eval("(.x q)").unwrap(), "9.25");
+        // Narrow and string fields, and an embedded struct (a copy in).
+        lisp.eval("(defnativestruct Mixed [c@I8 s@CStr])").unwrap();
+        lisp.eval(r#"(def m (Mixed. 1 "one"))"#).unwrap();
+        lisp.eval("(set! (.c m) 200)").unwrap();
+        assert_eq!(lisp.eval("(.c m)").unwrap(), "-56");
+        lisp.eval(r#"(set! (.s m) (str "t" "wo"))"#).unwrap();
+        assert_eq!(lisp.eval("(.s m)").unwrap(), "two");
+        lisp.eval("(defnativestruct V2 [x@F32 y@F32])").unwrap();
+        lisp.eval("(defnativestruct Cam [offset@V2 zoom@F32])").unwrap();
+        lisp.eval("(def c (Cam. (V2. 1 2) 3))").unwrap();
+        lisp.eval("(def v (V2. 7 8))").unwrap();
+        lisp.eval("(set! (.offset c) v)").unwrap();
+        lisp.eval("(set! (.x v) 0)").unwrap();
+        assert_eq!(lisp.eval("(= (.x (.offset c)) 7.0)").unwrap(), "true");
+        assert_eq!(lisp.eval("(= (.y (.offset c)) 8.0)").unwrap(), "true");
+    }
+
+    #[test]
+    fn set_bang_targets_only_a_struct_field() {
+        let mut lisp = new_bare();
+        lisp.eval("(defnativestruct Point [x@F64 y@F64])").unwrap();
+        lisp.eval("(deftype Rec [x@Int])").unwrap();
+        lisp.eval("(def p (Point. 1 2))").unwrap();
+        lisp.eval("(def r (Rec. 1))").unwrap();
+        let err = lisp.eval("(set! (.x r) 5)").unwrap_err().to_string();
+        assert!(err.contains("immutable") && err.contains("assoc"), "{err}");
+        let err = lisp.eval("(set! p 5)").unwrap_err().to_string();
+        assert!(err.contains("(.x p)"), "{err}");
+        let err = lisp.eval("(set! (.x NULL) 5)").unwrap_err().to_string();
+        assert!(err.contains("void*") && err.contains("p@Point"), "{err}");
+        let err = lisp.eval(r#"(set! (.x p) "a")"#).unwrap_err().to_string();
+        assert!(err.contains("set!") && err.contains("String"), "{err}");
+        let err = lisp.eval("(set! (.z p) 1)").unwrap_err().to_string();
+        assert!(err.contains(":z"), "{err}");
+        let err = lisp.eval("(set! (.x p))").unwrap_err().to_string();
+        assert!(err.contains("expected (set!"), "{err}");
+        // The runtime guard and NULL trap apply to writes as to reads.
+        lisp.eval("(defnativestruct Other [n@I32])").unwrap();
+        lisp.eval("(def bump (fn [o@Other] (set! (.n o) 1)))").unwrap();
+        lisp.eval("(def pick (fn [c] (if c (Point. 1 2) (Other. 5))))").unwrap();
+        lisp.eval("(def relay (fn [x] (bump x)))").unwrap();
+        assert_eq!(lisp.eval("(relay (pick false))").unwrap(), "1");
+        let err = lisp.eval("(relay (pick true))").unwrap_err().to_string();
+        assert!(err.contains("expected a Other") && err.contains("found a Point"), "{err}");
+        let err = lisp.eval("(bump NULL)").unwrap_err().to_string();
+        assert!(err.contains("NULL"), "{err}");
+        assert_eq!(lisp.eval("(.x p)").unwrap(), "1.0");
+    }
+
+    /// A runtime helper that only BORROWS a value must leave its refcount
+    /// where it was — through `count`, `=`, `type`, `str`, `println`, a map
+    /// or set keyed by it, and the rest. Before `call_borrowing` every one
+    /// of these retained (or minted) a reference nobody released: one leaked
+    /// ref per argument per evaluation. Positive control at the end: a `def`
+    /// alias DOES move the count, so the probe is live.
+    #[test]
+    fn borrowing_helpers_and_literal_keys_do_not_leak_a_reference() {
+        let mut lisp = new_bare();
+        lisp.eval("(def xs (list 1 2))").unwrap();
+        lisp.eval("(def kw :k)").unwrap();
+        let xs0 = lisp.global_refcount("xs").unwrap();
+        let kw0 = lisp.global_refcount("kw").unwrap();
+        for form in ["(count xs)", "(first xs)", "(rest xs)", "(seq xs)", "(empty? xs)", "(nth xs 0)",
+                     "(= xs xs)", "(type xs)", "(str xs)", "(println xs)", "(conj [] xs)",
+                     "(get {kw xs} kw)", "(count #{kw})", "(contains? #{kw} kw)", "(dissoc {kw 1} kw)",
+                     "(assoc {} kw xs)", "(count {})"] {
+            for _ in 0..3 {
+                lisp.eval(form).unwrap();
+            }
+            assert_eq!(lisp.global_refcount("xs").unwrap(), xs0, "{form} moved xs's refcount");
+            assert_eq!(lisp.global_refcount("kw").unwrap(), kw0, "{form} moved kw's refcount");
+        }
+        lisp.eval("(def alias xs)").unwrap();
+        assert_eq!(lisp.global_refcount("xs").unwrap(), xs0 + 1, "the probe must see a real retain");
     }
 
     #[test]
@@ -5769,6 +6268,43 @@ mod codegen_test {
         let err = lisp.eval(r#"(import-native "no-such-lib-xyz")"#).unwrap_err().to_string();
         assert!(err.contains("no-such-lib-xyz"), "{err}");
         assert_eq!(lisp.eval("(+ 1 2)").unwrap(), "3");
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn import_native_binds_structs_by_value_functions_and_struct_constants() {
+        let dir = std::env::temp_dir().join(format!("tantalisp-structs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("tl_libc_structs.h"), concat!(
+            "typedef struct { int quot; int rem; } div_t;\n",
+            "div_t div(int numer, int denom);\n",
+            "typedef struct Color { unsigned char r, g, b, a; } Color;\n",
+            "#define CLITERAL(type) (type)\n",
+            "#define RAYWHITE CLITERAL(Color){ 245, 245, 245, 255 }\n")).unwrap();
+        let opts = format!(r#":header "tl_libc_structs.h" :include-path ["{}"] :refer [div RAYWHITE]"#, dir.display());
+        let import = format!(r#"(import-native "/usr/lib/libSystem.B.dylib" {opts})"#);
+        let mut lisp = new_import_native_lisp();
+        lisp.eval(&import).unwrap();
+        assert_eq!(lisp.eval("(.rem (div 17 5))").unwrap(), "2");
+        assert_eq!(lisp.eval("(type RAYWHITE)").unwrap(), ":Color");
+        assert_eq!(lisp.eval("(.g RAYWHITE)").unwrap(), "245");
+        lisp.eval(&import).unwrap();
+        assert_eq!(lisp.eval("(.quot (div 17 5))").unwrap(), "3");
+        let warnings = lisp.take_warnings();
+        assert!(warnings.is_empty(), "importing twice is silent: {warnings:?}");
+
+        std::fs::create_dir_all("target/gentest").unwrap();
+        lisp.eval(&format!(r#"(gen-native-bindings "/usr/lib/libSystem.B.dylib" target.gentest.libcstructs "target/gentest/libcstructs.tlsp" {opts})"#)).unwrap();
+        let text = std::fs::read_to_string("target/gentest/libcstructs.tlsp").unwrap();
+        let struct_at = text.find("(defnativestruct div_t [(@ quot I32) (@ rem I32)])").expect(&text);
+        let fn_at = text.find("(defnative div [(@ numer I32) (@ denom I32)] div_t)").expect(&text);
+        assert!(struct_at < fn_at, "{text}");
+        assert!(text.contains("(defnativestruct Color [(@ r U8) (@ g U8) (@ b U8) (@ a U8)])"), "{text}");
+        assert!(text.contains("(def RAYWHITE (new Color 245 245 245 255))"), "{text}");
+        let mut fresh = new_import_native_lisp();
+        fresh.eval("(require '[target.gentest.libcstructs :refer [div RAYWHITE]])").unwrap();
+        assert_eq!(fresh.eval("(.rem (div 7 2))").unwrap(), "1");
+        assert_eq!(fresh.eval("(.a RAYWHITE)").unwrap(), "255");
     }
 
     #[test]

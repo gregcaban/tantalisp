@@ -50,7 +50,12 @@ pub const TAG_CHAR: u8 = 16;
 #[repr(C)]
 pub struct LispValLayout {
     pub(crate) tag: u8,
-    _padding: [u8; 7], // Explicit padding to align the next field to 8 bytes
+    _pad: [u8; 3],
+    /// For a TAG_PTR value: the `defnativestruct` it points at, stored as
+    /// `tid + 1` so a zeroed header reads as untyped (a void*). This is the
+    /// runtime half of `Type::CPtr(Some(tid))`, as `RecordLayout::type_id`
+    /// is of `Type::Record`. Zero for every other tag.
+    pub(crate) type_id: u32,
     pub(crate) data: i64,
     pub refcount: i32,
 }
@@ -530,9 +535,14 @@ pub extern "C" fn runtime_set_var(
                 // cleanup old value
                 lisp_val_decref(*old_val);
             } 
+            // One reference for the slot (the argument is borrowed), and one
+            // for the caller: the StoreGlobal dest is an owned value like any
+            // other, so a `(def x …)` result can be released by whoever ends
+            // up holding it — the REPL after display, or the pass when a `def`
+            // inside a `do` goes unused.
             lisp_val_incref(value_ptr);
             slots[slot_index] = value_ptr;
-            
+            lisp_val_incref(value_ptr);
             value_ptr
     }
 }
@@ -654,6 +664,11 @@ fn method_type_key(arg: *mut LispValLayout) -> u64 {
         if tag == TAG_RECORD {
             let layout = (*arg).data as *const RecordLayout;
             (tag as u64) | (((*layout).type_id as u64) << 8)
+        } else if tag == TAG_PTR {
+            // The header's `tid + 1` encoding goes through unchanged, so a
+            // void* keys as the bare tag and `(extend-type Point …)` sees
+            // its own struct pointers.
+            (tag as u64) | (((*arg).type_id as u64) << 8)
         } else if tag == TAG_ARRAY {
             // Same two-level shape as records: the payload half is the
             // element tag (bounded — four values).
@@ -894,9 +909,10 @@ pub extern "C" fn runtime_specialize_and_call(
                 f(call_args[0], call_args[1], call_args[2], call_args[3], call_args[4])
             }
             _ => {
-                set_runtime_error(
-                    format!("runtime_specialize_and_call: unsupported arg_count={}", arg_count));
-                alloc_lisp_val()
+                use libffi::middle::{Arg, Cif, CodePtr, Type};
+                let cif = Cif::new((0..total_args).map(|_| Type::pointer()), Type::pointer());
+                let ffi_args: Vec<Arg> = call_args.iter().map(Arg::new).collect();
+                cif.call::<*mut LispValLayout>(CodePtr::from_ptr(fn_ptr as *const std::ffi::c_void), &ffi_args)
             }
         };
         if !packed_rest.is_null() {
@@ -944,7 +960,8 @@ pub extern "C" fn alloc_lisp_val() -> *mut LispValLayout {
     // use our GlobalAllocator
     Box::into_raw(Box::new(LispValLayout {
         tag: TAG_NIL,
-        _padding: [0; 7],
+        _pad: [0; 3],
+        type_id: 0,
         data: 0,
         refcount: 1,
     }))
@@ -977,7 +994,8 @@ fn empty_list_singleton() -> *mut LispValLayout {
     *CELL.get_or_init(|| {
         Box::into_raw(Box::new(LispValLayout {
             tag: TAG_LIST,
-            _padding: [0; 7],
+            _pad: [0; 3],
+            type_id: 0,
             data: 0, // no cons cell: this is what "empty" MEANS here
             refcount: IMMORTAL_RC, // never freed, never written
         })) as usize
@@ -1226,7 +1244,13 @@ pub extern "C" fn runtime_list_concat(lists: *const *mut LispValLayout, count: u
             if tag == TAG_NIL {
                 break;
             }
+            if tag == TAG_VECTOR {
+                let tl_vec = unsafe { &*((*current).data as *const TlVector) };
+                elements.extend(tl_vec.0.iter().map(|rc| rc.share_out()));
+                break;
+            }
             if tag != TAG_LIST {
+                set_runtime_error_if_unset(format!("concat: expected a list or vector, found {}", tag_name(tag)));
                 break;
             }
             let cons = unsafe { (*current).data as *mut ConsCellLayout };
@@ -2714,39 +2738,78 @@ pub extern "C" fn runtime_native_decls(handle: *mut JitCompilerHandle, lib: *mut
         Ok(d) => d,
         Err(e) => { set_runtime_error(e.to_string()); return alloc_nil(); }
     };
+    use crate::ffi::header_decls::{Decl, struct_deps};
     let skipped = |name: &str, reason: &str| lisp_map(&[
         ("kind", lisp_text(TAG_KEYWORD, "skipped")),
         ("name", lisp_text(TAG_SYMBOL, name)),
         ("reason", lisp_text(TAG_STRING, reason)),
     ]);
-    let items: Vec<*mut LispValLayout> = decls.into_iter().map(|d| match d {
-        crate::ffi::header_decls::Decl::Skipped { name, reason } => skipped(&name, &reason),
-        crate::ffi::header_decls::Decl::Constant { name, value } => lisp_map(&[
+    let deps: Vec<Vec<String>> = decls.iter().map(|d| struct_deps(&decls, d)).collect();
+    let items: Vec<*mut LispValLayout> = decls.into_iter().zip(deps).map(|(d, deps)| match d {
+        Decl::Skipped { name, reason } => skipped(&name, &reason),
+        Decl::Constant { name, value } => lisp_map(&[
             ("kind", lisp_text(TAG_KEYWORD, "constant")),
             ("name", lisp_text(TAG_SYMBOL, &name)),
-            ("value", match value {
-                crate::ffi::header_decls::ConstValue::Int(i) => lisp_int(i),
-                crate::ffi::header_decls::ConstValue::Float(f) => lisp_float(f),
-            }),
+            ("value", const_value(&value)),
+            ("structs", symbol_vector(&deps)),
         ]),
-        crate::ffi::header_decls::Decl::Function { name, params, ret } => {
+        Decl::Struct { name, fields } => lisp_map(&[
+            ("kind", lisp_text(TAG_KEYWORD, "struct")),
+            ("name", lisp_text(TAG_SYMBOL, &name)),
+            ("fields", bindings_vector(&fields)),
+            ("structs", symbol_vector(&deps)),
+        ]),
+        Decl::Function { name, params, ret } => {
             if libs.symbol(Some(&lib), &name).is_err() {
                 return skipped(&name, &format!("not exported by {lib}"));
             }
-            let params: Vec<_> = params.iter().map(|(pname, ctype)| build_list_from_elements(&[
-                lisp_text(TAG_SYMBOL, "@"),
-                lisp_text(TAG_SYMBOL, pname),
-                lisp_text(TAG_SYMBOL, &format!("{ctype:?}")),
-            ])).collect();
             lisp_map(&[
                 ("kind", lisp_text(TAG_KEYWORD, "function")),
                 ("name", lisp_text(TAG_SYMBOL, &name)),
-                ("params", runtime_vector_new(params.as_ptr(), params.len() as u64)),
-                ("return", lisp_text(TAG_SYMBOL, &format!("{ret:?}"))),
+                ("params", bindings_vector(&params)),
+                ("return", decl_type(&ret)),
+                ("structs", symbol_vector(&deps)),
             ])
         }
     }).collect();
     build_list_from_elements(&items)
+}
+
+fn decl_type(t: &crate::ffi::header_decls::DeclType) -> *mut LispValLayout {
+    use crate::ffi::header_decls::DeclType;
+    match t {
+        DeclType::C(ct) => lisp_text(TAG_SYMBOL, &ct.to_string()),
+        DeclType::Struct(name) => lisp_text(TAG_SYMBOL, name),
+        DeclType::StructPtr(name) => build_list_from_elements(&[lisp_text(TAG_SYMBOL, "Ptr"), lisp_text(TAG_SYMBOL, name)]),
+        DeclType::Array(elem, n) => build_list_from_elements(&[lisp_text(TAG_SYMBOL, "Array"), decl_type(elem), lisp_int(*n as i64)]),
+    }
+}
+
+fn const_value(v: &crate::ffi::header_decls::ConstValue) -> *mut LispValLayout {
+    use crate::ffi::header_decls::ConstValue;
+    match v {
+        ConstValue::Int(i) => lisp_int(*i),
+        ConstValue::Float(f) => lisp_float(*f),
+        ConstValue::Struct { name, values } => {
+            let mut items = vec![lisp_text(TAG_SYMBOL, "new"), lisp_text(TAG_SYMBOL, name)];
+            items.extend(values.iter().map(const_value));
+            build_list_from_elements(&items)
+        }
+    }
+}
+
+fn bindings_vector(bindings: &[(String, crate::ffi::header_decls::DeclType)]) -> *mut LispValLayout {
+    let items: Vec<_> = bindings.iter().map(|(name, t)| build_list_from_elements(&[
+        lisp_text(TAG_SYMBOL, "@"),
+        lisp_text(TAG_SYMBOL, name),
+        decl_type(t),
+    ])).collect();
+    runtime_vector_new(items.as_ptr(), items.len() as u64)
+}
+
+fn symbol_vector(names: &[String]) -> *mut LispValLayout {
+    let items: Vec<_> = names.iter().map(|n| lisp_text(TAG_SYMBOL, n)).collect();
+    runtime_vector_new(items.as_ptr(), items.len() as u64)
 }
 
 /// `(error msg)` — raise a graceful runtime error from Lisp. Execution keeps
@@ -2895,11 +2958,10 @@ pub extern "C" fn runtime_type_keyword(val: *mut LispValLayout) -> *mut LispValL
     let name = if val.is_null() {
         "Nil".to_string()
     } else {
-        let tag = unsafe { (*val).tag };
-        if tag == TAG_RECORD {
-            record_type_name(val).unwrap_or_else(|| "Record".to_string())
-        } else {
-            tag_name(tag).to_string()
+        match unsafe { (*val).tag } {
+            TAG_RECORD => record_type_name(val).unwrap_or_else(|| "Record".to_string()),
+            TAG_PTR => lisp_val_type_id(val).and_then(type_def_name).unwrap_or_else(|| "Ptr".to_string()),
+            tag => tag_name(tag).to_string(),
         }
     };
     let result = alloc_lisp_val();
@@ -2915,10 +2977,6 @@ pub extern "C" fn runtime_type_keyword(val: *mut LispValLayout) -> *mut LispValL
 /// `ACTIVE_TANTALISP` hook `record_show_string` uses. `None` outside an
 /// execution window or for an unregistered `type_id`.
 fn record_type_name(val: *mut LispValLayout) -> Option<String> {
-    let ptr = ACTIVE_TANTALISP.with(|slot| slot.get());
-    if ptr.is_null() {
-        return None;
-    }
     let type_id = unsafe {
         let layout = (*val).data as *const RecordLayout;
         if layout.is_null() {
@@ -2926,10 +2984,63 @@ fn record_type_name(val: *mut LispValLayout) -> Option<String> {
         }
         (*layout).type_id
     };
+    type_def_name(crate::ir::ir_types::TypeId(type_id))
+}
+
+/// The def-table name of a `TypeId`, through `ACTIVE_TANTALISP`; `None`
+/// outside an execution window or for an unregistered id.
+fn type_def_name(tid: crate::ir::ir_types::TypeId) -> Option<String> {
+    let ptr = ACTIVE_TANTALISP.with(|slot| slot.get());
+    if ptr.is_null() {
+        return None;
+    }
     let t = unsafe { &*(ptr as *const Tantalisp) };
-    t.namespaces
-        .type_def(crate::ir::ir_types::TypeId(type_id))
-        .map(|d| d.name().to_string())
+    t.namespaces.type_def(tid).map(|d| d.name().to_string())
+}
+
+/// The nominal guard on a struct field access found a pointer stamped with
+/// a DIFFERENT struct. Ids arrive as the header stores them (`tid + 1`).
+#[unsafe(no_mangle)]
+pub extern "C" fn cstruct_type_error_handler(actual: u32, expected: u32) {
+    let name = |raw: u32| raw.checked_sub(1)
+        .and_then(|t| type_def_name(crate::ir::ir_types::TypeId(t)))
+        .unwrap_or_else(|| format!("#<struct:{raw}>"));
+    set_runtime_error_if_unset(format!(
+        "Runtime type error: expected a {}, found a {}", name(expected), name(actual)));
+}
+
+pub(crate) fn header_type_id(tid: crate::ir::ir_types::TypeId) -> u32 {
+    tid.0 + 1
+}
+
+/// The struct a TAG_PTR value was stamped with, if any (see `LispValLayout::type_id`).
+pub(crate) fn lisp_val_type_id(val: *mut LispValLayout) -> Option<crate::ir::ir_types::TypeId> {
+    unsafe { (*val).type_id.checked_sub(1).map(crate::ir::ir_types::TypeId) }
+}
+
+unsafe extern "C" {
+    fn calloc(count: usize, size: usize) -> *mut std::ffi::c_void;
+}
+
+/// A C-owned copy of a Lisp string's bytes, for storing a `CStr` INTO C
+/// memory: the Lisp buffer belongs to a refcounted box that may be gone by
+/// the time C reads the field. Leaked until step 19 like the struct itself.
+#[unsafe(no_mangle)]
+pub extern "C" fn runtime_cstr_dup(s: *const std::os::raw::c_char) -> *mut std::os::raw::c_char {
+    unsafe {
+        let bytes = std::ffi::CStr::from_ptr(s).to_bytes_with_nul();
+        let copy = calloc(1, bytes.len()) as *mut u8;
+        ptr::copy_nonoverlapping(bytes.as_ptr(), copy, bytes.len());
+        copy as *mut std::os::raw::c_char
+    }
+}
+
+/// Zeroed C memory for a `defnativestruct` constructor. `calloc`, not the
+/// Rust allocator, so a `(free p)` through libc matches it. Owned by nobody
+/// until `:owned` lands (ffi-implementation step 19).
+#[unsafe(no_mangle)]
+pub extern "C" fn runtime_cstruct_alloc(size: u64) -> *mut u8 {
+    unsafe { calloc(1, size.max(1) as usize) as *mut u8 }
 }
 
 /// `(array T v1 v2 …)` / `(array T coll)` — build from values, or copy from
@@ -3135,7 +3246,10 @@ pub fn lisp_val_to_display_string(val: *mut LispValLayout) -> String {
                 format!("#array<{}>[{}{} : {}]",
                     tag_name((*layout).elem_tag), elems.join(" "), ellipsis, len)
             }
-            TAG_PTR => format!("#<ptr {:#x}>", (*val).data),
+            TAG_PTR => match lisp_val_type_id(val).and_then(type_def_name) {
+                Some(name) => format!("#<{name} {:#x}>", (*val).data),
+                None => format!("#<ptr {:#x}>", (*val).data),
+            },
             TAG_RECORD => {
                 // A user Show impl wins over the default form (Show c2) —
                 // this covers every display site at once: REPL results,

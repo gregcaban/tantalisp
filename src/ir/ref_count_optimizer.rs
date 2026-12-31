@@ -91,6 +91,14 @@ impl RefCountOptimizer {
                     uses.insert(used, idx);
                 }
             }
+            // A returned value is used by the terminator, AFTER every
+            // instruction: an owned local's last instruction use is not its
+            // last use, so no Release may land there — its +1 transfers to
+            // the caller. Without this, `(let [s (str a b)] (str s "!") s)`
+            // released `s` at the inner `str` and returned freed memory.
+            if let Terminator::Return { value } = &bb.terminator {
+                uses.insert(*value, usize::MAX);
+            }
             // store last_idx for this block
             for (ssa_id, last_idx) in uses {
                 self.last_uses.insert((bb.id, ssa_id), last_idx);
@@ -163,6 +171,11 @@ impl RefCountOptimizer {
             })
             .collect();
         let borrowed_ids: HashSet<SsaId> = param_ids.union(&capture_ids).copied().collect();
+        // Every SSA that is used at all (by an instruction, or by a Return —
+        // see compute_last_uses). An owned result nobody uses — `(do (f x) …)`
+        // discarding a boxed call result, `(seq xs)` for effect — gets no
+        // last-use Release, so it is released right where it is defined.
+        let used_ids: HashSet<SsaId> = self.last_uses.keys().map(|(_, id)| *id).collect();
 
         // Build a lightweight CFG map we can use while mutably iterating
         let cfg: HashMap<BlockId, Vec<BlockId>> = f.blocks.iter()
@@ -221,17 +234,34 @@ impl RefCountOptimizer {
                     }
                 }
 
+                // An unused owned result: release it at its definition.
+                // Narrow/TypeAssert alias their operand without a retain and
+                // are lowered away before this pass runs in production; skip
+                // them so the pass stays sound on raw IR too.
+                if let Some(dest) = i.dest() {
+                    let id = dest.id;
+                    if !matches!(i, Instruction::Narrow { .. } | Instruction::TypeAssert { .. })
+                        && !used_ids.contains(&id) && !borrowed_ids.contains(&id) && needs_rc(&id)
+                    {
+                        new_instr.push(Instruction::Release { value: id });
+                    }
+                }
+
                 // DEDUPLICATED uses: `uses()` preserves argument slots, so a
                 // value passed in TWO slots of one call appears twice, and
                 // this loop used to push its last-use Release twice — one
                 // release per SLOT instead of per VALUE. That was the §9.2(d)
                 // footgun: `(cyc n s s)` freed the seq once per parameter
                 // ("Attempted to free LispVal with unknown tag N").
+                // A CONSUMED value is not exempt: the Retain above is the
+                // container's reference, and the local's own +1 still ends at
+                // its last use. When that last use is the consuming
+                // instruction itself, `optimize_rc_pairs` cancels the pair —
+                // the container simply takes over the local's reference.
+                // Skipping the release here leaked every element of every
+                // container literal (one string per `(list (str …))`).
                 let mut released_here: HashSet<SsaId> = HashSet::new();
                 for used in i.uses() {
-                    if consumed.contains(&used) {
-                        continue;
-                    }
                     // Never release borrowed values (params + captures)
                     if borrowed_ids.contains(&used) {
                         continue;

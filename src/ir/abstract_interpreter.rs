@@ -269,7 +269,9 @@ impl<'n> AbstractInterpreter<'n> {
                 // that is not itself `Bottom`, so a top-level test lets the call
                 // through and the failure surfaces later as an internal message.
                 if declared_ty.contradicts(param_ty) {
-                    bail!("TypeError: FunctionId: {original_id} declares parameter {i} as {declared_ty}, cannot be called with {param_ty}");
+                    bail!("TypeError: {} (FunctionId: {original_id}) declares parameter {i} as {}, cannot be called with {}",
+                        self.cs.functions[&original_id].name,
+                        self.nss.display_type(&declared_ty), self.nss.display_type(param_ty));
                 }
                 // …and a PROTOCOL annotation is a bound, which `contradicts`
                 // cannot see: `meet` narrows a protocol to whatever it meets,
@@ -680,28 +682,48 @@ impl<'n> AbstractInterpreter<'n> {
                     let arg_ty = self.cs.lookup_ssa_type(arg).cloned().unwrap_or(Type::Any);
                     let promotes = matches!(ctype, CType::F32 | CType::F64) && arg_ty == Type::Int;
                     if !promotes && Type::from(ctype).contradicts(&arg_ty) {
-                        bail!("TypeError: {} declares parameter {i} ({pname}) as {ctype:?}, cannot be called with {arg_ty}",
-                            nat_sig.name);
+                        let declared = match ctype {
+                            CType::Struct(tid) => self.nss.type_def(*tid).map(|d| d.name().to_string())
+                                .unwrap_or_else(|| ctype.to_string()),
+                            CType::Ptr(Some(_)) => self.nss.display_type(&Type::from(ctype)),
+                            _ => ctype.to_string(),
+                        };
+                        bail!("TypeError: {} declares parameter {i} ({pname}) as {declared}, cannot be called with {}",
+                            nat_sig.name, self.nss.display_type(&arg_ty));
                     }
                 }
                 Ok(nat_sig.return_type.type_rep().ty)
             },
-            Instruction::PtrLoad { ptr, ctype, .. } => {
+            Instruction::PtrLoad { ptr, slot, guard, .. } => {
                 let ptr_ty = self.cs.lookup_ssa_type(ptr).cloned().unwrap_or(Type::Any);
                 if Type::CPtr(None).contradicts(&ptr_ty) {
-                    bail!("TypeError: ptr-deref expects a Ptr, found {ptr_ty}");
+                    let op = if guard.is_some() { "field access" } else { "ptr-deref" };
+                    bail!("TypeError: {op} expects a Ptr, found {ptr_ty}");
                 }
-                Ok(Type::from(ctype))
+                Ok(Type::from(&slot.ctype))
             },
-            Instruction::PtrStore { ptr, ctype, value } => {
+            Instruction::MakeCStruct { type_id, slots, args, .. } => {
+                for (i, (slot, arg)) in slots.iter().zip(args).enumerate() {
+                    let arg_ty = self.cs.lookup_ssa_type(arg).cloned().unwrap_or(Type::Any);
+                    let promotes = matches!(slot.ctype, CType::F32 | CType::F64) && arg_ty == Type::Int;
+                    if !promotes && Type::from(&slot.ctype).contradicts(&arg_ty) {
+                        let name = self.nss.type_def(*type_id).map(|d| d.name().to_string()).unwrap_or_default();
+                        bail!("TypeError: {name} field {i} is {}, cannot construct it from {}",
+                            slot.ctype, self.nss.display_type(&arg_ty));
+                    }
+                }
+                Ok(Type::CPtr(Some(*type_id)))
+            },
+            Instruction::PtrStore { ptr, slot, value, guard } => {
+                let op = if guard.is_some() { "set!" } else { "ptr-set!" };
                 let ptr_ty = self.cs.lookup_ssa_type(ptr).cloned().unwrap_or(Type::Any);
                 if Type::CPtr(None).contradicts(&ptr_ty) {
-                    bail!("TypeError: ptr-set! expects a Ptr, found {ptr_ty}");
+                    bail!("TypeError: {op} expects a Ptr, found {ptr_ty}");
                 }
                 let val_ty = self.cs.lookup_ssa_type(value).cloned().unwrap_or(Type::Any);
-                let promotes = matches!(ctype, CType::F32 | CType::F64) && val_ty == Type::Int;
-                if !promotes && Type::from(ctype).contradicts(&val_ty) {
-                    bail!("TypeError: ptr-set! stores a {ctype:?}, cannot store {val_ty}");
+                let promotes = matches!(slot.ctype, CType::F32 | CType::F64) && val_ty == Type::Int;
+                if !promotes && Type::from(&slot.ctype).contradicts(&val_ty) {
+                    bail!("TypeError: {op} stores a {}, cannot store {}", slot.ctype, self.nss.display_type(&val_ty));
                 }
                 Ok(Type::Nil)
             },

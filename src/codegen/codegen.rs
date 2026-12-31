@@ -5,9 +5,9 @@ use std::{
 
 use crate::{
     Backend, Tantalisp, codegen::{orc_jit::LLJit, runtime::{
-        self, DispatchCache, JitCompilerHandle, TAG_FLOAT, TAG_KEYWORD, TAG_LIST, TAG_PTR, TAG_RECORD, TAG_SYMBOL, alloc_closure, alloc_cons_cell, alloc_lisp_val, alloc_string, lisp_val_decref, lisp_val_incref, lisp_val_print_refcount, null_pointer_error_handler, runtime_equals, runtime_error, runtime_native_decls, runtime_spit, runtime_get_var, runtime_list_concat, runtime_lookup_fn, runtime_map_assoc, runtime_map_contains, runtime_map_dissoc, runtime_map_get, runtime_map_keys, runtime_map_len, runtime_map_merge, runtime_map_new, runtime_map_vals, runtime_nano_time, runtime_poly_assoc, runtime_poly_conj, runtime_poly_contains, runtime_poly_count, runtime_poly_empty_q, runtime_poly_first, runtime_poly_get, runtime_poly_get_default, runtime_poly_nth, runtime_poly_nth_default, runtime_poly_rest, runtime_poly_seq, runtime_println, runtime_register_fn, runtime_require, runtime_set_add, runtime_set_contains, runtime_set_difference, runtime_set_intersection, runtime_set_len, runtime_set_new, runtime_set_remove, runtime_set_union, runtime_set_var, runtime_specialize_and_call, runtime_str, runtime_string_from_cstr, runtime_type_keyword, runtime_vector_get, runtime_vector_len, runtime_vector_new, runtime_vector_push, runtime_vector_set, type_assert_error_handler, value_not_a_function_error_handler
-    }}, ffi::ffi_types::CType, ir::{
-        abstract_interpreter::AbstractInterpreter, compilation_state::{CompilationState, SpecKey}, instructions::{self, Function, Instruction, Terminator}, ir_types::{BlockId, Constant, FunctionId, FunctionSpecializationInterner, Operator, Rep, SpecAbi, SpecializationKey, SsaId, SymbolId, Type, TypeId as IrTypeId, TypeRep, TypedValue}, lower_to_ir, ref_count_optimizer::RefCountOptimizer, type_applicator::{CoerceAction, TypeApplicator, coerce}
+        self, DispatchCache, JitCompilerHandle, TAG_FLOAT, TAG_KEYWORD, TAG_LIST, TAG_PTR, TAG_RECORD, TAG_SYMBOL, alloc_closure, alloc_cons_cell, alloc_lisp_val, alloc_string, lisp_val_decref, lisp_val_incref, lisp_val_print_refcount, cstruct_type_error_handler, null_pointer_error_handler, runtime_cstr_dup, runtime_cstruct_alloc, runtime_equals, runtime_error, runtime_native_decls, runtime_spit, runtime_get_var, runtime_list_concat, runtime_lookup_fn, runtime_map_assoc, runtime_map_contains, runtime_map_dissoc, runtime_map_get, runtime_map_keys, runtime_map_len, runtime_map_merge, runtime_map_new, runtime_map_vals, runtime_nano_time, runtime_poly_assoc, runtime_poly_conj, runtime_poly_contains, runtime_poly_count, runtime_poly_empty_q, runtime_poly_first, runtime_poly_get, runtime_poly_get_default, runtime_poly_nth, runtime_poly_nth_default, runtime_poly_rest, runtime_poly_seq, runtime_println, runtime_register_fn, runtime_require, runtime_set_add, runtime_set_contains, runtime_set_difference, runtime_set_intersection, runtime_set_len, runtime_set_new, runtime_set_remove, runtime_set_union, runtime_set_var, runtime_specialize_and_call, runtime_str, runtime_string_from_cstr, runtime_type_keyword, runtime_vector_get, runtime_vector_len, runtime_vector_new, runtime_vector_push, runtime_vector_set, type_assert_error_handler, value_not_a_function_error_handler
+    }}, ffi::{ffi_types::CType, layout::FieldSlot}, ir::{
+        abstract_interpreter::AbstractInterpreter, compilation_state::{CompilationState, NativeFunction, SpecKey}, instructions::{self, Function, Instruction, Terminator}, ir_types::{BlockId, Constant, FunctionId, FunctionSpecializationInterner, Operator, Rep, SpecAbi, SpecializationKey, SsaId, SymbolId, Type, TypeId as IrTypeId, TypeRep, TypedValue}, lower_to_ir, ref_count_optimizer::RefCountOptimizer, type_applicator::{CoerceAction, TypeApplicator, coerce}
     }, parser::SExpr
 };
 use crate::ir::namespaces::Namespaces;
@@ -175,9 +175,13 @@ pub(crate) struct RuntimeFns<'ctx> {
     runtime_str_fn: FunctionValue<'ctx>,
     runtime_string_from_cstr_fn: FunctionValue<'ctx>,
     null_pointer_error_handler_fn: FunctionValue<'ctx>,
+    runtime_cstruct_alloc_fn: FunctionValue<'ctx>,
+    cstruct_type_error_handler_fn: FunctionValue<'ctx>,
+    runtime_cstr_dup_fn: FunctionValue<'ctx>,
     runtime_native_decls_fn: FunctionValue<'ctx>,
     runtime_error_fn: FunctionValue<'ctx>,
     runtime_spit_fn: FunctionValue<'ctx>,
+    ffi_call_fn: FunctionValue<'ctx>,
     runtime_vector_new_fn: FunctionValue<'ctx>,
     runtime_map_new_fn: FunctionValue<'ctx>,
     runtime_map_dissoc_fn: FunctionValue<'ctx>,
@@ -364,12 +368,20 @@ impl<'ctx> RuntimeFns<'ctx> {
             ptr_type.fn_type(&[ptr_type.into()], false), None);
         let null_pointer_error_handler_fn = module.add_function("null_pointer_error_handler",
             ctx.void_type().fn_type(&[ptr_type.into()], false), None);
+        let runtime_cstruct_alloc_fn = module.add_function("runtime_cstruct_alloc",
+            ptr_type.fn_type(&[ctx.i64_type().into()], false), None);
+        let cstruct_type_error_handler_fn = module.add_function("cstruct_type_error_handler",
+            ctx.void_type().fn_type(&[ctx.i32_type().into(), ctx.i32_type().into()], false), None);
+        let runtime_cstr_dup_fn = module.add_function("runtime_cstr_dup",
+            ptr_type.fn_type(&[ptr_type.into()], false), None);
         let runtime_native_decls_fn = module.add_function("runtime_native_decls",
             ptr_type.fn_type(&[ptr_type.into(), ptr_type.into(), ptr_type.into(), ptr_type.into()], false), None);
         let runtime_error_fn = module.add_function("runtime_error",
             ptr_type.fn_type(&[ptr_type.into()], false), None);
         let runtime_spit_fn = module.add_function("runtime_spit",
             ptr_type.fn_type(&[ptr_type.into(), ptr_type.into()], false), None);
+        let ffi_call_fn = module.add_function("ffi_call",
+            ctx.void_type().fn_type(&[ptr_type.into(), ptr_type.into(), ptr_type.into(), ptr_type.into()], false), None);
         // Vector: runtime_vector_new(elements_ptr, count) -> ptr
         let runtime_vector_new_fn = module.add_function("runtime_vector_new",
             ptr_type.fn_type(&[ptr_type.into(), ctx.i64_type().into()], false), None);
@@ -467,9 +479,13 @@ impl<'ctx> RuntimeFns<'ctx> {
             runtime_str_fn,
             runtime_string_from_cstr_fn,
             null_pointer_error_handler_fn,
+            runtime_cstruct_alloc_fn,
+            cstruct_type_error_handler_fn,
+            runtime_cstr_dup_fn,
             runtime_native_decls_fn,
             runtime_error_fn,
             runtime_spit_fn,
+            ffi_call_fn,
             runtime_vector_new_fn,
             runtime_map_new_fn,
             runtime_map_dissoc_fn,
@@ -684,9 +700,10 @@ impl<'ctx> CodeGen<'ctx> {
             if lisp_val_ptr.is_null() {
                 bail!("JIT returned null pointer");
             }
-            // TODO - how to print things if we can't depend on result always being a LispVal ?
-            lisp_val_to_string(lisp_val_ptr)
-            // Ok("TODO - Learn how to print results".to_string())
+            // The form's result is ours (+1): display it, then release it.
+            let shown = lisp_val_to_string(lisp_val_ptr);
+            lisp_val_decref(lisp_val_ptr);
+            shown
             // let res = lisp_val_ptr ;
             // Ok(format!("{}", res))
         }
@@ -728,7 +745,9 @@ impl<'ctx> CodeGen<'ctx> {
             if lisp_val_ptr.is_null() {
                 bail!("JIT returned null pointer");
             }
-            lisp_val_to_sexpr(lisp_val_ptr)
+            let expanded = lisp_val_to_sexpr(lisp_val_ptr);
+            lisp_val_decref(lisp_val_ptr);
+            expanded
         }
     }
 
@@ -875,6 +894,8 @@ impl<'ctx> CodeGen<'ctx> {
         let tag = (key & 0xff) as u8;
         if tag == TAG_RECORD {
             Ok(nss.record_type(IrTypeId((key >> 8) as u32)))
+        } else if tag == TAG_PTR {
+            Ok(Type::CPtr(((key >> 8) as u32).checked_sub(1).map(IrTypeId)))
         } else if tag == runtime::TAG_ARRAY {
             CodeGen::array_elem_tag_to_type((key >> 8) as u8)
                 .map(|e| Type::Array(Box::new(e)))
@@ -1018,11 +1039,14 @@ impl<'ctx> CodeGen<'ctx> {
         // Ptr type
         let ptr_type = ctx.ptr_type(AddressSpace::default());
 
+        // LispValLayout { tag: u8, _pad: [u8;3], type_id: u32, data: i64,
+        // refcount: i32 } — offsets 0 / 4 / 8 / 16, matching runtime.rs.
         let lisp_val_type = ctx.opaque_struct_type("LispValLayout");
         lisp_val_type.set_body(
             &[
                 ctx.i8_type().into(),  // tag
-                ctx.i64_type().into(), // union { i32, bool, ptr(String), ptr(List)}
+                ctx.i32_type().into(), // type_id (TAG_PTR: defnativestruct tid + 1)
+                ctx.i64_type().into(), // union { i64, bool, ptr(String), ptr(List)}
                 ctx.i32_type().into(), // reference count
             ],
             false,
@@ -1171,9 +1195,13 @@ impl<'ctx> CodeGen<'ctx> {
             sym!(runtime_str),
             sym!(runtime_string_from_cstr),
             sym!(null_pointer_error_handler),
+            sym!(runtime_cstruct_alloc),
+            sym!(cstruct_type_error_handler),
+            sym!(runtime_cstr_dup),
             sym!(runtime_native_decls),
             sym!(runtime_error),
             sym!(runtime_spit),
+            sym!(ffi_call, libffi::raw::ffi_call),
             sym!(runtime_vector_new),
             sym!(runtime_vector_get),
             sym!(runtime_vector_set),
@@ -1526,8 +1554,10 @@ the function batch was discarded and the session continues", f.name);
     
             Instruction::DirectCall { dest, func, args } => self.emit_direct_call(ns, dest, *func, args),
             Instruction::NativeCall { dest, func, args } => self.emit_native_call(ns, dest, *func, args),
-            Instruction::PtrLoad { dest, ptr, ctype } => self.emit_ptr_load(dest, ptr, ctype),
-            Instruction::PtrStore { ptr, ctype, value } => self.emit_ptr_store(ptr, ctype, value),
+            Instruction::PtrLoad { dest, ptr, slot, guard } => self.emit_ptr_load(dest, ptr, slot, *guard),
+            Instruction::PtrStore { ptr, slot, value, guard } => self.emit_ptr_store(ptr, slot, value, *guard),
+            Instruction::MakeCStruct { dest, type_id, size, slots, args } =>
+                self.emit_make_cstruct(dest, *type_id, *size, slots, args),
             Instruction::Call { dest, func, args, .. } => self.emit_call(bb.id, ns, dest, func, args),
             Instruction::MakeClosure { dest, func, captures } => self.emit_lambda(ns, dest, *func, captures),
             Instruction::MakeVector { dest, elements } => {
@@ -1568,16 +1598,11 @@ the function batch was discarded and the session continues", f.name);
                 let vals_arr_type = self.ptr_type.array_type(count as u32);
                 let keys_alloca = self.builder.build_alloca(keys_arr_type, "map_keys")?;
                 let vals_alloca = self.builder.build_alloca(vals_arr_type, "map_vals")?;
+                let mut temps = Vec::new();
                 for i in 0..count {
-                    // Representation-driven boxing (the MakeVector recipe) —
-                    // the old is-pointer-else-box_int fallback minted an Int
-                    // box from ANY native value (a native \a key became 97).
-                    let (TypeRep { ty: k_ty, rep: k_rep }, k_val) = self.lookup_ssa_id_with_type(&elements[i * 2])?;
-                    let (k_ty, k_rep, k_val) = (k_ty.clone(), *k_rep, *k_val);
-                    let k_ptr = self.box_value(k_val, &k_ty, k_rep, BoxOwnership::Borrowed)?;
-                    let (TypeRep { ty: v_ty, rep: v_rep }, v_val) = self.lookup_ssa_id_with_type(&elements[i * 2 + 1])?;
-                    let (v_ty, v_rep, v_val) = (v_ty.clone(), *v_rep, *v_val);
-                    let v_ptr = self.box_value(v_val, &v_ty, v_rep, BoxOwnership::Borrowed)?;
+                    // Keys are copied into a MapKey (borrowed), values adopted.
+                    let k_ptr = self.borrowed_box(&elements[i * 2], &mut temps)?;
+                    let v_ptr = self.adopted_box(&elements[i * 2 + 1])?;
                     let k_gep = unsafe { self.builder.build_gep(keys_arr_type, keys_alloca, &[self.ctx.i64_type().const_zero(), self.ctx.i64_type().const_int(i as u64, false)], &format!("mk_{}", i))? };
                     let v_gep = unsafe { self.builder.build_gep(vals_arr_type, vals_alloca, &[self.ctx.i64_type().const_zero(), self.ctx.i64_type().const_int(i as u64, false)], &format!("mv_{}", i))? };
                     self.builder.build_store(k_gep, k_ptr)?;
@@ -1585,6 +1610,7 @@ the function batch was discarded and the session continues", f.name);
                 }
                 let result = self.builder.build_call(self.rt.runtime_map_new_fn, &[keys_alloca.into(), vals_alloca.into(), count_val.into()], "map_new")?
                     .try_as_basic_value().basic().ok_or(anyhow!("runtime_map_new returned void"))?;
+                self.release_temps(temps)?;
                 self.bind_ssa(dest, result);
                 Ok(())
             },
@@ -1593,15 +1619,15 @@ the function batch was discarded and the session continues", f.name);
                 let count_val = self.ctx.i64_type().const_int(count as u64, false);
                 let arr_type = self.ptr_type.array_type(count as u32);
                 let arr_alloca = self.builder.build_alloca(arr_type, "set_elems")?;
+                let mut temps = Vec::new();
                 for (i, elem_ssa) in elements.iter().enumerate() {
-                    let (TypeRep { ty: elem_ty, rep: elem_rep }, elem_val) = self.lookup_ssa_id_with_type(elem_ssa)?;
-                    let (elem_ty, elem_rep, elem_val) = (elem_ty.clone(), *elem_rep, *elem_val);
-                    let elem_ptr = self.box_value(elem_val, &elem_ty, elem_rep, BoxOwnership::Borrowed)?;
+                    let elem_ptr = self.borrowed_box(elem_ssa, &mut temps)?;
                     let gep = unsafe { self.builder.build_gep(arr_type, arr_alloca, &[self.ctx.i64_type().const_zero(), self.ctx.i64_type().const_int(i as u64, false)], &format!("se_{}", i))? };
                     self.builder.build_store(gep, elem_ptr)?;
                 }
                 let result = self.builder.build_call(self.rt.runtime_set_new_fn, &[arr_alloca.into(), count_val.into()], "set_new")?
                     .try_as_basic_value().basic().ok_or(anyhow!("runtime_set_new returned void"))?;
+                self.release_temps(temps)?;
                 self.bind_ssa(dest, result);
                 Ok(())
             },
@@ -1794,8 +1820,9 @@ the function batch was discarded and the session continues", f.name);
         let count = args.len();
         let arr_type = self.ptr_type.array_type(count.max(1) as u32);
         let arr_alloca = self.builder.build_alloca(arr_type, "array_from_args")?;
+        let mut temps = Vec::new();
         for (i, arg_ssa) in args.iter().enumerate() {
-            let boxed = self.ensure_boxed(arg_ssa)?;
+            let boxed = self.borrowed_box(arg_ssa, &mut temps)?;
             let gep = unsafe {
                 self.builder.build_gep(arr_type, arr_alloca, &[
                     self.ctx.i64_type().const_zero(),
@@ -1808,6 +1835,7 @@ the function batch was discarded and the session continues", f.name);
         let arr = self.builder.build_call(self.rt.runtime_array_from_values_fn,
             &[tag_val.into(), arr_alloca.into(), count_val.into()], "array_from")?
             .try_as_basic_value().basic().ok_or(anyhow!("runtime_array_from_values returned void"))?;
+        self.release_temps(temps)?;
         self.bind_ssa(dest, arr);
         Ok(())
     }
@@ -1817,10 +1845,8 @@ the function batch was discarded and the session continues", f.name);
     /// call, never a folded constant: see the instruction's comment.
     fn emit_satisfies(&mut self, dest: &TypedValue, protocol: IrTypeId, value: &SsaId) -> Result<()> {
         let pid = self.ctx.i32_type().const_int(protocol.0 as u64, false);
-        let val = self.ensure_boxed(value)?;
-        let result = self.builder.build_call(self.rt.runtime_satisfies_fn,
-            &[pid.into(), val.into()], "satisfies")?
-            .try_as_basic_value().basic().ok_or(anyhow!("runtime_satisfies returned void"))?;
+        let result = self.call_borrowing(self.rt.runtime_satisfies_fn, &[pid.into()], &[value], "satisfies")?
+            .ok_or(anyhow!("runtime_satisfies returned void"))?;
         self.bind_ssa(dest, result);
         Ok(())
     }
@@ -1875,11 +1901,8 @@ the function batch was discarded and the session continues", f.name);
             self.bind_ssa(dest, loaded);
         } else {
             // Generic escape: boxed runtime call (correct, slow).
-            let a = self.ensure_boxed(arr)?;
-            let i = self.ensure_boxed(idx)?;
-            let out = self.builder.build_call(self.rt.runtime_array_get_fn,
-                &[a.into(), i.into()], "aget_generic")?
-                .try_as_basic_value().basic().ok_or(anyhow!("runtime_array_get returned void"))?;
+            let out = self.call_borrowing(self.rt.runtime_array_get_fn, &[], &[arr, idx], "aget_generic")?
+                .ok_or(anyhow!("runtime_array_get returned void"))?;
             self.bind_ssa(dest, out);
         }
         Ok(())
@@ -1932,12 +1955,8 @@ the function batch was discarded and the session continues", f.name);
             }
         }
         // Generic escape path — also the not-statically-array case.
-        let a = self.ensure_boxed(arr)?;
-        let i = self.ensure_boxed(idx)?;
-        let v = self.ensure_boxed(value)?;
-        let out = self.builder.build_call(self.rt.runtime_array_set_fn,
-            &[a.into(), i.into(), v.into()], "aset_generic")?
-            .try_as_basic_value().basic().ok_or(anyhow!("runtime_array_set returned void"))?;
+        let out = self.call_borrowing(self.rt.runtime_array_set_fn, &[], &[arr, idx, value], "aset_generic")?
+            .ok_or(anyhow!("runtime_array_set returned void"))?;
         // The runtime returns the stored value +1; nothing binds it — release.
         self.builder.build_call(self.rt.release_fn, &[out.into()], "")?;
         Ok(())
@@ -1964,10 +1983,8 @@ the function batch was discarded and the session continues", f.name);
             let (_, len) = self.array_payload_and_len(arr_ptr)?;
             self.bind_ssa(dest, len);
         } else {
-            let a = self.ensure_boxed(arr)?;
-            let len = self.builder.build_call(self.rt.runtime_array_len_fn,
-                &[a.into()], "alength_generic")?
-                .try_as_basic_value().basic().ok_or(anyhow!("runtime_array_len returned void"))?;
+            let len = self.call_borrowing(self.rt.runtime_array_len_fn, &[], &[arr], "alength_generic")?
+                .ok_or(anyhow!("runtime_array_len returned void"))?;
             self.bind_ssa(dest, len);
         }
         Ok(())
@@ -2357,6 +2374,9 @@ the function batch was discarded and the session continues", f.name);
     fn emit_native_call(&mut self, cs: &CompilationState, dest: &TypedValue, func: SymbolId, args: &Vec<SsaId>) -> Result<()> {
         let nat_fn = cs.native_functions.get(&func)
             .ok_or_else(|| anyhow!("emit_native_call: no native function declared for {func}"))?;
+        if let Some(cif) = nat_fn.cif {
+            return self.emit_native_ffi_call(cs, dest, nat_fn, cif, args);
+        }
         let param_types: Vec<BasicMetadataTypeEnum> = nat_fn.params
             .iter()
             .map(|(_, ct)| self.ctype_to_metadata_type(ct))
@@ -2385,47 +2405,211 @@ the function batch was discarded and the session continues", f.name);
         let call_val = self.builder
             .build_call(func_val, &arg_vals, "native_function_call")?;
         let call_result = call_val.try_as_basic_value().basic();
-        let lisp_val = match (&nat_fn.return_type, call_result) {
+        let lisp_val = self.native_result(&nat_fn.return_type, call_result)?;
+        self.bind_ssa(dest, lisp_val);
+        Ok(())
+    }
+
+    fn emit_native_ffi_call(&mut self, cs: &CompilationState, dest: &TypedValue, nat_fn: &NativeFunction,
+                            cif: usize, args: &[SsaId]) -> Result<()> {
+        let thunk = self.ffi_thunk(cs, nat_fn, cif)?;
+        let mut call_args: Vec<BasicMetadataValueEnum> = Vec::with_capacity(args.len() + 1);
+        for ((_, ct), a) in nat_fn.params.iter().zip(args) {
+            let arg: BasicValueEnum = match ct {
+                CType::Struct(tid) => self.checked_c_pointer(a, "native call", Some(*tid))?.into(),
+                ct => {
+                    let val = *self.lookup_ssa_id(a)?;
+                    self.to_c(ct, val)?
+                }
+            };
+            call_args.push(arg.into());
+        }
+        let ret_buf = match &nat_fn.return_type {
+            CType::Struct(_) => {
+                let size = unsafe { (*(*cs.native_cifs[cif].as_raw_ptr()).rtype).size } as u64;
+                let size = self.ctx.i64_type().const_int(size, false);
+                let buf = self.builder.build_call(self.rt.runtime_cstruct_alloc_fn, &[size.into()], "ffi_struct_ret")?
+                    .try_as_basic_value().basic()
+                    .ok_or_else(|| anyhow!("runtime_cstruct_alloc returned void"))?;
+                call_args.push(buf.into());
+                Some(buf)
+            }
+            _ => None,
+        };
+        let call = self.builder.build_call(thunk, &call_args, "ffi_thunk_call")?;
+        let raw = match &nat_fn.return_type {
+            CType::Void => None,
+            CType::Struct(_) => ret_buf,
+            _ => call.try_as_basic_value().basic(),
+        };
+        let lisp_val = self.native_result(&nat_fn.return_type, raw)?;
+        self.bind_ssa(dest, lisp_val);
+        Ok(())
+    }
+
+    fn ffi_thunk(&mut self, cs: &CompilationState, nat_fn: &NativeFunction, cif: usize) -> Result<FunctionValue<'ctx>> {
+        let name = format!("tl.ffi.{}.{cif}", nat_fn.name);
+        if let Some(thunk) = self.module.get_function(&name) {
+            return Ok(thunk);
+        }
+        let mut param_types: Vec<BasicMetadataTypeEnum> = nat_fn.params.iter().map(|(_, ct)| match ct {
+            CType::Struct(_) => Ok(self.ptr_type.into()),
+            ct => self.ctype_to_metadata_type(ct),
+        }).collect::<Result<_>>()?;
+        if let CType::Struct(_) = nat_fn.return_type {
+            param_types.push(self.ptr_type.into());
+        }
+        let fn_type = match &nat_fn.return_type {
+            CType::Void | CType::Struct(_) => self.ctx.void_type().fn_type(&param_types, false),
+            ct => self.ctype_to_llvm_type(ct)?.fn_type(&param_types, false),
+        };
+        let thunk = self.module.add_function(&name, fn_type, Some(inkwell::module::Linkage::Private));
+        let b = self.ctx.create_builder();
+        b.position_at_end(self.ctx.append_basic_block(thunk, "entry"));
+        let n = nat_fn.params.len();
+        let arg_addrs = b.build_alloca(self.ptr_type.array_type(n as u32), "ffi_args")?;
+        for (i, (_, ct)) in nat_fn.params.iter().enumerate() {
+            let param = thunk.get_nth_param(i as u32).ok_or_else(|| anyhow!("ffi thunk param {i}"))?;
+            let addr = match ct {
+                CType::Struct(_) => param.into_pointer_value(),
+                _ => {
+                    let slot = b.build_alloca(param.get_type(), "ffi_arg")?;
+                    b.build_store(slot, param)?;
+                    slot
+                }
+            };
+            let index = self.ctx.i64_type().const_int(i as u64, false);
+            let elem = unsafe { b.build_gep(self.ptr_type, arg_addrs, &[index], "ffi_arg_addr")? };
+            b.build_store(elem, addr)?;
+        }
+        let ret_buf = match &nat_fn.return_type {
+            CType::Void => self.ptr_type.const_null(),
+            CType::Struct(_) => thunk.get_nth_param(n as u32)
+                .ok_or_else(|| anyhow!("ffi thunk return buffer"))?.into_pointer_value(),
+            _ => b.build_alloca(self.ctx.i64_type(), "ffi_ret")?,
+        };
+        let native_symbol = nat_fn.native_symbol();
+        let target = match self.module.get_function(&native_symbol) {
+            Some(f) => f,
+            None => self.module.add_function(&native_symbol, self.ctx.void_type().fn_type(&[], false), None),
+        };
+        let cif_val = b.build_int_to_ptr(
+            self.ctx.i64_type().const_int(cs.native_cifs[cif].as_raw_ptr() as u64, false), self.ptr_type, "ffi_cif")?;
+        b.build_call(self.rt.ffi_call_fn,
+            &[cif_val.into(), target.as_global_value().as_pointer_value().into(), ret_buf.into(), arg_addrs.into()], "")?;
+        match &nat_fn.return_type {
+            CType::Void | CType::Struct(_) => b.build_return(None)?,
+            ct => {
+                let v = b.build_load(self.ctype_to_llvm_type(ct)?, ret_buf, "ffi_ret_load")?;
+                b.build_return(Some(&v))?
+            }
+        };
+        Ok(thunk)
+    }
+
+    fn native_result(&mut self, ct: &CType, raw: Option<BasicValueEnum<'ctx>>) -> Result<BasicValueEnum<'ctx>> {
+        Ok(match (ct, raw) {
             (CType::Void, _) => self.box_nil()?.into(),
+            (CType::Struct(tid), Some(v)) => self.box_ptr_typed(v.into_pointer_value(), Some(*tid))?.into(),
             (CType::CStr, Some(v)) => self.builder
                 .build_call(self.rt.runtime_string_from_cstr_fn, &[v.into()], "cstr_copy")?
                 .try_as_basic_value().basic()
                 .ok_or_else(|| anyhow!("runtime_string_from_cstr returned void"))?,
             (c, Some(v)) => self.from_c(c, v)?,
             (c, None) => bail!("{c:?} native returned void")
-        };
-        self.bind_ssa(dest, lisp_val);
-        Ok(())
+        })
     }
 
-    /// The raw address inside a TAG_PTR box, after the tag check and a NULL
-    /// trap — the shared prologue of every pointer access.
-    fn checked_c_pointer(&mut self, ptr: &SsaId, op: &str) -> Result<PointerValue<'ctx>> {
+
+    /// The raw address inside a TAG_PTR box, after the tag check, a NULL
+    /// trap, and — for a field access — the nominal guard: the header must
+    /// name `guard`'s struct or nothing at all (a void* narrowed by
+    /// declaration is the programmer's word). The shared prologue of every
+    /// pointer access.
+    fn checked_c_pointer(&mut self, ptr: &SsaId, op: &str, guard: Option<IrTypeId>) -> Result<PointerValue<'ctx>> {
         let boxed = self.lookup_ssa_id(ptr)?.into_pointer_value();
         self.lisp_val_check_tag(boxed, TAG_PTR)?;
         let addr = self.lisp_val_data_as_ptr(boxed)?;
         let non_null = self.builder.build_is_not_null(addr, "ptr_non_null")?;
         let op_name = self.builder.build_global_string_ptr(op, "ptr_op")?.as_pointer_value();
         self.trap_unless(non_null, self.rt.null_pointer_error_handler_fn, &[op_name.into()])?;
+        if let Some(tid) = guard {
+            let actual = self.lisp_val_type_id(boxed)?;
+            let expected = self.ctx.i32_type().const_int(runtime::header_type_id(tid) as u64, false);
+            let same = self.builder.build_int_compare(IntPredicate::EQ, actual, expected, "struct_id_same")?;
+            let unset = self.builder.build_int_compare(IntPredicate::EQ, actual, self.ctx.i32_type().const_zero(), "struct_id_unset")?;
+            let ok = self.builder.build_or(same, unset, "struct_id_ok")?;
+            self.trap_unless(ok, self.rt.cstruct_type_error_handler_fn, &[actual.into(), expected.into()])?;
+        }
         Ok(addr)
     }
 
-    fn emit_ptr_load(&mut self, dest: &TypedValue, ptr: &SsaId, ctype: &CType) -> Result<()> {
-        let addr = self.checked_c_pointer(ptr, "ptr-deref")?;
-        let raw = self.builder.build_load(self.ctype_to_llvm_type(ctype)?, addr, "ptr_load")?;
-        let val = match ctype {
-            CType::CStr => self.builder
-                .build_call(self.rt.runtime_string_from_cstr_fn, &[raw.into()], "cstr_copy")?
-                .try_as_basic_value().basic()
-                .ok_or_else(|| anyhow!("runtime_string_from_cstr returned void"))?,
-            c => self.from_c(c, raw)?,
+    fn emit_ptr_load(&mut self, dest: &TypedValue, ptr: &SsaId, slot: &FieldSlot, guard: Option<IrTypeId>) -> Result<()> {
+        let op = if guard.is_some() { "field access" } else { "ptr-deref" };
+        let base = self.checked_c_pointer(ptr, op, guard)?;
+        let addr = self.field_address(base, slot.offset)?;
+        let val = match &slot.ctype {
+            // An embedded struct decays to a stamped pointer into the parent.
+            CType::Struct(inner) => self.box_ptr_typed(addr, Some(*inner))?.as_basic_value_enum(),
+            CType::CStr => {
+                let raw = self.builder.build_load(self.ptr_type, addr, "ptr_load")?;
+                self.builder
+                    .build_call(self.rt.runtime_string_from_cstr_fn, &[raw.into()], "cstr_copy")?
+                    .try_as_basic_value().basic()
+                    .ok_or_else(|| anyhow!("runtime_string_from_cstr returned void"))?
+            }
+            c => {
+                let raw = self.builder.build_load(self.ctype_to_llvm_type(c)?, addr, "ptr_load")?;
+                self.from_c(c, raw)?
+            }
         };
         self.bind_ssa(dest, val);
         Ok(())
     }
 
-    fn emit_ptr_store(&mut self, ptr: &SsaId, ctype: &CType, value: &SsaId) -> Result<()> {
-        let addr = self.checked_c_pointer(ptr, "ptr-set!")?;
+    fn emit_ptr_store(&mut self, ptr: &SsaId, slot: &FieldSlot, value: &SsaId, guard: Option<IrTypeId>) -> Result<()> {
+        let op = if guard.is_some() { "set!" } else { "ptr-set!" };
+        let base = self.checked_c_pointer(ptr, op, guard)?;
+        let addr = self.field_address(base, slot.offset)?;
+        self.store_c_value(addr, slot, value)
+    }
+
+    /// The constructor body: zeroed C memory, one store per field at its
+    /// byte offset, and a typed TAG_PTR box. `size` and `slots` were copied
+    /// from the `TypeDef` at lowering, so codegen reads no table.
+    fn emit_make_cstruct(&mut self, dest: &TypedValue, type_id: IrTypeId, size: u64,
+                         slots: &[FieldSlot], args: &[SsaId]) -> Result<()> {
+        let size_val = self.ctx.i64_type().const_int(size, false);
+        let raw = self.builder.build_call(self.rt.runtime_cstruct_alloc_fn, &[size_val.into()], "cstruct_alloc")?
+            .try_as_basic_value().basic()
+            .ok_or_else(|| anyhow!("runtime_cstruct_alloc returned void"))?
+            .into_pointer_value();
+        for (slot, arg) in slots.iter().zip(args) {
+            let addr = self.field_address(raw, slot.offset)?;
+            self.store_c_value(addr, slot, arg)?;
+        }
+        let boxed = self.box_ptr_typed(raw, Some(type_id))?;
+        self.bind_ssa(dest, boxed.as_basic_value_enum());
+        Ok(())
+    }
+
+    fn field_address(&mut self, base: PointerValue<'ctx>, offset: u64) -> Result<PointerValue<'ctx>> {
+        let off = self.ctx.i64_type().const_int(offset, false);
+        Ok(unsafe { self.builder.build_gep(self.ctx.i8_type(), base, &[off], "field_addr")? })
+    }
+
+    /// Store a Lisp operand into C memory as the slot's ctype — the shared
+    /// body of `ptr-set!`, `set!` and the constructor. An Int promotes into
+    /// a float slot as at a native call; an embedded struct is memcpy'd from
+    /// the value's memory (stamped with that struct, or a bare void*).
+    fn store_c_value(&mut self, addr: PointerValue<'ctx>, slot: &FieldSlot, value: &SsaId) -> Result<()> {
+        let ctype = &slot.ctype;
+        if let CType::Struct(inner) = ctype {
+            let src = self.checked_c_pointer(value, "struct copy", Some(*inner))?;
+            let n = self.ctx.i64_type().const_int(slot.size, false);
+            self.builder.build_memcpy(addr, 1, src, 1, n)?;
+            return Ok(());
+        }
         let val: BasicValueEnum = match ctype {
             CType::F32 | CType::F64 => {
                 let vty = self.lookup_ssa_id_with_type(value)?.0.ty.clone();
@@ -2437,10 +2621,18 @@ the function batch was discarded and the session continues", f.name);
                 }
             }
             CType::Bool => self.to_truthy(value)?.into(),
-            CType::CStr | CType::Ptr => *self.lookup_ssa_id(value)?,
+            CType::CStr | CType::Ptr(_) => *self.lookup_ssa_id(value)?,
             _ => self.get_int_operand(*value)?.into(),
         };
         let c_val = self.to_c(ctype, val)?;
+        // A string stored into C memory outlives its Lisp box: copy the bytes.
+        let c_val = match ctype {
+            CType::CStr => self.builder
+                .build_call(self.rt.runtime_cstr_dup_fn, &[c_val.into()], "cstr_dup")?
+                .try_as_basic_value().basic()
+                .ok_or_else(|| anyhow!("runtime_cstr_dup returned void"))?,
+            _ => c_val,
+        };
         self.builder.build_store(addr, c_val)?;
         Ok(())
     }
@@ -2457,7 +2649,7 @@ the function batch was discarded and the session continues", f.name);
             CType::F32 =>
                 self.builder.build_float_ext(val.into_float_value(), self.ctx.f64_type(), "c_fpext")?.into(),
             CType::I64 | CType::U64 | CType::USize | CType::F64 => val,
-            CType::Ptr => self.box_ptr(val.into_pointer_value())?.into(),
+            CType::Ptr(tid) => self.box_ptr_typed(val.into_pointer_value(), *tid)?.into(),
             other => bail!("{other:?} cannot cross a native return yet"),
         })
     }
@@ -2481,7 +2673,7 @@ the function batch was discarded and the session continues", f.name);
               self.lisp_val_check_tag(ptr, TAG_STRING)?;
               self.lisp_val_data_as_ptr(ptr)?.into()
           }
-          CType::Ptr => {
+          CType::Ptr(_) => {
               let ptr = val.into_pointer_value();
               self.lisp_val_check_tag(ptr, TAG_PTR)?;
               self.lisp_val_data_as_ptr(ptr)?.into()
@@ -2647,10 +2839,45 @@ the function batch was discarded and the session continues", f.name);
     /// Bool and Int are all `i64`, so a value kind cannot tell reps apart in
     /// general, and where it happens to work it is a coincidence the compiler
     /// does not check.
-    fn ensure_boxed(&mut self, ssa: &SsaId) -> Result<PointerValue<'ctx>> {
+    /// Call a runtime helper that BORROWS its boxed arguments — every
+    /// `runtime_poly_*`, `runtime_equals`, the array escapes, `type`, and the
+    /// import-native primitives: none of them takes ownership. A boxed operand
+    /// is passed as is (no retain); a native one gets a temporary box released
+    /// right after the call. `leading` are non-Lisp arguments (a protocol id,
+    /// the compiler handle) that go first. The predecessor, `ensure_boxed`,
+    /// handed these helpers an OWNED reference that nothing released — one
+    /// leaked ref per argument per evaluation; `(count {})` cost 2 KB a call.
+    fn call_borrowing(&mut self, func: FunctionValue<'ctx>, leading: &[BasicMetadataValueEnum<'ctx>],
+                      args: &[&SsaId], name: &str) -> Result<Option<BasicValueEnum<'ctx>>> {
+        let mut temps = Vec::new();
+        let mut vals: Vec<BasicMetadataValueEnum<'ctx>> = leading.to_vec();
+        for a in args {
+            vals.push(self.borrowed_box(a, &mut temps)?.into());
+        }
+        let result = self.builder.build_call(func, &vals, name)?.try_as_basic_value().basic();
+        self.release_temps(temps)?;
+        Ok(result)
+    }
+
+    /// Box an operand for a callee that BORROWS it: a boxed value passes as
+    /// is, a native one becomes a temporary that `release_temps` frees after
+    /// the call. Map keys and set elements are borrowed even inside a
+    /// constructor — the runtime copies them into a `MapKey`.
+    fn borrowed_box(&mut self, ssa: &SsaId, temps: &mut Vec<PointerValue<'ctx>>) -> Result<PointerValue<'ctx>> {
         let (TypeRep { ty, rep }, val) = self.lookup_ssa_id_with_type(ssa)?;
         let (ty, rep, val) = (ty.clone(), *rep, *val);
-        self.box_value(val, &ty, rep, BoxOwnership::Owned)
+        let boxed = self.box_value(val, &ty, rep, BoxOwnership::Borrowed)?;
+        if rep == Rep::Native {
+            temps.push(boxed);
+        }
+        Ok(boxed)
+    }
+
+    fn release_temps(&mut self, temps: Vec<PointerValue<'ctx>>) -> Result<()> {
+        for t in temps {
+            self.builder.build_call(self.rt.release_fn, &[t.into()], "")?;
+        }
+        Ok(())
     }
 
     fn emit_box(&mut self, dest: &TypedValue, value: &SsaId) -> Result<()> {
@@ -2836,17 +3063,8 @@ the function batch was discarded and the session continues", f.name);
             }
             
         } else {
-            let a0 = self.ensure_boxed(&args[0])?;
-            let a1 = self.ensure_boxed(&args[1])?;
-
-            let result = self.builder.build_call(self.rt.runtime_equals_fn, 
-                &[
-                    a0.into(),
-                    a1.into()
-                ], "runtime_equals")?
-                .try_as_basic_value()
-                .basic()
-                .ok_or(anyhow!("runtime_equals error"))?; 
+            let result = self.call_borrowing(self.rt.runtime_equals_fn, &[], &[&args[0], &args[1]], "runtime_equals")?
+                .ok_or(anyhow!("runtime_equals error"))?;
             let boolean_result = self.unbox_bool(result.into_pointer_value())?;
             if negate {
                 let res = self.builder.build_not(boolean_result, "not")?;
@@ -2943,13 +3161,14 @@ the function batch was discarded and the session continues", f.name);
                 // runtime_str.
                 let count = args.len();
                 let count_val = self.ctx.i64_type().const_int(count as u64, false);
+                let mut temps = Vec::new();
                 let arr_alloca = if count == 0 {
                     self.ptr_type.const_null()
                 } else {
                     let arr_type = self.ptr_type.array_type(count as u32);
                     let alloca = self.builder.build_alloca(arr_type, "str_args")?;
                     for (i, elem_ssa) in args.iter().enumerate() {
-                        let elem_ptr = self.boxed_operand(elem_ssa)?;
+                        let elem_ptr = self.borrowed_box(elem_ssa, &mut temps)?;
                         let gep = unsafe {
                             self.builder.build_gep(arr_type, alloca, &[
                                 self.ctx.i64_type().const_zero(),
@@ -2962,21 +3181,14 @@ the function batch was discarded and the session continues", f.name);
                 };
                 let result = self.builder.build_call(self.rt.runtime_str_fn, &[arr_alloca.into(), count_val.into()], "str_concat")?
                     .try_as_basic_value().basic().ok_or(anyhow!("runtime_str returned void"))?;
+                self.release_temps(temps)?;
                 Ok(result)
             },
             Operator::Println => {
                 match args {
                     [val_ssa] => {
-                        let (TypeRep { ty, rep}, val) = self.lookup_ssa_id_with_type(val_ssa)?;
-      
-                        let (ty, rep, val) = (ty.clone(), *rep, *val);
-
-                        let val_ptr = match rep {
-                            Rep::Boxed => val.into_pointer_value(),
-                            Rep::Native => self.box_value(val, &ty, rep, BoxOwnership::Owned)?
-                        };
-                        let result = self.builder.build_call(self.rt.runtime_println_fn, &[val_ptr.into()], "println")?
-                            .try_as_basic_value().basic().ok_or(anyhow!("runtime_println returned void"))?;
+                        let result = self.call_borrowing(self.rt.runtime_println_fn, &[], &[val_ssa], "println")?
+                            .ok_or(anyhow!("runtime_println returned void"))?;
                         Ok(result)
                     }
                     _ => bail!("println expects 1 argument"),
@@ -3159,23 +3371,25 @@ the function batch was discarded and the session continues", f.name);
                 let vals_arr_type = self.ptr_type.array_type(count as u32);
                 let keys_alloca = self.builder.build_alloca(keys_arr_type, "map_keys")?;
                 let vals_alloca = self.builder.build_alloca(vals_arr_type, "map_vals")?;
+                let mut temps = Vec::new();
                 for i in 0..count {
-                    let k_ptr = self.boxed_operand(&args[i * 2])?;
-                    let v_ptr = self.boxed_operand(&args[i * 2 + 1])?;
+                    let k_ptr = self.borrowed_box(&args[i * 2], &mut temps)?;
+                    let v_ptr = self.adopted_box(&args[i * 2 + 1])?;
                     let k_gep = unsafe { self.builder.build_gep(keys_arr_type, keys_alloca, &[self.ctx.i64_type().const_zero(), self.ctx.i64_type().const_int(i as u64, false)], &format!("map_k_{}", i))? };
                     let v_gep = unsafe { self.builder.build_gep(vals_arr_type, vals_alloca, &[self.ctx.i64_type().const_zero(), self.ctx.i64_type().const_int(i as u64, false)], &format!("map_v_{}", i))? };
                     self.builder.build_store(k_gep, k_ptr)?;
                     self.builder.build_store(v_gep, v_ptr)?;
                 }
-                Ok(self.builder.build_call(self.rt.runtime_map_new_fn, &[keys_alloca.into(), vals_alloca.into(), count_val.into()], "map_new")?
-                    .try_as_basic_value().basic().ok_or(anyhow!("map_new void"))?)
+                let result = self.builder.build_call(self.rt.runtime_map_new_fn, &[keys_alloca.into(), vals_alloca.into(), count_val.into()], "map_new")?
+                    .try_as_basic_value().basic().ok_or(anyhow!("map_new void"))?;
+                self.release_temps(temps)?;
+                Ok(result)
             },
             Operator::MapDissoc => {
                 if args.len() != 2 { bail!("MapDissoc expects 2 args (map, key)"); }
                 let map_val = self.ir_boxed_arg(&args[0], "dissoc", 0)?;
-                let key_ptr = self.boxed_operand(&args[1])?;
-                Ok(self.builder.build_call(self.rt.runtime_map_dissoc_fn, &[map_val.into(), key_ptr.into()], "map_dissoc")?
-                    .try_as_basic_value().basic().ok_or(anyhow!("map_dissoc void"))?)
+                Ok(self.call_borrowing(self.rt.runtime_map_dissoc_fn, &[map_val.into()], &[&args[1]], "map_dissoc")?
+                    .ok_or(anyhow!("map_dissoc void"))?)
             },
             Operator::MapKeys => {
                 if args.len() != 1 { bail!("MapKeys expects 1 arg (map)"); }
@@ -3201,20 +3415,22 @@ the function batch was discarded and the session continues", f.name);
                 let count_val = self.ctx.i64_type().const_int(count as u64, false);
                 let arr_type = self.ptr_type.array_type(count as u32);
                 let arr_alloca = self.builder.build_alloca(arr_type, "set_elems")?;
+                let mut temps = Vec::new();
                 for (i, arg_ssa) in args.iter().enumerate() {
-                    let arg_ptr = self.boxed_operand(arg_ssa)?;
+                    let arg_ptr = self.borrowed_box(arg_ssa, &mut temps)?;
                     let gep = unsafe { self.builder.build_gep(arr_type, arr_alloca, &[self.ctx.i64_type().const_zero(), self.ctx.i64_type().const_int(i as u64, false)], &format!("set_elem_{}", i))? };
                     self.builder.build_store(gep, arg_ptr)?;
                 }
-                Ok(self.builder.build_call(self.rt.runtime_set_new_fn, &[arr_alloca.into(), count_val.into()], "set_new")?
-                    .try_as_basic_value().basic().ok_or(anyhow!("set_new void"))?)
+                let result = self.builder.build_call(self.rt.runtime_set_new_fn, &[arr_alloca.into(), count_val.into()], "set_new")?
+                    .try_as_basic_value().basic().ok_or(anyhow!("set_new void"))?;
+                self.release_temps(temps)?;
+                Ok(result)
             },
             Operator::SetRemove => {
                 if args.len() != 2 { bail!("SetRemove expects 2 args (set, elem)"); }
                 let set_val = self.ir_boxed_arg(&args[0], "disj", 0)?;
-                let elem_ptr = self.boxed_operand(&args[1])?;
-                Ok(self.builder.build_call(self.rt.runtime_set_remove_fn, &[set_val.into(), elem_ptr.into()], "set_remove")?
-                    .try_as_basic_value().basic().ok_or(anyhow!("set_remove void"))?)
+                Ok(self.call_borrowing(self.rt.runtime_set_remove_fn, &[set_val.into()], &[&args[1]], "set_remove")?
+                    .ok_or(anyhow!("set_remove void"))?)
             },
             Operator::SetUnion => {
                 if args.len() != 2 { bail!("SetUnion expects 2 args"); }
@@ -3242,25 +3458,18 @@ the function batch was discarded and the session continues", f.name);
             // The defaulted arities (§3.1). Placed BEFORE the bare arms so
             // the arity, not the operator, picks the runtime entry point.
             Operator::Nth | Operator::Get | Operator::CharAt if args.len() == 3 => {
-                let a0 = self.ensure_boxed(&args[0])?;
-                let a1 = self.ensure_boxed(&args[1])?;
-                let dflt = self.ensure_boxed(&args[2])?;
                 let (func, name) = match op {
                     Operator::Nth => (self.rt.runtime_poly_nth_default_fn, "nth_default"),
                     Operator::Get => (self.rt.runtime_poly_get_default_fn, "get_default"),
                     Operator::CharAt => (self.rt.runtime_char_at_default_fn, "char_at_default"),
                     _ => unreachable!(),
                 };
-                Ok(self.builder.build_call(func, &[a0.into(), a1.into(), dflt.into()], name)?
-                    .try_as_basic_value().basic()
+                Ok(self.call_borrowing(func, &[], &[&args[0], &args[1], &args[2]], name)?
                     .ok_or(anyhow!("{name} returned void"))?)
             }
             Operator::EmptyQ => {
                 if args.len() != 1 { bail!("empty? expects 1 argument"); }
-                let coll = self.ensure_boxed(&args[0])?;
-                let raw = self.builder
-                    .build_call(self.rt.runtime_poly_empty_q_fn, &[coll.into()], "empty_q")?
-                    .try_as_basic_value().basic()
+                let raw = self.call_borrowing(self.rt.runtime_poly_empty_q_fn, &[], &[&args[0]], "empty_q")?
                     .ok_or(anyhow!("runtime_poly_empty_q returned void"))?;
                 let bit = self.builder.build_int_compare(
                     IntPredicate::NE,
@@ -3270,7 +3479,6 @@ the function batch was discarded and the session continues", f.name);
                 Ok(bit.into())
             }
             Operator::Count | Operator::First | Operator::Rest | Operator::Seq => {
-                let coll = self.ensure_boxed(&args[0])?;
                 let func = match op {
                     Operator::Count => self.rt.runtime_poly_count_fn,
                     Operator::First => self.rt.runtime_poly_first_fn,
@@ -3285,19 +3493,19 @@ the function batch was discarded and the session continues", f.name);
                     Operator::Seq => "seq",
                     _ => unreachable!(),
                 };
-                Ok(self.builder.build_call(func, &[coll.into()], name)?
-                    .try_as_basic_value().basic().ok_or(anyhow!("{} returned void", name))?)
+                Ok(self.call_borrowing(func, &[], &[&args[0]], name)?
+                    .ok_or(anyhow!("{} returned void", name))?)
             }
             Operator::TypeName => {
                 if args.len() != 1 { bail!("type expects 1 argument"); }
-                let v = self.ensure_boxed(&args[0])?;
-                Ok(self.builder.build_call(self.rt.runtime_type_keyword_fn, &[v.into()], "type_kw")?
-                    .try_as_basic_value().basic().ok_or(anyhow!("runtime_type_keyword returned void"))?)
+                Ok(self.call_borrowing(self.rt.runtime_type_keyword_fn, &[], &[&args[0]], "type_kw")?
+                    .ok_or(anyhow!("runtime_type_keyword returned void"))?)
             }
             Operator::IntChar => {
                 if args.len() != 1 { bail!("int-char expects 1 argument"); }
                 Ok(self.get_int_operand(args[0])?.into())
             }
+            Operator::Truthy => Ok(self.to_truthy(&args[0])?.into()),
             Operator::IsNull => {
                 if args.len() != 1 { bail!("null? expects 1 argument"); }
                 let ptr = self.lookup_ssa_id(&args[0])?.into_pointer_value();
@@ -3318,36 +3526,27 @@ the function batch was discarded and the session continues", f.name);
             Operator::NativeDecls => {
                 if args.len() != 3 { bail!("native-decls expects 3 arguments"); }
                 let handle = self.compiler_handle_as_ptr()?;
-                let lib = self.ensure_boxed(&args[0])?;
-                let header = self.ensure_boxed(&args[1])?;
-                let paths = self.ensure_boxed(&args[2])?;
-                Ok(self.builder.build_call(self.rt.runtime_native_decls_fn,
-                    &[handle.into(), lib.into(), header.into(), paths.into()], "native_decls")?
-                    .try_as_basic_value().basic().ok_or(anyhow!("runtime_native_decls returned void"))?)
+                Ok(self.call_borrowing(self.rt.runtime_native_decls_fn, &[handle.into()],
+                        &[&args[0], &args[1], &args[2]], "native_decls")?
+                    .ok_or(anyhow!("runtime_native_decls returned void"))?)
             }
             Operator::Error => {
                 if args.len() != 1 { bail!("error expects 1 argument"); }
-                let msg = self.ensure_boxed(&args[0])?;
-                Ok(self.builder.build_call(self.rt.runtime_error_fn, &[msg.into()], "error")?
-                    .try_as_basic_value().basic().ok_or(anyhow!("runtime_error returned void"))?)
+                Ok(self.call_borrowing(self.rt.runtime_error_fn, &[], &[&args[0]], "error")?
+                    .ok_or(anyhow!("runtime_error returned void"))?)
             }
             Operator::Spit => {
                 if args.len() != 2 { bail!("spit expects 2 arguments"); }
-                let path = self.ensure_boxed(&args[0])?;
-                let content = self.ensure_boxed(&args[1])?;
-                Ok(self.builder.build_call(self.rt.runtime_spit_fn, &[path.into(), content.into()], "spit")?
-                    .try_as_basic_value().basic().ok_or(anyhow!("runtime_spit returned void"))?)
+                Ok(self.call_borrowing(self.rt.runtime_spit_fn, &[], &[&args[0], &args[1]], "spit")?
+                    .ok_or(anyhow!("runtime_spit returned void"))?)
             }
             Operator::CharInt => {
                 if args.len() != 1 { bail!("char-int expects 1 argument"); }
-                let c = self.ensure_boxed(&args[0])?;
-                Ok(self.builder.build_call(self.rt.runtime_char_int_fn, &[c.into()], "char_int")?
-                    .try_as_basic_value().basic().ok_or(anyhow!("runtime_char_int returned void"))?)
+                Ok(self.call_borrowing(self.rt.runtime_char_int_fn, &[], &[&args[0]], "char_int")?
+                    .ok_or(anyhow!("runtime_char_int returned void"))?)
             }
             Operator::Get | Operator::Nth | Operator::Conj | Operator::ContainsQ
             | Operator::CharAt => {
-                let a0 = self.ensure_boxed(&args[0])?;
-                let a1 = self.ensure_boxed(&args[1])?;
                 let func = match op {
                     Operator::Get => self.rt.runtime_poly_get_fn,
                     Operator::Nth => self.rt.runtime_poly_nth_fn,
@@ -3364,15 +3563,12 @@ the function batch was discarded and the session continues", f.name);
                     Operator::ContainsQ => "contains_q",
                     _ => unreachable!(),
                 };
-                Ok(self.builder.build_call(func, &[a0.into(), a1.into()], name)?
-                    .try_as_basic_value().basic().ok_or(anyhow!("{} returned void", name))?)
+                Ok(self.call_borrowing(func, &[], &[&args[0], &args[1]], name)?
+                    .ok_or(anyhow!("{} returned void", name))?)
             }
             Operator::Assoc => {
-                let coll = self.ensure_boxed(&args[0])?;
-                let key = self.ensure_boxed(&args[1])?;
-                let val = self.ensure_boxed(&args[2])?;
-                Ok(self.builder.build_call(self.rt.runtime_poly_assoc_fn, &[coll.into(), key.into(), val.into()], "assoc")?
-                    .try_as_basic_value().basic().ok_or(anyhow!("assoc returned void"))?)
+                Ok(self.call_borrowing(self.rt.runtime_poly_assoc_fn, &[], &[&args[0], &args[1], &args[2]], "assoc")?
+                    .ok_or(anyhow!("assoc returned void"))?)
             }
 
         }
@@ -3469,7 +3665,11 @@ the function batch was discarded and the session continues", f.name);
         Ok(val.into_pointer_value())
     }
 
-    fn boxed_operand(&mut self, ssa: &SsaId) -> Result<PointerValue<'ctx>> {
+    /// Box an operand for a callee that ADOPTS it (a list/vector element, a
+    /// map value): a native value gets a fresh box the callee will own, a
+    /// boxed value passes as is — the RefCountOptimizer retained it as
+    /// consumed.
+    fn adopted_box(&mut self, ssa: &SsaId) -> Result<PointerValue<'ctx>> {
         let (TypeRep { ty, rep }, val) = self.lookup_ssa_id_with_type(ssa)?;
         let (ty, rep, val) = (ty.clone(), *rep, *val);
         self.box_value(val, &ty, rep, BoxOwnership::Borrowed)
@@ -3504,6 +3704,16 @@ the function batch was discarded and the session continues", f.name);
     fn box_ptr(&mut self, value: PointerValue<'ctx>) -> Result<PointerValue<'ctx>> {
         let addr = self.builder.build_ptr_to_int(value, self.ctx.i64_type(), "ptr_to_int")?;
         self.box_ptr_addr(addr)
+    }
+
+    /// A TAG_PTR box stamped with the struct it points at, when the static
+    /// type knows one — the runtime half of `CPtr(Some(tid))`.
+    fn box_ptr_typed(&mut self, value: PointerValue<'ctx>, tid: Option<IrTypeId>) -> Result<PointerValue<'ctx>> {
+        let boxed = self.box_ptr(value)?;
+        if let Some(tid) = tid {
+            self.lisp_val_set_type_id(boxed, tid)?;
+        }
+        Ok(boxed)
     }
 
     fn box_ptr_addr(&mut self, addr: IntValue<'ctx>) -> Result<PointerValue<'ctx>> {
@@ -3756,7 +3966,7 @@ the function batch was discarded and the session continues", f.name);
                 I64| U64 | USize  => BasicTypeEnum::IntType(self.ctx.i64_type()),
                 F32 => BasicTypeEnum::FloatType(self.ctx.f32_type()),
                 F64 => BasicTypeEnum::FloatType(self.ctx.f64_type()),
-                CStr | Ptr => BasicTypeEnum::PointerType(self.ptr_type),
+                CStr | Ptr(_) => BasicTypeEnum::PointerType(self.ptr_type),
                 Void => bail!("Void is not a value type"),
                 Struct(..) | Array(..) | FnPtr { .. } => bail!("{ct:?} has no calling convention yet"),
             })
@@ -3781,8 +3991,12 @@ the function batch was discarded and the session continues", f.name);
                 // Box return value if needed:
                 // - Entry point functions must return BoxedLispVal per runtime contract
                 // - Functions with Any params must return ptr for indirect call ABI compatibility
+                // The returned SSA already carries the caller's +1 — an owned
+                // local transfers it, a borrowed param was retained by the
+                // RefCountOptimizer at the block end — so a boxed value passes
+                // through WITHOUT another retain; a native one is minted at rc 1.
                 let final_ret_val = if needs_return_boxing {
-                    self.box_value(ret_val, &ty, rep, BoxOwnership::Owned)?.into()
+                    self.box_value(ret_val, &ty, rep, BoxOwnership::Borrowed)?.into()
                 } else {
                     ret_val
                 };
@@ -4024,7 +4238,7 @@ the function batch was discarded and the session continues", f.name);
     }
 
     fn lisp_val_data(&mut self, lisp_val_ptr: PointerValue<'ctx>) -> Result<IntValue<'ctx>> {
-        let int_ptr = self.builder.build_struct_gep(self.lisp_val_type, lisp_val_ptr, 1, "data_ptr")?;
+        let int_ptr = self.builder.build_struct_gep(self.lisp_val_type, lisp_val_ptr, 2, "data_ptr")?;
         let data = self.builder.build_load(self.ctx.i64_type(), int_ptr, "load_data_ptr_as_int")?
         .into_int_value();
         Ok(data)
@@ -4094,10 +4308,31 @@ the function batch was discarded and the session continues", f.name);
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(crate) fn global_refcount(&self, sym: SymbolId) -> Option<i32> {
+        unsafe {
+            (&*self.runtime_env).get(sym.0 as usize)
+                .filter(|p| !p.is_null())
+                .map(|p| (**p).refcount)
+        }
+    }
+
+    fn lisp_val_set_type_id(&mut self, lisp_val: PointerValue<'ctx>, tid: IrTypeId) -> Result<()> {
+        let slot = self.builder.build_struct_gep(self.lisp_val_type, lisp_val, 1, "type_id_ptr")?;
+        let encoded = self.ctx.i32_type().const_int(runtime::header_type_id(tid) as u64, false);
+        self.builder.build_store(slot, encoded)?;
+        Ok(())
+    }
+
+    fn lisp_val_type_id(&mut self, lisp_val: PointerValue<'ctx>) -> Result<IntValue<'ctx>> {
+        let slot = self.builder.build_struct_gep(self.lisp_val_type, lisp_val, 1, "type_id_ptr")?;
+        Ok(self.builder.build_load(self.ctx.i32_type(), slot, "type_id")?.into_int_value())
+    }
+
     fn lisp_val_set_int_data(&mut self, lisp_val: PointerValue<'ctx>, int_val: IntValue<'ctx>) -> Result<()> {
         //same for actual int value
         let data_ptr = self.builder
-            .build_struct_gep(self.lisp_val_type, lisp_val, 1, "data_ptr")?;
+            .build_struct_gep(self.lisp_val_type, lisp_val, 2, "data_ptr")?;
 
         self.builder.build_store(data_ptr, int_val)?;
 
@@ -4107,7 +4342,7 @@ the function batch was discarded and the session continues", f.name);
     fn lisp_val_set_ptr_data(&mut self, lisp_val: PointerValue<'ctx>, value_ptr: PointerValue<'ctx>) -> Result<()> {
         let data_ptr = self.builder.build_struct_gep(
             self.lisp_val_type,
-            lisp_val, 1   , "data_ptr")?;
+            lisp_val, 2, "data_ptr")?;
 
         // cast our value_ptr to i64 so it can be stored in second field
         let ptr_as_int = self
@@ -4141,7 +4376,7 @@ the function batch was discarded and the session continues", f.name);
         self.lisp_val_set_tag(lisp_val, TAG_LIST)?;
 
         let data_ptr = self.builder
-            .build_struct_gep(self.lisp_val_type, lisp_val, 1, "data_ptr")?;
+            .build_struct_gep(self.lisp_val_type, lisp_val, 2, "data_ptr")?;
         self.builder.build_store(data_ptr, value)?;
 
         Ok(lisp_val)
