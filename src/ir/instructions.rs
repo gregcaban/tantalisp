@@ -1,8 +1,7 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+use crate::ir::compilation_state::CompilationState;
 
-use crate::ir::ir_types::{SpecAbi, SpecKey, TypeRep};
-
-use super::ir_types::{BlockId, Constant, FunctionId, Operator, Rep, SsaId, SymbolId, Type, TypedValue};
+use super::ir_types::{BlockId, Constant, FunctionId, Operator, Rep, SsaId, SymbolId, Type, TypeId, TypedValue};
 
 
 #[derive(Debug, Clone)]
@@ -28,7 +27,12 @@ pub enum Instruction {
     Call {
         dest: TypedValue,
         func: SsaId,
-        args: Vec<SsaId>
+        args: Vec<SsaId>,
+        /// Args are in the callee's DECLARED shape. Set by emit_call's
+        /// build-time variadic packing; consulted only for variadic callees —
+        /// a raw-shape call must stay indirect (runtime packs), and guessing
+        /// packedness from arity is ambiguous for rest-only fns.
+        packed: bool
     },
     // Make closure (create lambda) - captures environment
     MakeClosure {
@@ -64,11 +68,23 @@ pub enum Instruction {
     Release {
         value: SsaId
     },
-    // Runtime type assertion 
+    // Runtime type assertion
     TypeAssert {
         dest:TypedValue,
         value: SsaId,
         expected_type: Type
+    },
+    // Occurrence narrowing (SP1): a branch-head def of the scrutinee of an
+    // `(if s …)` truthiness test. Unlike TypeAssert it carries NO expected
+    // type — at build time the scrutinee's type is usually unknown; inference
+    // computes the dest type from the value's CURRENT type and the branch
+    // polarity (`narrow_truthy`/`narrow_falsy`), and recomputes it in every
+    // specialized clone. Lowered beside TypeAssert into Box/Unbox/elide;
+    // never reaches codegen.
+    Narrow {
+        dest: TypedValue,
+        value: SsaId,
+        truthy: bool
     },
     // Numeric coercion 
     Coerce { 
@@ -106,6 +122,75 @@ pub enum Instruction {
     LoadCapture {
         dest: TypedValue,
         index: u32
+    },
+    // Construct a `deftype` instance (user-defined-types §7.2). Args are the
+    // positional fields, BORROWED — `runtime_record_new` acquires its own ref
+    // per field, so MakeRecord is deliberately NOT in `consumes()` (contrast
+    // MakeVector, whose runtime adopts).
+    MakeRecord {
+        dest: TypedValue,
+        type_id: TypeId,
+        args: Vec<SsaId>
+    },
+    // Typed field load on a receiver statically known to be Record(type_id).
+    // field_index and the dest type come from `Namespaces::type_defs`, so the
+    // transfer function is a table lookup. Returns a +1 ref (like `car`),
+    // always boxed (record fields stay boxed until Phase X).
+    RecordGet {
+        dest: TypedValue,
+        value: SsaId,
+        type_id: TypeId,
+        field_index: u32
+    },
+    // A call to a protocol method, resolved WHERE TYPES ARE KNOWN — the
+    // abstract interpreter picks the impl (§8.4's lesson) and the applicator
+    // rewrites: One(Function) → DirectCall to the impl's specialized clone,
+    // One(Intrinsic) → PrimOp; Unresolved stays MethodCall and codegen emits
+    // the dynamic-dispatch call (§9.3). Deliberately its own instruction, NOT
+    // a Call to the fallback stub: method calls must never ride the
+    // indirect-Call path that M2/M3 worked to get things off of.
+    MethodCall {
+        dest: TypedValue,
+        method: SymbolId,
+        args: Vec<SsaId>
+    },
+    // ---- Native arrays (native-arrays.md Phase A) ----
+    // (make-array T n): zero-filled contiguous buffer. dest: Array(elem)^boxed.
+    MakeArray {
+        dest: TypedValue,
+        elem_ty: Type,
+        len: SsaId
+    },
+    // (array T v1 v2 …) / (array T coll): build from values or copy-convert
+    // one collection (decided at runtime by the single arg's tag). Args
+    // BORROWED (the runtime reads them; scalar payloads are copied out).
+    MakeArrayFrom {
+        dest: TypedValue,
+        elem_ty: Type,
+        args: Vec<SsaId>
+    },
+    // (aget a i). When `arr` is statically Array(T) the dest is T^NATIVE —
+    // a raw GEP+load, the mechanism the whole structure exists for. On an
+    // unknown receiver the dest is Any^boxed and codegen calls the generic
+    // runtime helper (the escape hatch: correct, slow).
+    ArrayGet {
+        dest: TypedValue,
+        arr: SsaId,
+        idx: SsaId
+    },
+    // (aset! a i v) — element WRITE, the language's first mutation. No dest:
+    // the builder yields the value SSA itself as the expression result.
+    // Widening (Int into Array(Float)) coerces at the store; narrowing is a
+    // type error (inference) or runtime error (generic path).
+    ArraySet {
+        arr: SsaId,
+        idx: SsaId,
+        value: SsaId
+    },
+    // (alength a). dest: Int^native on a static receiver.
+    ArrayLen {
+        dest: TypedValue,
+        arr: SsaId
     }
 }
 
@@ -126,10 +211,19 @@ impl Instruction {
                     | Instruction::Unbox { dest,.. } 
                     | Instruction::LoadGlobal { dest, .. }
                     | Instruction::StoreGlobal { dest, ..}
-                    | Instruction::LoadCapture { dest, .. } 
-                    | Instruction::TypeAssert { dest, .. } 
+                    | Instruction::LoadCapture { dest, .. }
+                    | Instruction::TypeAssert { dest, .. }
+                    | Instruction::Narrow { dest, .. }
+                    | Instruction::MakeRecord { dest, .. }
+                    | Instruction::RecordGet { dest, .. }
+                    | Instruction::MethodCall { dest, .. }
+                    | Instruction::MakeArray { dest, .. }
+                    | Instruction::MakeArrayFrom { dest, .. }
+                    | Instruction::ArrayGet { dest, .. }
+                    | Instruction::ArrayLen { dest, .. }
                     | Instruction::Coerce { dest, ..  } => Some(dest),
-            Instruction::Retain { .. } | Instruction::Release { .. }  => None
+            Instruction::Retain { .. } | Instruction::Release { .. }
+                    | Instruction::ArraySet { .. } => None
         }
     }
 
@@ -149,10 +243,19 @@ impl Instruction {
             | Instruction::Unbox { dest,.. }
             | Instruction::LoadGlobal { dest, ..}
             | Instruction::StoreGlobal { dest, .. }
-            | Instruction::LoadCapture { dest, .. } 
+            | Instruction::LoadCapture { dest, .. }
             | Instruction::TypeAssert { dest, .. }
+            | Instruction::Narrow { dest, .. }
+            | Instruction::MakeRecord { dest, .. }
+            | Instruction::RecordGet { dest, .. }
+            | Instruction::MethodCall { dest, .. }
+            | Instruction::MakeArray { dest, .. }
+            | Instruction::MakeArrayFrom { dest, .. }
+            | Instruction::ArrayGet { dest, .. }
+            | Instruction::ArrayLen { dest, .. }
             | Instruction::Coerce { dest, ..  } => Some(dest),
-            Instruction::Retain { .. } | Instruction::Release { .. } => None,
+            Instruction::Retain { .. } | Instruction::Release { .. }
+            | Instruction::ArraySet { .. } => None,
         }
     }
 
@@ -161,9 +264,17 @@ impl Instruction {
             Instruction::PrimOp {  op, .. } => op.dest_rep(ty),
             Instruction::Box { .. } => Rep::Boxed,
             Instruction::LoadCapture { .. } => Rep::Boxed,
+            // A field load is a boxed LispVal even when the declared field
+            // type is a native scalar (Int^boxed) — Phase X changes this.
+            Instruction::RecordGet { .. } => Rep::Boxed,
+            // MethodCall falls through to canonical, like DirectCall: a
+            // statically-resolved impl clone returns the type's native form.
+            // The DYNAMIC path returns a boxed ptr, and its codegen (§9.3)
+            // unboxes to the canonical rep after the call — same contract as
+            // every other runtime helper boundary.
             _ => Rep::canonical(ty)
         }
-    } 
+    }
 
     /// Returns the SSA values that this instruction **consumes** (takes ownership of).
     ///
@@ -245,6 +356,11 @@ impl Instruction {
             // StoreGlobal transfers ownership to the global environment
             Instruction::StoreGlobal { val_id, .. } => vec![*val_id],
 
+            // MakeRecord BORROWS its args (runtime_record_new increfs each
+            // field itself), RecordGet borrows its receiver — both covered by
+            // the catch-all, spelled out here because the asymmetry with
+            // MakeVector (which consumes) is deliberate. See §7.2.
+
             // All other instructions borrow their inputs
             _ => vec![],
         }
@@ -281,8 +397,9 @@ impl Instruction {
                     args: args.iter().map(&remap_ssa).collect(),
                 },
 
-            Instruction::Call { dest, func, args } =>
+            Instruction::Call { dest, func, args, packed } =>
                 Instruction::Call {
+                    packed: *packed,
                     dest: remap_tv(dest),
                     func: remap_ssa(func),
                     args: args.iter().map(&remap_ssa).collect(),
@@ -326,6 +443,8 @@ impl Instruction {
                 Instruction::Release { value: remap_ssa(value) },
             Instruction::TypeAssert { dest, value, expected_type } =>
                 Instruction::TypeAssert { dest: remap_tv(dest),  value: remap_ssa(value), expected_type: expected_type.clone() },
+            Instruction::Narrow { dest, value, truthy } =>
+                Instruction::Narrow { dest: remap_tv(dest), value: remap_ssa(value), truthy: *truthy },
             Instruction::Coerce { dest, value, from, to } =>
                 Instruction::Coerce { dest: remap_tv(dest), value: remap_ssa(value), from: from.clone(), to: to.clone() },
                 
@@ -367,6 +486,58 @@ impl Instruction {
                     dest: remap_tv(dest),
                     index: *index,
                 },
+
+            Instruction::MakeRecord { dest, type_id, args } =>
+                Instruction::MakeRecord {
+                    dest: remap_tv(dest),
+                    type_id: *type_id,
+                    args: args.iter().map(&remap_ssa).collect(),
+                },
+
+            Instruction::RecordGet { dest, value, type_id, field_index } =>
+                Instruction::RecordGet {
+                    dest: remap_tv(dest),
+                    value: remap_ssa(value),
+                    type_id: *type_id,
+                    field_index: *field_index,
+                },
+
+            Instruction::MethodCall { dest, method, args } =>
+                Instruction::MethodCall {
+                    dest: remap_tv(dest),
+                    method: *method,
+                    args: args.iter().map(&remap_ssa).collect(),
+                },
+
+            Instruction::MakeArray { dest, elem_ty, len } =>
+                Instruction::MakeArray {
+                    dest: remap_tv(dest),
+                    elem_ty: elem_ty.clone(),
+                    len: remap_ssa(len),
+                },
+            Instruction::MakeArrayFrom { dest, elem_ty, args } =>
+                Instruction::MakeArrayFrom {
+                    dest: remap_tv(dest),
+                    elem_ty: elem_ty.clone(),
+                    args: args.iter().map(&remap_ssa).collect(),
+                },
+            Instruction::ArrayGet { dest, arr, idx } =>
+                Instruction::ArrayGet {
+                    dest: remap_tv(dest),
+                    arr: remap_ssa(arr),
+                    idx: remap_ssa(idx),
+                },
+            Instruction::ArraySet { arr, idx, value } =>
+                Instruction::ArraySet {
+                    arr: remap_ssa(arr),
+                    idx: remap_ssa(idx),
+                    value: remap_ssa(value),
+                },
+            Instruction::ArrayLen { dest, arr } =>
+                Instruction::ArrayLen {
+                    dest: remap_tv(dest),
+                    arr: remap_ssa(arr),
+                },
         }
     }
 
@@ -399,7 +570,16 @@ impl Instruction {
             Instruction::StoreGlobal { val_id, .. } => vec![val_id.clone()],
             Instruction::LoadCapture { .. } => vec![],
             Instruction::TypeAssert { value, .. } => vec![*value],
+            Instruction::Narrow { value, .. } => vec![*value],
             Instruction::Coerce { value, .. } => vec![*value],
+            Instruction::MakeRecord { args, .. } => args.clone(),
+            Instruction::RecordGet { value, .. } => vec![*value],
+            Instruction::MethodCall { args, .. } => args.clone(),
+            Instruction::MakeArray { len, .. } => vec![*len],
+            Instruction::MakeArrayFrom { args, .. } => args.clone(),
+            Instruction::ArrayGet { arr, idx, .. } => vec![*arr, *idx],
+            Instruction::ArraySet { arr, idx, value } => vec![*arr, *idx, *value],
+            Instruction::ArrayLen { arr, .. } => vec![*arr],
         }
     }
 }
@@ -494,6 +674,11 @@ pub struct Function {
     /// Pristine copy of blocks before apply_types mutates them.
     /// Used by clone_function to produce clean clones for runtime specialization.
     pub lowered_ir: Option<Vec<BasicBlock>>,
+    /// `(fn [x & xs] …)` — the LAST param is the rest-list. The compiled body
+    /// always sees the packed shape; packing happens at the call boundary
+    /// (build-time for known callees in `emit_call`, runtime in
+    /// `runtime_specialize_and_call` via the DispatchCache vararg table).
+    pub variadic: bool,
 }
 
 impl Function {
@@ -596,279 +781,6 @@ pub struct SsaInfo {
     pub function_id: Option<FunctionId>
 }
 
-/// Struct containing all functions and other metadata in current compilation unit
-impl SpecKey {
-    /// Key for a call site whose args are SSA values: types read from `cs`
-    /// (unknown → `Any`), callee resolved to its original.
-    pub(crate) fn for_call(
-        cs: &CompilationState,
-        func: FunctionId,
-        args: &[SsaId],
-        abi: SpecAbi,
-    ) -> SpecKey {
-        let (arg_types, arg_fn_ids) = cs.call_arg_info(args);
-        SpecKey::new(cs.original_of(func), &arg_types, &arg_fn_ids, abi)
-    }
-
-    /// Same, but `None` unless EVERY arg type is concrete — the M3
-    /// monomorphization gate. Analysis and `rewrite_calls` must BOTH go through
-    /// this one: if their gates drift, the rewrite looks up a key analysis never
-    /// created and the call silently stays indirect.
-    pub(crate) fn for_concrete_call(
-        cs: &CompilationState,
-        func: FunctionId,
-        args: &[SsaId],
-        abi: SpecAbi,
-    ) -> Option<SpecKey> {
-        let (arg_types, arg_fn_ids) = cs.call_arg_info(args);
-        arg_types
-            .iter()
-            .all(Type::is_concrete)
-            .then(|| SpecKey::new(cs.original_of(func), &arg_types, &arg_fn_ids, abi))
-    }
-}
-
-pub struct CompilationState {
-    pub functions: HashMap<FunctionId, Function>,
-    // Ssa -> Type (and other metadata)
-    pub ssa_types: HashMap<SsaId, SsaInfo>,
-
-    // global env, SymbolId -> GlobalBinding
-    pub globals: HashMap<SymbolId, GlobalBinding>,
-
-    pub lambda_creator_lookup: HashMap<FunctionId, FunctionId>,
-
-    /// Original function IDs that appear in MakeClosure — callable indirectly.
-    /// These need env as first LLVM param even without LoadCapture.
-    pub closure_targets: HashSet<FunctionId>,
-
-    /// Maps cloned FunctionIds to their original FunctionId (persists across REPL lines)
-    pub clone_origins: HashMap<FunctionId, FunctionId>,
-
-    /// Type specialization cache: SpecKey → clone_id
-    pub specialization_cache: HashMap<SpecKey, FunctionId>,
-
-    /// Eta-expansion cache for primops referenced in value position:
-    /// `Operator::Add` → a `(fn [a b] (+ a b))` wrapper's FunctionId.
-    /// Lazily populated by the IR builder the first time a primop flows as a value.
-    pub primop_wrappers: HashMap<Operator, FunctionId>,
-
-    pub next_function_id: u32,
-    pub next_ssa_id: u32,  // Global SSA ID counter (unique across all functions)
-
-    pub entry_fn_id: Option<FunctionId>,
-}
-
-impl CompilationState {
-
-    pub(crate) fn new() -> Self {
-        Self {
-            functions: HashMap::new(),
-            ssa_types: HashMap::new(),
-            globals: HashMap::new(),
-            lambda_creator_lookup: HashMap::new(),
-            closure_targets: HashSet::new(),
-            clone_origins: HashMap::new(),
-            specialization_cache: HashMap::new(),
-            primop_wrappers: HashMap::new(),
-            next_function_id: 0,
-            next_ssa_id: 0,
-            entry_fn_id: None,
-        }
-    }
-
-    pub(crate) fn add_function(&mut self, f: Function) -> FunctionId {
-        let id = f.id;
-        self.functions.insert(id, f);
-        id
-    }
-    
-    pub(crate) fn lookup_function(&self, f_id: FunctionId) -> Option<&Function> {
-        self.functions.get(&f_id)
-    }
-
-    /// Add a global variable definition
-    pub(crate) fn add_def(&mut self, sym_id: SymbolId, name: &str, ssa_id: SsaId, val_type: Type) {
-        self.ssa_types.insert(ssa_id, SsaInfo { rep: Rep::canonical(&val_type), ty: val_type.clone(), function_id: None });
-        self.globals.insert(sym_id, GlobalBinding { 
-                name: name.to_string(), 
-                ty: val_type, 
-                function_id: None });
-    }
-
-    pub(crate) fn add_fn_def(&mut self, sym_id: SymbolId, name: &str, ty: &Type,  fn_id: FunctionId)  {
-        self.globals.insert(sym_id, GlobalBinding { 
-            name: name.to_string(), 
-            ty: ty.clone(), function_id: Some(fn_id) });
-    }
-
-    pub(crate) fn add_ssa_info(&mut self, id: SsaId, ty: Type, function_id: Option<FunctionId>) {
-        self.ssa_types.insert(id, SsaInfo { rep: Rep::canonical(&ty), ty, function_id });
-    }
-
-    /// Like `add_ssa_info`, but with an explicit (possibly non-canonical) rep —
-    /// e.g. an AllBoxed clone's `(Int, Boxed)` param.
-    pub(crate) fn add_ssa_info_with_rep(&mut self, id: SsaId, ty: Type, rep: Rep, function_id: Option<FunctionId>) {
-        self.ssa_types.insert(id, SsaInfo { rep, ty, function_id });
-    }
-
-    /// Like `set_ssa_type`, but with an explicit rep instead of the type's
-    /// canonical one. Preserves any existing `function_id` (same contract as
-    /// `set_ssa_type`).
-    pub(crate) fn set_ssa_type_and_rep(&mut self, id: SsaId, ty: TypeRep) {
-        self.ssa_types
-            .entry(id)
-            .and_modify(|e| {
-                e.rep = ty.rep;
-                e.ty = ty.ty.clone();
-            })
-            .or_insert_with(|| SsaInfo { rep: ty.rep, ty: ty.ty, function_id: None });
-    }
-
-    pub(crate) fn set_ssa_type(&mut self, id: SsaId, ty: Type) {
-        self.ssa_types
-            .entry(id)
-            .and_modify(|e| {
-                e.rep = Rep::canonical(&ty);
-                e.ty = ty.clone();
-            })
-            .or_insert_with(|| SsaInfo { rep: Rep::canonical(&ty), ty, function_id: None });
-    }
-
-    pub(crate) fn add_lambda_creator(&mut self, lambda_id: FunctionId, creator_id: FunctionId) {
-        self.lambda_creator_lookup.insert(lambda_id, creator_id);
-    }
-
-    /// Look up a global variable's type info
-    pub(crate) fn lookup_global(&self, sym_id: &SymbolId) -> Option<&Type> {
-        self.globals.get(sym_id).map(|b| &b.ty)
-    }
-
-    pub(crate) fn lookup_global_binding(&self, sym_id: &SymbolId) -> Option<&GlobalBinding> {
-        self.globals.get(sym_id)
-    }
-
-
-    pub(crate) fn lookup_global_fn_id(&self, f_id: FunctionId) -> Option<&GlobalBinding> {
-        self.globals.iter().find_map(|(_, b)| if let Some(fun_id) = b.function_id {
-            if fun_id == f_id {
-                Some(b)
-            } else {
-                None
-            }
-        } else { None})
-    }
-
-    pub(crate) fn lookup_ssa_info(&self, id: &SsaId) -> Option<&SsaInfo> {
-        self.ssa_types.get(id)
-    }
-
-    pub(crate) fn lookup_ssa_type(&self, id: &SsaId) -> Option<&Type> {
-        self.ssa_types.get(id).map(|i| &i.ty)
-    }
-    
-    /// The original a clone came from (identity for a non-clone). Specializations
-    /// are always keyed on the original, never on another clone.
-    pub(crate) fn original_of(&self, id: FunctionId) -> FunctionId {
-        self.clone_origins.get(&id).copied().unwrap_or(id)
-    }
-
-    pub(crate) fn set_entry_fn(&mut self, fn_id: FunctionId)  {
-        self.entry_fn_id = Some(fn_id);
-    }
-
-    pub(crate) fn get_entry_fn(&self) -> Option<&Function> {
-        self.entry_fn_id.map(|id| self.functions.get(&id)).flatten()
-    }
-    
-    
-    /// Has any specialization of this ORIGINAL been created (at any arg types
-    /// or ABI)? Distinct from `clone_origins`, which answers the reverse.
-    pub(crate) fn has_specialization_of(&self, original: FunctionId) -> bool {
-        self.specialization_cache.keys().any(|k| k.func() == original)
-    }
-
-    /// Arg types and function identities for a call site's SSA args.
-    fn call_arg_info(&self, args: &[SsaId]) -> (Vec<Type>, Vec<Option<FunctionId>>) {
-        let arg_types = args.iter()
-            .map(|a| self.lookup_ssa_type(a).cloned().unwrap_or(Type::Any))
-            .collect();
-        let arg_fn_ids = args.iter()
-            .map(|a| self.lookup_ssa_info(a).and_then(|i| i.function_id))
-            .collect();
-        (arg_types, arg_fn_ids)
-    }
-
-    /// Clone a function with fresh SSA IDs but same Block IDs.
-    /// Returns the clone (not yet inserted into self.functions)
-    /// and the SSA remap table so the caller can propagate type info.
-    pub fn clone_function(
-        &mut self,
-        original_id: FunctionId,
-    ) -> Option<(Function, HashMap<SsaId, SsaId>)> {
-        let original = self.functions.get(&original_id)?.clone();
-
-        let new_fn_id = FunctionId(self.next_function_id);
-        self.next_function_id += 1;
-
-        // Clone from lowered_ir (pristine pre-apply_types blocks) when available,
-        // falling back to current blocks for functions that haven't been through apply_types yet.
-        let source_blocks = original.lowered_ir.as_ref().unwrap_or(&original.blocks);
-
-        // Build SSA remap table
-        let mut ssa_remap: HashMap<SsaId, SsaId> = HashMap::new();
-        let empty_block_remap: HashMap<BlockId, BlockId> = HashMap::new();
-
-        // Allocate fresh SSA IDs for params
-        for p in &original.params {
-            let new_ssa = SsaId(self.next_ssa_id);
-            self.next_ssa_id += 1;
-            ssa_remap.insert(p.id, new_ssa);
-        }
-
-        // Allocate fresh SSA IDs for instruction dests
-        for bb in source_blocks {
-            for instr in &bb.instructions {
-                if let Some(dest) = instr.dest() {
-                    let new_ssa = SsaId(self.next_ssa_id);
-                    self.next_ssa_id += 1;
-                    ssa_remap.insert(dest.id, new_ssa);
-                }
-            }
-        }
-
-        // Build cloned function with remapped SSA IDs, same Block IDs
-        let new_params: Vec<TypedValue> = original.params.iter().map(|p| {
-            TypedValue { id: ssa_remap[&p.id], ty: p.ty.clone() }
-        }).collect();
-
-        let new_blocks: Vec<BasicBlock> = source_blocks.iter().map(|bb| {
-            BasicBlock {
-                id: bb.id,
-                instructions: bb.instructions.iter()
-                    .map(|i| i.remap(&ssa_remap, &empty_block_remap))
-                    .collect(),
-                terminator: bb.terminator.remap(&ssa_remap, &empty_block_remap),
-                predecessors: bb.predecessors.clone(),
-            }
-        }).collect();
-
-        let cloned = Function {
-            id: new_fn_id,
-            name: format!("{}_{}", original.name, new_fn_id.0),
-            params: new_params,
-            return_type: original.return_type.clone(),
-            blocks: new_blocks,
-            entry_block: original.entry_block,
-            entry_point: false,
-            lowered_ir: None,
-        };
-
-        Some((cloned, ssa_remap))
-    }
-
-}
-
 // ============================================================================
 // Pretty Printing (LLVM-style IR formatting)
 // ============================================================================
@@ -905,6 +817,7 @@ impl fmt::Display for Instruction {
                 match value {
                     Constant::Int(i) => write!(f, "{}", i),
                     Constant::Float(v) => write!(f, "{}", v),
+                    Constant::Char(c) => write!(f, "{}", crate::parser::char_display(*c)),
                     Constant::Bool(b) => write!(f, "{}", b),
                     Constant::String(s) => write!(f, "\"{}\"", s.escape_debug()),
                     Constant::Unit => write!(f, "unit"),
@@ -929,7 +842,7 @@ impl fmt::Display for Instruction {
                 }
                 write!(f, ")")
             }
-            Instruction::Call { dest, func, args } => {
+            Instruction::Call { dest, func, args, .. } => {
                 write!(f, "  {} = call {}(", dest, func)?;
                 for (i, arg) in args.iter().enumerate() {
                     if i > 0 { write!(f, ", ")?; }
@@ -1007,8 +920,45 @@ impl fmt::Display for Instruction {
                 write!(f, "  {} = load_capture {}", dest, index),
             Instruction::TypeAssert { dest, value, expected_type } =>
                  write!(f, "{} =  type_assert {}: {}", dest, value, expected_type),
+            Instruction::Narrow { dest, value, truthy } =>
+                 write!(f, "  {} = narrow[{}] {}", dest,
+                    if *truthy { "truthy" } else { "falsy" }, value),
             Instruction::Coerce { dest, value, from, to } =>
                  write!(f, "  {} = coerce {} ({} -> {})", dest, value, from, to),
+            Instruction::MakeRecord { dest, type_id, args } => {
+                write!(f, "  {} = makerecord #{}(", dest, type_id.0)?;
+                for (i, arg) in args.iter().enumerate() {
+                    if i > 0 { write!(f, ", ")?; }
+                    write!(f, "{}", arg)?;
+                }
+                write!(f, ")")
+            }
+            Instruction::RecordGet { dest, value, type_id, field_index } =>
+                write!(f, "  {} = recordget {}.#{}[{}]", dest, value, type_id.0, field_index),
+            Instruction::MakeArray { dest, elem_ty, len } =>
+                write!(f, "  {} = makearray<{}>(len={})", dest, elem_ty, len),
+            Instruction::MakeArrayFrom { dest, elem_ty, args } => {
+                write!(f, "  {} = makearrayfrom<{}>(", dest, elem_ty)?;
+                for (i, arg) in args.iter().enumerate() {
+                    if i > 0 { write!(f, ", ")?; }
+                    write!(f, "{}", arg)?;
+                }
+                write!(f, ")")
+            }
+            Instruction::ArrayGet { dest, arr, idx } =>
+                write!(f, "  {} = arrayget {}[{}]", dest, arr, idx),
+            Instruction::ArraySet { arr, idx, value } =>
+                write!(f, "  arrayset {}[{}] = {}", arr, idx, value),
+            Instruction::ArrayLen { dest, arr } =>
+                write!(f, "  {} = arraylen {}", dest, arr),
+            Instruction::MethodCall { dest, method, args } => {
+                write!(f, "  {} = methodcall {}(", dest, method)?;
+                for (i, arg) in args.iter().enumerate() {
+                    if i > 0 { write!(f, ", ")?; }
+                    write!(f, "{}", arg)?;
+                }
+                write!(f, ")")
+            }
         }
     }
 }
@@ -1112,6 +1062,70 @@ impl fmt::Display for CompilationState {
 
 
 #[cfg(test)]
+mod record_instruction_tests {
+    use super::*;
+
+    fn make_record(args: Vec<SsaId>) -> Instruction {
+        Instruction::MakeRecord {
+            dest: TypedValue::new(SsaId(9), Type::Record { tid: TypeId(0), sum: None }),
+            type_id: TypeId(0),
+            args,
+        }
+    }
+
+    fn record_get(value: SsaId) -> Instruction {
+        Instruction::RecordGet {
+            dest: TypedValue::new(SsaId(9), Type::Int),
+            value,
+            type_id: TypeId(0),
+            field_index: 1,
+        }
+    }
+
+    #[test]
+    fn make_record_borrows_its_args() {
+        // The deliberate asymmetry with MakeVector: runtime_record_new
+        // acquires its own field refs, so the optimizer must NOT retain args
+        // (that would leak one ref per field per construction).
+        let i = make_record(vec![SsaId(1), SsaId(2)]);
+        assert_eq!(i.uses(), vec![SsaId(1), SsaId(2)]);
+        assert!(i.consumes().is_empty(), "MakeRecord must borrow, not consume");
+    }
+
+    #[test]
+    fn record_get_borrows_its_receiver_and_dest_is_boxed() {
+        let i = record_get(SsaId(3));
+        assert_eq!(i.uses(), vec![SsaId(3)]);
+        assert!(i.consumes().is_empty());
+        // A declared-Int field is an honest Int^boxed until Phase X.
+        assert_eq!(i.dest_rep(&Type::Int), Rep::Boxed);
+    }
+
+    #[test]
+    fn record_instructions_remap_their_ssas_but_not_the_type_id() {
+        let ssa_map: HashMap<SsaId, SsaId> =
+            [(SsaId(1), SsaId(11)), (SsaId(2), SsaId(12)), (SsaId(3), SsaId(13)), (SsaId(9), SsaId(19))].into();
+        let blocks = HashMap::new();
+
+        match make_record(vec![SsaId(1), SsaId(2)]).remap(&ssa_map, &blocks) {
+            Instruction::MakeRecord { dest, type_id, args } => {
+                assert_eq!(dest.id, SsaId(19));
+                assert_eq!(type_id, TypeId(0), "type identity must survive cloning");
+                assert_eq!(args, vec![SsaId(11), SsaId(12)]);
+            }
+            _ => panic!("remap must preserve the variant"),
+        }
+        match record_get(SsaId(3)).remap(&ssa_map, &blocks) {
+            Instruction::RecordGet { value, field_index, .. } => {
+                assert_eq!(value, SsaId(13));
+                assert_eq!(field_index, 1);
+            }
+            _ => panic!("remap must preserve the variant"),
+        }
+    }
+}
+
+#[cfg(test)]
 mod instructions_tests {
     use crate::ir::namespaces::Namespaces;
 
@@ -1185,6 +1199,7 @@ use super::*;
             entry_block: entry_block_id,
             entry_point: false,
             lowered_ir: None,
+            variadic: false,
         };
 
         f1.compute_predecessors();

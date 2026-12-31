@@ -1,14 +1,16 @@
 use std::collections::{HashMap, HashSet};
 
 use anyhow::{anyhow, bail, Result};
-use crate::ir::special_forms::{is_at_op, is_def, is_defmacro, is_do, is_fn, is_if, is_in_ns, is_let, is_nil, is_prim_op, is_quote, is_special_form};
+use crate::ir::compilation_state::CompilationState;
+use crate::ir::special_forms::{is_aget, is_alength, is_array, is_aset, is_at_op, is_def, is_defmacro, is_defprotocol, is_deftype, is_do, is_extend_type, is_fn, is_if, is_in_ns, is_let, is_make_array, is_new, is_nil, is_prim_op, is_quote, is_special_form};
 use crate::ir::type_applicator::{coerce, CoerceAction};
-use crate::ir::type_reader::read_type;
-use crate::ir::ir_types::{Rep, TypeRep};
+use crate::ir::type_reader::read_type_in_scope;
+use crate::ir::ir_types::{Rep, TypeId, TypeRep};
 use crate::{ir::{instructions::Terminator, ir_types::{Constant, SsaId, SymbolId}}, parser::SExpr};
-use crate::ir::namespaces::Namespaces;
+use crate::ir::namespaces::{CORE_NAMESPACE_NAME, Namespaces, TypeDef};
+use crate::ir::method_table::{MethodEntry, MethodKind, MethodSignature};
 use super::{
-    instructions::{BasicBlock, Function, Instruction, CompilationState},
+    instructions::{BasicBlock, Function, Instruction},
     ir_types::{BlockId, FunctionId, Operator, Type, TypedValue},
 };
 
@@ -95,6 +97,7 @@ impl FunctionIrBuilder {
             entry_block: BlockId(ENTRY_BLOCK_ID),
             entry_point: is_entry_point,
             lowered_ir: None,
+            variadic: false, // emit_lambda stamps the parsed flag after finish
         }
     }
 }
@@ -141,6 +144,9 @@ pub struct IrLoweringContext<'n> {
     current_function_id: FunctionId,
     pub compilation_state: &'n mut CompilationState,
     current_params: Vec<TypedValue>,
+    /// Protocol type variables in scope while reading `defprotocol` method
+    /// signatures (`T` in `(defprotocol (Seq T) …)`); empty everywhere else.
+    type_var_scope: Vec<String>,
     pub namespaces: &'n mut Namespaces
 }
 
@@ -177,7 +183,8 @@ impl<'n> IrLoweringContext<'n> {
             current_function_id: FunctionId(compilation_state.next_function_id),
             compilation_state: compilation_state,
             namespaces,
-            current_params: Vec::new()
+            current_params: Vec::new(),
+            type_var_scope: Vec::new(),
         }
     }
 
@@ -239,7 +246,7 @@ impl<'n> IrLoweringContext<'n> {
     }
 
     fn extract_type(&mut self, e: &SExpr) -> Result<Type> {
-        read_type(self.namespaces, e)
+        read_type_in_scope(self.namespaces, &self.type_var_scope, e)
     }
 
     fn lower_list(&mut self, items:&[SExpr]) -> Result<SsaId> {
@@ -255,12 +262,160 @@ impl<'n> IrLoweringContext<'n> {
             [e, sexpr] if is_quote(e)=> self.emit_quoted(sexpr),
             [e, pred, truthy_exprs, falsy_exprs] if is_if(e) => self.emit_if(pred, truthy_exprs, falsy_exprs),
             [e, SExpr::Vector(params), body @ ..] if is_fn(e) => self.emit_lambda(params, body),
-            [e, SExpr::Symbol(_, var_sym), val] if is_def(e) => self.lower_def(var_sym, val), 
+            [e, SExpr::Symbol(_, var_sym), val] if is_def(e) => self.lower_def(var_sym, val),
+            [e, SExpr::Symbol(_, ty_name), SExpr::Vector(fields)] if is_deftype(e) =>
+                self.lower_deftype(ty_name, fields),
+            [e, SExpr::Symbol(_, proto_name), method_decls @ ..] if is_defprotocol(e) =>
+                self.lower_defprotocol(proto_name, &[], method_decls),
+            // Parametric form: (defprotocol (Seq T) (first [s] (? T)) …)
+            [e, SExpr::List(name_form), method_decls @ ..] if is_defprotocol(e) => {
+                let [SExpr::Symbol(_, proto_name), var_forms @ ..] = name_form.as_slice() else {
+                    bail!("defprotocol: parametric name must be (Name TypeVar …), found ({})",
+                        name_form.iter().map(|f| f.to_string()).collect::<Vec<_>>().join(" "));
+                };
+                if var_forms.is_empty() {
+                    bail!("defprotocol {proto_name}: parametric form needs at least one type variable — write a bare name instead");
+                }
+                let mut type_params: Vec<String> = Vec::with_capacity(var_forms.len());
+                for vf in var_forms {
+                    let SExpr::Symbol(_, v) = vf else {
+                        bail!("defprotocol {proto_name}: type parameter must be a bare symbol, found {vf}");
+                    };
+                    if type_params.contains(v) {
+                        bail!("defprotocol {proto_name}: duplicate type parameter '{v}'");
+                    }
+                    type_params.push(v.clone());
+                }
+                let proto_name = proto_name.clone();
+                self.lower_defprotocol(&proto_name, &type_params, method_decls)
+            }
+            // Target is a type FORM: a bare name (`Point`, `Vector`, `Any` —
+            // the Top-type catch-all) or a parametric form (`(Array Float)`).
+            [e, ty_form, groups @ ..] if is_extend_type(e) =>
+                self.lower_extend_type(ty_form, groups),
+            // (.x p) — record field access; `..` etc. are not field syntax.
+            [SExpr::Symbol(_, dot), receiver]
+                if dot.len() > 1 && dot.starts_with('.') && !dot.starts_with("..") =>
+                self.lower_field_access(&dot[1..], receiver),
+            // (Point. 1 2) — the Clojure constructor-call surface; (new Point
+            // 1 2) below is the explicit form. Both validate the name as a
+            // record type, then lower as a call to the constructor global the
+            // type name binds (the bare (Point 1 2) call remains the
+            // value-position factory fn, Clojure's ->Point role).
+            [SExpr::Symbol(ns, head), args @ ..]
+                if head.len() > 1 && head.ends_with('.') && !head.starts_with('.') => {
+                let (ns, ty_name) = (ns.clone(), head[..head.len() - 1].to_string());
+                self.lower_constructor_call(&ns, &ty_name, args, &format!("({ty_name}. …)"))
+            }
+            [e, SExpr::Symbol(tns, ty_name), args @ ..] if is_new(e) => {
+                let (tns, ty_name) = (tns.clone(), ty_name.clone());
+                self.lower_constructor_call(&tns, &ty_name, args, "new")
+            }
+            [e, ..] if is_new(e) =>
+                bail!("new: expected (new TypeName args…), found {}", SExpr::List(items.to_vec())),
+            // ---- Native arrays (native-arrays.md Phase A) ----
+            [e, ty_form, len_e] if is_make_array(e) => {
+                let elem = self.extract_array_elem_type(ty_form)?;
+                let len = self.lower_expr(len_e)?;
+                let dest = self.builder.fresh_ssa(
+                    &mut self.compilation_state.next_ssa_id,
+                    Type::Array(Box::new(elem.clone())));
+                let dest_id = dest.id;
+                let bb = self.current_block()?;
+                bb.emit(Instruction::MakeArray { dest, elem_ty: elem, len });
+                Ok(dest_id)
+            }
+            [e, ..] if is_make_array(e) =>
+                bail!("make-array: expected (make-array ElemType length)"),
+            [e, ty_form, vals @ ..] if is_array(e) => {
+                let elem = self.extract_array_elem_type(ty_form)?;
+                let args = vals.iter().map(|v| self.lower_expr(v)).collect::<Result<Vec<_>>>()?;
+                let dest = self.builder.fresh_ssa(
+                    &mut self.compilation_state.next_ssa_id,
+                    Type::Array(Box::new(elem.clone())));
+                let dest_id = dest.id;
+                let bb = self.current_block()?;
+                bb.emit(Instruction::MakeArrayFrom { dest, elem_ty: elem, args });
+                Ok(dest_id)
+            }
+            [e, ..] if is_array(e) =>
+                bail!("array: expected (array ElemType v1 v2 …) or (array ElemType coll)"),
+            [e, arr_e, idx_e] if is_aget(e) => {
+                let arr = self.lower_expr(arr_e)?;
+                let idx = self.lower_expr(idx_e)?;
+                // Dest type refined by inference (elem when arr is static);
+                // the builder seeds the honest unknown.
+                let seed = match self.get_ssa_type(arr)?.ty {
+                    Type::Array(elem) => *elem,
+                    _ => Type::Any,
+                };
+                let dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, seed);
+                let dest_id = dest.id;
+                let bb = self.current_block()?;
+                bb.emit(Instruction::ArrayGet { dest, arr, idx });
+                Ok(dest_id)
+            }
+            [e, ..] if is_aget(e) => bail!("aget: expected (aget array index)"),
+            [e, arr_e, idx_e, val_e] if is_aset(e) => {
+                let arr = self.lower_expr(arr_e)?;
+                let idx = self.lower_expr(idx_e)?;
+                let value = self.lower_expr(val_e)?;
+                let bb = self.current_block()?;
+                bb.emit(Instruction::ArraySet { arr, idx, value });
+                // aset! yields the stored value (Clojure's aset) — the value
+                // SSA itself, no extra instruction.
+                Ok(value)
+            }
+            [e, ..] if is_aset(e) => bail!("aset!: expected (aset! array index value)"),
+            [e, arr_e] if is_alength(e) => {
+                let arr = self.lower_expr(arr_e)?;
+                let dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, Type::Int);
+                let dest_id = dest.id;
+                let bb = self.current_block()?;
+                bb.emit(Instruction::ArrayLen { dest, arr });
+                Ok(dest_id)
+            }
+            [e, ..] if is_alength(e) => bail!("alength: expected (alength array)"),
             [e, SExpr::Vector(bindings), body@..]
                 if is_let(e) => self.emit_let(bindings, body),
             [e, exprs @ ..] if is_do(e) => self.lower_block(exprs),
             _ => self.emit_call(items)
          }
+    }
+
+    /// The element type of an `(Array T)`/`make-array`/`array` form —
+    /// scalars only, same restriction the type reader enforces.
+    fn extract_array_elem_type(&mut self, ty_form: &SExpr) -> Result<Type> {
+        let ty = self.extract_type(ty_form)?;
+        match ty {
+            Type::Int | Type::Float | Type::Char | Type::Bool => Ok(ty),
+            other => bail!("array element type must be an unboxed scalar (Int/Float/Char/Bool), found {other}"),
+        }
+    }
+
+    /// Shared lowering of the two constructor surfaces, `(Point. …)` and
+    /// `(new Point …)`: validate the name as a record type, then emit the
+    /// ordinary call to the constructor global the type name binds.
+    fn lower_constructor_call(&mut self, ns: &str, ty_name: &str, args: &[SExpr], form: &str) -> Result<SsaId> {
+        let ty = if ns.is_empty() {
+            self.namespaces.resolve_type(ty_name)
+        } else {
+            self.namespaces.resolve_type_fqn(ns, ty_name)
+        };
+        match ty {
+            Some(Type::Record { .. }) => {
+                let mut items = Vec::with_capacity(args.len() + 1);
+                items.push(if ns.is_empty() {
+                    SExpr::symbol(ty_name)
+                } else {
+                    SExpr::qualified_symbol(ns, ty_name)
+                });
+                items.extend(args.iter().cloned());
+                self.emit_call(&items)
+            }
+            Some(_) => bail!("{form}: '{ty_name}' is not a record type"),
+            None => bail!("{form}: unknown type '{ty_name}'"),
+        }
     }
 
     fn emit_in_ns(&mut self, name: &str) -> Result<SsaId> {
@@ -393,6 +548,7 @@ impl<'n> IrLoweringContext<'n> {
         match expr {
             SExpr::Int(i)  =>  self.emit_constant(Type::Int, Constant::Int(*i)),
             SExpr::Float(f) => self.emit_constant(Type::Float, Constant::Float(*f)),
+            SExpr::Char(c) => self.emit_constant(Type::Char, Constant::Char(*c)),
             SExpr::Bool(b) => self.emit_constant( Type::Bool, Constant::Bool(*b)),
             SExpr::String(s) =>  self.emit_constant( Type::String, Constant::String(s.clone())),
             SExpr::Keyword(ns, k) => self.emit_constant(Type::Any, Constant::Keyword(self.keyword_fqn(ns, k))),
@@ -431,19 +587,34 @@ impl<'n> IrLoweringContext<'n> {
             }
         }
 
+        let sym_id = self.resolve_symbol(ns, sym)?;
+
         // Eta-expand binary primops referenced as values: `(reduce + 0 xs)` is
         // conceptually `(reduce (fn [a b] (+ a b)) 0 xs)`. The wrapper gets a real
         // FunctionId so monomorphization threads it through HOF params and DirectCalls
         // it; type inference specializes it to unboxed arithmetic at call sites.
-        // Local shadowing was already handled above (line 321), so by here we know
-        // `sym` isn't bound as a local — safe to dispatch the primop.
-        if let Some(op) = Operator::parse_primop(ns, sym) {
-            if is_binary_primop(op) {
-                return self.emit_primop_wrapper_closure(op);
+        // Local shadowing was already handled above, so by here we know `sym` isn't
+        // bound as a local — safe to dispatch the method entry. The wrapper caches
+        // on the entry's `fallback` slot — the flat table is the single owner, so
+        // writing through the id resolved from ANY referring namespace lands on
+        // the same entry.
+        let method_hit = self.namespaces.resolve_method(ns, sym)
+            .map(|(id, me)| (id, me.fallback, me.operator()));
+        match method_hit {
+            Some((_, Some(fn_id), _)) => {
+                return self.emit_primop_wrapper_closure(&fn_id);
             }
+            Some((id, None, Some(op))) if is_binary_primop(op) => {
+                let fn_id = intrinsic_wrapper(&mut self.compilation_state, &op, 2);
+                if let Some(entry) = self.namespaces.method_entry_mut(id) {
+                    entry.fallback = Some(fn_id);
+                }
+                return self.emit_primop_wrapper_closure(&fn_id);
+            }
+            // Non-binary primops have no wrapper yet; fall through to the global load.
+            _ => {}
         }
-        
-        let sym_id = self.resolve_symbol(ns, sym)?;
+
 
         // try to to find type of this global in the global_env
         let dest_type = self.compilation_state
@@ -495,8 +666,7 @@ impl<'n> IrLoweringContext<'n> {
     /// Emit a MakeClosure that wraps a binary primop. Lazily constructs (and
     /// caches) the wrapper function. Result SSA carries a proper Function type
     /// plus fn_id, so monomorphization can thread it through HOF params.
-    fn emit_primop_wrapper_closure(&mut self, op: Operator) -> Result<SsaId> {
-        let fn_id = get_or_create_primop_wrapper(&mut self.compilation_state, op);
+    fn emit_primop_wrapper_closure(&mut self, fn_id: &FunctionId) -> Result<SsaId> {
         let func_ty = Type::Function {
             params: vec![Type::Any, Type::Any],
             return_type: Box::new(Type::Any),
@@ -504,9 +674,473 @@ impl<'n> IrLoweringContext<'n> {
         let dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, func_ty.clone());
         let dest_id = dest.id;
         let bb = self.current_block()?;
-        bb.emit(Instruction::MakeClosure { dest, func: fn_id, captures: vec![] });
-        self.compilation_state.add_ssa_info(dest_id, func_ty, Some(fn_id));
+        bb.emit(Instruction::MakeClosure { dest, func: *fn_id, captures: vec![] });
+        self.compilation_state.add_ssa_info(dest_id, func_ty, Some(*fn_id));
         Ok(dest_id)
+    }
+
+    /// `(defprotocol Show (show [x] String))` — register the protocol type
+    /// and one method entry per declaration (user-defined-types §9.1).
+    ///
+    /// Each method name is interned into the DEFINING namespace, so it lands
+    /// in `defs` and travels through `require`/`refer` by the same 3-tier
+    /// rule as any global. A same-namespace name that already has a method
+    /// entry (another protocol's, or a builtin operator's) is an error —
+    /// the sig is single-valued (§14.3).
+    ///
+    /// Phase P commit 4 adds the all-Any dynamic-dispatch fallback stub; until
+    /// then a protocol method is callable only where static dispatch resolves.
+    fn lower_defprotocol(&mut self, name: &str, type_params: &[String], method_decls: &[SExpr]) -> Result<SsaId> {
+        let tid = self.namespaces.add_type_def(TypeDef::Protocol {
+            name: name.to_string(),
+            params: type_params.to_vec(),
+            methods: vec![],
+        });
+        self.namespaces.define_type(name, Type::Protocol(tid, vec![]));
+
+        // The protocol's type variables scope over the method signatures —
+        // and nothing else. Reset even on error so a failed declaration
+        // cannot leak `T` into later annotations of the same program.
+        self.type_var_scope = type_params.to_vec();
+        let methods = self.lower_defprotocol_methods(tid, name, method_decls);
+        self.type_var_scope.clear();
+        let methods = methods?;
+
+        match self.namespaces.type_def_mut(tid) {
+            Some(TypeDef::Protocol { methods: m, .. }) => *m = methods,
+            _ => bail!("defprotocol {name}: type def vanished during registration"),
+        }
+        self.emit_nil()
+    }
+
+    fn lower_defprotocol_methods(&mut self, tid: TypeId, name: &str, method_decls: &[SExpr])
+        -> Result<Vec<(String, crate::ir::method_table::MethodId)>>
+    {
+        let mut methods: Vec<(String, crate::ir::method_table::MethodId)> = vec![];
+        for decl in method_decls {
+            let SExpr::List(parts) = decl else {
+                bail!("defprotocol {name}: expected a method declaration list, found {decl}");
+            };
+            match parts.as_slice() {
+                [SExpr::Symbol(_, mname), SExpr::Vector(params), rest @ ..] => {
+                    if params.is_empty() {
+                        bail!("defprotocol {name}: method {mname} needs at least the dispatched-on parameter");
+                    }
+                    let param_types: Vec<Type> = params.iter()
+                        .map(|p| self.extract_type_annotation(p).map(|(_, t)| t.unwrap_or(Type::Any)))
+                        .collect::<Result<_>>()?;
+                    let return_type = match rest {
+                        [] => Type::Any,
+                        [ty_form] => self.extract_type(ty_form)?,
+                        _ => bail!("defprotocol {name}: method {mname} has extra forms after the return type"),
+                    };
+
+                    let mid = self.namespaces.resolve_or_intern("", mname)
+                        .ok_or_else(|| anyhow!("defprotocol: current namespace missing for '{mname}'"))?;
+                    // define-or-ADOPT: declaring over a builtin operator name
+                    // (core.tlsp's whole point) converts that entry in place —
+                    // which is what reroutes its call sites to MethodCall.
+                    self.namespaces.define_or_adopt_method(mid, MethodEntry {
+                        kind: MethodKind::Protocol(tid),
+                        sig: MethodSignature { params: param_types.clone(), return_type: return_type.clone() },
+                        impls: vec![],
+                        fallback: None,
+                    }).map_err(|e| anyhow!("defprotocol {name}: {e}"))?;
+                    methods.push((mname.clone(), mid));
+
+                    // The generic fallback STUB (§9.1): an all-Any function
+                    // whose body is one MethodCall, bound as the method's
+                    // global value — `(map show xs)` just works, and when a
+                    // HOF runtime-specializes the stub for concrete arg tags,
+                    // the MethodCall inside the clone resolves STATICALLY.
+                    // The stub sits at a dynamic-dispatch boundary, so an
+                    // unbound type var / protocol in the declared return is
+                    // sanitized (it never keys anything here anyway).
+                    self.synthesize_method_stub(mid, mname, param_types.len(), &return_type.sanitize_abstract())?;
+                }
+                _ => bail!("defprotocol {name}: method declaration must be (name [params] ReturnType?), found {decl}"),
+            }
+        }
+        Ok(methods)
+    }
+
+    /// The callable value form of a protocol method: `fn (Any…) -> Any
+    /// { methodcall }`, mirroring the deftype-constructor binding shape.
+    fn synthesize_method_stub(&mut self, mid: crate::ir::method_table::MethodId, mname: &str, arity: usize, declared_ret: &Type) -> Result<()> {
+        let old_builder = std::mem::replace(&mut self.builder, FunctionIrBuilder::new());
+        let old_env = std::mem::replace(&mut self.env, HashMap::new());
+        let old_params = std::mem::replace(&mut self.current_params, vec![]);
+
+        let fun_id = FunctionId(self.compilation_state.next_function_id);
+        self.compilation_state.next_function_id += 1;
+        self.current_function_id = fun_id;
+
+        let typed_params: Vec<TypedValue> = (0..arity)
+            .map(|_| self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, Type::Any))
+            .collect();
+        self.current_params = typed_params.clone();
+
+        let dest = self.builder.fresh_ssa_with_rep(
+            &mut self.compilation_state.next_ssa_id, TypeRep::of(declared_ret.clone()));
+        let dest_id = dest.id;
+        let args = typed_params.iter().map(|p| p.id).collect();
+        let bb = self.current_block()?;
+        bb.emit(Instruction::MethodCall { dest, method: mid, args });
+
+        // Originals return boxed (uniform ptr ABI) — box a native result.
+        let ret_val = if Rep::canonical(declared_ret) == Rep::Native {
+            let box_dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, Type::Any);
+            let box_id = box_dest.id;
+            let bb = self.current_block()?;
+            bb.emit(Instruction::Box { dest: box_dest, value: dest_id });
+            box_id
+        } else {
+            dest_id
+        };
+        let bb = self.current_block()?;
+        bb.terminate(Terminator::Return { value: ret_val });
+
+        let mut stub_builder = std::mem::replace(&mut self.builder, old_builder);
+        self.env = old_env;
+        self.current_params = old_params;
+
+        stub_builder.re_arrange_blocks();
+        let func = stub_builder.finish(
+            fun_id, format!("{mname}_stub"), typed_params, Type::Any, false);
+        self.compilation_state.add_function(func);
+
+        let func_type = Type::Function {
+            params: vec![Type::Any; arity],
+            return_type: Box::new(Type::Any),
+        };
+        let closure_dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, func_type.clone());
+        let closure_id = closure_dest.id;
+        let bb = self.current_block()?;
+        bb.emit(Instruction::MakeClosure { dest: closure_dest, func: fun_id, captures: vec![] });
+        self.compilation_state.add_ssa_info(closure_id, func_type.clone(), Some(fun_id));
+        self.compilation_state.add_fn_def(mid, mname, &func_type, fun_id);
+
+        let store_dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, Type::Any);
+        let bb = self.current_block()?;
+        bb.emit(Instruction::StoreGlobal { dest: store_dest, sym_id: mid, val_id: closure_id, expected_type: Some(func_type) });
+        Ok(())
+    }
+
+    /// `(extend-type Point Show (show [p] …) OtherProto (m [p] …))` — register
+    /// protocol impls for a type (user-defined-types §9.2). Open extension,
+    /// Clojure-style: you may extend a protocol you didn't define over a type
+    /// you didn't define; re-registration warns and last wins.
+    ///
+    /// A PARAMETRIC protocol is named applied to explicit type arguments —
+    /// `(extend-type Range3 (Seq Int) …)` — which bind its type variables:
+    /// every occurrence in the declared method signatures is substituted, so
+    /// this impl's registered dispatch tail and return type are ground
+    /// (`(? T)` with `T ↦ Int` registers as `Int | Nil`).
+    ///
+    /// Each impl body lowers as an ordinary lambda whose FIRST param is
+    /// annotated with the implementing type (so the body gets typed field
+    /// access), and registers `MethodImpl { dispatch: [ImplType, declared
+    /// rest…], body: Function(fid) }` on the method's entry. Return-type
+    /// validation is subtyping, checked at dispatch/inference time — an impl
+    /// may return something MORE specific than the declared contract (§4.2).
+    /// Impl form or next group head? Both are lists once protocols take type
+    /// arguments (`(Seq Int)` vs `(first [s] …)`), so discriminate by whether
+    /// the head symbol names a protocol TYPE. A method sharing a protocol's
+    /// name would confuse this — the Clojure capitalization convention keeps
+    /// them apart, and the failure mode is a clear per-form error either way.
+    fn group_is_impl(nss: &Namespaces, group: &SExpr) -> bool {
+        match group {
+            SExpr::List(parts) => match parts.first() {
+                Some(SExpr::Symbol(_, head)) =>
+                    !matches!(nss.resolve_type(head), Some(Type::Protocol(..))),
+                _ => true, // malformed impl — let the impl parser report it
+            },
+            _ => false,
+        }
+    }
+
+    fn lower_extend_type(&mut self, ty_form: &SExpr, groups: &[SExpr]) -> Result<SsaId> {
+        let ty_name = format!("{ty_form}");
+        let ty_name = ty_name.as_str();
+        let impl_ty = self.extract_type(ty_form)
+            .map_err(|e| anyhow!("extend-type: unknown type '{ty_name}' ({e})"))?;
+        // `(extend-type Any …)` is the universal catch-all registration —
+        // Clojure's `extend-type Object` (CollReduce's own fallback is built
+        // this way), Elixir's `defimpl … for: Any`. Userland it is an
+        // ordinary Type => impl mapping entry at the Top type that every
+        // specific impl beats; internally it lands in the entry's FALLBACK
+        // slot rather than a dispatch row, so static resolution on abstract
+        // args stays Unresolved and the dynamic tier keeps specializing
+        // (the SP1 c2 starvation lesson — semantically invisible routing).
+        let is_universal = matches!(impl_ty, Type::Any);
+        if !is_universal && !impl_ty.is_concrete() {
+            bail!("extend-type: '{ty_name}' is not a concrete type — only concrete types appear in dispatch tuples (Phases M/P)");
+        }
+
+        let mut i = 0;
+        while i < groups.len() {
+            // A group head is a bare protocol name (`Show`) or a parametric
+            // application (`(Seq Int)`).
+            let (proto_name, type_arg_forms): (&str, &[SExpr]) = match &groups[i] {
+                SExpr::Symbol(_, n) => (n.as_str(), &[]),
+                SExpr::List(parts) => match parts.as_slice() {
+                    [SExpr::Symbol(_, n), rest @ ..] => (n.as_str(), rest),
+                    _ => bail!("extend-type {ty_name}: expected a protocol name, found {}", groups[i]),
+                },
+                other => bail!("extend-type {ty_name}: expected a protocol name, found {other}"),
+            };
+            let proto_ty = self.namespaces.resolve_type(proto_name)
+                .ok_or_else(|| anyhow!("extend-type: unknown protocol '{proto_name}'"))?;
+            let Type::Protocol(ptid, _) = proto_ty else {
+                bail!("extend-type: '{proto_name}' is not a protocol");
+            };
+            let (proto_methods, proto_params) = match self.namespaces.type_def(ptid) {
+                Some(TypeDef::Protocol { methods, params, .. }) => (methods.clone(), params.clone()),
+                _ => bail!("extend-type: protocol def for '{proto_name}' vanished"),
+            };
+            // Bind the protocol's type variables against the given arguments.
+            // Arity is exact: a parametric protocol cannot be extended bare
+            // (nothing to bind T against), a non-parametric one takes no args.
+            if proto_params.len() != type_arg_forms.len() {
+                bail!("extend-type {ty_name}: protocol {proto_name} takes {} type argument(s), found {} — write ({proto_name} {})",
+                    proto_params.len(), type_arg_forms.len(), proto_params.join(" "));
+            }
+            let type_args: Vec<Type> = type_arg_forms.iter()
+                .map(|f| self.extract_type(f))
+                .collect::<Result<_>>()?;
+            let bindings: HashMap<String, Type> =
+                proto_params.iter().cloned().zip(type_args).collect();
+            i += 1;
+
+            let mut any_impl = false;
+            while i < groups.len() && Self::group_is_impl(self.namespaces, &groups[i]) {
+                let SExpr::List(parts) = &groups[i] else { unreachable!() };
+                let [SExpr::Symbol(_, mname), SExpr::Vector(params), mbody @ ..] = parts.as_slice() else {
+                    bail!("extend-type {ty_name}: impl must be (method [params] body…), found {}", groups[i]);
+                };
+                let Some((_, mid)) = proto_methods.iter().find(|(n, _)| n == mname) else {
+                    bail!("protocol {proto_name} does not declare method '{mname}'");
+                };
+                let mid = *mid;
+                let declared_sig = self.namespaces.method_entry(mid)
+                    .map(|e| e.sig.clone())
+                    .ok_or_else(|| anyhow!("extend-type: method entry for '{mname}' vanished"))?;
+                if params.len() != declared_sig.params.len() {
+                    bail!("extend-type {ty_name}: {mname} takes {} parameters, impl has {}",
+                        declared_sig.params.len(), params.len());
+                }
+                // Ground this impl's view of the declared signature: protocol
+                // type variables are bound now, per impl.
+                let declared_params: Vec<Type> = declared_sig.params.iter()
+                    .map(|t| t.substitute(&bindings)).collect();
+                let declared_ret = declared_sig.return_type.substitute(&bindings);
+
+                // Annotate the dispatched-on first param with the impl type so
+                // the body lowers fully typed. An explicit annotation is left
+                // alone (it will be validated like any annotation).
+                let mut impl_params = params.clone();
+                if let SExpr::Symbol(_, _) = &impl_params[0] {
+                    impl_params[0] = SExpr::List(vec![
+                        SExpr::symbol("@"), impl_params[0].clone(), ty_form.clone()]);
+                }
+                let closure_ssa = self.emit_lambda(&impl_params, mbody)?;
+                let fn_id = self.compilation_state.lookup_ssa_info(&closure_ssa)
+                    .and_then(|info| info.function_id)
+                    .ok_or_else(|| anyhow!("extend-type: impl lambda produced no function id"))?;
+
+                let mut dispatch = vec![impl_ty.clone()];
+                dispatch.extend(declared_params.iter().skip(1).cloned());
+
+                let method_display = format!("{proto_name}/{mname}");
+                let entry = self.namespaces.method_entry_mut(mid)
+                    .ok_or_else(|| anyhow!("extend-type: method entry for '{mname}' vanished"))?;
+                if is_universal {
+                    // The Top-type impl: the fallback slot, hit only when no
+                    // specific impl matched (NoMethod at every resolution
+                    // site). Never a row — see the routing note above.
+                    if entry.fallback.is_some() {
+                        eprintln!("WARNING: overriding existing {method_display} impl for Any");
+                    }
+                    entry.fallback = Some(fn_id);
+                } else {
+                    if let Some(pos) = entry.impls.iter().position(|m| m.dispatch == dispatch) {
+                        // Replacing a USER impl warns (probable redefinition
+                        // mistake); replacing an Intrinsic row is upgrading a
+                        // default (e.g. deftype's auto-Counted row) — silent.
+                        if matches!(entry.impls[pos].body, crate::ir::method_table::MethodBody::Function(_)) {
+                            eprintln!("WARNING: overriding existing {method_display} impl for {ty_name}");
+                        }
+                        entry.impls.remove(pos);
+                    }
+                    entry.impls.push(crate::ir::method_table::MethodImpl {
+                        dispatch,
+                        return_type: TypeRep::boxed(declared_ret.clone()),
+                        body: crate::ir::method_table::MethodBody::Function(fn_id),
+                    });
+                }
+                any_impl = true;
+                i += 1;
+            }
+            if !any_impl {
+                bail!("extend-type {ty_name}: protocol {proto_name} listed with no method impls");
+            }
+        }
+        // The registrations above can change what an existing specialization's
+        // MethodCall resolves to — evict those from the compile-time cache
+        // (the static sibling of the per-line MethodDispatchCache clear).
+        self.compilation_state.purge_method_call_specializations();
+        self.emit_nil()
+    }
+
+    /// `(deftype Point [x@Int y@Int])` — register the nominal type and
+    /// synthesize its constructor (user-defined-types §5.3/§7.1).
+    ///
+    /// The type name lands in BOTH registries: `Namespace::types` (type
+    /// position — annotations, later `extend-type`) and, via the constructor
+    /// binding, `defs` (value position). A later `(def Point …)` shadows the
+    /// value; the type-position meaning is unaffected.
+    fn lower_deftype(&mut self, name: &str, fields: &[SExpr]) -> Result<SsaId> {
+        // Register-then-patch so a field type can name the type being defined
+        // (`(deftype Tree [value@Int kids@(list Tree)])`).
+        let tid = self.namespaces.add_type_def(TypeDef::Record { name: name.to_string(), fields: vec![] });
+        let record_ty = self.namespaces.record_type(tid);
+        self.namespaces.define_type(name, record_ty.clone());
+
+        let mut seen = HashSet::new();
+        let field_defs: Vec<(String, Type)> = fields.iter().map(|f| {
+            let (fname, ty) = self.extract_type_annotation(f)?;
+            if !seen.insert(fname.clone()) {
+                bail!("deftype {name}: duplicate field '{fname}'");
+            }
+            Ok((fname, ty.unwrap_or(Type::Any)))
+        }).collect::<Result<_>>()?;
+
+        match self.namespaces.type_def_mut(tid) {
+            Some(TypeDef::Record { fields, .. }) => *fields = field_defs.clone(),
+            _ => bail!("deftype {name}: type def vanished during registration"),
+        }
+
+        // Every record is Counted with its field count — R2's closed-map view,
+        // expressed as a dispatch row now that `count` is a protocol method
+        // (`runtime_poly_count` has carried the TAG_RECORD arm since R2).
+        // Registered per-record because dispatch rows are types and the
+        // lattice deliberately has no "any record" supertype.
+        {
+            use crate::ir::method_table::{MethodBody, MethodImpl, MethodKind};
+            let count_hit = self.namespaces
+                .resolve_method(CORE_NAMESPACE_NAME, "count")
+                .map(|(id, me)| (id, me.kind));
+            if let Some((count_id, MethodKind::Protocol(_))) = count_hit {
+                let dispatch = vec![record_ty.clone()];
+                let return_type = Operator::Count.result_type_rep(&dispatch);
+                if let Some(entry) = self.namespaces.method_entry_mut(count_id) {
+                    entry.impls.push(MethodImpl {
+                        dispatch,
+                        return_type,
+                        body: MethodBody::Intrinsic(Operator::Count),
+                    });
+                }
+            }
+        }
+
+        // Synthesize the constructor: a real IR function with the DECLARED
+        // signature `(field types) -> Record(tid)` and a one-instruction body.
+        // It participates in analyze_function/clone-on-refine like any
+        // function, and the declared param types give backward inference its
+        // constructor-argument constraints without a call site.
+        let old_builder = std::mem::replace(&mut self.builder, FunctionIrBuilder::new());
+        let old_env = std::mem::replace(&mut self.env, HashMap::new());
+        let old_params = std::mem::replace(&mut self.current_params, vec![]);
+
+        let fun_id = FunctionId(self.compilation_state.next_function_id);
+        self.compilation_state.next_function_id += 1;
+        self.current_function_id = fun_id;
+
+        let typed_params: Vec<TypedValue> = field_defs.iter()
+            .map(|(_, ty)| self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, ty.clone()))
+            .collect();
+        self.current_params = typed_params.clone();
+
+        let dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, record_ty.clone());
+        let dest_id = dest.id;
+        let args = typed_params.iter().map(|p| p.id).collect();
+        let bb = self.current_block()?;
+        bb.emit(Instruction::MakeRecord { dest, type_id: tid, args });
+        let bb = self.current_block()?;
+        bb.terminate(Terminator::Return { value: dest_id });
+
+        let mut ctor_builder = std::mem::replace(&mut self.builder, old_builder);
+        self.env = old_env;
+        self.current_params = old_params;
+
+        ctor_builder.re_arrange_blocks();
+        let func = ctor_builder.finish(
+            fun_id,
+            name.to_string(),
+            typed_params,
+            record_ty.clone(),
+            false,
+        );
+        self.compilation_state.add_function(func);
+
+        // The type name IS the constructor (value position).
+        let sym_id = self.namespaces.resolve_or_intern("", name)
+            .ok_or_else(|| anyhow!("deftype: current namespace missing for '{name}'"))?;
+        let func_type = Type::Function {
+            params: field_defs.iter().map(|(_, t)| t.clone()).collect(),
+            return_type: Box::new(record_ty),
+        };
+        let closure_dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, func_type.clone());
+        let closure_id = closure_dest.id;
+        let bb = self.current_block()?;
+        bb.emit(Instruction::MakeClosure { dest: closure_dest, func: fun_id, captures: vec![] });
+        self.compilation_state.add_ssa_info(closure_id, func_type.clone(), Some(fun_id));
+        self.compilation_state.add_fn_def(sym_id, name, &func_type, fun_id);
+
+        let store_dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, Type::Any);
+        let store_id = store_dest.id;
+        let bb = self.current_block()?;
+        bb.emit(Instruction::StoreGlobal { dest: store_dest, sym_id, val_id: closure_id, expected_type: Some(func_type) });
+        Ok(store_id)
+    }
+
+    /// `(.field receiver)` — user-defined-types §7.3. A receiver statically
+    /// known to be a record gets the typed `RecordGet` (index + declared type
+    /// straight from the def table); an unknown receiver (`Any`/union/not yet
+    /// derived) goes through the dynamic accessor, the posture the
+    /// polymorphic collection ops take. A receiver statically known to be a
+    /// NON-record is a compile error — no runtime trap for a mistake the
+    /// types already expose.
+    fn lower_field_access(&mut self, field: &str, receiver: &SExpr) -> Result<SsaId> {
+        let recv_id = self.lower_expr(receiver)?;
+        let recv_ty = self.get_ssa_type(recv_id)?.ty;
+
+        match recv_ty {
+            Type::Record { tid, .. } => {
+                let (index, field_ty) = match self.namespaces.type_def(tid) {
+                    Some(TypeDef::Record { name, fields }) => {
+                        match fields.iter().position(|(n, _)| n == field) {
+                            Some(i) => (i as u32, fields[i].1.clone()),
+                            None => bail!("no field :{field} on {name}"),
+                        }
+                    }
+                    _ => bail!("field access .{field}: unregistered record type"),
+                };
+                let dest = self.builder.fresh_ssa_with_rep(
+                    &mut self.compilation_state.next_ssa_id,
+                    TypeRep { ty: field_ty, rep: Rep::Boxed });
+                let dest_id = dest.id;
+                let bb = self.current_block()?;
+                bb.emit(Instruction::RecordGet { dest, value: recv_id, type_id: tid, field_index: index });
+                Ok(dest_id)
+            }
+            ty @ (Type::Any | Type::Union(_) | Type::Bottom) => {
+                let name_id = self.emit_constant(Type::String, Constant::String(field.to_string()))?;
+                let ret = Operator::RecordGetDyn.result_type_rep(&[ty, Type::String]);
+                self.lower_primop(Operator::RecordGetDyn, vec![recv_id, name_id], &ret)
+            }
+            ty => bail!("field access .{field} on non-record type {ty}"),
+        }
     }
 
     fn lower_def(&mut self,  sym: &str,  val_expr: &SExpr) -> Result<SsaId> {
@@ -587,6 +1221,32 @@ impl<'n> IrLoweringContext<'n> {
         Ok(dest_id)
     }
 
+    /// Emit a branch-head `Narrow` def for `scrutinee` (if `emit_if` found a
+    /// narrowable one) and rebind it in the env; returns what `restore_binding`
+    /// needs to undo it after the branch body. The build-time dest type is the
+    /// narrow of the CURRENT static type (usually a no-op on `Any`) — inference
+    /// recomputes it per specialized clone, which is where the win lives.
+    fn bind_narrowed(&mut self, scrutinee: &Option<String>, value: SsaId, truthy: bool)
+        -> Result<Option<(String, SsaId)>>
+    {
+        let Some(name) = scrutinee else { return Ok(None) };
+        let vty = self.get_ssa_type(value)?.ty;
+        let ty = if truthy { vty.narrow_truthy() } else { vty.narrow_falsy() };
+        let dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, ty);
+        let dest_id = dest.id;
+        let bb = self.current_block()?;
+        bb.emit(Instruction::Narrow { dest, value, truthy });
+        let old = self.env.insert(name.clone(), dest_id)
+            .expect("bind_narrowed: scrutinee was checked to be a local binding");
+        Ok(Some((name.clone(), old)))
+    }
+
+    fn restore_binding(&mut self, saved: Option<(String, SsaId)>) {
+        if let Some((name, old)) = saved {
+            self.env.insert(name, old);
+        }
+    }
+
     fn lower_sequence(&mut self, exprs:&[SExpr]) -> Result<Vec<SsaId>> {
         if exprs.is_empty() {
             return    Ok(vec![self.emit_nil()?]); 
@@ -599,7 +1259,19 @@ impl<'n> IrLoweringContext<'n> {
     
     fn emit_if(&mut self, pred: &SExpr, truthy_exprs: &SExpr, falsy_exprs: &SExpr) -> Result<SsaId> {
         let cond_val = self.lower_expr(pred)?;
-        
+
+        // Occurrence narrowing (SP1): a bare-symbol scrutinee bound to a LOCAL
+        // gets a `Narrow` def at each branch head, and the branch body's uses
+        // resolve to the narrowed SSA through the env — no IR rewriting. This
+        // also covers `if-let`, which macro-expands to (let [s e] (if s …)).
+        // Globals are skipped: each use loads them fresh via LoadGlobal.
+        let scrutinee = match pred {
+            SExpr::Symbol(ns, name)
+                if self.namespaces.is_current(ns) && self.env.contains_key(name) =>
+                    Some(name.clone()),
+            _ => None,
+        };
+
         //define Basic Blocks for the branch
         let truthy_bb = self.builder.fresh_bloc();
         let falsy_bb = self.builder.fresh_bloc();
@@ -608,16 +1280,20 @@ impl<'n> IrLoweringContext<'n> {
         let entry_bb = self.current_block()?;
         entry_bb.terminate(Terminator::Branch { condition: cond_val, truthy_block: truthy_bb, falsy_block: falsy_bb });
 
-        // truthy (then) block 
+        // truthy (then) block
         self.builder.switch_block(truthy_bb);
+        let saved = self.bind_narrowed(&scrutinee, cond_val, true)?;
         let t_val = self.lower_expr(truthy_exprs)?;
+        self.restore_binding(saved);
         let t_end_block = self.current_block()?;
         t_end_block.terminate(Terminator::Jump { target: merge_bb });
         let t_end_block = self.builder.current_block;
 
         // falsy (else) block
         self.builder.switch_block(falsy_bb);
+        let saved = self.bind_narrowed(&scrutinee, cond_val, false)?;
         let f_val = self.lower_expr(falsy_exprs)?;
+        self.restore_binding(saved);
         let f_end_block = self.current_block()?;
         f_end_block.terminate(Terminator::Jump { target: merge_bb });
         let f_end_block = self.builder.current_block;
@@ -726,6 +1402,25 @@ impl<'n> IrLoweringContext<'n> {
     }
     
     fn emit_lambda(&mut self, params: &[SExpr], body: &[SExpr]) -> Result<SsaId> {
+        // Variadic form `[x & xs]`: strip the `&`, remember the shape. The
+        // compiled function's LAST param IS the rest-list; packing happens at
+        // call boundaries (emit_call for known callees, the runtime vararg
+        // table for indirect calls) so the body never sees raw extra args.
+        let amp_positions: Vec<usize> = params.iter().enumerate()
+            .filter(|(_, p)| matches!(p, SExpr::Symbol(_, s) if s == "&"))
+            .map(|(i, _)| i)
+            .collect();
+        let (params, variadic): (Vec<SExpr>, bool) = match amp_positions.as_slice() {
+            [] => (params.to_vec(), false),
+            [i] if params.len() >= 2 && *i == params.len() - 2 => {
+                let mut fixed: Vec<SExpr> = params[..*i].to_vec();
+                fixed.push(params[*i + 1].clone());
+                (fixed, true)
+            }
+            _ => bail!("fn params: `&` must appear exactly once, directly before the final rest parameter"),
+        };
+        let params = &params[..];
+
         // need to store current state, as new function needs fresh env and builder
         let old_builder = std::mem::replace(&mut self.builder, FunctionIrBuilder::new());
         let old_env = std::mem::replace(&mut self.env, HashMap::new());
@@ -760,9 +1455,13 @@ impl<'n> IrLoweringContext<'n> {
             bb.emit(Instruction::LoadCapture { dest, index: i as u32 });
             self.env.insert(var_name.clone(), dest_id);
         }
-        let typed_params: Vec<TypedValue> = params.iter().map(|p| {
+        let last = params.len().saturating_sub(1);
+        let typed_params: Vec<TypedValue> = params.iter().enumerate().map(|(i, p)| {
             let (sym, ty) = self.extract_type_annotation(p)?;
-            let param_type = ty.unwrap_or(Type::Any);
+            // The rest param always holds a packed list — default its type
+            // honestly instead of Any (an annotation may refine the elems).
+            let default = if variadic && i == last { Type::list_of_any() } else { Type::Any };
+            let param_type = ty.unwrap_or(default);
             let id = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, param_type);
                 self.env.insert(sym, id.id);
             Ok(id)
@@ -797,13 +1496,14 @@ impl<'n> IrLoweringContext<'n> {
          // then-branch, the merge block isn't jump-targeted yet and vanished,
          // crashing emit_if with "current_block not found" (bug #15).
          lambda_builder.re_arrange_blocks();
-        let func = lambda_builder.finish(
+        let mut func = lambda_builder.finish(
              fun_id,
              format!("lambda_{}", fun_id.0),  // Auto-generated name
              typed_params.clone(),
              return_type.clone(),
-             false,  
+             false,
          );
+         func.variadic = variadic;
          let func_id = func.id;
          self.compilation_state.add_function(func);
 
@@ -837,15 +1537,63 @@ impl<'n> IrLoweringContext<'n> {
         let fun = &args[0];
         let args = &args[1..];
 
+        let arg_vals = args.iter()
+                .map(|a| self.lower_expr(a))
+                .collect::<Result<Vec<_>>>()?;
+
+        let arg_types = arg_vals.iter()
+                .map(|id| self.get_ssa_type(*id).map(|tr| tr.ty))
+                .collect::<Result<Vec<Type>>>()?;
+
+        // A symbol in call position that names a method resolves through the
+        // method table — unless a local binding shadows it. The ENTRY alone
+        // decides that the call is a primop; impl selection happens later, in
+        // inference, where argument types are actually known. The operator's
+        // own typing rule seeds the result TypeRep and inference refines it —
+        // which is why an unrefined `(fn [x] (+ x 1))`, a variadic `(list ...)`
+        // or mixed numerics must all still lower to a PrimOp here.
         if let SExpr::Symbol(ns, sym) = fun {
             if !self.env.contains_key(sym) {
-                if let Some(prim_op) = Operator::parse_primop(ns, sym) {
-                    return self.lower_primop(prim_op, args);
+                let method_op = self.namespaces.resolve_method(ns, sym)
+                    .map(|(_, me)| me.operator());
+                match method_op {
+                    Some(Some(op)) => {
+                        let ret = op.result_type_rep(&arg_types);
+                        return self.lower_primop(op, arg_vals, &ret);
+                    }
+                    // A protocol method call: emit MethodCall. The dest SEED
+                    // uses build-time resolution when it lands on a single
+                    // impl — an Intrinsic row seeds the operator's own result
+                    // on the build-time arg types, exactly what the PrimOp
+                    // lowering used to seed (a def'd `(first (list "s"))`
+                    // must register String, not the declared `(? T)`).
+                    // Real resolution still happens in inference (§8.4).
+                    Some(None) => {
+                        let (mid, seed) = self.namespaces.resolve_method(ns, sym)
+                            .map(|(mid, me)| {
+                                let seed = match me.resolve(&arg_types) {
+                                    crate::ir::method_table::Resolution::One(mi) => {
+                                        let tr = mi.result_type_rep(&arg_types);
+                                        TypeRep { ty: tr.ty.sanitize_abstract(), rep: tr.rep }
+                                    }
+                                    _ => TypeRep::of(me.sig.return_type.sanitize_abstract()),
+                                };
+                                (mid, seed)
+                            })
+                            .expect("entry existed a moment ago");
+                        let dest = self.builder.fresh_ssa_with_rep(
+                            &mut self.compilation_state.next_ssa_id,
+                            seed);
+                        let dest_id = dest.id;
+                        let bb = self.current_block()?;
+                        bb.emit(Instruction::MethodCall { dest, method: mid, args: arg_vals });
+                        return Ok(dest_id);
+                    }
+                    None => {}
                 }
             }
         }
 
-    
         let func_val = self.lower_expr(fun)?;
         let func_type = self.get_ssa_type(func_val)?;
 
@@ -857,35 +1605,66 @@ impl<'n> IrLoweringContext<'n> {
             _ => bail!("Cannot call non-function type: {}", func_type)
         };
 
-        let arg_vals: Result<Vec<_>> = args.iter()
-                .map(|a| self.lower_expr(a))
-                .collect();
-        let arg_vals = arg_vals?;
+        // Variadic callee with a known identity: pack rest args into one list
+        // AT BUILD TIME, so inference sees the packed shape (and can
+        // specialize the rest-list's element type). Unknown identities pack
+        // at runtime via the DispatchCache vararg table.
+        let mut arg_vals = arg_vals;
+        // Identity: the SSA info (same-line lambdas), or the global binding —
+        // a cross-line `(f …)`'s LoadGlobal dest only gains its function_id
+        // during inference, but the binding has it at build time already.
+        let callee_fid = self.compilation_state.lookup_ssa_info(&func_val)
+            .and_then(|i| i.function_id)
+            .or_else(|| match fun {
+                SExpr::Symbol(ns, sym) if !self.env.contains_key(sym) => {
+                    self.resolve_symbol(ns, sym).ok()
+                        .and_then(|sid| self.compilation_state.lookup_global_binding(&sid))
+                        .and_then(|b| b.function_id)
+                }
+                _ => None,
+            });
+        let callee_shape = callee_fid
+            .and_then(|fid| self.compilation_state.functions.get(&fid))
+            .filter(|f| f.variadic)
+            .map(|f| (f.params.len().saturating_sub(1), f.name.clone()));
+        let packed = callee_shape.is_some();
+        if let Some((fixed, callee_name)) = callee_shape {
+            if arg_vals.len() < fixed {
+                bail!("{callee_name} takes at least {fixed} argument(s), got {}", arg_vals.len());
+            }
+            let rest_elems: Vec<SsaId> = arg_vals.split_off(fixed);
+            let rest = if rest_elems.is_empty() {
+                self.emit_nil()?
+            } else {
+                let elem_ty = Type::join_all(
+                    rest_elems.iter()
+                        .map(|id| self.get_ssa_type(*id).map(|tr| tr.ty))
+                        .collect::<Result<Vec<Type>>>()?
+                        .iter());
+                let rest_dest = self.builder.fresh_ssa(
+                    &mut self.compilation_state.next_ssa_id, Type::list(elem_ty));
+                let rest_id = rest_dest.id;
+                let bb = self.current_block()?;
+                bb.emit(Instruction::MakeList { dest: rest_dest, elements: rest_elems });
+                rest_id
+            };
+            arg_vals.push(rest);
+        }
+
         let dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, return_type);
         let dest_id = dest.id;
         let bb = self.current_block()?;
-        bb.emit(Instruction::Call { dest, func: func_val, args: arg_vals });
+        bb.emit(Instruction::Call { dest, func: func_val, args: arg_vals, packed });
 
         Ok(dest_id)
     }
     
-    fn lower_primop(&mut self, prim_op: Operator, args: &[SExpr]) -> Result<SsaId> {
-        let arg_vals: Result<Vec<_>> = args.iter()
-            .map(|a| self.lower_expr(a))
-            .collect();
+    fn lower_primop(&mut self, prim_op: Operator, arg_vals: Vec<SsaId>, result_type: &TypeRep) -> Result<SsaId> {
 
-        let arg_vals = arg_vals?;
-
-        // Infer result type from operator and argument types
-        let arg_types: Vec<Type> = arg_vals.iter()
-            .map(|id| self.get_ssa_type(*id).map(|tr| tr.ty).unwrap_or(Type::Any))
-            .collect();
-
-        let result_type = prim_op.result_type_rep(&arg_types);
-        let dest = self.builder.fresh_ssa_with_rep(&mut self.compilation_state.next_ssa_id, result_type);
+        let dest = self.builder.fresh_ssa_with_rep(&mut self.compilation_state.next_ssa_id, result_type.clone());
         let dest_id = dest.id;
         let bb = self.current_block()?;
-        bb.emit(Instruction::PrimOp { dest: dest, op: prim_op, args: arg_vals });
+        bb.emit(Instruction::PrimOp { dest: dest, op: prim_op, args: arg_vals});
 
         Ok(dest_id)
     }
@@ -948,7 +1727,9 @@ fn is_binary_primop(op: Operator) -> bool {
     )
 }
 
-/// Lazily build a binary wrapper function for `op` and cache it on the namespace.
+/// Build a binary wrapper function for `op`. The caller caches the returned
+/// FunctionId on the method entry's `fallback` slot — the single owner of
+/// "the callable form of this operator" — so this runs once per operator.
 /// Wrapper shape:
 ///   fn primop_<op>(x: Any, y: Any) -> BoxedLispVal {
 ///     bb0:
@@ -959,25 +1740,43 @@ fn is_binary_primop(op: Operator) -> bool {
 /// Stays as an ORIGINAL (generic). When a monomorphizing caller resolves
 /// `param_fn_ids` to this wrapper, the specialization machinery clones it
 /// with concrete param types, and the PrimOp lowers to an inlinable instruction.
-fn get_or_create_primop_wrapper(namespace: &mut CompilationState, op: Operator) -> FunctionId {
-    if let Some(&id) = namespace.primop_wrappers.get(&op) {
-        return id;
+/// Get-or-create the arity-`n` all-Any wrapper for `op`, cached on the
+/// compilation state. Used by BOTH callable-value eta-expansion (binary
+/// primops referenced as values) and the dynamic-dispatch tier's
+/// `MethodBody::Intrinsic` rows (SP1 c2), so the two paths can't drift.
+pub(crate) fn intrinsic_wrapper(cs: &mut CompilationState, op: &Operator, arity: usize) -> FunctionId {
+    if let Some(fid) = cs.intrinsic_wrappers.get(&(*op, arity as u8)) {
+        return *fid;
     }
+    let fid = create_primop_wrapper(cs, op, arity);
+    // Callers reach the wrapper indirectly — as a closure value (the eta
+    // path MakeClosures it) or through runtime_method_dispatch, whose call
+    // ABI is (env, args…). Marking it a closure target here makes BOTH
+    // paths' clones get the env-first LLVM signature; without it a dispatch
+    // clone is declared env-less and the null env lands as its first real
+    // argument (found as a segfault on the first true dynamic intrinsic).
+    cs.closure_targets.insert(fid);
+    cs.intrinsic_wrappers.insert((*op, arity as u8), fid);
+    fid
+}
 
+fn create_primop_wrapper(namespace: &mut CompilationState, op: &Operator, arity: usize) -> FunctionId {
     let fn_id = FunctionId(namespace.next_function_id);
     namespace.next_function_id += 1;
 
-    let p0_id = SsaId(namespace.next_ssa_id); namespace.next_ssa_id += 1;
-    let p1_id = SsaId(namespace.next_ssa_id); namespace.next_ssa_id += 1;
-    let p0 = TypedValue::new(p0_id, Type::Any);
-    let p1 = TypedValue::new(p1_id, Type::Any);
+    let params: Vec<TypedValue> = (0..arity).map(|_| {
+        let id = SsaId(namespace.next_ssa_id); namespace.next_ssa_id += 1;
+        TypedValue::new(id, Type::Any)
+    }).collect();
+    let param_ids: Vec<SsaId> = params.iter().map(|p| p.id).collect();
 
-    let primop_result_ty = op.result_type_rep(&[Type::Any, Type::Any]);
+    let primop_result_ty = op.result_type_rep(&vec![Type::Any; arity]);
     let primop_dest_id = SsaId(namespace.next_ssa_id); namespace.next_ssa_id += 1;
     let primop_dest = TypedValue::with_rep(primop_dest_id, primop_result_ty.clone());
 
+    let op = op.clone();
     let mut instructions = vec![
-        Instruction::PrimOp { dest: primop_dest, op, args: vec![p0_id, p1_id] },
+        Instruction::PrimOp { dest: primop_dest, op, args: param_ids },
     ];
 
     // Originals return BoxedLispVal (uniform ptr ABI) — box scalar results before return.
@@ -999,15 +1798,15 @@ fn get_or_create_primop_wrapper(namespace: &mut CompilationState, op: Operator) 
 
     let func = Function {
         id: fn_id,
-        name: format!("primop_{:?}", op).to_lowercase(),
-        params: vec![p0, p1],
+        name: format!("primop_{:?}_{}", op, arity).to_lowercase(),
+        params,
         return_type: Type::Any,
         blocks: vec![bb],
         entry_block: BlockId(0),
         entry_point: false,
         lowered_ir: None,
+        variadic: false,
     };
     namespace.add_function(func);
-    namespace.primop_wrappers.insert(op, fn_id);
     fn_id
 }

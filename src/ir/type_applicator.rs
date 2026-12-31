@@ -1,9 +1,13 @@
 use std::collections::HashMap;
 use anyhow::{Context, Result, bail};
+use crate::ir::compilation_state::{CompilationState, SpecKey};
 use crate::ir::ir_types::SpecAbi;
+use crate::ir::namespaces::{Namespaces, CORE_NAMESPACE_NAME};
 
-use super::instructions::{Function, Instruction, CompilationState, SsaInfo, Terminator};
-use super::ir_types::{BlockId, FunctionId, Operator, Rep, SsaId, SpecKey, Type, TypeRep, TypedValue};
+use super::instructions::{Function, Instruction, SsaInfo, Terminator};
+use super::ir_types::{BlockId, FunctionId, Rep, SsaId, Type, TypeRep, TypedValue};
+#[cfg(test)]
+use super::ir_types::Operator;
 
 /// What it takes to move a value from one `(Type, Rep)` state to another.
 /// Returned by [`coerce`]; each variant maps 1:1 to an IR instruction (or none).
@@ -59,6 +63,7 @@ impl TypeApplicator {
     /// and normalize call args. Runs after analysis completes.
     pub fn rewrite_calls(
         ns: &mut CompilationState,
+        nss: &Namespaces,
         f: &mut Function,
         spec_cache: &HashMap<SpecKey, FunctionId>,
     ) {
@@ -68,14 +73,46 @@ impl TypeApplicator {
         for bb in &mut f.blocks {
             for i in &mut bb.instructions {
                 match i {
-                    Instruction::Call { func, args, dest } => {
+                    Instruction::Call { func, args, dest, packed } => {
                         if let Some(SsaInfo { function_id: Some(f_id), .. }) =
                             ns.lookup_ssa_info(func).cloned()
                         {
                             let original = ns.clone_origins.get(&f_id).copied().unwrap_or(f_id);
                             let is_self_recursive = original == self_original;
 
-                            if is_self_recursive {
+                            // Raw-shape call to a variadic callee: stays an
+                            // indirect Call so runtime_specialize_and_call
+                            // packs the rest args (mirrors the AI's gate).
+                            let raw_variadic_call = ns.functions.get(&original)
+                                .map(|of| of.variadic && !*packed)
+                                .unwrap_or(false);
+                            // DirectCall-to-self only when every arg FITS the
+                            // CURRENT function's param type. A widened
+                            // recursive arg with a PRECISE type — `(? VecSeq)`
+                            // into a VecSeq-specialized clone — must NOT be
+                            // forced into the clone: normalize_call_args would
+                            // turn the mismatch into a checked assert that
+                            // fails at runtime on the nil arm (the union says
+                            // nil genuinely flows). Those calls fall through to
+                            // the general arm: concrete args find their own
+                            // clone in the spec cache, abstract args stay an
+                            // indirect Call for runtime tag dispatch.
+                            // A bare `Any` arg is different: it means the AI
+                            // DECLINED to type it (recursion fixpoint — tak's
+                            // outer call takes inner recursive results), not
+                            // that a foreign type flows. Keep the DirectCall +
+                            // checked coercion there — the pre-gate behavior;
+                            // sending it dynamic cost tak 2× in the A/B.
+                            let self_call_fits = is_self_recursive
+                                && args.len() == f.params.len()
+                                && args.iter().zip(f.params.iter()).all(|(a, p)| {
+                                    let t = ns.lookup_ssa_type(a).cloned()
+                                        .unwrap_or(Type::Any);
+                                    t == Type::Any || t.is_subtype_of(p.ty())
+                                });
+                            if raw_variadic_call {
+                                // keep as-is
+                            } else if self_call_fits {
                                 let dead_ssa = *func;
                                 *i = Instruction::DirectCall {
                                     dest: dest.clone(),
@@ -120,6 +157,66 @@ impl TypeApplicator {
                                 if *clone_id != *func {
                                     *func = *clone_id;
                                 }
+                            }
+                        }
+                    },
+                    // Site of §9.2's static dispatch: re-run the same
+                    // deterministic resolution the abstract interpreter did;
+                    // a Function impl whose specialization was analyzed
+                    // becomes a DirectCall to that clone, an Intrinsic
+                    // becomes the PrimOp. Anything else stays a MethodCall —
+                    // the dynamic-dispatch boundary codegen handles.
+                    Instruction::MethodCall { dest, method, args } => {
+                        if let Some(entry) = nss.method_entry(*method) {
+                            let arg_types: Vec<Type> = args.iter()
+                                .map(|a| ns.lookup_ssa_type(a).cloned().unwrap_or(Type::Any))
+                                .collect();
+                            let fallback = entry.fallback;
+                            match entry.resolve(&arg_types) {
+                                crate::ir::method_table::Resolution::One(mi) => match &mi.body {
+                                    crate::ir::method_table::MethodBody::Function(fid) => {
+                                        if let Some(key) = SpecKey::for_concrete_call(
+                                            ns, *fid, args, SpecAbi::Canonical)
+                                        {
+                                            if let Some(clone_id) = spec_cache.get(&key) {
+                                                *i = Instruction::DirectCall {
+                                                    dest: dest.clone(),
+                                                    func: *clone_id,
+                                                    args: args.clone(),
+                                                };
+                                            }
+                                        }
+                                    }
+                                    crate::ir::method_table::MethodBody::Intrinsic(op) => {
+                                        *i = Instruction::PrimOp {
+                                            dest: dest.clone(),
+                                            op: *op,
+                                            args: args.clone(),
+                                        };
+                                    }
+                                },
+                                // Top-type impl (`extend-type Any …`): a
+                                // NoMethod with a registered fallback
+                                // rewrites to a DirectCall to the fallback's
+                                // clone for these arg types — mirrors the
+                                // One(Function) path, including the
+                                // concrete-args gate.
+                                crate::ir::method_table::Resolution::NoMethod => {
+                                    if let Some(fid) = fallback {
+                                        if let Some(key) = SpecKey::for_concrete_call(
+                                            ns, fid, args, SpecAbi::Canonical)
+                                        {
+                                            if let Some(clone_id) = spec_cache.get(&key) {
+                                                *i = Instruction::DirectCall {
+                                                    dest: dest.clone(),
+                                                    func: *clone_id,
+                                                    args: args.clone(),
+                                                };
+                                            }
+                                        }
+                                    }
+                                }
+                                _ => {}
                             }
                         }
                     },
@@ -267,18 +364,21 @@ impl TypeApplicator {
         Ok(())
     }
 
-    /// Insert `Coerce(Int → Float)` on the Int operands of a mixed-numeric
-    /// arithmetic/comparison PrimOp, so codegen sees homogeneous Float operands
-    /// and the abstract `Numeric` constraint never reaches it. Only statically
-    /// known `Int` operands are coerced; `Any`/`BoxedLispVal` operands are left
-    /// for codegen's unbox path (`get_float_operand`). Any non-mixed op (all Int,
-    /// all Float) is untouched — this is why all-Int programs' IR is unchanged.
+    /// Site 3 of the method-table funnel: coerce a PrimOp's arguments to the
+    /// dispatch tuple of the impl they can reach by numeric widening
+    /// (`MethodEntry::coercion_target`), so codegen sees homogeneous operands
+    /// and the abstract `Numeric` constraint never reaches it. For the
+    /// operator core this reproduces the old hardcoded rule exactly: only a
+    /// mixed known-Int/known-Float arithmetic or comparison op has a target
+    /// (the all-Float tuple); homogeneous ops have nothing to coerce, and
+    /// `Any` operands are left for codegen's unbox path (`get_float_operand`).
+    /// Ops with no method entry (no surface name) are untouched.
     ///
     /// Ordering: runs after `apply_types` (operand types are final) and before
     /// `normalize_call_args` (so a coerced arg's Float type is what call-boundary
     /// logic sees). Mirrors `normalize_call_args`' collect-then-apply-in-reverse
     /// shape to keep instruction indices valid while inserting.
-    pub fn insert_numeric_coercions(cs: &mut CompilationState, f: &mut Function) {
+    pub fn insert_numeric_coercions(cs: &mut CompilationState, nss: &Namespaces, f: &mut Function) {
         struct CoercionFixup {
             block_idx: usize,
             instr_idx: usize,
@@ -290,38 +390,32 @@ impl TypeApplicator {
         for (block_idx, bb) in f.blocks.iter().enumerate() {
             for (instr_idx, instr) in bb.instructions.iter().enumerate() {
                 let Instruction::PrimOp { op, args, .. } = instr else { continue };
-                if !matches!(op,
-                    Operator::Add | Operator::Sub | Operator::Mul | Operator::Div | Operator::Mod
-                    | Operator::Lt | Operator::Gt | Operator::Le | Operator::Ge)
-                {
-                    continue;
-                }
+                let Some(entry) = op.name()
+                    .and_then(|n| nss.resolve_fqs(CORE_NAMESPACE_NAME, n))
+                    .and_then(|id| nss.method_entry(id))
+                else { continue };
 
                 let arg_types: Vec<Type> = args.iter()
                     .map(|a| cs.lookup_ssa_type(a).cloned().unwrap_or(Type::Any))
                     .collect();
 
-                // Coerce only when operands actually mix a known Float with a
-                // known Int. Homogeneous ops (all Int, all Float) need nothing.
-                let has_float = arg_types.iter().any(|t| matches!(t, Type::Float));
-                let has_int = arg_types.iter().any(|t| matches!(t, Type::Int));
-                if !(has_float && has_int) {
-                    continue;
-                }
+                let Some(target) = entry.coercion_target(&arg_types) else { continue };
 
                 let mut coercions = Vec::new();
                 let mut new_args = args.clone();
                 let mut changed = false;
 
                 for (i, arg_ssa) in args.iter().enumerate() {
-                    // Leave Float as-is; Any/BoxedLispVal are codegen's unbox job.
-                    if !matches!(arg_types[i], Type::Int) {
+                    // Only positions the target actually WIDENS (the same
+                    // Int → Float rule `coercion_target` matched on); args
+                    // already subtyping their slot stay untouched, and
+                    // Any/boxed operands remain codegen's unbox job.
+                    if !(arg_types[i] == Type::Int && target[i] == Type::Float) {
                         continue;
                     }
-                    // Int → Float, both native: always the widening action.
                     let Ok(CoerceAction::Coerce { from, to }) = coerce(
                         &TypeRep { ty: arg_types[i].clone(), rep: Rep::Native },
-                        &TypeRep { ty: Type::Float, rep: Rep::Native })
+                        &TypeRep { ty: target[i].clone(), rep: Rep::Native })
                     else { continue };
                     let coerced_id = SsaId(cs.next_ssa_id);
                     cs.next_ssa_id += 1;
@@ -539,8 +633,10 @@ impl TypeApplicator {
         }
     }
 
-    /// Lower every `TypeAssert` into a concrete instruction so it never reaches
-    /// codegen (§7.3 of the type-annotations proposal). `Rep::canonical` is the
+    /// Lower every `TypeAssert` — and every `Narrow`, which by this point is
+    /// just an assert whose expected type inference computed from the branch
+    /// polarity — into a concrete instruction so neither reaches codegen
+    /// (§7.3 of the type-annotations proposal). `Rep::canonical` is the
     /// representation discriminator — `Native` for unboxed scalars, `Boxed` for
     /// every pointer type (`Any`, `String`, `List`, …). A representation change
     /// happens iff `value` and `dest` disagree on it (resolved via `coerce`):
@@ -562,7 +658,8 @@ impl TypeApplicator {
 
         for (bi, bb) in f.blocks.iter().enumerate() {
             for (ii, instr) in bb.instructions.iter().enumerate() {
-                if let Instruction::TypeAssert { dest, value, .. } = instr {
+                if let Instruction::TypeAssert { dest, value, .. }
+                     | Instruction::Narrow { dest, value, .. } = instr {
                     let vty = ns.lookup_ssa_type(value).cloned().unwrap_or(Type::Any);
                     let dty = ns.lookup_ssa_type(&dest.id).cloned().unwrap_or(dest.ty.ty.clone());
                     let action = match coerce(
@@ -633,7 +730,8 @@ impl TypeApplicator {
             let empty_blocks: HashMap<BlockId, BlockId> = HashMap::new();
             for bb in &mut f.blocks {
                 bb.instructions.retain(|i| match i {
-                    Instruction::TypeAssert { dest, .. } => !resolved.contains_key(&dest.id),
+                    Instruction::TypeAssert { dest, .. }
+                    | Instruction::Narrow { dest, .. } => !resolved.contains_key(&dest.id),
                     _ => true,
                 });
                 for i in &mut bb.instructions {
@@ -703,6 +801,7 @@ impl TypeApplicator {
     /// entry functions and clones get full rewrite_calls + apply_types.
     pub fn apply_all(
         ns: &mut CompilationState,
+        nss: &Namespaces,
         spec_cache: &HashMap<SpecKey, FunctionId>,
     ) -> Result<()> {
         let func_ids: Vec<FunctionId> = ns.functions.keys().copied().collect();
@@ -714,9 +813,9 @@ impl TypeApplicator {
 
             if is_entry || is_clone {
                 let mut function = ns.functions.get(&func_id).unwrap().clone();
-                Self::rewrite_calls(ns, &mut function, spec_cache);
+                Self::rewrite_calls(ns, nss, &mut function, spec_cache);
                 Self::apply_types(ns, &mut function, SpecAbi::Canonical);
-                Self::insert_numeric_coercions(ns, &mut function);
+                Self::insert_numeric_coercions(ns, nss, &mut function);
                 Self::normalize_call_args(ns, &mut function)?;
                 Self::lower_type_asserts(ns, &mut function)?;
                 ns.functions.insert(func_id, function);
@@ -759,6 +858,7 @@ mod lower_type_asserts_tests {
             entry_block: BlockId(0),
             entry_point: false,
             lowered_ir: None,
+            variadic: false,
         }
     }
 
@@ -840,6 +940,7 @@ mod lower_type_asserts_tests {
             entry_block: BlockId(0),
             entry_point: false,
             lowered_ir: None,
+            variadic: false,
         }
     }
 
@@ -862,7 +963,7 @@ mod lower_type_asserts_tests {
             SsaId(2),
         );
 
-        TypeApplicator::insert_numeric_coercions(&mut ns, &mut f);
+        TypeApplicator::insert_numeric_coercions(&mut ns, &Namespaces::new_default(), &mut f);
 
         let instrs = &f.blocks[0].instructions;
         assert_eq!(instrs.len(), 2, "expected Coerce + Add");
@@ -903,7 +1004,7 @@ mod lower_type_asserts_tests {
             SsaId(2),
         );
 
-        TypeApplicator::insert_numeric_coercions(&mut ns, &mut f);
+        TypeApplicator::insert_numeric_coercions(&mut ns, &Namespaces::new_default(), &mut f);
 
         assert_eq!(f.blocks[0].instructions.len(), 1, "no coercion for a homogeneous op");
         assert!(matches!(&f.blocks[0].instructions[0],

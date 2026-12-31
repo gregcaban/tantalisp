@@ -1,9 +1,11 @@
 use anyhow::{anyhow, Result};
+use crate::ir::compilation_state::CompilationState;
 use crate::ir::ir_types::SpecAbi;
+use crate::ir::namespaces::Namespaces;
 
 use super::abstract_interpreter::AbstractInterpreter;
 use super::constraint_solver::ConstraintSolver;
-use super::instructions::{Instruction, CompilationState};
+use super::instructions::{Instruction};
 use super::ir_types::{FunctionId, Type};
 use super::type_applicator::TypeApplicator;
 
@@ -12,13 +14,16 @@ use super::type_applicator::TypeApplicator;
 /// Pass 1: Forward analysis — recursive from entry function (via AbstractInterpreter)
 /// Pass 2: Backward constraint solving — refine uncalled functions from operator usage
 /// Pass 3: Apply types to IR — rewrite calls, insert Box/Unbox, remove redundant boxes
-pub fn infer_namespace(namespace: &mut CompilationState) -> Result<()> {
+///
+/// `nss` is read-only: the method table (§8.3's three inference sites) lives
+/// there, and the pipeline consults it but never mutates it.
+pub fn infer_namespace(cs: &mut CompilationState, nss: &Namespaces) -> Result<()> {
     // Pre-pass: track MakeClosure instructions for function identity propagation
-    track_closures(namespace)?;
+    track_closures(cs)?;
 
     // Passes 1+2: Forward + backward analysis
     let spec_cache = {
-        let mut ai = AbstractInterpreter::new(namespace);
+        let mut ai = AbstractInterpreter::new(cs, nss);
 
         // Pass 1: Forward analysis (recursive from entry function)
         if let Some(entry_fn_id) = ai.cs.entry_fn_id {
@@ -38,16 +43,16 @@ pub fn infer_namespace(namespace: &mut CompilationState) -> Result<()> {
     }; // ai drops here, releasing &mut namespace
 
     // Pass 3: Apply types to IR
-    TypeApplicator::apply_all(namespace, &spec_cache)?;
+    TypeApplicator::apply_all(cs, nss, &spec_cache)?;
 
     Ok(())
 }
 
-fn track_closures(namespace: &mut CompilationState) -> Result<()> {
-    let func_ids: Vec<_> = namespace.functions.keys().copied().collect();
+fn track_closures(cs: &mut CompilationState) -> Result<()> {
+    let func_ids: Vec<_> = cs.functions.keys().copied().collect();
 
     for func_id in &func_ids {
-        let f = namespace.functions.get(func_id)
+        let f = cs.functions.get(func_id)
             .ok_or(anyhow!("track_closures: FunctionId: {} not found!", func_id))?;
 
         let closures: Vec<_> = f.blocks.iter()
@@ -63,16 +68,16 @@ fn track_closures(namespace: &mut CompilationState) -> Result<()> {
         let creator_id = f.id;
 
         for (dest_id, dest_ty, func) in closures {
-            let func_type = namespace.lookup_global_fn_id(func)
+            let func_type = cs.lookup_global_fn_id(func)
                 .map(|b| b.ty.clone())
                 .or_else(|| {
-                    namespace.functions.get(&func).map(|fn_def| fn_def.get_type())
+                    cs.functions.get(&func).map(|fn_def| fn_def.get_type())
                 })
                 .unwrap_or(dest_ty);
 
-            namespace.add_ssa_info(dest_id, func_type, Some(func));
-            namespace.add_lambda_creator(func, creator_id);
-            namespace.closure_targets.insert(func);
+            cs.add_ssa_info(dest_id, func_type, Some(func));
+            cs.add_lambda_creator(func, creator_id);
+            cs.closure_targets.insert(func);
         }
     }
     Ok(())
@@ -95,7 +100,7 @@ fn backward_refine(ai: &mut AbstractInterpreter) -> Result<()> {
             !ai.cs.has_specialization_of(**id)
         })
         .filter_map(|(id, f)| {
-            ConstraintSolver::solve_function(f).map(|params| (*id, params))
+            ConstraintSolver::solve_function(f, ai.nss).map(|params| (*id, params))
         })
         // Only specialize when ALL params are concrete — partial specializations
         // (with Any remaining) can create bad clones for HOFs with recursion
@@ -125,7 +130,7 @@ mod type_inference_tests {
     /// which keeps them stable when unrelated lowering changes renumber things.
     fn inferred_dests(source: &str) -> Vec<TypeRep> {
         let mut ir = source_to_ir(source).expect("lowering failed");
-        infer_namespace(&mut ir).expect("inference failed");
+        infer_namespace(&mut ir, &Namespaces::new_default()).expect("inference failed");
 
         ir.functions.values()
             .flat_map(|f| f.blocks.iter())
@@ -193,7 +198,7 @@ mod type_inference_tests {
         let mut ir = source_to_ir(source).expect("Failed to get IR");
         println!("\nBEFORE type inference:\n{}", ir);
 
-        infer_namespace(&mut ir).expect("Type inference failed");
+        infer_namespace(&mut ir, &Namespaces::new_default()).expect("Type inference failed");
 
         println!("\nAFTER type inference:\n{}", ir);
 
@@ -223,7 +228,7 @@ mod type_inference_tests {
         let mut ir = source_to_ir(source).expect("Failed to get IR");
         println!("\nBEFORE:\n{}", ir);
 
-        infer_namespace(&mut ir).expect("Type inference failed");
+        infer_namespace(&mut ir, &Namespaces::new_default()).expect("Type inference failed");
 
         println!("\nAFTER:\n{}", ir);
 
@@ -244,7 +249,7 @@ mod type_inference_tests {
 
         let mut ir = source_to_ir(source).expect("Failed");
 
-        infer_namespace(&mut ir).expect("Inference failed");
+        infer_namespace(&mut ir, &Namespaces::new_default()).expect("Inference failed");
 
         let clone = find_specialized_function(&ir, 2, &[Type::Int, Type::Int])
             .expect("Couldn't find specialized clone");
@@ -272,7 +277,7 @@ mod type_inference_tests {
 
         let mut ir = source_to_ir(source).expect("Failed");
 
-        infer_namespace(&mut ir).expect("Inference failed");
+        infer_namespace(&mut ir, &Namespaces::new_default()).expect("Inference failed");
 
         // With recursive analysis, a clone is created even for 0-param functions
         let clone = ir.functions.values()
@@ -300,7 +305,7 @@ mod type_inference_tests {
 
         let mut ir = source_to_ir(source).expect("Failed");
 
-        infer_namespace(&mut ir).expect("Inference failed");
+        infer_namespace(&mut ir, &Namespaces::new_default()).expect("Inference failed");
 
         let clone = find_specialized_function(&ir, 1, &[Type::Bool])
             .expect("Couldn't find specialized clone");
@@ -319,7 +324,7 @@ mod type_inference_tests {
         let mut ir = source_to_ir(source).expect("Failed");
         println!("\nBEFORE:\n{}", ir);
 
-        infer_namespace(&mut ir).expect("Inference failed");
+        infer_namespace(&mut ir, &Namespaces::new_default()).expect("Inference failed");
 
         println!("\nAFTER:\n{}", ir);
 
@@ -358,7 +363,7 @@ mod type_inference_tests {
 
         let mut ir = source_to_ir(source).expect("Failed");
 
-        infer_namespace(&mut ir).expect("Inference failed");
+        infer_namespace(&mut ir, &Namespaces::new_default()).expect("Inference failed");
 
         println!("\nAFTER backward inference:\n{}", ir);
 
@@ -396,7 +401,7 @@ mod type_inference_tests {
 
         let mut ir = source_to_ir(source).expect("Failed");
 
-        infer_namespace(&mut ir).expect("Inference failed");
+        infer_namespace(&mut ir, &Namespaces::new_default()).expect("Inference failed");
 
         // Find the original (not a clone)
         let apply_fn = ir.functions.values()
@@ -422,7 +427,7 @@ mod type_inference_tests {
 
         let mut ir = source_to_ir(source).expect("Failed");
 
-        infer_namespace(&mut ir).expect("Inference failed");
+        infer_namespace(&mut ir, &Namespaces::new_default()).expect("Inference failed");
 
         let identity_fn = find_function_with_params(&ir, 1).expect("Couldn't find function");
 
@@ -446,7 +451,7 @@ mod type_inference_tests {
         let mut ir = source_to_ir(source).expect("Failed");
         println!("\nBEFORE:\n{}", ir);
 
-        infer_namespace(&mut ir).expect("Inference failed");
+        infer_namespace(&mut ir, &Namespaces::new_default()).expect("Inference failed");
 
         println!("\nAFTER:\n{}", ir);
 
@@ -480,7 +485,7 @@ mod type_inference_tests {
 
         let mut ir = source_to_ir(source).expect("Failed");
 
-        infer_namespace(&mut ir).expect("Inference failed");
+        infer_namespace(&mut ir, &Namespaces::new_default()).expect("Inference failed");
 
         let fact_clone = find_specialized_function(&ir, 1, &[Type::Int])
             .expect("Couldn't find specialized factorial clone");
@@ -504,7 +509,7 @@ mod type_inference_tests {
 
         let mut ir = source_to_ir(source).expect("Failed");
 
-        infer_namespace(&mut ir).expect("Inference failed");
+        infer_namespace(&mut ir, &Namespaces::new_default()).expect("Inference failed");
 
         let original = ir.functions.values()
             .find(|f| f.params.len() == 2 && !f.is_entry_point()
@@ -540,7 +545,7 @@ mod type_inference_tests {
 
         let mut ir = source_to_ir(source).expect("Failed");
 
-        infer_namespace(&mut ir).expect("Inference failed");
+        infer_namespace(&mut ir, &Namespaces::new_default()).expect("Inference failed");
 
         let original = ir.functions.values()
             .find(|f| f.params.len() == 1 && !f.is_entry_point()
@@ -568,7 +573,7 @@ mod type_inference_tests {
 
         let mut ir = source_to_ir(source).expect("Failed");
 
-        infer_namespace(&mut ir).expect("Inference failed");
+        infer_namespace(&mut ir, &Namespaces::new_default()).expect("Inference failed");
 
         let clone = find_specialized_function(&ir, 1, &[Type::Int])
             .expect("Couldn't find factorial clone");
@@ -604,7 +609,7 @@ mod type_inference_tests {
 
         let mut ir = source_to_ir(source).expect("Failed");
 
-        infer_namespace(&mut ir).expect("Inference failed");
+        infer_namespace(&mut ir, &Namespaces::new_default()).expect("Inference failed");
 
         let int_int_clones: Vec<_> = ir.functions.values()
             .filter(|f| f.params.len() == 2 && !f.is_entry_point()
@@ -731,7 +736,7 @@ mod type_inference_tests {
 
         let mut ir = source_to_ir(source).expect("Failed");
 
-        infer_namespace(&mut ir).expect("Inference failed");
+        infer_namespace(&mut ir, &Namespaces::new_default()).expect("Inference failed");
 
         let clone_returns: Vec<_> = ir.functions.values()
             .filter(|f| ir.clone_origins.contains_key(&f.id))
@@ -760,7 +765,7 @@ mod type_inference_tests {
 
         let mut ir = source_to_ir(source).expect("Failed");
 
-        infer_namespace(&mut ir).expect("Inference failed");
+        infer_namespace(&mut ir, &Namespaces::new_default()).expect("Inference failed");
 
         let clone_returns: Vec<_> = ir.functions.values()
             .filter(|f| ir.clone_origins.contains_key(&f.id))
@@ -789,7 +794,7 @@ mod type_inference_tests {
 
         let mut ir = source_to_ir(source).expect("Failed");
 
-        infer_namespace(&mut ir).expect("Inference failed");
+        infer_namespace(&mut ir, &Namespaces::new_default()).expect("Inference failed");
 
         let clone_ids: Vec<_> = ir.functions.values()
             .filter(|f| ir.clone_origins.contains_key(&f.id))
@@ -840,7 +845,7 @@ mod type_inference_tests {
 
         let mut ir = source_to_ir(source).expect("Failed");
 
-        infer_namespace(&mut ir).expect("Inference should terminate, not diverge");
+        infer_namespace(&mut ir, &Namespaces::new_default()).expect("Inference should terminate, not diverge");
 
         // And it degrades to an erased element rather than shipping whatever
         // depth the last round happened to reach.
@@ -875,7 +880,7 @@ mod type_inference_tests {
 
         let mut ir = source_to_ir(source).expect("Failed");
 
-        infer_namespace(&mut ir).expect("Inference failed");
+        infer_namespace(&mut ir, &Namespaces::new_default()).expect("Inference failed");
 
         let bottom_element_params: Vec<_> = ir.functions.values()
             .flat_map(|f| f.params.iter().map(move |p| (f.id, p.ty().clone())))
@@ -901,7 +906,7 @@ mod type_inference_tests {
 
         let mut ir = source_to_ir(source).expect("Failed");
 
-        infer_namespace(&mut ir).expect("Inference failed");
+        infer_namespace(&mut ir, &Namespaces::new_default()).expect("Inference failed");
 
         let clone = find_specialized_function(&ir, 1, &[Type::Int])
             .expect("Couldn't find sum-to clone");
@@ -927,7 +932,7 @@ mod type_inference_tests {
 
         let mut ir = source_to_ir(source).expect("Failed");
 
-        infer_namespace(&mut ir).expect("Inference failed");
+        infer_namespace(&mut ir, &Namespaces::new_default()).expect("Inference failed");
 
         // All three should have Int specializations
         let square_clone = find_specialized_function(&ir, 1, &[Type::Int]);
@@ -960,7 +965,7 @@ mod type_inference_tests {
 
         let mut ir = source_to_ir(source).expect("Failed");
 
-        infer_namespace(&mut ir).expect("Inference failed");
+        infer_namespace(&mut ir, &Namespaces::new_default()).expect("Inference failed");
 
         let clone = find_specialized_function(&ir, 1, &[Type::Int])
             .expect("Couldn't find countdown clone");
@@ -992,7 +997,7 @@ mod type_inference_tests {
 
         let mut ir = source_to_ir(source).expect("Failed");
 
-        infer_namespace(&mut ir).expect("Inference failed");
+        infer_namespace(&mut ir, &Namespaces::new_default()).expect("Inference failed");
 
         // Check all function params
         for (id, f) in &ir.functions {
@@ -1033,7 +1038,7 @@ mod type_inference_tests {
 
         let mut ir = source_to_ir(source).expect("Failed");
 
-        infer_namespace(&mut ir).expect("Inference failed");
+        infer_namespace(&mut ir, &Namespaces::new_default()).expect("Inference failed");
 
         // Backward inference should NOT create a clone (partial specialization guard).
         // However, create_dispatch_clones triggers analyze_function with all-Any params,
@@ -1062,7 +1067,7 @@ mod type_inference_tests {
 
         let mut ir = source_to_ir(source).expect("Failed");
 
-        infer_namespace(&mut ir).expect("Inference failed");
+        infer_namespace(&mut ir, &Namespaces::new_default()).expect("Inference failed");
 
         // Exactly one [Int, Int] clone from forward analysis
         let clones: Vec<_> = ir.functions.values()
@@ -1088,7 +1093,7 @@ mod type_inference_tests {
 
         let mut ir = source_to_ir(source).expect("Failed");
 
-        infer_namespace(&mut ir).expect("Inference failed");
+        infer_namespace(&mut ir, &Namespaces::new_default()).expect("Inference failed");
 
         // No function should have Bottom params
         for (id, f) in &ir.functions {
@@ -1099,4 +1104,125 @@ mod type_inference_tests {
         }
     }
 
+    // ========================================================================
+    // Phase M acceptance gate (§8.5): arithmetic IR must be unchanged by the
+    // method-table funnel. Structural snapshot: one native PrimOp, no global
+    // load, no call, no coercion — for both the Int and the Float flavor.
+    // ========================================================================
+
+    /// Lower + infer with the SAME Namespaces instance, as `lower_to_ir` does.
+    fn full_pipeline(source: &str) -> CompilationState {
+        let mut cs = CompilationState::new();
+        let tokens = tokenize(source).expect("tokenize failed");
+        let mut ns = Namespaces::new_default();
+        let ast = parse(&tokens[..], &ns).expect("parse failed");
+        IrLoweringContext::new(&mut cs, &mut ns).lower_program(&ast).expect("lowering failed");
+        infer_namespace(&mut cs, &ns).expect("inference failed");
+        cs
+    }
+
+    fn entry_instrs(cs: &CompilationState) -> Vec<&Instruction> {
+        cs.functions.values()
+            .find(|f| f.is_entry_point())
+            .expect("entry function must exist")
+            .blocks.iter()
+            .flat_map(|bb| bb.instructions.iter())
+            .collect()
+    }
+
+    #[test]
+    fn acceptance_homogeneous_arithmetic_is_one_native_primop() {
+        for (src, want_ty) in [("(+ 1 2)", Type::Int), ("(+ 1.5 2.5)", Type::Float)] {
+            let cs = full_pipeline(src);
+            let instrs = entry_instrs(&cs);
+
+            let prim_dests: Vec<_> = instrs.iter()
+                .filter_map(|i| match i {
+                    Instruction::PrimOp { dest, op, .. } => Some((*op, dest.ty.clone())),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(prim_dests.len(), 1, "`{src}` must emit exactly one PrimOp");
+            assert_eq!(prim_dests[0].0, crate::ir::ir_types::Operator::Add);
+            assert_eq!(prim_dests[0].1, TypeRep::new(want_ty.clone(), Rep::Native),
+                "`{src}` result must stay a native scalar");
+
+            assert!(!instrs.iter().any(|i| matches!(i,
+                Instruction::LoadGlobal { .. } | Instruction::Call { .. } | Instruction::Coerce { .. })),
+                "`{src}` must not load, call, or coerce — got {instrs:?}");
+        }
+    }
+
+    // --- Phase R2: typed field access must SURVIVE inference -----------------
+
+    fn all_instrs(cs: &CompilationState) -> Vec<&Instruction> {
+        cs.functions.values()
+            .flat_map(|f| f.blocks.iter())
+            .flat_map(|bb| bb.instructions.iter())
+            .collect()
+    }
+
+    #[test]
+    fn typed_field_access_stays_a_record_get_through_apply_all() {
+        // The R2 claim: `(.x p)` on a Record-typed param is a raw typed load
+        // end-to-end — apply_all must not degrade it, and the declared field
+        // type must survive as Int^boxed on the dest.
+        let cs = full_pipeline(
+            "(deftype Point [x@Int y@Int]) (def f (fn [p@Point] (.x p))) (f (Point 1 2))");
+        let instrs = all_instrs(&cs);
+
+        let gets: Vec<_> = instrs.iter().filter_map(|i| match i {
+            Instruction::RecordGet { dest, .. } => Some(dest.ty.clone()),
+            _ => None,
+        }).collect();
+        assert!(!gets.is_empty(), "the typed RecordGet must survive inference");
+        assert!(gets.iter().any(|tr| tr.ty == Type::Int && tr.rep == Rep::Boxed),
+            "the declared field type must survive as Int^boxed, got {gets:?}");
+
+        assert!(!instrs.iter().any(|i| matches!(i,
+            Instruction::PrimOp { op: crate::ir::ir_types::Operator::RecordGetDyn, .. })),
+            "the typed path must never fall back to the dynamic accessor");
+    }
+
+    #[test]
+    fn constructor_call_specializes_and_keeps_make_record() {
+        // (Point 1 2) with static Int args becomes a DirectCall to a clone
+        // whose body is still one MakeRecord with a Record-typed dest.
+        let cs = full_pipeline("(deftype Point [x@Int y@Int]) (Point 1 2)");
+        let instrs = all_instrs(&cs);
+
+        let makes: Vec<_> = instrs.iter().filter_map(|i| match i {
+            Instruction::MakeRecord { dest, .. } => Some(dest.ty.ty.clone()),
+            _ => None,
+        }).collect();
+        assert!(makes.iter().all(|t| matches!(t, Type::Record { .. })),
+            "MakeRecord dests must stay Record-typed, got {makes:?}");
+        assert!(instrs.iter().any(|i| matches!(i, Instruction::DirectCall { .. })),
+            "the statically-typed constructor call must monomorphize to a DirectCall");
+    }
+
+    #[test]
+    fn acceptance_mixed_arithmetic_coerces_exactly_the_int_operand() {
+        let cs = full_pipeline("(+ 1 2.5)");
+        let instrs = entry_instrs(&cs);
+
+        let coercions: Vec<_> = instrs.iter()
+            .filter_map(|i| match i {
+                Instruction::Coerce { from, to, .. } => Some((from.clone(), to.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(coercions, vec![(Type::Int, Type::Float)],
+            "the Int operand alone must widen to Float");
+
+        let prim_dest = instrs.iter()
+            .find_map(|i| match i {
+                Instruction::PrimOp { dest, .. } => Some(dest.ty.clone()),
+                _ => None,
+            })
+            .expect("mixed add must stay a PrimOp");
+        assert_eq!(prim_dest, TypeRep::new(Type::Float, Rep::Native));
+        assert!(!instrs.iter().any(|i| matches!(i,
+            Instruction::LoadGlobal { .. } | Instruction::Call { .. })));
+    }
 }

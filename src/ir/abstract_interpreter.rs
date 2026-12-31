@@ -1,9 +1,12 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use anyhow::{anyhow, bail, Result};
-use crate::ir::ir_types::{SpecAbi, TypeRep};
+use crate::ir::compilation_state::{CompilationState, SpecKey};
+use crate::ir::ir_types::{Operator, SpecAbi, TypeRep};
+use crate::ir::method_table::Resolution;
+use crate::ir::namespaces::{Namespaces, CORE_NAMESPACE_NAME};
 
-use super::instructions::{BasicBlock, Function, Instruction, CompilationState, SsaInfo, Terminator};
-use super::ir_types::{BlockId, FunctionId, Rep, SsaId, SpecKey, Type};
+use super::instructions::{BasicBlock, Function, Instruction, SsaInfo, Terminator};
+use super::ir_types::{BlockId, FunctionId, Rep, SsaId, Type};
 
 const MAX_ITERATIONS: usize = 1000;
 
@@ -49,13 +52,16 @@ impl AnalysisState {
 
 pub(crate) struct AbstractInterpreter<'n> {
     pub(crate) cs: &'n mut CompilationState,
+    /// Read-only: the method table (site 1 of the funnel) lives here.
+    pub(crate) nss: &'n Namespaces,
     specs: HashMap<SpecKey, AnalysisState>,
 }
 
 impl<'n> AbstractInterpreter<'n> {
-    pub fn new(cs: &'n mut CompilationState) -> Self {
+    pub fn new(cs: &'n mut CompilationState, nss: &'n Namespaces) -> Self {
         Self {
             cs,
+            nss,
             specs: HashMap::new()
         }
     }
@@ -444,9 +450,53 @@ impl<'n> AbstractInterpreter<'n> {
         Ok(type_changed)
     }
 
+    /// Site 1 of the method-table funnel: "what does this operator do with
+    /// these types?" is answered by the resolved method impl. `Intrinsic`
+    /// impls delegate back to the operator's own typing rule (a return type is
+    /// a *function* of the arg types — `(first xs)` projects the element type —
+    /// which a per-tuple constant cannot express), so the operator core is
+    /// behavior-preserving by construction. A `Function` impl (Phase P's
+    /// `extend-type`) contributes its declared return type. `Unresolved`,
+    /// no entry, or an unnamed operator → the operator rule, exactly as
+    /// before the table existed. `Ambiguous` also falls back for now; it
+    /// becomes a compile error when user registration exists.
+    fn method_result_type(&self, op: &Operator, arg_types: &[Type]) -> Type {
+        if let Some(entry) = op.name()
+            .and_then(|n| self.nss.resolve_fqs(CORE_NAMESPACE_NAME, n))
+            .and_then(|id| self.nss.method_entry(id))
+        {
+            if let Resolution::One(mi) = entry.resolve(arg_types) {
+                return mi.result_type_rep(arg_types).ty;
+            }
+        }
+        op.result_type(arg_types)
+    }
+
     fn infer_instruction(&mut self, i: &Instruction, _bb: &BasicBlock) -> Result<TypeRep> {
         let ty = self.infer_instruction_type(i, _bb)?;
-        let rep = i.dest_rep(&ty);
+        let rep = match i {
+            // A MethodCall resolving to an Intrinsic row IS that operator —
+            // the applicator rewrites it to the PrimOp — so the dest rep must
+            // be the OPERATOR's contract, not MethodCall's canonical default
+            // (the poly collection ops return boxed ptrs; canonical Int^Native
+            // for a `count` dest would misread the pointer as an integer).
+            Instruction::MethodCall { method, args, .. } => {
+                let arg_types: Vec<Type> = args.iter()
+                    .map(|a| self.cs.lookup_ssa_type(a).cloned().unwrap_or(Type::Any))
+                    .collect();
+                match self.nss.method_entry(*method).map(|e| e.resolve(&arg_types)) {
+                    Some(Resolution::One(mi)) => {
+                        if let crate::ir::method_table::MethodBody::Intrinsic(op) = &mi.body {
+                            op.dest_rep(&ty)
+                        } else {
+                            i.dest_rep(&ty)
+                        }
+                    }
+                    _ => i.dest_rep(&ty),
+                }
+            }
+            _ => i.dest_rep(&ty),
+        };
         Ok(TypeRep {ty, rep})
     }
 
@@ -459,7 +509,7 @@ impl<'n> AbstractInterpreter<'n> {
                                             .map(|a| self.cs.lookup_ssa_type(a).unwrap_or(&Type::Any))
                                             .cloned()
                                             .collect();
-                Ok(op.result_type(&arg_types))
+                Ok(self.method_result_type(op, &arg_types))
             },
             Instruction::LoadGlobal { dest, sym_id, expected_type } => {
                 if let Some(bnd) = self.cs.lookup_global_binding(sym_id).cloned() {
@@ -472,6 +522,69 @@ impl<'n> AbstractInterpreter<'n> {
             // Captured vals are always boxed at runtime: (Any, Boxed).
             // type_applicator will inject Unbox if downstream usage needs a refined type
             Instruction::LoadCapture { .. } => Ok(Type::Any),
+            // THE static-dispatch decision point (§9.2): a protocol call with
+            // resolvable argument types analyzes the chosen impl like any
+            // DirectCall — the caller sees the impl's INFERRED return type
+            // (which may be more specific than the declared contract, the
+            // §4.2 property). EVERY other outcome keeps the declared return
+            // and stays a dynamic-dispatch boundary — including NoMethod and
+            // Ambiguous. Bailing here is NOT an option: an error thrown
+            // mid-analyze_function leaves a half-analyzed clone in the
+            // persistent specialization cache, and the next line reuses the
+            // poisoned clone (found the hard way — a failed `(dyn 7)` then
+            // extend-type then retry called a stale clone with the wrong
+            // return ABI). runtime_method_dispatch reports the miss
+            // gracefully with the same "no method …" message.
+            Instruction::MethodCall { method, args, .. } => {
+                let arg_types: Vec<Type> = args.iter()
+                    .map(|a| self.cs.lookup_ssa_type(a).cloned().unwrap_or(Type::Any))
+                    .collect();
+                let entry = self.nss.method_entry(*method)
+                    .ok_or_else(|| anyhow!("MethodCall to unknown method {method}"))?;
+                let fallback = entry.fallback;
+                match entry.resolve(&arg_types) {
+                    Resolution::One(mi) => match &mi.body {
+                        crate::ir::method_table::MethodBody::Function(fid) => {
+                            let fid = *fid;
+                            let arg_fn_ids: Vec<Option<FunctionId>> = args.iter()
+                                .map(|a| self.cs.lookup_ssa_info(a).and_then(|i| i.function_id))
+                                .collect();
+                            self.analyze_function(fid, &arg_types, &arg_fn_ids, SpecAbi::Canonical)
+                        }
+                        crate::ir::method_table::MethodBody::Intrinsic(op) => {
+                            Ok(self.method_result_type(op, &arg_types))
+                        }
+                    },
+                    // The Top-type impl (`extend-type Any …`, the fallback
+                    // slot): NoMethod with a registered fallback analyzes it
+                    // like a chosen impl — Julia-style, the "most general
+                    // method". It even specializes per concrete receiver.
+                    Resolution::NoMethod if fallback.is_some() => {
+                        let fid = fallback.unwrap();
+                        let arg_fn_ids: Vec<Option<FunctionId>> = args.iter()
+                            .map(|a| self.cs.lookup_ssa_info(a).and_then(|i| i.function_id))
+                            .collect();
+                        self.analyze_function(fid, &arg_types, &arg_fn_ids, SpecAbi::Canonical)
+                    }
+                    // sanitize: a parametric protocol's declared return may
+                    // mention type vars / protocol types — at a dynamic
+                    // boundary those are Any.
+                    _ => Ok(entry.sig.return_type.sanitize_abstract()),
+                }
+            }
+            // Field access is typed with no inference work at all (§7.2): the
+            // declared field type is a def-table lookup. `dest_rep` forces
+            // Boxed, so a declared Int field is honest `Int^boxed`.
+            Instruction::MakeRecord { type_id, .. } => Ok(self.nss.record_type(*type_id)),
+            Instruction::RecordGet { type_id, field_index, .. } => {
+                Ok(self.nss.type_def(*type_id)
+                    .and_then(|def| match def {
+                        crate::ir::namespaces::TypeDef::Record { fields, .. } =>
+                            fields.get(*field_index as usize).map(|(_, ty)| ty.clone()),
+                        _ => None,
+                    })
+                    .unwrap_or(Type::Any))
+            }
             Instruction::StoreGlobal { .. } => {
                 Ok(Type::Any)
             },
@@ -484,8 +597,21 @@ impl<'n> AbstractInterpreter<'n> {
                     .collect();
                 self.analyze_function(*func, &arg_types, &arg_fn_ids, SpecAbi::Canonical)
             },
-            Instruction::Call { func, args, .. } => {
+            Instruction::Call { func, args, packed, .. } => {
                 if let Some(SsaInfo { function_id: Some(f_id), .. }) = self.cs.lookup_ssa_info(func).cloned() {
+                    // A RAW-shape call to a variadic callee (e.g. a HOF body
+                    // calling a threaded variadic lambda) must NOT be
+                    // monomorphized: the runtime indirect path packs the rest
+                    // args. Packed-shape calls (emit_call packed them, and
+                    // stamped the flag) specialize normally — arity guessing
+                    // is ambiguous for rest-only fns.
+                    let original = self.cs.original_of(f_id);
+                    let raw_variadic_call = self.cs.functions.get(&original)
+                        .map(|f| f.variadic && !*packed)
+                        .unwrap_or(false);
+                    if raw_variadic_call {
+                        return Ok(Type::Any);
+                    }
                     // Monomorphize only when EVERY arg type is concrete;
                     // abstract-arg sites stay indirect and get tag-typed at
                     // runtime. The gate lives in `for_concrete_call` so it
@@ -542,7 +668,17 @@ impl<'n> AbstractInterpreter<'n> {
             Instruction::Box { .. } => Ok(Type::Any),
             Instruction::Unbox { expected_type, .. } => Ok(expected_type.clone()),
             Instruction::Coerce { to, ..} => Ok(to.clone()),
-            Instruction::TypeAssert { value, expected_type, .. } => { 
+            // Occurrence narrowing: the dest type is a pure function of the
+            // value's CURRENT type and the branch polarity — recomputed on
+            // every inference pass, so a clone whose param refined to
+            // `(? Int)` = Union[Nil, Int] discharges the Nil here. Never
+            // bails: an unnarrowable (or unreachable-branch) type passes
+            // through unchanged.
+            Instruction::Narrow { value, truthy, .. } => {
+                let current = self.cs.lookup_ssa_type(value).cloned().unwrap_or(Type::Any);
+                Ok(if *truthy { current.narrow_truthy() } else { current.narrow_falsy() })
+            }
+            Instruction::TypeAssert { value, expected_type, .. } => {
                 let current = self.cs.lookup_ssa_type(value).cloned().unwrap_or(Type::Any);
                 if current.coerces_to(expected_type) {
                     return Ok(expected_type.clone())
@@ -556,6 +692,33 @@ impl<'n> AbstractInterpreter<'n> {
                 }
                 Ok(current.meet(expected_type))
             },
+            // ---- Native arrays (Phase A) ----
+            Instruction::MakeArray { elem_ty, .. }
+            | Instruction::MakeArrayFrom { elem_ty, .. } =>
+                Ok(Type::Array(Box::new(elem_ty.clone()))),
+            // Element type when the receiver is statically an array — this
+            // is what makes the loop unboxed. Unknown receiver ⇒ Any (the
+            // boxed generic escape path).
+            Instruction::ArrayGet { arr, .. } => {
+                match self.cs.lookup_ssa_type(arr) {
+                    Some(Type::Array(elem)) => Ok((**elem).clone()),
+                    _ => Ok(Type::Any),
+                }
+            }
+            Instruction::ArrayLen { .. } => Ok(Type::Int),
+            // No dest; check the write is storable. Only a PROVEN
+            // contradiction bails (meet = Bottom and not the Int→Float
+            // widening) — abstract values mid-fixpoint must pass through.
+            Instruction::ArraySet { arr, value, .. } => {
+                if let Some(Type::Array(elem)) = self.cs.lookup_ssa_type(arr).cloned() {
+                    let val_ty = self.cs.lookup_ssa_type(value).cloned().unwrap_or(Type::Any);
+                    let widens = matches!((&val_ty, elem.as_ref()), (Type::Int, Type::Float));
+                    if !widens && val_ty.meet(&elem) == Type::Bottom {
+                        bail!("aset!: cannot store {val_ty} into an Array<{elem}> (widening only)");
+                    }
+                }
+                Ok(Type::Any)
+            }
         }
     }
 

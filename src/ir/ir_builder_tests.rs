@@ -1,6 +1,7 @@
+use crate::ir::compilation_state::CompilationState;
 use crate::parser::SExpr;
 use crate::ir::ir_builder::IrLoweringContext;
-use crate::ir::instructions::{CompilationState, Function, Instruction, Terminator};
+use crate::ir::instructions::{Function, Instruction, Terminator};
 use crate::ir::namespaces::Namespaces;
 use crate::ir::ir_types::{FunctionId, Type, Operator, Constant};
 use anyhow::Result;
@@ -1051,5 +1052,773 @@ mod ir_lowering_tests {
 
         // Should have multiple basic blocks (if-then-else structure)
         assert!(factorial_fn.blocks.len() >= 3);
+    }
+}
+
+/// The method-table funnel: every call to a symbol that names a method — and
+/// every reference to one as a *value* — routes through `Namespaces::resolve_method`
+/// instead of the old ad-hoc `Operator::parse_primop` check.
+///
+/// The invariant these tests protect: a method entry alone decides *that* a call
+/// is a primop. Impl selection only refines the result type, so a dispatch miss
+/// (unrefined `Any` args, variadic arity, mixed numerics) must still lower to a
+/// PrimOp — never fall through to a global load + indirect call.
+#[cfg(test)]
+mod method_table_funnel_tests {
+    use super::*;
+    use crate::ir::ir_types::{Rep, TypeRep};
+    use crate::ir::instructions::Function;
+
+    fn primops(f: &Function) -> Vec<Operator> {
+        f.blocks.iter()
+            .flat_map(|bb| &bb.instructions)
+            .filter_map(|i| match i {
+                Instruction::PrimOp { op, .. } => Some(*op),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn primop_dest_type(f: &Function, want: Operator) -> Option<crate::ir::ir_types::TypeRep> {
+        f.blocks.iter()
+            .flat_map(|bb| &bb.instructions)
+            .find_map(|i| match i {
+                Instruction::PrimOp { dest, op, .. } if *op == want => Some(dest.ty.clone()),
+                _ => None,
+            })
+    }
+
+    fn lambda_body(cs: &CompilationState) -> &Function {
+        cs.functions.get(&FunctionId(1)).expect("lambda function should exist")
+    }
+
+    fn has_global_load(f: &Function) -> bool {
+        f.blocks.iter().flat_map(|bb| &bb.instructions)
+            .any(|i| matches!(i, Instruction::LoadGlobal { .. }))
+    }
+
+    fn has_indirect_call(f: &Function) -> bool {
+        f.blocks.iter().flat_map(|bb| &bb.instructions)
+            .any(|i| matches!(i, Instruction::Call { .. }))
+    }
+
+    // --- calls with a matching impl --------------------------------------
+
+    #[test]
+    fn int_args_select_the_int_impl_return_rep() {
+        // (+ 1 2)
+        let expr = SExpr::list_of(&[SExpr::symbol("+"), SExpr::Int(1), SExpr::Int(2)]);
+        let cs = lower_expr_to_namespace(&expr).expect("failed to lower");
+        let top = get_toplevel_function(&cs).expect("no toplevel");
+
+        assert_eq!(primops(top), vec![Operator::Add]);
+        assert_eq!(primop_dest_type(top, Operator::Add), Some(TypeRep::new(Type::Int, Rep::Native)));
+    }
+
+    #[test]
+    fn float_args_select_the_float_impl_return_rep() {
+        // (+ 1.5 2.5) — a different impl of the same entry, not a different entry.
+        let expr = SExpr::list_of(&[SExpr::symbol("+"), SExpr::Float(1.5), SExpr::Float(2.5)]);
+        let cs = lower_expr_to_namespace(&expr).expect("failed to lower");
+        let top = get_toplevel_function(&cs).expect("no toplevel");
+
+        assert_eq!(primops(top), vec![Operator::Add]);
+        assert_eq!(primop_dest_type(top, Operator::Add), Some(TypeRep::new(Type::Float, Rep::Native)));
+    }
+
+    #[test]
+    fn comparison_lowers_to_a_bool_primop() {
+        // (< 1 2)
+        let expr = SExpr::list_of(&[SExpr::symbol("<"), SExpr::Int(1), SExpr::Int(2)]);
+        let cs = lower_expr_to_namespace(&expr).expect("failed to lower");
+        let top = get_toplevel_function(&cs).expect("no toplevel");
+
+        assert_eq!(primops(top), vec![Operator::Lt]);
+        assert_eq!(primop_dest_type(top, Operator::Lt).map(|t| t.ty), Some(Type::Bool));
+    }
+
+    // --- calls with NO matching impl (the regression) --------------------
+
+    #[test]
+    fn unrefined_param_still_lowers_to_a_primop() {
+        // (fn [x] (+ x 1)) — `x` is `Any` at lowering time, so no impl matches.
+        // Regression: dispatching on the impl alone made this fall through to a
+        // LoadGlobal of `+` plus an indirect call, which JITs to a garbage
+        // function pointer (misaligned pointer dereference at runtime).
+        let expr = SExpr::list_of(&[
+            SExpr::symbol("fn"),
+            SExpr::vector_of(&[SExpr::symbol("x")]),
+            SExpr::list_of(&[SExpr::symbol("+"), SExpr::symbol("x"), SExpr::Int(1)]),
+        ]);
+        let cs = lower_expr_to_namespace(&expr).expect("failed to lower");
+        let body = lambda_body(&cs);
+
+        assert_eq!(primops(body), vec![Operator::Add], "unrefined `+` must still be a PrimOp");
+        assert!(!has_global_load(body), "`+` must not be loaded as a global");
+        assert!(!has_indirect_call(body), "`+` must not become an indirect call");
+    }
+
+    #[test]
+    fn mixed_numeric_args_still_lower_to_a_primop() {
+        // (+ 1 2.5) — matches neither the Int/Int nor the Float/Float impl.
+        let expr = SExpr::list_of(&[SExpr::symbol("+"), SExpr::Int(1), SExpr::Float(2.5)]);
+        let cs = lower_expr_to_namespace(&expr).expect("failed to lower");
+        let top = get_toplevel_function(&cs).expect("no toplevel");
+
+        assert_eq!(primops(top), vec![Operator::Add]);
+        assert!(!has_indirect_call(top));
+        // Falls back to the operator's own widening rule.
+        assert_eq!(primop_dest_type(top, Operator::Add).map(|t| t.ty), Some(Type::Float));
+    }
+
+    #[test]
+    fn variadic_call_still_lowers_to_a_primop() {
+        // (list 1 2 3) — the only impl is 0-arity, so arity never matches.
+        let expr = SExpr::list_of(&[SExpr::symbol("list"), SExpr::Int(1), SExpr::Int(2), SExpr::Int(3)]);
+        let cs = lower_expr_to_namespace(&expr).expect("failed to lower");
+        let top = get_toplevel_function(&cs).expect("no toplevel");
+
+        assert_eq!(primops(top), vec![Operator::ListNew]);
+        assert!(!has_indirect_call(top), "`list` must not become an indirect call");
+    }
+
+    #[test]
+    fn nary_arithmetic_still_lowers_to_a_primop() {
+        // (+ 1 2 3) — three Int args, but the Int impl is binary.
+        let expr = SExpr::list_of(&[SExpr::symbol("+"), SExpr::Int(1), SExpr::Int(2), SExpr::Int(3)]);
+        let cs = lower_expr_to_namespace(&expr).expect("failed to lower");
+        let top = get_toplevel_function(&cs).expect("no toplevel");
+
+        assert_eq!(primops(top), vec![Operator::Add]);
+        assert!(!has_indirect_call(top));
+    }
+
+    #[test]
+    fn arguments_are_lowered_exactly_once_on_the_fallback_path() {
+        // The funnel lowers args *before* consulting the method table; a
+        // fallback must reuse those SSA values, not re-lower the arguments.
+        let expr = SExpr::list_of(&[
+            SExpr::symbol("+"),
+            SExpr::list_of(&[SExpr::symbol("*"), SExpr::Int(2), SExpr::Int(3)]),
+            SExpr::Float(1.5),
+        ]);
+        let cs = lower_expr_to_namespace(&expr).expect("failed to lower");
+        let top = get_toplevel_function(&cs).expect("no toplevel");
+
+        assert_eq!(primops(top), vec![Operator::Mul, Operator::Add], "each operand lowered once, in order");
+    }
+
+    // --- local bindings shadow the method table --------------------------
+
+    #[test]
+    fn a_let_binding_shadows_an_operator_in_call_position() {
+        // (let [+ (fn [a b] 7)] (+ 1 2)) — the local `+` wins; no Add PrimOp.
+        let expr = SExpr::list_of(&[
+            SExpr::symbol("let"),
+            SExpr::vector_of(&[
+                SExpr::symbol("+"),
+                SExpr::list_of(&[
+                    SExpr::symbol("fn"),
+                    SExpr::vector_of(&[SExpr::symbol("a"), SExpr::symbol("b")]),
+                    SExpr::Int(7),
+                ]),
+            ]),
+            SExpr::list_of(&[SExpr::symbol("+"), SExpr::Int(1), SExpr::Int(2)]),
+        ]);
+        let cs = lower_expr_to_namespace(&expr).expect("failed to lower");
+        let top = get_toplevel_function(&cs).expect("no toplevel");
+
+        assert!(!primops(top).contains(&Operator::Add), "a local binding must shadow the method table");
+        assert!(has_indirect_call(top), "the shadowing local must be called instead");
+    }
+
+    #[test]
+    fn a_fn_parameter_shadows_an_operator_in_call_position() {
+        // (fn [+] (+ 1 2)) — same rule, at a param binding.
+        let expr = SExpr::list_of(&[
+            SExpr::symbol("fn"),
+            SExpr::vector_of(&[SExpr::symbol("+")]),
+            SExpr::list_of(&[SExpr::symbol("+"), SExpr::Int(1), SExpr::Int(2)]),
+        ]);
+        let cs = lower_expr_to_namespace(&expr).expect("failed to lower");
+        let body = lambda_body(&cs);
+
+        assert!(!primops(body).contains(&Operator::Add), "a param must shadow the method table");
+        assert!(has_indirect_call(body), "the shadowing param must be called instead");
+    }
+
+    // --- operators referenced as values ----------------------------------
+
+    #[test]
+    fn a_binary_operator_as_a_value_becomes_a_cached_wrapper_closure() {
+        // (def f +) — eta-expands into a real wrapper function, and the entry
+        // remembers its FunctionId so a second reference reuses it.
+        let exprs = vec![
+            SExpr::list_of(&[SExpr::symbol("def"), SExpr::symbol("f"), SExpr::symbol("+")]),
+            SExpr::list_of(&[SExpr::symbol("def"), SExpr::symbol("g"), SExpr::symbol("+")]),
+        ];
+        let (cs, nss) = lower_exprs_full(&exprs).expect("failed to lower");
+        let top = get_toplevel_function(&cs).expect("no toplevel");
+
+        let closures: Vec<_> = top.blocks.iter().flat_map(|bb| &bb.instructions)
+            .filter_map(|i| match i {
+                Instruction::MakeClosure { func, .. } => Some(*func),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(closures.len(), 2, "both references must produce a closure");
+        assert_eq!(closures[0], closures[1], "the wrapper must be created once and cached");
+
+        // The cache lives on the method entry's fallback slot, in the flat table.
+        let (_, me) = nss.resolve_method("", "+").expect("+ must resolve");
+        assert_eq!(me.fallback, Some(closures[0]), "entry must record the wrapper it handed out");
+
+        // And the wrapper is a real binary function containing the PrimOp.
+        let wrapper = cs.functions.get(&closures[0]).expect("wrapper function must exist");
+        assert_eq!(wrapper.params.len(), 2, "the eta-expanded wrapper is binary");
+        assert_eq!(primops(wrapper), vec![Operator::Add]);
+    }
+
+    #[test]
+    fn distinct_operators_get_distinct_wrappers() {
+        let exprs = vec![
+            SExpr::list_of(&[SExpr::symbol("def"), SExpr::symbol("f"), SExpr::symbol("+")]),
+            SExpr::list_of(&[SExpr::symbol("def"), SExpr::symbol("g"), SExpr::symbol("*")]),
+        ];
+        let (cs, _) = lower_exprs_full(&exprs).expect("failed to lower");
+        let top = get_toplevel_function(&cs).expect("no toplevel");
+
+        let closures: Vec<_> = top.blocks.iter().flat_map(|bb| &bb.instructions)
+            .filter_map(|i| match i {
+                Instruction::MakeClosure { func, .. } => Some(*func),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(closures.len(), 2);
+        assert_ne!(closures[0], closures[1], "`+` and `*` must not share a wrapper");
+    }
+
+    #[test]
+    fn a_local_shadowing_an_operator_is_not_eta_expanded() {
+        // (fn [+] +) — the value position must read the param, not build a wrapper.
+        let expr = SExpr::list_of(&[
+            SExpr::symbol("fn"),
+            SExpr::vector_of(&[SExpr::symbol("+")]),
+            SExpr::symbol("+"),
+        ]);
+        let cs = lower_expr_to_namespace(&expr).expect("failed to lower");
+        let body = lambda_body(&cs);
+
+        assert!(
+            !body.blocks.iter().flat_map(|bb| &bb.instructions)
+                .any(|i| matches!(i, Instruction::MakeClosure { .. })),
+            "a shadowed operator must not be eta-expanded"
+        );
+    }
+
+    #[test]
+    fn a_non_binary_operator_as_a_value_is_not_eta_expanded() {
+        // `println` is unary — the binary wrapper doesn't apply to it, so it
+        // must fall through to the global-load path rather than build a
+        // wrapper with the wrong arity.
+        let expr = SExpr::list_of(&[SExpr::symbol("def"), SExpr::symbol("p"), SExpr::symbol("println")]);
+        let cs = lower_expr_to_namespace(&expr).expect("failed to lower");
+        let top = get_toplevel_function(&cs).expect("no toplevel");
+
+        assert!(
+            !top.blocks.iter().flat_map(|bb| &bb.instructions)
+                .any(|i| matches!(i, Instruction::MakeClosure { .. })),
+            "a unary operator must not get a binary wrapper"
+        );
+        assert!(has_global_load(top));
+    }
+}
+
+/// Phase R1 structural guards: the STATIC field-access path must emit the
+/// typed RecordGet (a value test cannot tell it apart from the dynamic
+/// accessor returning the same number — the funnel lesson).
+#[cfg(test)]
+mod record_lowering_tests {
+    use super::*;
+    use crate::ir::instructions::Function;
+
+    fn lower_source(src: &str) -> (CompilationState, crate::ir::namespaces::Namespaces) {
+        let tokens = crate::lexer::tokenize(src).expect("tokenize");
+        let mut cs = CompilationState::new();
+        let mut nss = crate::ir::namespaces::Namespaces::new_default();
+        let ast = crate::parser::parse(&tokens[..], &nss).expect("parse");
+        crate::ir::ir_builder::IrLoweringContext::new(&mut cs, &mut nss)
+            .lower_program(&ast).expect("lowering failed");
+        (cs, nss)
+    }
+
+    fn instrs_of<'a>(f: &'a Function) -> impl Iterator<Item = &'a Instruction> {
+        f.blocks.iter().flat_map(|bb| bb.instructions.iter())
+    }
+
+    fn any_fn_has(cs: &CompilationState, pred: impl Fn(&Instruction) -> bool) -> bool {
+        cs.functions.values().flat_map(instrs_of).any(pred)
+    }
+
+    #[test]
+    fn annotated_receiver_lowers_to_typed_record_get() {
+        let (cs, _) = lower_source("(deftype Point [x@Int y@Int]) (def f (fn [p@Point] (.x p)))");
+        assert!(any_fn_has(&cs, |i| matches!(i, Instruction::RecordGet { field_index: 0, .. })),
+            "annotated receiver must emit the typed RecordGet");
+        assert!(!any_fn_has(&cs, |i| matches!(i,
+            Instruction::PrimOp { op: Operator::RecordGetDyn, .. })),
+            "the typed path must not fall back to the dynamic accessor");
+    }
+
+    #[test]
+    fn unannotated_receiver_lowers_to_the_dynamic_accessor() {
+        let (cs, _) = lower_source("(deftype Point [x@Int y@Int]) (def f (fn [p] (.x p)))");
+        assert!(any_fn_has(&cs, |i| matches!(i,
+            Instruction::PrimOp { op: Operator::RecordGetDyn, .. })),
+            "an Any receiver must go through RecordGetDyn");
+        assert!(!any_fn_has(&cs, |i| matches!(i, Instruction::RecordGet { .. })));
+    }
+
+    #[test]
+    fn constructor_is_a_declared_signature_function_with_one_make_record() {
+        let (cs, nss) = lower_source("(deftype Point [x@Int y@Int])");
+        let ctor = cs.functions.values().find(|f| f.name == "Point")
+            .expect("constructor function named after the type");
+        assert_eq!(ctor.params.len(), 2);
+        assert_eq!(ctor.params[0].ty(), &Type::Int, "declared field types are the param types");
+        let makes: Vec<_> = instrs_of(ctor)
+            .filter(|i| matches!(i, Instruction::MakeRecord { .. })).collect();
+        assert_eq!(makes.len(), 1, "one-instruction body");
+        assert!(matches!(ctor.return_type, Type::Record { .. }));
+        // And the type name resolves in type position.
+        assert!(matches!(nss.resolve_type("Point"), Some(Type::Record { .. })));
+    }
+}
+
+/// Phase P commit 1: defprotocol registration.
+#[cfg(test)]
+mod defprotocol_tests {
+    use super::*;
+    use crate::ir::method_table::MethodKind;
+
+    fn lower_source(src: &str) -> Result<(CompilationState, Namespaces)> {
+        let tokens = crate::lexer::tokenize(src)?;
+        let mut cs = CompilationState::new();
+        let mut nss = Namespaces::new_default();
+        let ast = crate::parser::parse(&tokens[..], &nss)?;
+        IrLoweringContext::new(&mut cs, &mut nss).lower_program(&ast)?;
+        Ok((cs, nss))
+    }
+
+    #[test]
+    fn defprotocol_registers_the_type_and_its_method_entries() {
+        let (_, nss) = lower_source(
+            "(defprotocol Show (show [x] String) (describe [x y@Int]))").unwrap();
+
+        // Type position: Show resolves to a Protocol type.
+        let ty = nss.resolve_type("Show").expect("Show must resolve as a type");
+        assert!(matches!(ty, Type::Protocol(..)));
+
+        // Each declared method has an entry with the declared signature.
+        let (_, show) = nss.resolve_method("", "show").expect("show must have a method entry");
+        assert!(matches!(show.kind, MethodKind::Protocol(_)));
+        assert_eq!(show.sig.params, vec![Type::Any]);
+        assert_eq!(show.sig.return_type, Type::String);
+        assert!(show.impls.is_empty(), "no impls until extend-type");
+        assert_eq!(show.fallback, None, "no stub until Phase P commit 4");
+
+        let (_, describe) = nss.resolve_method("", "describe").expect("describe entry");
+        assert_eq!(describe.sig.params, vec![Type::Any, Type::Int], "param annotations are read");
+        assert_eq!(describe.sig.return_type, Type::Any, "omitted return type is Any");
+    }
+
+    #[test]
+    fn duplicate_method_declaration_in_one_namespace_errors() {
+        // Two protocols declaring `area` in the same namespace: the sig is
+        // single-valued, the second must fail loudly (§14.3).
+        let err = lower_source(
+            "(defprotocol A (area [x])) (defprotocol B (area [x]))")
+            .err().expect("must fail").to_string();
+        assert!(err.contains("already declared"), "got: {err}");
+        assert!(err.contains("another protocol"), "got: {err}");
+    }
+
+    #[test]
+    fn protocol_method_shadowing_a_builtin_operator_errors() {
+        // `+` has a core operator entry; declaring it as a protocol method in
+        // user is a defs-level insertion under a DIFFERENT SymbolId (user/+),
+        // so it must NOT collide — but declaring the same method twice in the
+        // same ns does. Pin both directions.
+        let ok = lower_source("(defprotocol Arith2 (plus [a b]))");
+        assert!(ok.is_ok());
+        // Same name twice within one protocol is the same-ns collision.
+        let err = lower_source("(defprotocol P (m [x]) (m [y]))").err().expect("must fail").to_string();
+        assert!(err.contains("already declared"), "got: {err}");
+    }
+
+    #[test]
+    fn protocol_methods_are_namespace_scoped_symbols() {
+        // a/area and b/area are distinct entries by construction (MethodId =
+        // SymbolId): declaring in two namespaces does not collide.
+        let (_, nss) = lower_source(
+            "(in-ns a) (defprotocol P (area [x])) (in-ns b) (defprotocol Q (area [x]))").unwrap();
+        assert!(nss.resolve_method("a", "area").is_some());
+        assert!(nss.resolve_method("b", "area").is_some());
+        let (ida, _) = nss.resolve_method("a", "area").unwrap();
+        let (idb, _) = nss.resolve_method("b", "area").unwrap();
+        assert_ne!(ida, idb);
+    }
+}
+
+/// Phase P commit 5: parametric protocols — type variables in declared sigs,
+/// bound at extend-type.
+#[cfg(test)]
+mod parametric_protocol_tests {
+    use super::*;
+    use crate::ir::namespaces::TypeDef;
+
+    fn lower_source(src: &str) -> Result<(CompilationState, Namespaces)> {
+        let tokens = crate::lexer::tokenize(src)?;
+        let mut cs = CompilationState::new();
+        let mut nss = Namespaces::new_default();
+        let ast = crate::parser::parse(&tokens[..], &nss)?;
+        IrLoweringContext::new(&mut cs, &mut nss).lower_program(&ast)?;
+        Ok((cs, nss))
+    }
+
+    const SEQ: &str = "(defprotocol (Seq2 T) (first2 [s] (? T)) (rest2 [s] (Seq2 T)))";
+
+    #[test]
+    fn parametric_defprotocol_registers_params_and_var_sigs() {
+        let (_, nss) = lower_source(SEQ).unwrap();
+        let Some(Type::Protocol(tid, args)) = nss.resolve_type("Seq2") else {
+            panic!("Seq2 must resolve to a protocol type");
+        };
+        assert!(args.is_empty(), "a bare reference carries no args");
+        let Some(TypeDef::Protocol { params, .. }) = nss.type_def(tid) else {
+            panic!("type def must be a protocol");
+        };
+        assert_eq!(params, &["T".to_string()]);
+
+        // The declared sigs keep the type variable — substitution is
+        // extend-type's job, per impl.
+        let (_, first2) = nss.resolve_method("", "first2").unwrap();
+        assert_eq!(first2.sig.return_type,
+            Type::Union(vec![Type::Nil, Type::Var("T".into())]),
+            "(? T) must stay a raw union holding the var, not join to Any");
+        let (_, rest2) = nss.resolve_method("", "rest2").unwrap();
+        assert_eq!(rest2.sig.return_type, Type::Protocol(tid, vec![Type::Var("T".into())]));
+    }
+
+    #[test]
+    fn type_vars_scope_only_over_the_declaration() {
+        let err = lower_source(&format!("{SEQ} (def f (fn [x@T] x))"))
+            .err().expect("T must not leak past the defprotocol").to_string();
+        assert!(err.contains("T not found"), "got: {err}");
+    }
+
+    #[test]
+    fn parametric_name_form_is_validated() {
+        let err = lower_source("(defprotocol (P T T) (m [x]))").err().unwrap().to_string();
+        assert!(err.contains("duplicate type parameter"), "got: {err}");
+        let err = lower_source("(defprotocol (P) (m [x]))").err().unwrap().to_string();
+        assert!(err.contains("at least one type variable"), "got: {err}");
+    }
+
+    #[test]
+    fn extend_type_binds_vars_and_registers_ground_sigs() {
+        let src = format!("(deftype Cnt [n@Int]) {SEQ} \
+            (extend-type Cnt (Seq2 Int) (first2 [c] (.n c)) (rest2 [c] (Cnt (- (.n c) 1))))");
+        let (_, nss) = lower_source(&src).unwrap();
+        let Some(Type::Protocol(tid, _)) = nss.resolve_type("Seq2") else { panic!() };
+
+        let (_, first2) = nss.resolve_method("", "first2").unwrap();
+        assert_eq!(first2.impls.len(), 1);
+        let mi = &first2.impls[0];
+        assert!(matches!(mi.dispatch[0], Type::Record { .. }));
+        assert_eq!(mi.return_type.ty, Type::Union(vec![Type::Int, Type::Nil]),
+            "(? T) with T ↦ Int must register as Int | Nil");
+
+        let (_, rest2) = nss.resolve_method("", "rest2").unwrap();
+        assert_eq!(rest2.impls[0].return_type.ty, Type::Protocol(tid, vec![Type::Int]),
+            "(Seq2 T) with T ↦ Int must register as (Seq2 Int)");
+    }
+
+    #[test]
+    fn extend_type_arity_checks_protocol_type_args() {
+        let base = format!("(deftype Cnt [n@Int]) {SEQ} (defprotocol Show2 (show2 [x]))");
+        // Bare parametric protocol: nothing to bind T against.
+        let err = lower_source(&format!("{base} (extend-type Cnt Seq2 (first2 [c] 1))"))
+            .err().unwrap().to_string();
+        assert!(err.contains("takes 1 type argument"), "bare parametric: {err}");
+        // Over-applied.
+        let err = lower_source(&format!("{base} (extend-type Cnt (Seq2 Int Int) (first2 [c] 1))"))
+            .err().unwrap().to_string();
+        assert!(err.contains("takes 1 type argument"), "over-applied: {err}");
+        // Args on a non-parametric protocol.
+        let err = lower_source(&format!("{base} (extend-type Cnt (Show2 Int) (show2 [c] 1))"))
+            .err().unwrap().to_string();
+        assert!(err.contains("takes 0 type argument"), "non-parametric with args: {err}");
+    }
+
+    #[test]
+    fn parametric_head_ends_the_previous_impl_group() {
+        // group_is_impl must hand control back at the SECOND protocol head —
+        // both heads and impls are lists now.
+        let src = format!("(deftype Cnt [n@Int]) {SEQ} (defprotocol Show2 (show2 [x])) \
+            (extend-type Cnt (Seq2 Int) (first2 [c] (.n c)) (rest2 [c] c) Show2 (show2 [c] \"c\"))");
+        let (_, nss) = lower_source(&src).unwrap();
+        assert_eq!(nss.resolve_method("", "first2").unwrap().1.impls.len(), 1);
+        assert_eq!(nss.resolve_method("", "show2").unwrap().1.impls.len(), 1);
+    }
+}
+
+/// Phase P commit 2: extend-type impl registration.
+#[cfg(test)]
+mod extend_type_tests {
+    use super::*;
+    use crate::ir::method_table::MethodBody;
+
+    fn lower_source(src: &str) -> Result<(CompilationState, Namespaces)> {
+        let tokens = crate::lexer::tokenize(src)?;
+        let mut cs = CompilationState::new();
+        let mut nss = Namespaces::new_default();
+        let ast = crate::parser::parse(&tokens[..], &nss)?;
+        IrLoweringContext::new(&mut cs, &mut nss).lower_program(&ast)?;
+        Ok((cs, nss))
+    }
+
+    const SETUP: &str = "(deftype Point [x@Int y@Int]) (defprotocol Show (show [s] String))";
+
+    #[test]
+    fn extend_type_registers_a_function_impl_with_the_right_dispatch() {
+        let (cs, nss) = lower_source(&format!("{SETUP} (extend-type Point Show (show [p] \"pt\"))")).unwrap();
+        let (_, entry) = nss.resolve_method("", "show").unwrap();
+        assert_eq!(entry.impls.len(), 1);
+        let mi = &entry.impls[0];
+        assert!(matches!(mi.dispatch[0], Type::Record { .. }), "dispatch[0] is the impl type");
+        let MethodBody::Function(fid) = mi.body else { panic!("impl body must be Function") };
+        // The impl lambda exists and its first param is typed with the impl type
+        // (via the synthesized annotation) — what makes bodies fully typed.
+        let f = cs.functions.get(&fid).expect("impl function must exist");
+        assert!(matches!(f.params[0].ty(), Type::Record { .. }),
+            "impl receiver must be typed as the implementing record");
+    }
+
+    #[test]
+    fn extend_type_resolution_picks_the_registered_impl() {
+        let (_, nss) = lower_source(&format!("{SETUP} (extend-type Point Show (show [p] \"pt\"))")).unwrap();
+        let (_, entry) = nss.resolve_method("", "show").unwrap();
+        let point_ty = nss.resolve_type("Point").unwrap();
+        assert!(entry.find_impl(&[point_ty]).is_some(), "concrete receiver must resolve");
+        assert!(entry.find_impl(&[Type::Int]).is_none(), "unimplemented type must not");
+        assert!(entry.find_impl(&[Type::Any]).is_none(), "abstract receiver stays unresolved");
+    }
+
+    #[test]
+    fn extend_type_re_registration_replaces_last_wins() {
+        let (_, nss) = lower_source(&format!(
+            "{SETUP} (extend-type Point Show (show [p] \"one\")) (extend-type Point Show (show [p] \"two\"))")).unwrap();
+        let (_, entry) = nss.resolve_method("", "show").unwrap();
+        assert_eq!(entry.impls.len(), 1, "override must replace, not accumulate");
+    }
+
+    #[test]
+    fn extend_type_error_paths() {
+        let e = lower_source(&format!("{SETUP} (extend-type Point Show (describe [p] 1))"))
+            .err().expect("undeclared method must fail").to_string();
+        assert!(e.contains("does not declare"), "got: {e}");
+
+        let e = lower_source(&format!("{SETUP} (extend-type Point Show (show [p q] 1))"))
+            .err().expect("arity must fail").to_string();
+        assert!(e.contains("takes 1 parameters"), "got: {e}");
+
+        let e = lower_source(&format!("{SETUP} (extend-type Nope Show (show [p] 1))"))
+            .err().expect("unknown type must fail").to_string();
+        assert!(e.contains("unknown type"), "got: {e}");
+
+        let e = lower_source(&format!("{SETUP} (extend-type Point Point (show [p] 1))"))
+            .err().expect("non-protocol must fail").to_string();
+        assert!(e.contains("not a protocol"), "got: {e}");
+    }
+
+    #[test]
+    fn extend_type_over_a_ground_type_registers() {
+        // Open extension covers builtin types too (the seq-protocol road).
+        let (_, nss) = lower_source(
+            "(defprotocol Show (show [s] String)) (extend-type Int Show (show [n] \"int\"))").unwrap();
+        let (_, entry) = nss.resolve_method("", "show").unwrap();
+        assert!(entry.find_impl(&[Type::Int]).is_some());
+    }
+}
+
+/// SP1 commit 1: occurrence narrowing — a bare-symbol scrutinee of `(if s …)`
+/// gets a branch-head `Narrow` def per branch, and branch-body uses resolve to
+/// the narrowed SSA through the builder env (new SSA defs, no flow-sensitive
+/// inference architecture).
+#[cfg(test)]
+mod occurrence_narrowing_tests {
+    use super::*;
+    use crate::ir::abstract_interpreter::AbstractInterpreter;
+    use crate::ir::ir_types::{SpecAbi, SsaId};
+
+    fn lower_source(src: &str) -> Result<(CompilationState, Namespaces)> {
+        let tokens = crate::lexer::tokenize(src)?;
+        let mut cs = CompilationState::new();
+        let mut nss = Namespaces::new_default();
+        let ast = crate::parser::parse(&tokens[..], &nss)?;
+        IrLoweringContext::new(&mut cs, &mut nss).lower_program(&ast)?;
+        Ok((cs, nss))
+    }
+
+    /// (truthy, dest, value) of every Narrow in the function.
+    fn narrows(f: &Function) -> Vec<(bool, SsaId, SsaId)> {
+        f.blocks.iter()
+            .flat_map(|bb| &bb.instructions)
+            .filter_map(|i| match i {
+                Instruction::Narrow { dest, value, truthy } =>
+                    Some((*truthy, dest.id, *value)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn if_on_a_local_symbol_narrows_both_branches() {
+        let (cs, _) = lower_source("(let [s (list 1 2)] (if s (car s) 0))").unwrap();
+        let top = cs.functions.get(&FunctionId(0)).unwrap();
+
+        let ns = narrows(top);
+        assert_eq!(ns.len(), 2, "one Narrow per branch, got:\n{top}");
+        let truthy = ns.iter().find(|(t, ..)| *t).expect("truthy-branch Narrow");
+        let falsy = ns.iter().find(|(t, ..)| !*t).expect("falsy-branch Narrow");
+        assert_eq!(truthy.2, falsy.2, "both narrow the same scrutinee SSA");
+
+        // The branch body's use is REBOUND: car reads the truthy narrow's
+        // dest, not the raw scrutinee.
+        let car_arg = top.blocks.iter()
+            .flat_map(|bb| &bb.instructions)
+            .find_map(|i| match i {
+                Instruction::PrimOp { op: Operator::First, args, .. } => Some(args[0]),
+                _ => None,
+            })
+            .expect("car must lower to a First PrimOp");
+        assert_eq!(car_arg, truthy.1, "branch-body use must resolve to the narrowed def");
+    }
+
+    #[test]
+    fn narrowing_does_not_leak_past_the_branch() {
+        // The use AFTER the if reads the original binding again.
+        let (cs, _) = lower_source("(let [s (list 1 2)] (if s 1 0) (car s))").unwrap();
+        let top = cs.functions.get(&FunctionId(0)).unwrap();
+        let narrow_dests: Vec<SsaId> = narrows(top).iter().map(|(_, d, _)| *d).collect();
+        let car_arg = top.blocks.iter()
+            .flat_map(|bb| &bb.instructions)
+            .find_map(|i| match i {
+                Instruction::PrimOp { op: Operator::First, args, .. } => Some(args[0]),
+                _ => None,
+            })
+            .expect("car must lower to a First PrimOp");
+        assert!(!narrow_dests.contains(&car_arg),
+            "post-if use must see the original binding, not a branch-scoped narrow");
+    }
+
+    #[test]
+    fn non_symbol_and_global_scrutinees_are_not_narrowed() {
+        // Computed predicate: nothing to rebind.
+        let (cs, _) = lower_source("(if (car (list 1)) 1 2)").unwrap();
+        assert!(narrows(cs.functions.get(&FunctionId(0)).unwrap()).is_empty());
+        // Global scrutinee: every use loads fresh via LoadGlobal — skipped.
+        let (cs, _) = lower_source("(def g 5) (if g 1 2)").unwrap();
+        assert!(narrows(cs.functions.get(&FunctionId(0)).unwrap()).is_empty());
+    }
+
+    #[test]
+    fn narrow_dest_types_follow_branch_polarity_through_inference() {
+        // s : Union[Int, List(Bottom)] (an if-join of 5 and nil). After
+        // forward inference the truthy narrow discharges the nil member to
+        // Int; the falsy narrow knows the value IS nil.
+        let (mut cs, nss) =
+            lower_source("(let [s (if true 5 nil)] (if s (+ s 1) 0))").unwrap();
+        let entry = cs.entry_fn_id.expect("entry fn");
+        let mut ai = AbstractInterpreter::new(&mut cs, &nss);
+        ai.analyze_function(entry, &[], &[], SpecAbi::Canonical).unwrap();
+
+        let top = cs.functions.get(&FunctionId(0)).unwrap();
+        let ns = narrows(top);
+        // The OUTER if (the join producing s) has no symbol scrutinee; only
+        // the inner (if s …) narrows.
+        assert_eq!(ns.len(), 2, "got:\n{top}");
+        let truthy = ns.iter().find(|(t, ..)| *t).unwrap();
+        let falsy = ns.iter().find(|(t, ..)| !*t).unwrap();
+        assert_eq!(cs.lookup_ssa_type(&truthy.1), Some(&Type::Int),
+            "truthy branch: Union[Int, nil] must discharge to Int");
+        assert_eq!(cs.lookup_ssa_type(&falsy.1), Some(&Type::Nil),
+            "falsy branch: the scrutinee IS nil");
+    }
+}
+
+/// SP1 c2: defprotocol ADOPTION of builtin operator entries (the core.tlsp
+/// bootstrap). Declaring a method over an operator name converts the entry
+/// in place — protocol-kind (which reroutes call sites to MethodCall),
+/// declared sig, per-builtin-type Intrinsic rows instead of the seeded
+/// all-Any catch-all (so the dynamic tier stays reachable).
+#[cfg(test)]
+mod protocol_adoption_tests {
+    use super::*;
+    use crate::ir::method_table::{MethodBody, MethodKind};
+
+    fn lower_source(src: &str) -> Result<(CompilationState, Namespaces)> {
+        let tokens = crate::lexer::tokenize(src)?;
+        let mut cs = CompilationState::new();
+        let mut nss = Namespaces::new_default();
+        let ast = crate::parser::parse(&tokens[..], &nss)?;
+        IrLoweringContext::new(&mut cs, &mut nss).lower_program(&ast)?;
+        Ok((cs, nss))
+    }
+
+    #[test]
+    fn adoption_converts_the_operator_entry_in_place() {
+        let (_, nss) = lower_source(
+            "(in-ns core) (defprotocol (Counted T) (count [c] Int))").unwrap();
+        let (_, entry) = nss.resolve_method("core", "count").unwrap();
+        assert!(matches!(entry.kind, MethodKind::Protocol(_)),
+            "adoption must convert the kind — that's what reroutes call sites");
+        assert_eq!(entry.sig.return_type, Type::Int, "declared sig replaces the operator sig");
+        // Seeded [Any] catch-all replaced by per-builtin rows.
+        assert!(entry.impls.len() >= 6, "per-builtin-type rows expected, got {}", entry.impls.len());
+        assert!(entry.impls.iter().all(|mi|
+                !mi.dispatch.iter().all(|t| *t == Type::Any)),
+            "no all-Any catch-all may survive adoption — it starves dynamic dispatch");
+        assert!(entry.impls.iter().all(|mi| matches!(mi.body, MethodBody::Intrinsic(Operator::Count))),
+            "builtin behavior survives as Intrinsic rows");
+        // Concrete builtin receivers resolve; abstract stays Unresolved.
+        assert!(entry.find_impl(&[Type::list_of_any()]).is_some());
+        assert!(entry.find_impl(&[Type::Nil]).is_some(), "nil-punning row");
+        assert!(entry.find_impl(&[Type::Any]).is_none(), "abstract args must reach the dynamic tier");
+    }
+
+    #[test]
+    fn adoption_leaves_operator_aliases_alone() {
+        // `car`/`first` are separate entries for the same operator — adopting
+        // `first` must not touch `car`, which keeps its direct PrimOp path.
+        let (_, nss) = lower_source(
+            "(in-ns core) (defprotocol (Seq T) (first [s] (? T)) (rest [s] (Seq T)))").unwrap();
+        let (_, first_e) = nss.resolve_method("core", "first").unwrap();
+        assert!(matches!(first_e.kind, MethodKind::Protocol(_)));
+        let (_, car_e) = nss.resolve_method("core", "car").unwrap();
+        assert!(matches!(car_e.kind, MethodKind::Operator(Operator::First)));
+    }
+
+    #[test]
+    fn adoption_arity_mismatch_and_double_declaration_error() {
+        let e = lower_source("(in-ns core) (defprotocol (P T) (count [c x] Int))")
+            .err().expect("arity mismatch must fail").to_string();
+        assert!(e.contains("arity"), "got: {e}");
+
+        let e = lower_source(
+            "(in-ns core) (defprotocol (A T) (count [c] Int)) (defprotocol (B T) (count [c] Int))")
+            .err().expect("protocol-over-protocol must still fail").to_string();
+        assert!(e.contains("another protocol"), "got: {e}");
     }
 }

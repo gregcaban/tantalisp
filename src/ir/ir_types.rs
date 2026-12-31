@@ -15,61 +15,6 @@ pub enum SpecAbi {
 /// has called for so far.
 pub const MAX_TYPE_DEPTH: usize = 2;
 
-/// Identity of one specialization: which ORIGINAL function, specialized on
-/// which param types, with which function identities flowing in as args, at
-/// which ABI.
-///
-/// Fields are private on purpose: every key must come from a constructor here,
-/// because they sanitize the param types (`Type::sanitize_abstract`). A key
-/// built from raw types looks up an entry analysis never created — the miss is
-/// silent, and the call just stays indirect instead of becoming a `DirectCall`.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct SpecKey {
-    func: FunctionId,
-    param_types: Vec<Type>,
-    param_fn_ids: Vec<Option<FunctionId>>,
-    abi: SpecAbi,
-}
-
-impl SpecKey {
-    pub fn new(
-        func: FunctionId,
-        param_types: &[Type],
-        param_fn_ids: &[Option<FunctionId>],
-        abi: SpecAbi,
-    ) -> Self {
-        Self {
-            func,
-            param_types: param_types.iter().map(Type::sanitize_abstract).collect(),
-            param_fn_ids: param_fn_ids.to_vec(),
-            abi,
-        }
-    }
-
-    /// Compile-time `DirectCall` clone: params in their canonical reps.
-    pub fn canonical(
-        func: FunctionId,
-        param_types: &[Type],
-        param_fn_ids: &[Option<FunctionId>],
-    ) -> Self {
-        Self::new(func, param_types, param_fn_ids, SpecAbi::Canonical)
-    }
-
-    /// Runtime tag-typed clone: every param `(T, Boxed)`, boxed return. Function
-    /// identity is exactly what the indirect call site lost, so fn_ids are all
-    /// `None` by construction.
-    pub fn all_boxed(func: FunctionId, param_types: &[Type]) -> Self {
-        Self::new(func, param_types, &vec![None; param_types.len()], SpecAbi::AllBoxed)
-    }
-
-    pub fn func(&self) -> FunctionId { self.func }
-    pub fn abi(&self) -> SpecAbi { self.abi }
-
-    /// The SANITIZED param types — what a clone's params must be built from.
-    /// Never re-derive them from the caller's raw types.
-    pub fn param_types(&self) -> &[Type] { &self.param_types }
-    pub fn param_fn_ids(&self) -> &[Option<FunctionId>] { &self.param_fn_ids }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SsaId(pub u32);
@@ -153,10 +98,18 @@ pub enum Type {
     Int,
     // Float (f64)
     Float,
+    // Character (unicode scalar; native rep is i64, boxed tag TAG_CHAR).
+    // Deliberately OUTSIDE the numeric tower: no arithmetic, no coercions.
+    Char,
     // Boolean (i1)
     Bool,
     // String (heap-allocated)
     String,
+    // The type of nil — a singleton, concrete, always-falsy boxed value
+    // (TAG_NIL at runtime). Exists so `(? T)` can denote `Union[Nil, T]` and
+    // so occurrence narrowing (SP1) has a member to discharge; nothing forces
+    // plain nil literals to be typed this narrowly.
+    Nil,
     // Lisp classic linked list of Cons cells  (heap-allocated )
     List(Box<Type>),
     // Vector (heap-allocated collection)
@@ -177,7 +130,45 @@ pub enum Type {
     Union(Vec<Type>),
     // Bottom type ( never returns - infinite loop, panic)
     Bottom,
+    /// User-defined nominal record type (`deftype`) — concrete, final,
+    /// pointer-shaped. `tid` indexes `Namespaces::type_defs`; `sum` is the
+    /// owning sum type when this record was born a `defsum` variant (Phase S),
+    /// `None` for plain `deftype` records. Denormalized on purpose: carrying
+    /// sum membership in the value keeps `join`/`meet`/`is_subtype_of`
+    /// context-free (no `&TypeDefs` threading into lattice ops).
+    ///
+    /// INVARIANT: `sum` is fixed at definition time and identical for every
+    /// `Type::Record` with the same `tid` — construct via
+    /// `Namespaces::record_type`, never ad hoc, so structural `Eq`/`Hash`
+    /// stay sound.
+    Record { tid: TypeId, sum: Option<TypeId> },
+    /// A protocol used as a type (`x@Show`, `(Seq Int)`) — an inference-side
+    /// CONSTRAINT, like `Numeric`: not concrete, never keys a clone, sanitized
+    /// to `Any` before rep assignment, and must never reach codegen. The args
+    /// instantiate a parametric protocol's type variables (`(Seq Int)` —
+    /// empty for a bare/non-parametric reference); SP1's occurrence narrowing
+    /// is their first real consumer.
+    Protocol(TypeId, Vec<Type>),
+    /// A protocol type VARIABLE (`T` in `(defprotocol (Seq T) …)`). Exists
+    /// only inside declared method signatures between `defprotocol` and the
+    /// `extend-type` that substitutes it; never inferred for a value, never
+    /// keys a clone, sanitized to `Any` at every dynamic-dispatch boundary.
+    /// Name-scoped to its declaring protocol.
+    Var(String),
+    /// Native array (`(Array Float)`, proposals/native-arrays.md): a
+    /// fixed-length contiguous MUTABLE buffer of unboxed scalars — the
+    /// Java-arrays-in-Clojure role. Element restricted to scalar types
+    /// (Int/Float/Char/Bool, enforced by the reader and constructors).
+    /// INVARIANT in its element (mutable containers cannot be covariant):
+    /// `is_subtype_of` is equality-only, and joining two different array
+    /// types goes straight to Any. Concrete when the element is — that's
+    /// what lets a loop over `(Array Float)` monomorphize to f64 loads.
+    Array(Box<Type>),
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct TypeId(pub u32) ;
+
 
 /// How a value is materialized in an SSA register, orthogonal to its semantic
 /// `Type` (see `proposals/type-vs-representation.md`).
@@ -204,11 +195,21 @@ impl Rep {
     /// guarantees no `Numeric` survives to rep assignment.
     pub fn canonical(ty: &Type) -> Rep {
         match ty {
-            Type::Int | Type::Float | Type::Bool | Type::Numeric => Rep::Native,
+            Type::Int | Type::Float | Type::Char | Type::Bool | Type::Numeric => Rep::Native,
             Type::String | Type::List(..) | Type::Vector(..) | Type::Map(..) | Type::Set(..)
             | Type::Function { .. }
             | Type::Any | Type::Union(_)
-            | Type::Bottom => Rep::Boxed,
+            | Type::Bottom
+            // Nil has no native form — it is the boxed TAG_NIL singleton.
+            | Type::Nil
+            // Records are heap LispVals (all fields boxed until Phase X).
+            | Type::Record { .. }
+            // Protocol/Var are sanitized to Any before rep assignment; Boxed
+            // is the harmless answer if one is ever asked about early.
+            | Type::Protocol(..) | Type::Var(_)
+            // The array HANDLE is a heap LispVal like any collection —
+            // only its elements are unboxed, and they turn Native on load.
+            | Type::Array(_) => Rep::Boxed,
         }
     }
 }
@@ -278,8 +279,10 @@ pub(crate) fn ground_types() -> Vec<(&'static str, Type)>  {
     vec![
         ("Int", Type::Int),
         ("Float", Type::Float),
+        ("Char", Type::Char),
         ("Bool", Type::Bool),
         ("String", Type::String),
+        ("Nil", Type::Nil),
         ("List", Type::List(Box::new(Type::Any))),
         ("Vector", Type::Vector(Box::new(Type::Any))),
         ("Map", Type::Map(Box::new(Type::Any), Box::new(Type::Any))),
@@ -309,8 +312,9 @@ impl Type {
     /// Concreteness is a property of the container, not its element: `List<Any>`
     /// has a fully determined tag and ABI
     pub fn is_concrete(&self) -> bool {
-        !matches!(self, Type::Any | Type::Bottom | Type::Numeric | Type::Union(..))
-    } 
+        !matches!(self, Type::Any | Type::Bottom | Type::Numeric | Type::Union(..)
+            | Type::Protocol(..) | Type::Var(_))
+    }
 
     /// Replace the abstract placeholders (`Bottom`, `Numeric`) with `Any` at
     /// EVERY depth — the normal form for anything that keys a specialization.
@@ -328,7 +332,7 @@ impl Type {
     /// carry one, and a `Union` is not concrete anyway.
     pub fn sanitize_abstract(&self) -> Type {
         match self {
-            Type::Bottom | Type::Numeric => Type::Any,
+            Type::Bottom | Type::Numeric | Type::Protocol(..) | Type::Var(_) => Type::Any,
             Type::List(elem) => Type::list(elem.sanitize_abstract()),
             Type::Vector(elem) => Type::vector(elem.sanitize_abstract()),
             Type::Set(elem) => Type::set(elem.sanitize_abstract()),
@@ -337,6 +341,41 @@ impl Type {
                 params: params.iter().map(Type::sanitize_abstract).collect(),
                 return_type: Box::new(return_type.sanitize_abstract()),
             },
+            // Union members sanitize too, then re-normalize through join: a
+            // raw `(? T)` signature is literally `Union[Nil, Var(T)]`, and the
+            // Var must not survive a sanitize (`join` absorbs the resulting
+            // Any). `join` never puts Bottom/Numeric INSIDE a union, so this
+            // is identity for every union the lattice itself builds.
+            Type::Union(members) =>
+                Type::join_all(members.iter().map(Type::sanitize_abstract)
+                    .collect::<Vec<_>>().iter()),
+            ty => ty.clone(),
+        }
+    }
+
+    /// Substitute protocol type variables by name — `extend-type`'s binding
+    /// step, turning a declared parametric signature into the ground signature
+    /// of one impl (`(? T)` with `T ↦ Int` becomes `Int | Nil`). An unbound
+    /// variable survives untouched (the caller decides whether that is an
+    /// error). Unions are re-normalized through `join`, so a substitution that
+    /// creates lattice-related members collapses them (`Nil | List(Int)` →
+    /// `List(Int)`) instead of minting a union `join` would never build.
+    pub fn substitute(&self, bindings: &HashMap<String, Type>) -> Type {
+        match self {
+            Type::Var(name) => bindings.get(name).cloned().unwrap_or_else(|| self.clone()),
+            Type::List(elem) => Type::list(elem.substitute(bindings)),
+            Type::Vector(elem) => Type::vector(elem.substitute(bindings)),
+            Type::Set(elem) => Type::set(elem.substitute(bindings)),
+            Type::Map(k_ty, v_ty) =>
+                Type::map(k_ty.substitute(bindings), v_ty.substitute(bindings)),
+            Type::Function { params, return_type } => Type::Function {
+                params: params.iter().map(|p| p.substitute(bindings)).collect(),
+                return_type: Box::new(return_type.substitute(bindings)),
+            },
+            Type::Union(members) =>
+                Type::join_all(members.iter().map(|m| m.substitute(bindings)).collect::<Vec<_>>().iter()),
+            Type::Protocol(tid, args) => Type::Protocol(
+                *tid, args.iter().map(|a| a.substitute(bindings)).collect()),
             ty => ty.clone(),
         }
     }
@@ -456,6 +495,10 @@ impl Type {
             Type::List(ty) => Type::list(ty.join(other)),
             Type::Vector(ty) => Type::vector(ty.join(other)),
             Type::Set(ty) => Type::set(ty.join(other)),
+            // Consing/conjing onto nil builds a fresh list of exactly that
+            // element — nil IS the empty list, and this is the recursion base
+            // case every list-builder loop bottoms out on.
+            Type::Nil => Type::list(other.clone()),
             // "Not known YET" is not "not knowable". A Bottom container is a
             // recursive call whose return type has not been derived yet (the
             // recursion guard's answer), so stay Bottom: join's identity keeps
@@ -490,9 +533,13 @@ impl Type {
             Rep::Boxed => match self {
                 Type::String | Type::List(..) | Type::Vector(..) | Type::Function { .. }
                     | Type::Union(_)
-                    | Type::Int | Type::Float | Type::Bool // boxed scalars are heap values
-                    | Type::Any => true,
-                Type::Map(..) | Type::Set(..) | Type::Bottom | Type::Numeric => false,
+                    | Type::Int | Type::Float | Type::Char | Type::Bool // boxed scalars are heap values
+                    | Type::Any
+                    | Type::Nil // nil boxes are alloc_lisp_val'd like any other
+                    | Type::Record { .. }
+                    | Type::Array(_) => true, // the handle is RC'd; elements never are
+                Type::Map(..) | Type::Set(..) | Type::Bottom | Type::Numeric
+                | Type::Protocol(..) | Type::Var(_) => false,
             }
         }
     }
@@ -508,6 +555,16 @@ impl Type {
             (_, Any) => true, // everything is a subtype of Any, it's the Top type like Object in Java
             (Bottom, _) => true, // Bottom is a subtype of every type
             (Int | Float, Numeric) => true, // Numeric is super type of numeric types
+            // Empty list IS nil in this runtime ('() lowers to box_nil, cons
+            // cells end in TAG_NIL), so nil inhabits every list type — like a
+            // null reference. This is what lets a TAG_NIL runtime-dispatch key
+            // (param typed Nil) flow into list-op dispatch rows, and nil-punning
+            // recursion bases keep typing.
+            (Nil, List(_)) => true,
+            // ...and conversely a List whose ELEMENT type is uninhabited can
+            // only ever be the empty list, i.e. nil — which is how a `nil`/`'()`
+            // literal (typed `List(Bottom)`) satisfies a `(? T)` annotation.
+            (List(elem), Nil) => **elem == Bottom,
             // Collections are covariant in their parameters - sound because they
             // are immutable (nobody can store a String into your List<Int>).
             (List(a), List(b)) | (Vector(a), Vector(b)) | (Set(a), Set(b)) =>
@@ -570,6 +627,11 @@ impl Type {
             (ty1, ty2) if ty1 == ty2 => ty1.clone(),
             (Numeric, Int | Float) => Numeric,
             (Int|Float, Numeric) => Numeric,
+            // nil ∈ every list type (empty list IS nil), so the LUB of Nil and
+            // a list is just the list — classic nil-punning: "a possibly-nil
+            // list" is not a distinct type. Nil unions with non-list types
+            // through the concrete-concrete arm below.
+            (Nil, List(t)) | (List(t), Nil) => List(t.clone()),
             // Note: why not (Int | Float) => Numeric
             // join feeds phi nodes. A phi merging an unboxed i64 (Int) and an unboxed f64 (Float) 
             // has no single native representation and needs to be boxed, this is handled by collape_union
@@ -645,8 +707,19 @@ impl Type {
             // Numeric vs a union falls through to the union arms below
             // (keeps the numeric members); vs anything else it's inconsistent.
             (Numeric, ty) | (ty, Numeric) if !matches!(ty, Union(_)) => Bottom,
+            // A protocol constraint meeting a non-protocol type narrows
+            // OPTIMISTICALLY to that type — the "does it implement p?" check
+            // is inference-side (§9.4: it needs the method table) and reports
+            // its own error there. Two DIFFERENT protocols fall through to
+            // Bottom below (no intersection types).
+            (Protocol(..), ty) | (ty, Protocol(..))
+                if !matches!(ty, Union(_) | Protocol(..)) => ty.clone(),
             // Same concrete type - consistent
             (ty1, ty2) if ty1 == ty2 => ty1.clone(),
+            // A value that is both a list and nil is exactly nil (the empty
+            // list) — satisfiable, not a contradiction. Lets @Nil narrow a
+            // list, and a nil literal meet a `(? T)` union member.
+            (Nil, List(_)) | (List(_), Nil) => Nil,
             // Typed Collections, return join of element type
             (List(ty1), List(ty2)) => List(Box::new(ty1.meet(ty2))),
             (Vector(ty1), Vector(ty2)) => Vector(Box::new(ty1.meet(ty2))),
@@ -713,6 +786,76 @@ impl Type {
             _ => Bottom,
         }
     }
+
+    /// Occurrence narrowing, truthy side (seq-protocol §Nil-Punning): the type
+    /// of a value that just passed a truthiness test. Only nil and false are
+    /// falsy, so dropping Nil-shaped members from a union is unconditionally
+    /// sound — `(? T)` = `Union[Nil, T]` discharges to `T`. Everything else
+    /// (including a lone `Nil`, which makes the branch unreachable) is left
+    /// alone: there is no "non-empty list" or "not-false Bool" type to narrow
+    /// into, and fabricating `Bottom` for an unreachable branch would poison
+    /// downstream defs that still get lowered.
+    pub fn narrow_truthy(&self) -> Type {
+        match self {
+            Type::Union(members) => {
+                let kept: Vec<Type> = members.iter()
+                    .filter(|m| !m.is_nil_shaped())
+                    .cloned()
+                    .collect();
+                if kept.is_empty() {
+                    self.clone()
+                } else {
+                    Type::join_all(kept.iter())
+                }
+            }
+            _ => self.clone(),
+        }
+    }
+
+    /// Occurrence narrowing, falsy side: the value IS nil or false. A falsy
+    /// list-typed value is exactly the empty list = nil (the P5 lattice
+    /// identification), a falsy Bool is still Bool; a union keeps only the
+    /// falsy-capable parts of its members. Types with no falsy inhabitant
+    /// (the branch is unreachable) are left alone, same rationale as
+    /// `narrow_truthy`.
+    pub fn narrow_falsy(&self) -> Type {
+        match self {
+            Type::Union(members) => {
+                let kept: Vec<Type> = members.iter()
+                    .filter_map(Type::falsy_part)
+                    .collect();
+                if kept.is_empty() {
+                    self.clone()
+                } else {
+                    Type::join_all(kept.iter())
+                }
+            }
+            _ => self.falsy_part().unwrap_or_else(|| self.clone()),
+        }
+    }
+
+    /// The subtype of `self` its falsy inhabitants have, if any. `Any` maps to
+    /// `Any` — `Union[Nil, Bool]` would be sound but turns every untyped else
+    /// branch into a union for no inference win.
+    fn falsy_part(&self) -> Option<Type> {
+        match self {
+            Type::Nil => Some(Type::Nil),
+            Type::Bool => Some(Type::Bool),
+            Type::List(_) => Some(Type::Nil),
+            Type::Any => Some(Type::Any),
+            _ => None,
+        }
+    }
+
+    /// nil under either of its two spellings: `Type::Nil`, or `List(Bottom)`
+    /// (the type of nil/`'()` LITERALS — see the P5 lattice notes).
+    fn is_nil_shaped(&self) -> bool {
+        match self {
+            Type::Nil => true,
+            Type::List(elem) => **elem == Type::Bottom,
+            _ => false,
+        }
+    }
 }
 
 impl fmt::Display for Type {
@@ -720,12 +863,15 @@ impl fmt::Display for Type {
         match self {
             Type::Int => write!(f, "Int"),
             Type::Float => write!(f, "Float"),
+            Type::Char => write!(f, "Char"),
             Type::Bool => write!(f, "Bool"),
             Type::String => write!(f, "String"),
+            Type::Nil => write!(f, "Nil"),
             Type::List(ty) => write!(f, "List<{ty}>"),
             Type::Vector(ty) => write!(f, "Vector<{ty}>"),
             Type::Map(k_ty, v_ty) => write!(f, "Map<{k_ty},{v_ty}>"),
             Type::Set(ty) => write!(f, "Set<{ty}>"),
+            Type::Array(ty) => write!(f, "Array<{ty}>"),
             Type::Function { params, return_type } => {
                 write!(f, "(")?;
                 for (i, param) in params.iter().enumerate() {
@@ -745,6 +891,22 @@ impl fmt::Display for Type {
                 write!(f, ")")
             }
             Type::Bottom => write!(f, "Bottom"),
+            // Bare Display has no access to the def table; IR dumps and error
+            // messages that can reach a `&Namespaces` use `display_with`.
+            Type::Record { tid, .. } => write!(f, "#<record:{}>", tid.0),
+            Type::Protocol(tid, args) => {
+                write!(f, "#<protocol:{}", tid.0)?;
+                if !args.is_empty() {
+                    write!(f, "<")?;
+                    for (i, a) in args.iter().enumerate() {
+                        if i > 0 { write!(f, ", ")?; }
+                        write!(f, "{a}")?;
+                    }
+                    write!(f, ">")?;
+                }
+                write!(f, ">")
+            }
+            Type::Var(name) => write!(f, "{name}"),
         }
     }
 }
@@ -758,10 +920,13 @@ impl Ord for Type {
             // Same variant - compare contents
             (Int, Int) => Ordering::Equal,
             (Float, Float) => Ordering::Equal,
+            (Char, Char) => Ordering::Equal,
             (Numeric, Numeric) => Ordering::Equal,
             (Bool, Bool) => Ordering::Equal,
             (String, String) => Ordering::Equal,
-            (List(a), List(b)) | (Vector(a), Vector(b)) | (Set(a), Set(b)) => a.cmp(b),
+            (Nil, Nil) => Ordering::Equal,
+            (List(a), List(b)) | (Vector(a), Vector(b)) | (Set(a), Set(b))
+            | (Array(a), Array(b)) => a.cmp(b),
             (Map(k1, v1), Map(k2, v2)) => k1.cmp(k2).then_with(|| v1.cmp(v2)),
             (Any, Any) => Ordering::Equal,
             (Bottom, Bottom) => Ordering::Equal,
@@ -774,6 +939,12 @@ impl Ord for Type {
             
             // Union - lexicographic comparison of vectors
             (Union(v1), Union(v2)) => v1.cmp(v2),
+
+            // Records - by id (the sum field is determined by the id, see the
+            // variant's invariant, so it cannot affect ordering)
+            (Record { tid: a, .. }, Record { tid: b, .. }) => a.cmp(b),
+            (Protocol(a, a_args), Protocol(b, b_args)) => a.cmp(b).then_with(|| a_args.cmp(b_args)),
+            (Var(a), Var(b)) => a.cmp(b),
             
             // Different variants - order by discriminant
             // (Using the enum declaration order)
@@ -783,12 +954,18 @@ impl Ord for Type {
             (Float, _) => Ordering::Less,
             (_, Float) => Ordering::Greater,
 
+            (Char, _) => Ordering::Less,
+            (_, Char) => Ordering::Greater,
+
             (Bool, _) => Ordering::Less,
             (_, Bool) => Ordering::Greater,
             
             (String, _) => Ordering::Less,
             (_, String) => Ordering::Greater,
-            
+
+            (Nil, _) => Ordering::Less,
+            (_, Nil) => Ordering::Greater,
+
             (List(..), _) => Ordering::Less,
             (_, List(..)) => Ordering::Greater,
 
@@ -800,6 +977,18 @@ impl Ord for Type {
 
             (Set(..), _) => Ordering::Less,
             (_, Set(..)) => Ordering::Greater,
+
+            (Array(..), _) => Ordering::Less,
+            (_, Array(..)) => Ordering::Greater,
+
+            (Record { .. }, _) => Ordering::Less,
+            (_, Record { .. }) => Ordering::Greater,
+
+            (Protocol(..), _) => Ordering::Less,
+            (_, Protocol(..)) => Ordering::Greater,
+
+            (Var(_), _) => Ordering::Less,
+            (_, Var(_)) => Ordering::Greater,
 
             (Function { .. }, _) => Ordering::Less,
             (_, Function { .. }) => Ordering::Greater,
@@ -882,6 +1071,7 @@ pub enum Operator {
         IsNumber,
         IsInt,
         IsFloat,
+        IsChar,
         IsBool,
         IsFn,
         IsMap,
@@ -891,9 +1081,94 @@ pub enum Operator {
         Println,
         // Monotonic clock in nanoseconds (benchmarking/timing)
         NanoTime,
+        // (str a b …) — variadic display-form concatenation (Show groundwork)
+        Str,
+        // Low-level UTF-8 string primitives (SP2 StrSeq). (char-at s i) is
+        // the char starting at BYTE offset i — nil past the end or on a
+        // non-boundary offset; (char-int c) is the Unicode codepoint.
+        // core.tlsp derives char-width (the byte step) from the codepoint.
+        CharAt,
+        CharInt,
         // require ns
         Require,
+        // Dynamic `.field` on an Any receiver — args are (receiver,
+        // field-name-string-const); the typed path is Instruction::RecordGet.
+        // No surface name (lowered only by `.x` field-access syntax), so no
+        // method-table entry and no parse_primop row.
+        RecordGetDyn,
 }
+
+/// Surface name → `Operator`, transcribed row-for-row from the match in
+/// `Operator::parse_primop`. Several names may map to one operator
+/// (`first`/`head`/`car`, `rest`/`tail`/`cdr`).
+pub(crate) const PRIMOP_NAMES: &[(&str, Operator)] = &[
+    ("+", Operator::Add),
+    ("-", Operator::Sub),
+    ("*", Operator::Mul),
+    ("/", Operator::Div),
+    ("mod", Operator::Mod),
+    ("<", Operator::Lt),
+    (">", Operator::Gt),
+    ("=", Operator::Eq),
+    ("<=", Operator::Le),
+    (">=", Operator::Ge),
+    ("!=", Operator::Ne),
+    ("list", Operator::ListNew),
+    ("concat", Operator::ListConcat),
+    ("cons", Operator::ListCons),
+    // Polymorphic collection operations
+    ("count", Operator::Count),
+    ("first", Operator::First),
+    ("head", Operator::First),
+    ("car", Operator::First),
+    ("rest", Operator::Rest),
+    ("tail", Operator::Rest),
+    ("cdr", Operator::Rest),
+    ("seq", Operator::Seq),
+    ("get", Operator::Get),
+    ("nth", Operator::Nth),
+    ("conj", Operator::Conj),
+    ("assoc", Operator::Assoc),
+    ("contains?", Operator::ContainsQ),
+    ("empty?", Operator::EmptyQ),
+    // Type predicates
+    ("symbol?", Operator::IsSymbol),
+    ("keyword?", Operator::IsKeyword),
+    ("string?", Operator::IsString),
+    ("list?", Operator::IsList),
+    ("nil?", Operator::IsNil),
+    ("number?", Operator::IsNumber),
+    ("int?", Operator::IsInt),
+    ("float?", Operator::IsFloat),
+    ("char?", Operator::IsChar),
+    ("bool?", Operator::IsBool),
+    ("fn?", Operator::IsFn),
+    ("map?", Operator::IsMap),
+    ("vector?", Operator::IsVector),
+    ("set?", Operator::IsSet),
+    // I/O
+    ("println", Operator::Println),
+    ("nano-time", Operator::NanoTime),
+    ("str", Operator::Str),
+    ("char-at", Operator::CharAt),
+    ("char-int", Operator::CharInt),
+    // require ns
+    ("require", Operator::Require),
+    // Collection constructors (list/cons already listed above)
+    ("vec", Operator::VectorNew),
+    ("hash-map", Operator::MapNew),
+    ("hash-set", Operator::SetNew),
+    // Map-only operations
+    ("dissoc", Operator::MapDissoc),
+    ("keys", Operator::MapKeys),
+    ("vals", Operator::MapVals),
+    ("merge", Operator::MapMerge),
+    // Set-only operations
+    ("disj", Operator::SetRemove),
+    ("union", Operator::SetUnion),
+    ("intersection", Operator::SetIntersection),
+    ("difference", Operator::SetDifference),
+];
 
 impl Operator {
     /// Returns the types required for each argument by this operator.
@@ -940,11 +1215,50 @@ impl Operator {
             Get | ContainsQ | Nth => vec![Type::Any, Type::Any],
             Assoc => vec![Type::Any, Type::Any, Type::Any],
             IsSymbol | IsKeyword | IsString | IsList | IsNil | IsNumber | IsInt
-            | IsFloat | IsBool | IsFn | IsMap | IsVector | IsSet => vec![Type::Any],
+            | IsFloat | IsChar | IsBool | IsFn | IsMap | IsVector | IsSet => vec![Type::Any],
             Println => vec![Type::Any],
             NanoTime => vec![],
+            Str => vec![],
+            CharAt => vec![Type::String, Type::Int],
+            CharInt => vec![Type::Char],
             Require => vec![Type::Any],
+            RecordGetDyn => vec![Type::Any, Type::String],
         }
+    }
+
+    pub(crate) fn possible_arg_types(&self) -> Vec<Vec<Type>> {
+        let arg_types = self.required_arg_types();
+        if arg_types.iter().any(|t| t == &Type::Numeric) {
+            let mut concrete_arg_types = vec![];
+            for concrete_ty in &[Type::Int, Type::Float] {
+                let mut new_arg_types = vec![];
+                for ty in &arg_types {
+                    if ty == &Type::Numeric {
+                        new_arg_types.push(concrete_ty.clone());
+                    } else {
+                        new_arg_types.push(ty.clone());
+                    }
+                }
+                concrete_arg_types.push(new_arg_types);
+            }
+
+            concrete_arg_types
+        } else {
+            vec![arg_types]
+        }
+    }
+
+    pub(crate) fn primop_names() -> &'static[(&'static str, Operator)] {
+        PRIMOP_NAMES
+    }
+
+    /// Canonical surface name — the reverse of `primop_names()`; the first
+    /// row wins, so aliases (`first`/`head`/`car`) all report `"first"`.
+    /// `None` for operators with no surface name (`And`, `Not`, `ListHead`,
+    /// the mono collection ops emitted by lowering) — those have no method
+    /// entry, and every table consumer falls back to the operator's own rule.
+    pub(crate) fn name(&self) -> Option<&'static str> {
+        PRIMOP_NAMES.iter().find(|(_, op)| op == self).map(|(n, _)| *n)
     }
 
     pub(crate) fn parse_primop(ns: &str, name: &str) -> Option<Operator> {
@@ -986,6 +1300,7 @@ impl Operator {
             "number?" => Some(Operator::IsNumber),
             "int?" => Some(Operator::IsInt),
             "float?" => Some(Operator::IsFloat),
+            "char?" => Some(Operator::IsChar),
             "bool?" => Some(Operator::IsBool),
             "fn?" => Some(Operator::IsFn),
             "map?" => Some(Operator::IsMap),
@@ -994,6 +1309,9 @@ impl Operator {
             // I/O
             "println" => Some(Operator::Println),
             "nano-time" => Some(Operator::NanoTime),
+            "str" => Some(Operator::Str),
+            "char-at" => Some(Operator::CharAt),
+            "char-int" => Some(Operator::CharInt),
             // require ns
             "require" => Some(Operator::Require),
             // Collection constructors (list/cons already matched above)
@@ -1025,7 +1343,11 @@ impl Operator {
                 let known: Vec<&Type> = arg_types.iter()
                     .filter(|t| !matches!(t, Type::Bottom))
                     .collect();
-                if known.iter().any(|t| matches!(t, Type::Float)) {
+                if known.is_empty() {
+                    // Every operand is ⊥ — this like is is F(⊥) of a recursive body, not
+                    // an integer | Float add, we need to return Bottom to let type_inference converge on this type in Kleen iteration
+                    Type::Bottom
+                } else if known.iter().any(|t| matches!(t, Type::Float)) {
                     Type::Float
                 } else if known.iter().all(|t| matches!(t, Type::Int)) {
                     Type::Int
@@ -1118,10 +1440,14 @@ impl Operator {
             Count => Type::Int, 
             EmptyQ | ContainsQ | SetContains => Type::Bool, 
             IsSymbol | IsKeyword | IsString | IsList | IsNil | IsNumber | IsInt
-            | IsFloat | IsBool | IsFn | IsMap | IsVector | IsSet => Type::Bool,
+            | IsFloat | IsChar | IsBool | IsFn | IsMap | IsVector | IsSet => Type::Bool,
             Println => Type::Any, // returns nil
             NanoTime => Type::Int,
+            Str => Type::String,
+            CharAt => Type::Nil.join(&Type::Char), // (? Char) — nil past the end
+            CharInt => Type::Int,
             Require => Type::Any, // returns nil
+            RecordGetDyn => Type::Any, // unknown field of an unknown record
         }
     }
 
@@ -1130,7 +1456,8 @@ impl Operator {
         match self {
             // -> *mut LispValLayout
             Count | First | Rest | Seq | EmptyQ | Get | Nth | Conj | ContainsQ
-            | SetContains | MapGet | MapContains | ListHead | VectorGet => Rep::Boxed,
+            | SetContains | MapGet | MapContains | ListHead | VectorGet
+            | RecordGetDyn | CharAt => Rep::Boxed,
             // everything else: rep follows the type
             _ => Rep::canonical(ty),
         }
@@ -1197,6 +1524,7 @@ impl fmt::Display for TypedValue {
 pub enum Constant {
     Int(i64),
     Float(f64),
+    Char(char),
     Bool(bool),
     String(String),
     Symbol(String),
@@ -1216,13 +1544,130 @@ impl Constant {
             Constant::Symbol(_) => Type::Any,
             Constant::Keyword(_) => Type::Any,
             Constant::Float(_) => Type::Float,
+            Constant::Char(_) => Type::Char,
         }
     }
 }
 
-#[cfg(test)] 
+#[cfg(test)]
 mod ir_types_tests {
-    use super::*;
+    use crate::ir::compilation_state::SpecKey;
+
+use super::*;
+
+    // --- Type::Record lattice arms (Phase R1 commit 1) --------------------
+
+    fn rec(tid: u32) -> Type {
+        Type::Record { tid: TypeId(tid), sum: None }
+    }
+
+    #[test]
+    fn record_lattice_is_nominal_and_final() {
+        // Reflexive; subtype of Any; NEVER of another record.
+        assert!(rec(0).is_subtype_of(&rec(0)));
+        assert!(rec(0).is_subtype_of(&Type::Any));
+        assert!(!rec(0).is_subtype_of(&rec(1)), "records are final — no record-to-record subtyping");
+        assert!(!rec(0).is_subtype_of(&Type::Int));
+        assert!(Type::Bottom.is_subtype_of(&rec(0)));
+    }
+
+    #[test]
+    fn record_join_behaves_like_any_concrete_pair() {
+        assert_eq!(rec(3).join(&rec(3)), rec(3));
+        // Distinct records (no shared sum) union like mixed concrete types.
+        assert_eq!(rec(0).join(&rec(1)), Type::Union(vec![rec(0), rec(1)]));
+        assert_eq!(rec(0).join(&Type::Any), Type::Any);
+        assert_eq!(rec(0).join(&Type::Bottom), rec(0));
+    }
+
+    #[test]
+    fn record_meet_narrows_from_any_and_rejects_cross_type() {
+        assert_eq!(Type::Any.meet(&rec(2)), rec(2));
+        assert_eq!(rec(2).meet(&rec(2)), rec(2));
+        assert_eq!(rec(0).meet(&rec(1)), Type::Bottom, "distinct nominal types cannot meet");
+        assert_eq!(rec(0).meet(&Type::Int), Type::Bottom);
+        assert!(rec(0).contradicts(&rec(1)));
+    }
+
+    #[test]
+    fn record_is_concrete_boxed_and_rc_managed() {
+        assert!(rec(0).is_concrete(), "Record must key specializations");
+        assert_eq!(rec(0).sanitize_abstract(), rec(0));
+        assert_eq!(Rep::canonical(&rec(0)), Rep::Boxed, "records are heap LispVals");
+        assert!(rec(0).needs_rc(Rep::Boxed));
+        assert!(rec(0).cap_depth() == rec(0), "an id is not a level of nesting");
+    }
+
+
+    // --- Occurrence narrowing (SP1 commit 1) ------------------------------
+
+    #[test]
+    fn narrow_truthy_discharges_nil_from_unions() {
+        // (? Int) = Union[Nil, Int] — the headline case.
+        let nilable_int = Type::Union(vec![Type::Int, Type::Nil]);
+        assert_eq!(nilable_int.narrow_truthy(), Type::Int);
+        // (? (Seq T)) shape: protocol member survives, Nil goes.
+        let p = Type::Protocol(TypeId(0), vec![Type::Int]);
+        let nilable_seq = Type::Union(vec![Type::Nil, p.clone()]);
+        assert_eq!(nilable_seq.narrow_truthy(), p);
+        // A nil LITERAL member (List(Bottom)) is nil-shaped too.
+        let literal_nil = Type::list(Type::Bottom);
+        let u = Type::Union(vec![Type::Int, literal_nil]);
+        assert_eq!(u.narrow_truthy(), Type::Int);
+        // Bool stays: false is falsy but true is not.
+        let u = Type::Union(vec![Type::Bool, Type::Nil]);
+        assert_eq!(u.narrow_truthy(), Type::Bool);
+    }
+
+    #[test]
+    fn narrow_truthy_leaves_unnarrowable_types_alone() {
+        assert_eq!(Type::Any.narrow_truthy(), Type::Any);
+        assert_eq!(Type::list(Type::Int).narrow_truthy(), Type::list(Type::Int));
+        // Unreachable-branch shapes keep their type — never fabricate Bottom.
+        assert_eq!(Type::Nil.narrow_truthy(), Type::Nil);
+        let all_nil = Type::Union(vec![Type::Nil, Type::list(Type::Bottom)]);
+        assert_eq!(all_nil.narrow_truthy(), all_nil);
+    }
+
+    #[test]
+    fn narrow_falsy_knows_the_value_is_nil_or_false() {
+        // A falsy list IS the empty list = nil (P5 identification).
+        assert_eq!(Type::list(Type::Int).narrow_falsy(), Type::Nil);
+        assert_eq!(Type::Nil.narrow_falsy(), Type::Nil);
+        assert_eq!(Type::Bool.narrow_falsy(), Type::Bool);
+        // Union keeps only falsy-capable parts.
+        let nilable_int = Type::Union(vec![Type::Int, Type::Nil]);
+        assert_eq!(nilable_int.narrow_falsy(), Type::Nil);
+        let u = Type::Union(vec![Type::Bool, Type::Nil]);
+        assert_eq!(u.narrow_falsy(), Type::Union(vec![Type::Bool, Type::Nil]));
+        // No falsy inhabitant → unreachable branch → type kept as-is.
+        assert_eq!(Type::Int.narrow_falsy(), Type::Int);
+        let rec_t = rec(0);
+        assert_eq!(rec_t.narrow_falsy(), rec_t);
+        // Any stays Any (deliberate: no union fabrication for untyped code).
+        assert_eq!(Type::Any.narrow_falsy(), Type::Any);
+    }
+
+    #[test]
+    fn protocol_type_is_an_abstract_constraint() {
+        let p = Type::Protocol(TypeId(0), vec![]);
+        // Never keys a clone; scrubbed before rep assignment, like Numeric.
+        assert!(!p.is_concrete());
+        assert_eq!(p.sanitize_abstract(), Type::Any);
+        // Meeting a concrete type narrows OPTIMISTICALLY to it — the
+        // implements-check is inference-side (§9.4).
+        let point = Type::Record { tid: TypeId(1), sum: None };
+        assert_eq!(p.meet(&point), point);
+        assert_eq!(Type::Any.meet(&p), p);
+        // Two different protocols cannot meet (no intersection types).
+        assert_eq!(p.meet(&Type::Protocol(TypeId(2), vec![])), Type::Bottom);
+        assert_eq!(p.meet(&p), p);
+    }
+
+    #[test]
+    fn record_display_without_the_def_table_is_the_opaque_form() {
+        assert_eq!(rec(7).to_string(), "#<record:7>");
+    }
 
     #[test]
     fn test_type_join(){
@@ -1498,8 +1943,15 @@ mod ir_types_tests {
             // so Numeric never leaks out of a recursive arithmetic body.
             assert_eq!(op.result_type(&[Type::Int, Type::Bottom]), Type::Int,
                 "{:?} [Int,Bottom] -> Int (Bottom ignored)", op);
-            assert_eq!(op.result_type(&[Type::Bottom, Type::Bottom]), Type::Int,
-                "{:?} [Bottom,Bottom] -> Int (all-Bottom defaults to Int)", op);
+            // ALL operands Bottom is F(⊥) of a recursive body — no operand is
+            // known, so the answer must be ⊥ (the identity the Kleene iteration
+            // climbs from), not Int. It used to default to Int (vacuous `all()`),
+            // which pinned `(+ (fib (- x 1.0)) (fib (- x 2.0)))` to Int and made
+            // the phi against the Float base case fail LLVM verification. The
+            // Int-recursion precision the old default aimed at survives: round 2
+            // sees the base case's Int and re-derives Int.
+            assert_eq!(op.result_type(&[Type::Bottom, Type::Bottom]), Type::Bottom,
+                "{:?} [Bottom,Bottom] -> Bottom (F(⊥), not Int)", op);
             assert_eq!(op.result_type(&[Type::Float, Type::Bottom]), Type::Float,
                 "{:?} [Float,Bottom] -> Float", op);
         }
@@ -1847,6 +2299,45 @@ mod ir_types_tests {
         assert_eq!(Any, Type::map(String, Int).with_elem(&Int));
         // Non-collections likewise never claim "nothing changed".
         assert_eq!(Any, Int.with_elem(&Int));
+    }
+
+    // --- Type::Nil lattice arms (Phase P commit 5) ------------------------
+
+    #[test]
+    fn test_nil_is_a_concrete_boxed_lattice_member() {
+        use Type::*;
+        assert!(Nil.is_concrete(), "Nil keys dispatch rows (extend-type Nil …)");
+        assert_eq!(Nil, Nil.sanitize_abstract());
+        assert_eq!(Rep::Boxed, Rep::canonical(&Nil));
+        assert!(Nil.is_subtype_of(&Any));
+        assert!(!Nil.is_subtype_of(&Int));
+        // (? T)'s substrate: Nil unions with non-list concrete types…
+        assert_eq!(Union(vec![Int, Nil]), Nil.join(&Int));
+        // …and an @Int annotation on a nilable value narrows to Int.
+        assert_eq!(Int, Union(vec![Int, Nil]).meet(&Int));
+        assert_eq!(Bottom, Nil.meet(&Int));
+        assert!(Nil.is_subtype_of(&Union(vec![Int, Nil])));
+    }
+
+    #[test]
+    fn test_empty_list_is_nil_the_lattice_identification() {
+        use Type::*;
+        // nil inhabits every list type (a cons chain ends in TAG_NIL; '() IS
+        // box_nil), like a null reference…
+        assert!(Nil.is_subtype_of(&Type::list(Int)));
+        // …so "possibly-nil list" is not a distinct type: the union collapses.
+        assert_eq!(Type::list(Int), Nil.join(&Type::list(Int)));
+        // A List(Bottom) — the type of a nil/'() LITERAL — can only be empty,
+        // i.e. nil; that is how a literal satisfies a `(? T)` annotation.
+        assert!(Type::list(Bottom).is_subtype_of(&Nil));
+        assert!(!Type::list(Int).is_subtype_of(&Nil), "a possibly-inhabited list is not nil");
+        assert!(Type::list(Bottom).is_subtype_of(&Union(vec![Int, Nil])));
+        // Meeting a list claim with a nil claim is satisfiable — exactly nil.
+        assert_eq!(Nil, Type::list(Int).meet(&Nil));
+        assert!(!Type::list(Int).contradicts(&Nil));
+        // The identification stops at lists: an empty vector is NOT nil.
+        assert!(!Nil.is_subtype_of(&Type::vector(Int)));
+        assert_eq!(Bottom, Type::vector(Int).meet(&Nil));
     }
 
     #[test]

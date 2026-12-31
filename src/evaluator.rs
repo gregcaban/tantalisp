@@ -148,11 +148,52 @@ fn builtin_is_nil(a: &[SExpr]) -> Result<SExpr> { type_pred(a, "nil?", |v| match
 fn builtin_is_number(a: &[SExpr]) -> Result<SExpr> { type_pred(a, "number?", |v| matches!(v, SExpr::Int(_) | SExpr::Float(_))) }
 fn builtin_is_int(a: &[SExpr]) -> Result<SExpr> { type_pred(a, "int?", |v| matches!(v, SExpr::Int(_))) }
 fn builtin_is_float(a: &[SExpr]) -> Result<SExpr> { type_pred(a, "float?", |v| matches!(v, SExpr::Float(_))) }
+fn builtin_is_char(a: &[SExpr]) -> Result<SExpr> { type_pred(a, "char?", |v| matches!(v, SExpr::Char(_))) }
 fn builtin_is_bool(a: &[SExpr]) -> Result<SExpr> { type_pred(a, "bool?", |v| matches!(v, SExpr::Bool(_))) }
 fn builtin_is_fn(a: &[SExpr]) -> Result<SExpr> { type_pred(a, "fn?", |v| matches!(v, SExpr::BuiltinFn(_, _))) }
 fn builtin_is_map(a: &[SExpr]) -> Result<SExpr> { type_pred(a, "map?", |v| matches!(v, SExpr::Map(_))) }
 fn builtin_is_vector(a: &[SExpr]) -> Result<SExpr> { type_pred(a, "vector?", |v| matches!(v, SExpr::Vector(_))) }
 fn builtin_is_set(a: &[SExpr]) -> Result<SExpr> { type_pred(a, "set?", |v| matches!(v, SExpr::Set(_))) }
+
+/// (str a b ...) — parity with Operator::Str: display forms concatenated,
+/// nil contributes "", a Char is its raw character, strings unquoted.
+fn builtin_str(args: &[SExpr]) -> Result<SExpr> {
+    let mut out = String::new();
+    for a in args {
+        match a {
+            SExpr::List(xs) if xs.is_empty() => {}
+            SExpr::Char(c) => out.push(*c),
+            SExpr::String(s) => out.push_str(s),
+            other => out.push_str(&other.to_string()),
+        }
+    }
+    Ok(SExpr::String(out))
+}
+
+/// (char-at s i) — parity with Operator::CharAt: char at BYTE offset i,
+/// nil past the end or on a non-boundary offset.
+fn builtin_char_at(args: &[SExpr]) -> Result<SExpr> {
+    match args {
+        [SExpr::String(s), SExpr::Int(i)] => {
+            let bytes = s.as_bytes();
+            let c = if *i < 0 || *i as usize >= bytes.len() {
+                None
+            } else {
+                std::str::from_utf8(&bytes[*i as usize..]).ok().and_then(|r| r.chars().next())
+            };
+            Ok(c.map(SExpr::Char).unwrap_or(SExpr::List(vec![])))
+        }
+        _ => bail!("char-at expects (char-at string int)"),
+    }
+}
+
+/// (char-int c) — parity with Operator::CharInt: the Unicode codepoint.
+fn builtin_char_int(args: &[SExpr]) -> Result<SExpr> {
+    match args {
+        [SExpr::Char(c)] => Ok(SExpr::Int(*c as i64)),
+        _ => bail!("char-int expects a char"),
+    }
+}
 
 fn builtin_nano_time(args: &[SExpr]) -> Result<SExpr> {
     if !args.is_empty() {
@@ -338,6 +379,9 @@ impl Interpreter {
             // parity with the JIT's PrimOps (see backend-parity TODO)
             ("println", builtin_print),
             ("nano-time", builtin_nano_time),
+            ("str", builtin_str),
+            ("char-at", builtin_char_at),
+            ("char-int", builtin_char_int),
             ("symbol?", builtin_is_symbol),
             ("keyword?", builtin_is_keyword),
             ("string?", builtin_is_string),
@@ -346,6 +390,7 @@ impl Interpreter {
             ("number?", builtin_is_number),
             ("int?", builtin_is_int),
             ("float?", builtin_is_float),
+            ("char?", builtin_is_char),
             ("bool?", builtin_is_bool),
             ("fn?", builtin_is_fn),
             ("map?", builtin_is_map),
@@ -372,6 +417,7 @@ impl Interpreter {
         match expr {
             SExpr::Int(n) => Ok(SExpr::Int(n)),
             SExpr::Float(f) => Ok(SExpr::Float(f)),
+            SExpr::Char(c) => Ok(SExpr::Char(c)),
             SExpr::Bool(b) => Ok(SExpr::Bool(b)),
             SExpr::String(s) => Ok(SExpr::String(s)),
             SExpr::Keyword(ns, s) => Ok(SExpr::Keyword(ns, s)),
@@ -502,17 +548,38 @@ impl Interpreter {
                         .map(|e| self.eval_expr(ns, locals, e.clone()))
                         .collect();
                     let args = args?;
-                    if params.len() != args.len() {
-                        bail!("Arity mismatch: expected {} args, got {}", params.len(), args.len());
+                    // Variadic `[x & xs]` — same surface as the JIT: bind the
+                    // fixed params, pack the rest into a list (empty ⇒ nil,
+                    // which the evaluator spells as the empty list).
+                    let amp = params.iter().position(
+                        |p| matches!(p, SExpr::Symbol(_, s) if s == "&"));
+                    let (fixed_params, rest_param) = match amp {
+                        Some(i) if i + 2 == params.len() => (&params[..i], Some(&params[i + 1])),
+                        Some(_) => bail!("fn params: `&` must appear exactly once, directly before the final rest parameter"),
+                        None => (&params[..], None),
+                    };
+                    match rest_param {
+                        None if fixed_params.len() != args.len() =>
+                            bail!("Arity mismatch: expected {} args, got {}", fixed_params.len(), args.len()),
+                        Some(_) if args.len() < fixed_params.len() =>
+                            bail!("Arity mismatch: expected at least {} args, got {}", fixed_params.len(), args.len()),
+                        _ => {}
                     }
                     // Inherit caller's locals (matches existing dynamic-ish semantics).
                     let mut new_locals = locals.clone();
-                    for (i, p) in params.iter().enumerate() {
+                    for (i, p) in fixed_params.iter().enumerate() {
                         if let SExpr::Symbol(_, param_sym) = p {
                             new_locals.insert(param_sym.to_string(), args[i].clone());
                         } else {
                             bail!("Function parameter must be a symbol, got: {:?}", p);
                         }
+                    }
+                    if let Some(rp) = rest_param {
+                        let SExpr::Symbol(_, rest_sym) = rp else {
+                            bail!("Function rest parameter must be a symbol, got: {:?}", rp);
+                        };
+                        new_locals.insert(rest_sym.to_string(),
+                            SExpr::List(args[fixed_params.len()..].to_vec()));
                     }
                     self.eval_expr(ns, &mut new_locals, body.clone())
                 }

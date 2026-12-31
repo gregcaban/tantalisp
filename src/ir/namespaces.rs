@@ -1,9 +1,33 @@
 use std::collections::HashMap;
 
-use crate::{ir::ir_types::{SymbolId, Type, ground_types}, macro_expander::MacroDef};
+use crate::{ir::{ir_types::{Operator, SymbolId, Type, TypeId, ground_types}, method_table::{MethodEntry, MethodId}}, macro_expander::MacroDef};
+
+/// A user type definition (`deftype`, later `defsum`/`defprotocol`). Indexed
+/// by `TypeId` in `Namespaces::type_defs`; names live in `Namespace::types`
+/// as stored `Type` values (the indirection is inside the `Type`, which is
+/// what makes recursive types like `(deftype Tree [kids@(list Tree)])` work).
+pub enum TypeDef {
+    Record { name: String, fields: Vec<(String, Type)> },
+    /// A protocol declaration. `params` are its type variables (empty for
+    /// non-parametric protocols like `Show`; kept an ordered list so
+    /// constructor-kinded params stay an additive extension — the HKT note).
+    /// `methods` are (name, id) pairs — the declared sigs live on the
+    /// `MethodEntry` the id resolves to, not duplicated here.
+    Protocol { name: String, params: Vec<String>, methods: Vec<(String, MethodId)> },
+    // Phase S adds: Sum { name, variants: Vec<TypeId> }
+}
+
+impl TypeDef {
+    pub fn name(&self) -> &str {
+        match self {
+            TypeDef::Record { name, .. } => name,
+            TypeDef::Protocol { name, .. } => name,
+        }
+    }
+}
 
 pub const DEFAULT_NAMESPACE_NAME: &str = "user";
-pub const CORE_NAMESPACE_NAME: &str = "core"; 
+pub const CORE_NAMESPACE_NAME: &str = "core";
 
 pub struct Namespace {
     pub name: String,
@@ -12,7 +36,7 @@ pub struct Namespace {
     pub types: HashMap<String, Type>,
     pub referred_syms: HashMap<String, String>,
     pub macros: HashMap<String, MacroDef>,
-    pub referred_nss: Vec<String>
+    pub referred_nss: Vec<String>,
 }
 
 impl Namespace {
@@ -42,7 +66,7 @@ impl Namespace {
 
         // 3. all referred namespaces, iterate in reverse to give last referred namespace wins 
         for ns_name in self.referred_nss.iter().rev() {
-            if let Some(&id) = namespaces.get(ns_name)?.defs.get(name) {
+            if let Some(&id) = namespaces.get(ns_name).and_then(|n| n.defs.get(name))  {
                 return Some(id);
             }
         }
@@ -147,6 +171,16 @@ pub struct Namespaces {
     pub(crate) current_name: String,
     symbol_names: HashMap<String, SymbolId>,
     next_symbol_id: u32,
+    /// Method DEFINITIONS, flat and id-keyed (§8.1.1): `SymbolId` already
+    /// encodes `(ns, name)`, and the runtime dispatch path holds a bare
+    /// `MethodId` with no namespace context — a per-namespace map could only
+    /// answer that with a scan. Scoping/visibility stay in `Namespace::defs`,
+    /// which name-based resolution already walks.
+    methods: HashMap<MethodId, MethodEntry>,
+    /// Type DEFINITIONS, a `TypeId`-indexed arena (user-defined-types §5.1,
+    /// ownership decided 2026-08-07: here beside the interner, not on
+    /// `CompilationState`). Definitions only — scoping is `Namespace::types`.
+    type_defs: Vec<TypeDef>,
 }
 
 impl Namespaces {
@@ -155,11 +189,13 @@ impl Namespaces {
             namespaces: HashMap::new(),
             current_name: current.to_string(),
             symbol_names: HashMap::new(),
-            next_symbol_id: 0
+            next_symbol_id: 0,
+            methods: HashMap::new(),
+            type_defs: Vec::new(),
         };
         // Auto-create the core namespace (special forms + primops registered as
         // sentinels) so resolve fallthroughs to core succeed.
-        nss.namespaces.insert(CORE_NAMESPACE_NAME.to_string(), Self::init_core_namespace());
+        nss.init_core_namespace();
 
         // Create the requested current namespace (unless it IS core).
         if current != CORE_NAMESPACE_NAME {
@@ -167,6 +203,157 @@ impl Namespaces {
         }
 
         nss
+    }
+
+
+    /// By id — the runtime dispatch path and any site already holding a
+    /// `SymbolId` (e.g. the `Operator → core symbol` step at the inference
+    /// sites). One hash hit; no namespace context needed.
+    pub fn method_entry(&self, id: MethodId) -> Option<&MethodEntry> {
+        self.methods.get(&id)
+    }
+
+    pub fn method_entry_mut(&mut self, id: MethodId) -> Option<&mut MethodEntry> {
+        self.methods.get_mut(&id)
+    }
+
+    /// Register a method definition under an interned id. Erroring on an
+    /// existing entry is §14.3's same-namespace collision rule: two protocols
+    /// in one namespace declaring the same method name cannot both be
+    /// represented (the sig is single-valued), so the second must fail loudly
+    /// rather than silently win.
+    pub fn define_method(&mut self, id: MethodId, entry: MethodEntry) -> Result<(), String> {
+        if let Some(existing) = self.methods.get(&id) {
+            return Err(format!(
+                "method '{}' is already declared in this namespace ({})",
+                self.symbol_name(id).unwrap_or("?"),
+                match existing.kind {
+                    crate::ir::method_table::MethodKind::Operator(_) => "as a builtin operator",
+                    crate::ir::method_table::MethodKind::Protocol(_) => "by another protocol",
+                }));
+        }
+        self.methods.insert(id, entry);
+        Ok(())
+    }
+
+    /// `define_method` with the ADOPTION rule (SP1 c2, the core.tlsp
+    /// bootstrap): a protocol declaring a method whose name already has a
+    /// builtin OPERATOR entry adopts that entry — the kind becomes
+    /// `Protocol(tid)` (which is what reroutes call sites from PrimOp to
+    /// MethodCall), the declared sig replaces the operator sig, and the
+    /// seeded rows are kept — except an all-`Any` catch-all shape, which is
+    /// replaced by per-builtin-type rows (`builtin_dispatch_rows`) so the
+    /// dynamic tier stays reachable. The fallback slot (a lazily-built eta
+    /// wrapper) survives. Protocol-over-protocol stays a hard error (§14.3).
+    pub fn define_or_adopt_method(&mut self, id: MethodId, entry: MethodEntry) -> Result<(), String> {
+        use crate::ir::method_table::{MethodKind, builtin_dispatch_rows};
+        let Some(existing) = self.methods.get(&id) else {
+            self.methods.insert(id, entry);
+            return Ok(());
+        };
+        let MethodKind::Operator(op) = existing.kind else {
+            return Err(format!(
+                "method '{}' is already declared in this namespace by another protocol",
+                self.symbol_name(id).unwrap_or("?")));
+        };
+        if existing.sig.params.len() != entry.sig.params.len() {
+            return Err(format!(
+                "method '{}' cannot adopt builtin operator {:?}: arity {} vs declared {}",
+                self.symbol_name(id).unwrap_or("?"), op,
+                existing.sig.params.len(), entry.sig.params.len()));
+        }
+        let arity = entry.sig.params.len();
+        let is_catch_all = existing.impls.iter()
+            .all(|mi| mi.dispatch.iter().all(|t| *t == crate::ir::ir_types::Type::Any));
+        let impls = if is_catch_all {
+            builtin_dispatch_rows(&op, arity)
+        } else {
+            existing.impls.clone()
+        };
+        let adopted = MethodEntry {
+            kind: entry.kind,
+            sig: entry.sig,
+            impls,
+            fallback: existing.fallback,
+        };
+        self.methods.insert(id, adopted);
+        Ok(())
+    }
+
+    /// By name — 3-tier namespace resolution, then the id lookup. The id is
+    /// returned alongside the entry so callers can come back for a `&mut`
+    /// (e.g. to cache the fallback wrapper) without re-resolving.
+    pub fn resolve_method(&self, ns: &str, name: &str) -> Option<(MethodId, &MethodEntry)> {
+        let ns = if ns.is_empty() { self.current_name.as_str() } else { ns };
+        let sym_id = self.resolve_fqs(ns, name)?;
+        Some((sym_id, self.methods.get(&sym_id)?))
+    }
+
+    // --- type definitions (the TypeId arena) -----------------------------
+
+    /// Allocate a fresh `TypeId` for a definition. Scoping is separate: the
+    /// caller inserts the name into `Namespace::types` (via `define_type`).
+    pub fn add_type_def(&mut self, def: TypeDef) -> TypeId {
+        let tid = TypeId(self.type_defs.len() as u32);
+        self.type_defs.push(def);
+        tid
+    }
+
+    pub fn type_def(&self, tid: TypeId) -> Option<&TypeDef> {
+        self.type_defs.get(tid.0 as usize)
+    }
+
+    /// For the recursive-deftype two-step: register the name with empty
+    /// fields, read the field types (which may mention it), then patch.
+    pub fn type_def_mut(&mut self, tid: TypeId) -> Option<&mut TypeDef> {
+        self.type_defs.get_mut(tid.0 as usize)
+    }
+
+    /// The ONE constructor for `Type::Record` values — upholds the variant's
+    /// invariant that `sum` is a function of `tid` (fixed at definition time;
+    /// always `None` for `deftype` records, `Some` only for `defsum` variants
+    /// once Phase S exists).
+    pub fn record_type(&self, tid: TypeId) -> Type {
+        debug_assert!(self.type_def(tid).is_some(), "record_type for unregistered {tid:?}");
+        Type::Record { tid, sum: None }
+    }
+
+    /// Register a type name in the CURRENT namespace (mirrors `define_symbol`).
+    pub fn define_type(&mut self, name: &str, ty: Type) {
+        if let Some(ns) = self.current_mut() {
+            ns.types.insert(name.to_string(), ty);
+        }
+    }
+
+    /// `Display` for types that can name records — bare `Display` prints
+    /// `#<record:N>` because it cannot see the def table.
+    pub fn display_type(&self, ty: &Type) -> String {
+        match ty {
+            Type::Record { tid, .. } => self.type_def(*tid)
+                .map(|d| d.name().to_string())
+                .unwrap_or_else(|| format!("#<record:{}>", tid.0)),
+            Type::Protocol(tid, args) => {
+                let name = self.type_def(*tid)
+                    .map(|d| d.name().to_string())
+                    .unwrap_or_else(|| format!("#<protocol:{}>", tid.0));
+                if args.is_empty() {
+                    name
+                } else {
+                    let shown: Vec<String> = args.iter().map(|a| self.display_type(a)).collect();
+                    format!("({} {})", name, shown.join(" "))
+                }
+            }
+            Type::List(e) => format!("List<{}>", self.display_type(e)),
+            Type::Vector(e) => format!("Vector<{}>", self.display_type(e)),
+            Type::Set(e) => format!("Set<{}>", self.display_type(e)),
+            Type::Map(k, v) => format!("Map<{},{}>", self.display_type(k), self.display_type(v)),
+            Type::Union(ts) => format!("({})",
+                ts.iter().map(|t| self.display_type(t)).collect::<Vec<_>>().join(" | ")),
+            Type::Function { params, return_type } => format!("({}) -> {}",
+                params.iter().map(|t| self.display_type(t)).collect::<Vec<_>>().join(", "),
+                self.display_type(return_type)),
+            other => other.to_string(),
+        }
     }
 
     pub fn create_namespace(&mut self, name: &str) -> &mut Namespace {
@@ -288,18 +475,31 @@ impl Namespaces {
         }
     }
 
-
     pub fn resolve_macro_fqs<'a>(&'a self, ns: &str, name: &str) -> Option<&'a MacroDef> {
         let n = self.namespaces.get(ns)?;
         n.resolve_macro(name, &self.namespaces)
     }
 
-    fn init_core_namespace() -> Namespace {
-        let mut core = Namespace::new("core");
+    fn init_core_namespace(&mut self) {
+        let core_ns = Namespace::new(CORE_NAMESPACE_NAME);    
+        self.namespaces.insert(CORE_NAMESPACE_NAME.to_string(), core_ns);
+        let core = self
+            .namespaces
+            .get_mut(CORE_NAMESPACE_NAME)
+            .expect("{CORE_NAMESPACE_NAME} ns was just inserted");
+
         for (name, ty) in ground_types() {
             core.types.insert(name.to_string(), ty);
         }
-        core
+        for (name, op) in Operator::primop_names() {
+            let sym_id = self
+                .resolve_or_intern(CORE_NAMESPACE_NAME, name)
+                .expect("{CORE_NAMESPACE_NAME} ns was just inserted");
+
+            // Aliases ("first"/"head"/"car") intern distinct core symbols but
+            // all map to the same operator entry shape.
+            self.methods.insert(sym_id, op.into());
+        }
     }
     
     pub fn resolve_or_intern(&mut self, ns: &str, name:&str) -> Option<SymbolId> {
@@ -350,6 +550,198 @@ mod namespaces_tests {
         let b = nss.resolve_or_intern("", "b").unwrap();
         assert_eq!(b.0, a.0 + 1, "failed intern must not consume an id");
         assert_eq!(nss.symbol_name(SymbolId(b.0 + 1)), None, "failed intern must not leave an interner entry");
+    }
+}
+
+#[cfg(test)]
+mod type_def_tests {
+    use super::*;
+
+    #[test]
+    fn register_lookup_and_display_a_record_type() {
+        let mut nss = Namespaces::new_default();
+        let tid = nss.add_type_def(TypeDef::Record {
+            name: "Point".to_string(),
+            fields: vec![("x".to_string(), Type::Int), ("y".to_string(), Type::Int)],
+        });
+        let ty = nss.record_type(tid);
+        nss.define_type("Point", ty.clone());
+
+        assert_eq!(nss.type_def(tid).unwrap().name(), "Point");
+        assert_eq!(nss.resolve_type("Point"), Some(ty.clone()), "name resolves through Namespace::types");
+        assert_eq!(nss.display_type(&ty), "Point");
+        assert_eq!(nss.display_type(&Type::list(ty)), "List<Point>", "containers display through");
+    }
+
+    #[test]
+    fn recursive_two_step_patches_fields_after_registration() {
+        // (deftype Tree [value@Int kids@(list Tree)]) — the name must exist
+        // before its own field types can be read.
+        let mut nss = Namespaces::new_default();
+        let tid = nss.add_type_def(TypeDef::Record { name: "Tree".to_string(), fields: vec![] });
+        let tree_ty = nss.record_type(tid);
+        nss.define_type("Tree", tree_ty.clone());
+
+        let kids_ty = Type::list(nss.resolve_type("Tree").expect("self-reference must resolve"));
+        match nss.type_def_mut(tid).unwrap() {
+            TypeDef::Record { fields, .. } => {
+                *fields = vec![("value".to_string(), Type::Int), ("kids".to_string(), kids_ty.clone())];
+            }
+            _ => panic!("expected a record def"),
+        }
+
+        match nss.type_def(tid).unwrap() {
+            TypeDef::Record { fields, .. } => {
+                assert_eq!(fields[1].1, Type::list(tree_ty), "no infinite structure — the field holds the id");
+            }
+            _ => panic!("expected a record def"),
+        }
+    }
+
+    #[test]
+    fn distinct_registrations_get_distinct_ids() {
+        // REPL redefinition semantics build on this: re-registering a name
+        // allocates a fresh TypeId; old instances keep the old identity.
+        let mut nss = Namespaces::new_default();
+        let a = nss.add_type_def(TypeDef::Record { name: "P".to_string(), fields: vec![] });
+        let b = nss.add_type_def(TypeDef::Record { name: "P".to_string(), fields: vec![] });
+        assert_ne!(a, b);
+        assert_ne!(nss.record_type(a), nss.record_type(b), "nominal identity is the id, not the name");
+    }
+}
+
+#[cfg(test)]
+mod method_resolution_tests {
+    use super::*;
+    use crate::ir::ir_types::FunctionId;
+    use crate::ir::method_table::MethodBody;
+
+    fn op_of(me: &MethodEntry) -> Operator {
+        me.operator().expect("expected an operator entry")
+    }
+
+    fn fallback_of(nss: &Namespaces, ns: &str, name: &str) -> Option<FunctionId> {
+        nss.resolve_method(ns, name).expect("method entry must exist").1.fallback
+    }
+
+    // --- population ------------------------------------------------------
+
+    #[test]
+    fn core_namespace_is_populated_with_every_builtin_operator() {
+        let nss = Namespaces::new_default();
+        for (name, op) in Operator::primop_names() {
+            let (_, me) = nss
+                .resolve_method(CORE_NAMESPACE_NAME, name)
+                .unwrap_or_else(|| panic!("core/{name} missing from the method table"));
+            assert_eq!(op_of(me), *op, "core/{name} mapped to the wrong operator");
+        }
+    }
+
+    #[test]
+    fn method_ids_are_core_symbols() {
+        // The flat table is keyed by interned core ids — every key must be a
+        // symbol that core's defs can produce, and a user def must not add one.
+        let nss = Namespaces::new_default();
+        let core = nss.namespaces.get(CORE_NAMESPACE_NAME).unwrap();
+        let core_ids: std::collections::HashSet<_> = core.defs.values().copied().collect();
+        for id in nss.methods.keys() {
+            assert!(core_ids.contains(id), "method id {id} is not a core symbol");
+        }
+    }
+
+    // --- resolution ------------------------------------------------------
+
+    #[test]
+    fn unqualified_operator_resolves_from_user_through_the_core_refer() {
+        let nss = Namespaces::new_default();
+        assert_eq!(op_of(nss.resolve_method("", "+").expect("+ must resolve").1), Operator::Add);
+        assert_eq!(op_of(nss.resolve_method("user", "*").expect("* must resolve").1), Operator::Mul);
+    }
+
+    #[test]
+    fn fully_qualified_operator_resolves() {
+        let nss = Namespaces::new_default();
+        assert_eq!(op_of(nss.resolve_method("core", "-").expect("core/- must resolve").1), Operator::Sub);
+    }
+
+    #[test]
+    fn resolve_method_and_method_entry_agree() {
+        // The two-step contract: name resolution hands out the id that the
+        // by-id lookup answers for.
+        let nss = Namespaces::new_default();
+        let (id, me) = nss.resolve_method("", "+").expect("+ must resolve");
+        assert_eq!(op_of(nss.method_entry(id).expect("id lookup must hit")), op_of(me));
+    }
+
+    #[test]
+    fn unknown_symbol_and_unknown_namespace_resolve_to_nothing() {
+        let nss = Namespaces::new_default();
+        assert!(nss.resolve_method("", "not-an-operator").is_none());
+        assert!(nss.resolve_method("no-such-ns", "+").is_none());
+    }
+
+    #[test]
+    fn a_plain_def_shadowing_an_operator_name_has_no_method_entry() {
+        // `(def my-add ...)` interns a user symbol — resolvable, but not a method.
+        let mut nss = Namespaces::new_default();
+        nss.resolve_or_intern("", "my-add").unwrap();
+        assert!(nss.resolve("my-add").is_some(), "the symbol itself must resolve");
+        assert!(nss.resolve_method("", "my-add").is_none(), "a plain def is not a method");
+    }
+
+    #[test]
+    fn a_fresh_namespace_inherits_core_methods() {
+        let mut nss = Namespaces::new_default();
+        nss.create_namespace("app");
+        nss.set_current("app");
+        assert_eq!(op_of(nss.resolve_method("", "+").expect("+ must resolve in app").1), Operator::Add);
+    }
+
+    // --- impl selection --------------------------------------------------
+
+    #[test]
+    fn resolved_entry_selects_impls_by_argument_types() {
+        let nss = Namespaces::new_default();
+        let (_, me) = nss.resolve_method("", "+").expect("+ must resolve");
+        let int_impl = me.find_impl(&[Type::Int, Type::Int]).expect("Int impl");
+        assert_eq!(int_impl.result_type_rep(&[Type::Int, Type::Int]).ty, Type::Int);
+        let float_impl = me.find_impl(&[Type::Float, Type::Float]).expect("Float impl");
+        assert_eq!(float_impl.result_type_rep(&[Type::Float, Type::Float]).ty, Type::Float);
+        assert!(matches!(int_impl.body, MethodBody::Intrinsic(Operator::Add)));
+    }
+
+    #[test]
+    fn impl_misses_on_unrefined_args_but_the_entry_still_resolves() {
+        // This is the pairing the IR builder depends on: no impl for `Any` args,
+        // yet the entry proves the symbol is a primop and must lower as one.
+        let nss = Namespaces::new_default();
+        let (_, me) = nss.resolve_method("", "+").expect("+ must resolve");
+        assert!(me.find_impl(&[Type::Any, Type::Any]).is_none());
+    }
+
+    #[test]
+    fn impl_misses_on_variadic_arity_but_the_entry_still_resolves() {
+        let nss = Namespaces::new_default();
+        let (_, me) = nss.resolve_method("", "list").expect("list must resolve");
+        assert!(me.find_impl(&[Type::Int, Type::Int, Type::Int]).is_none());
+    }
+
+    // --- fallback caching -------------------------------------------------
+
+    #[test]
+    fn fallback_written_through_the_referring_ns_id_is_globally_visible() {
+        // Resolution from the *referring* ns ("user") yields the same core id,
+        // so a fallback cached through it is seen from every namespace —
+        // otherwise the wrapper would be re-created on every reference.
+        let mut nss = Namespaces::new_default();
+        assert_eq!(fallback_of(&nss, "", "+"), None);
+
+        let (id, _) = nss.resolve_method("", "+").expect("+ must resolve");
+        nss.method_entry_mut(id).expect("entry must exist").fallback = Some(FunctionId(11));
+
+        assert_eq!(fallback_of(&nss, "", "+"), Some(FunctionId(11)), "visible via the referring ns");
+        assert_eq!(fallback_of(&nss, "core", "+"), Some(FunctionId(11)), "visible fully qualified");
+        assert_eq!(fallback_of(&nss, "", "-"), None, "unrelated operators must be untouched");
     }
 }
 

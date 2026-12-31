@@ -1,5 +1,5 @@
 
-use instructions::CompilationState;
+use compilation_state::CompilationState;
 use ir_builder::IrLoweringContext;
 use ref_count_optimizer::RefCountOptimizer;
 
@@ -13,6 +13,8 @@ pub mod special_forms;
 pub mod namespaces;
 pub mod ir_builder;
 mod type_reader;
+pub mod method_table;
+pub mod compilation_state;
 pub mod abstract_interpreter;
 mod constraint_solver;
 mod type_inference;
@@ -35,7 +37,7 @@ pub fn lower_to_ir(cs: &mut CompilationState, ns: &mut Namespaces, ast: &[SExpr]
     }
 
     // Three-pass type inference: forward analysis → backward constraints → apply to IR
-    type_inference::infer_namespace(cs)?;
+    type_inference::infer_namespace(cs, ns)?;
 
     // Then run ref count optimizer with accurate type information
     let mut ref_count_opto = RefCountOptimizer::new();
