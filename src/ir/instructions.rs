@@ -1195,13 +1195,16 @@ impl fmt::Display for Function {
 
 impl fmt::Display for CompilationState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // A scoped dump (the CLI's `--debug`) shows only what the current form
+        // minted; the whole namespace, globals included, is `--debug-full`.
+        let (first_fn, first_ssa) = self.debug_scope.unwrap_or((0, 0));
         writeln!(f, "; Namespace IR")?;
         writeln!(f, "; {} functions, {} globals\n",
             self.functions.len(),
             self.globals.len())?;
 
         // Print global environment
-        if !self.globals.is_empty() {
+        if !self.globals.is_empty() && self.debug_scope.is_none() {
             writeln!(f, "; Global Environment:")?;
             for bnd in self.globals.values() {
                 writeln!(f, ";   {}", bnd)?;
@@ -1212,7 +1215,8 @@ impl fmt::Display for CompilationState {
         // Print SSA type info
         if !self.ssa_types.is_empty() {
             writeln!(f, "; SSA Types:")?;
-            let mut ssa_ids: Vec<_> = self.ssa_types.keys().copied().collect();
+            let mut ssa_ids: Vec<_> = self.ssa_types.keys().copied()
+                .filter(|id| id.0 >= first_ssa).collect();
             ssa_ids.sort_by_key(|id| id.0);
             for ssa_id in ssa_ids {
                 let info = &self.ssa_types[&ssa_id];
@@ -1225,8 +1229,10 @@ impl fmt::Display for CompilationState {
             writeln!(f)?;
         }
 
-        // Print functions in order
-        let mut func_ids: Vec<_> = self.functions.keys().copied().collect();
+        // Print functions in order; the entry function (id 0) is re-lowered
+        // by every form, so it is always in scope.
+        let mut func_ids: Vec<_> = self.functions.keys().copied()
+            .filter(|id| id.0 == 0 || id.0 >= first_fn).collect();
         func_ids.sort_by_key(|id| id.0);
 
         for func_id in func_ids {

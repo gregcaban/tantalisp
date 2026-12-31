@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::ir::compilation_state::CompilationState;
 
@@ -7,8 +7,15 @@ use anyhow::Result;
 
 pub struct RefCountOptimizer {
     // keep track of the last use each SSA value has in each block (like a simple lifetime?)
-    last_uses: HashMap<(BlockId, SsaId), usize>, 
+    last_uses: HashMap<(BlockId, SsaId), usize>,
     type_map: HashMap<SsaId, (Type, Rep)>
+}
+
+struct Liveness {
+    live_in: HashMap<BlockId, HashSet<SsaId>>,
+    live_out: HashMap<BlockId, HashSet<SsaId>>,
+    /// Phi inputs taken along each `(pred, block)` edge.
+    edge_uses: HashMap<(BlockId, BlockId), HashSet<SsaId>>,
 }
 
 impl RefCountOptimizer {
@@ -67,7 +74,7 @@ impl RefCountOptimizer {
 
         self.compute_last_uses(f);
 
-        self.insert_ref_count_instr(f);
+        self.insert_ref_count_instr(f)?;
 
         self.optimize_rc_pairs(f);
 
@@ -106,55 +113,75 @@ impl RefCountOptimizer {
         }
     }
 
-    /// Check if a value is used in any block reachable from the given block
-    /// Uses a pre-built CFG map to avoid borrowing issues
-    fn is_used_in_reachable_blocks_with_cfg(
-        &self,
-        cfg: &HashMap<BlockId, Vec<BlockId>>,
-        start_bb: BlockId,
-        ssa_id: SsaId
-    ) -> bool {
-        use std::collections::VecDeque;
-        use std::collections::HashSet;
-
-        let mut visited = HashSet::new();
-        let mut queue = VecDeque::new();
-
-        // Start with immediate successors
-        if let Some(successors) = cfg.get(&start_bb) {
-            for &succ_id in successors {
-                queue.push_back(succ_id);
-            }
-        }
-
-        // BFS through all reachable blocks
-        while let Some(bb_id) = queue.pop_front() {
-            if visited.contains(&bb_id) {
-                continue;
-            }
-            visited.insert(bb_id);
-
-            // Check if this block uses the SSA value
-            if self.last_uses.contains_key(&(bb_id, ssa_id)) {
-                return true;
-            }
-
-            // Add successors to queue
-            if let Some(successors) = cfg.get(&bb_id) {
-                for &succ_id in successors {
-                    if !visited.contains(&succ_id) {
-                        queue.push_back(succ_id);
+    /// Backward liveness over the values `tracked` selects (the owned,
+    /// refcounted ones): `live_in(B) = (uses(B) ∪ live_out(B)) − defs(B)`,
+    /// `live_out(B)` the union over successors `S` of `live_in(S)` plus the
+    /// phi inputs `S` takes from `B` — a phi input is a use on the EDGE, so
+    /// a value flowing into a phi is live out of its predecessor and dead in
+    /// the phi's block, which is exactly ownership transfer. The returned
+    /// value is treated the same way. Iterated to a fixpoint, so a loop
+    /// back-edge keeps a value defined before the loop live around it and
+    /// lets one defined inside die each iteration.
+    fn compute_liveness(f: &Function, cfg: &HashMap<BlockId, Vec<BlockId>>, tracked: impl Fn(&SsaId) -> bool)
+        -> Liveness
+    {
+        let mut uses: HashMap<BlockId, HashSet<SsaId>> = HashMap::new();
+        let mut defs: HashMap<BlockId, HashSet<SsaId>> = HashMap::new();
+        let mut edge_uses: HashMap<(BlockId, BlockId), HashSet<SsaId>> = HashMap::new();
+        let mut ret_uses: HashMap<BlockId, HashSet<SsaId>> = HashMap::new();
+        for bb in &f.blocks {
+            let u = uses.entry(bb.id).or_default();
+            let d = defs.entry(bb.id).or_default();
+            for i in &bb.instructions {
+                if let Instruction::Phi { dest, incoming } = i {
+                    d.insert(dest.id);
+                    for (v, pred) in incoming {
+                        if tracked(v) {
+                            edge_uses.entry((*pred, bb.id)).or_default().insert(*v);
+                        }
                     }
+                    continue;
+                }
+                u.extend(i.uses().into_iter().filter(&tracked));
+                if let Some(dest) = i.dest() {
+                    d.insert(dest.id);
+                }
+            }
+            if let Terminator::Return { value } = &bb.terminator {
+                if tracked(value) {
+                    ret_uses.entry(bb.id).or_default().insert(*value);
                 }
             }
         }
 
-        false
+        let mut live = Liveness { live_in: HashMap::new(), live_out: HashMap::new(), edge_uses };
+        loop {
+            let mut changed = false;
+            for bb in f.blocks.iter().rev() {
+                let mut out: HashSet<SsaId> = ret_uses.get(&bb.id).cloned().unwrap_or_default();
+                for succ in &cfg[&bb.id] {
+                    if let Some(s) = live.live_in.get(succ) {
+                        out.extend(s.iter().copied());
+                    }
+                    if let Some(e) = live.edge_uses.get(&(bb.id, *succ)) {
+                        out.extend(e.iter().copied());
+                    }
+                }
+                let mut inn: HashSet<SsaId> = uses[&bb.id].union(&out).copied().collect();
+                inn.retain(|v| !defs[&bb.id].contains(v));
+                if live.live_in.get(&bb.id) != Some(&inn) || live.live_out.get(&bb.id) != Some(&out) {
+                    changed = true;
+                    live.live_in.insert(bb.id, inn);
+                    live.live_out.insert(bb.id, out);
+                }
+            }
+            if !changed {
+                return live;
+            }
+        }
     }
 
-    fn insert_ref_count_instr(&mut self, f: &mut Function) {
-        use std::collections::HashMap;
-        use std::collections::HashSet;
+    fn insert_ref_count_instr(&mut self, f: &mut Function) -> Result<()> {
 
         // Function parameters are borrowed from the caller - the caller is
         // responsible for releasing them. We must NOT insert releases for params.
@@ -194,6 +221,42 @@ impl RefCountOptimizer {
         // (the IR builder emits if-merge blocks that way), so retaining at the
         // predecessor's end runs only on that edge.
         let needs_rc = |id: &SsaId| self.type_map.get(id).is_some_and(|(t, r)| t.needs_rc(*r));
+
+        // Where an owned value DIES decides where its release goes: after
+        // its last use in a block it is not live out of (below), or at the
+        // head of a branch arm it does not flow into (here) — the arm that
+        // never touches `k` in `(if c (count k) 1)`, the `recur` path that
+        // rebinds a loop variable without reading the old one. Only a
+        // `Branch` can have an edge on which a value dies (a `Jump`'s
+        // live-out IS its target's live-in), and the builder gives every
+        // branch arm exactly one predecessor, so the arm's head is the edge.
+        let live = Self::compute_liveness(f, &cfg, |id| needs_rc(id) && !borrowed_ids.contains(id));
+        let mut preds: HashMap<BlockId, usize> = HashMap::new();
+        for succs in cfg.values() {
+            for s in succs {
+                *preds.entry(*s).or_default() += 1;
+            }
+        }
+        let mut release_at_start: HashMap<BlockId, Vec<SsaId>> = HashMap::new();
+        for bb in &f.blocks {
+            for succ in &cfg[&bb.id] {
+                let mut dead: Vec<SsaId> = live.live_out[&bb.id].iter()
+                    .filter(|v| !live.live_in[succ].contains(v))
+                    .filter(|v| !live.edge_uses.get(&(bb.id, *succ)).is_some_and(|e| e.contains(v)))
+                    .copied()
+                    .collect();
+                if dead.is_empty() {
+                    continue;
+                }
+                if preds[succ] != 1 {
+                    anyhow::bail!("refcount: {} values die on the edge {} -> {}, but {} has {} predecessors",
+                        dead.len(), bb.id, succ, succ, preds[succ]);
+                }
+                dead.sort_by_key(|v| v.0);
+                release_at_start.entry(*succ).or_default().extend(dead);
+            }
+        }
+
         let mut retain_at_block_end: HashMap<BlockId, Vec<SsaId>> = HashMap::new();
         for bb in &f.blocks {
             for i in &bb.instructions {
@@ -214,15 +277,22 @@ impl RefCountOptimizer {
 
         for bb in &mut f.blocks {
             let mut new_instr = Vec::new();
+            let mut dead_on_entry = release_at_start.remove(&bb.id).unwrap_or_default();
             for (idx, i) in bb.instructions.iter().enumerate() {
-                new_instr.push(i.clone());
                 if matches!(i, Instruction::Phi { .. }) {
+                    new_instr.push(i.clone());
                     // Phi node incoming values shouldn't be released in the merge block
                     // as they're only defined in it's source block
                     // Phi should transfer ownership to Phi result,
                     // which should be responsible for releasing the underyling value
                     continue;
                 }
+                // Values dead on the edge into this block go right after the
+                // leading phis, which must stay at the block's head.
+                for v in dead_on_entry.drain(..) {
+                    new_instr.push(Instruction::Release { value: v });
+                }
+                new_instr.push(i.clone());
 
 
                 let consumed = i.consumes();
@@ -272,18 +342,19 @@ impl RefCountOptimizer {
                     if let Some((ty, rep)) = self.type_map.get(&used) {
                         // if the used value is heap allocated
                         if ty.needs_rc(*rep) {
-                            if self.last_uses.get(&(bb.id, used)) == Some(&idx) {
-                                // Check if ANY reachable block uses this SSA id
-                                if !self.is_used_in_reachable_blocks_with_cfg(&cfg, bb.id, used) {
-                                    // This is the global last use, safe to release
-                                    new_instr.push(Instruction::Release { value: used });
-                                }
+                            if self.last_uses.get(&(bb.id, used)) == Some(&idx)
+                                && !live.live_out[&bb.id].contains(&used)
+                            {
+                                new_instr.push(Instruction::Release { value: used });
                             }
                         }
                     }
                 }
             }
 
+            for v in dead_on_entry.drain(..) {
+                new_instr.push(Instruction::Release { value: v });
+            }
             // Manufacture owned refs for borrowed values handed out of this
             // block (phi-input / return transfer points — see above).
             if let Some(vals) = retain_at_block_end.get(&bb.id) {
@@ -294,6 +365,7 @@ impl RefCountOptimizer {
 
             bb.instructions = new_instr;
         }
+        Ok(())
     }
 
 

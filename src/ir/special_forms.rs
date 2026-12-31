@@ -50,7 +50,12 @@ pub(crate) const ARRAY: &str = "array";
 pub(crate) const AGET: &str = "aget";
 pub(crate) const ASET: &str = "aset!";
 pub(crate) const ALENGTH: &str = "alength";
-pub(crate) const SPECIAL_FORMS: &[&str] = &[IF, FN, DEF, LET, DO, DEFMACRO, IN_NS, NIL, QUOTE, AT_OP, DEFTYPE, DEFSUM, MATCH, DEFPROTOCOL, EXTEND_TYPE, NEW, SATISFIES, INFERRED_TYPE, FN_TYPE, MAKE_ARRAY, ARRAY, AGET, ASET, ALENGTH, DEFNATIVE, DEFNATIVESTRUCT, NATIVE_LOAD, PTR_DEREF, PTR_SET, SET_BANG, NULL_PTR];
+/// `(loop [x init …] body)` / `(recur args…)` — Clojure's explicit loop. A
+/// direct self-call in tail position lowers to the same header-phi-and-jump
+/// shape, so explicit recursion and `recur` are one mechanism.
+pub(crate) const LOOP: &str = "loop";
+pub(crate) const RECUR: &str = "recur";
+pub(crate) const SPECIAL_FORMS: &[&str] = &[IF, FN, DEF, LET, DO, LOOP, RECUR, DEFMACRO, IN_NS, NIL, QUOTE, AT_OP, DEFTYPE, DEFSUM, MATCH, DEFPROTOCOL, EXTEND_TYPE, NEW, SATISFIES, INFERRED_TYPE, FN_TYPE, MAKE_ARRAY, ARRAY, AGET, ASET, ALENGTH, DEFNATIVE, DEFNATIVESTRUCT, NATIVE_LOAD, PTR_DEREF, PTR_SET, SET_BANG, NULL_PTR];
 pub(crate) fn is_special_form(s: &str) -> bool {SPECIAL_FORMS.contains(&s)}
 pub(crate) fn is_quote(e: &SExpr) -> bool { matches!(e, SExpr::Symbol(_, q) if q == QUOTE)}
 pub(crate) fn is_if(e: &SExpr) -> bool { matches!(e, SExpr::Symbol(_, n) if n == IF)}
@@ -58,6 +63,8 @@ pub(crate) fn is_fn(e: &SExpr) -> bool { matches!(e, SExpr::Symbol(_, n) if n ==
 pub(crate) fn is_def(e: &SExpr) -> bool { matches!(e, SExpr::Symbol(_, n) if n == DEF)}
 pub(crate) fn is_let(e: &SExpr) -> bool { matches!(e, SExpr::Symbol(_, n) if n == LET)}
 pub(crate) fn is_do(e: &SExpr) -> bool { matches!(e, SExpr::Symbol(_, n) if n == DO)}
+pub(crate) fn is_loop(e: &SExpr) -> bool { matches!(e, SExpr::Symbol(_, n) if n == LOOP)}
+pub(crate) fn is_recur(e: &SExpr) -> bool { matches!(e, SExpr::Symbol(_, n) if n == RECUR)}
 pub(crate) fn is_defnative(e: &SExpr) -> bool { matches!(e, SExpr::Symbol(_, n) if n == DEFNATIVE)}
 pub(crate) fn is_defnativestruct(e: &SExpr) -> bool { matches!(e, SExpr::Symbol(_, n) if n == DEFNATIVESTRUCT)}
 pub(crate) fn is_native_load(e: &SExpr) -> bool { matches!(e, SExpr::Symbol(_, n) if n == NATIVE_LOAD)}

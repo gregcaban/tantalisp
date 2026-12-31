@@ -56,6 +56,12 @@ pub(crate) struct AbstractInterpreter<'n> {
     /// Read-only: the method table (site 1 of the funnel) lives here.
     pub(crate) nss: &'n Namespaces,
     specs: HashMap<SpecKey, AnalysisState>,
+    /// SSAs typed so far by the `process_function` in progress. A phi input
+    /// not yet in it — a loop back-edge on the header's first visit — reads
+    /// as `Bottom`, not as the build-time seed its instruction still carries:
+    /// `(- n 1)` is seeded `Numeric`, and `Int ⊔ Numeric` would never come
+    /// back down to the `Int` the loop actually computes.
+    typed: HashSet<SsaId>,
 }
 
 impl<'n> AbstractInterpreter<'n> {
@@ -63,7 +69,8 @@ impl<'n> AbstractInterpreter<'n> {
         Self {
             cs,
             nss,
-            specs: HashMap::new()
+            specs: HashMap::new(),
+            typed: HashSet::new(),
         }
     }
 
@@ -406,20 +413,35 @@ impl<'n> AbstractInterpreter<'n> {
             .clone();
 
         function.compute_predecessors();
+        // Analyses nest (a call analyzes its callee mid-block), so the set is
+        // per invocation: the caller's is parked and restored.
+        let outer_typed = std::mem::take(&mut self.typed);
         self.initialize_types(&function);
 
+        let result = self.run_worklist(&function);
+        self.typed = outer_typed;
+        result?;
+
+        Ok(self.compute_return_type(&function, abi))
+    }
+
+    fn run_worklist(&mut self, function: &Function) -> Result<()> {
         let mut worklist = VecDeque::new();
         let mut visited = HashSet::new();
         let mut iterations = 0;
         worklist.push_back(function.entry_block);
 
         while let Some(bb_id) = worklist.pop_front() {
-            visited.insert(bb_id);
-            let type_changed = self.process_block(&function, bb_id)?;
+            // A block's first processing is a change to every successor: a
+            // successor's phi that ran earlier read this block's values as
+            // `Bottom` (not yet in `typed`), even if the values' types match
+            // their seeds and nothing here "changed".
+            let first_visit = visited.insert(bb_id);
+            let type_changed = self.process_block(function, bb_id)?;
 
             if let Some(bb) = function.find_bloc(bb_id) {
                 for successor_id in bb.terminator.successors() {
-                    if !visited.contains(&successor_id) || type_changed {
+                    if first_visit || type_changed || !visited.contains(&successor_id) {
                         worklist.push_back(successor_id);
                     }
                 }
@@ -430,8 +452,7 @@ impl<'n> AbstractInterpreter<'n> {
                 bail!("Type inference pass did not converge in {} iterations", MAX_ITERATIONS);
             }
         }
-
-        Ok(self.compute_return_type(&function, abi))
+        Ok(())
     }
 
     /// Predict the return type after box removal, without mutating IR.
@@ -476,7 +497,12 @@ impl<'n> AbstractInterpreter<'n> {
             }
         }
 
-        return_type
+        // Mirror the applicator's §5e: an arithmetic result inference could
+        // only call `Numeric` is emitted as a runtime-dispatched op with an
+        // `Any^boxed` dest, so that is what a caller receives. Reporting
+        // `Numeric` let the caller's own §5e read it as Int and unbox a
+        // record.
+        if return_type == Type::Numeric { Type::Any } else { return_type }
     }
 
     fn initialize_types(&mut self, f: &Function) {
@@ -484,6 +510,7 @@ impl<'n> AbstractInterpreter<'n> {
             // Preserve the param's declared rep — set_ssa_type would stamp the
             // canonical one, wiping an AllBoxed clone's (T, Boxed) params.
             self.cs.set_ssa_type_and_rep(param.id, param.ty.clone());
+            self.typed.insert(param.id);
         }
 
         for bb in &f.blocks {
@@ -495,6 +522,7 @@ impl<'n> AbstractInterpreter<'n> {
                     _ => None
                 }).for_each(|(id, ty)| {
                     self.cs.set_ssa_type(id, ty);
+                    self.typed.insert(id);
                 });
         }
     }
@@ -520,6 +548,7 @@ impl<'n> AbstractInterpreter<'n> {
                     self.cs.set_ssa_type_and_rep(dest.id, new_tr);
                     type_changed = true;
                 }
+                self.typed.insert(dest.id);
             }
         }
 
@@ -799,12 +828,34 @@ impl<'n> AbstractInterpreter<'n> {
             Instruction::MakeSet { elements, .. } => Ok(Type::set(self.compute_element_type(elements))),
             Instruction::MakeList { elements, .. } => Ok(Type::list(self.compute_element_type(elements))),
             Instruction::Retain { .. } | Instruction::Release { .. } => Ok(Type::Any),
-            Instruction::Phi { incoming, .. } => {
-                let joined_type = incoming
+            // The join is over what this pass has typed so far (`typed`):
+            // an input not yet visited — a loop back-edge on the header's
+            // first visit, or the phi itself when a loop variable is passed
+            // through unchanged — contributes `Bottom` rather than the seed
+            // its instruction still carries, and the worklist revisits the
+            // header once the input's real type is known. Joining the seed
+            // would pin the variable at `Numeric` (or at `Any`, for a
+            // pass-through) with nothing to bring it back down.
+            Instruction::Phi { dest, incoming } => {
+                let inputs: Vec<SsaId> = incoming
                     .iter()
-                    .map(|(id, _)| self.cs.lookup_ssa_type(id)
-                                            .unwrap_or(&Type::Any))
+                    .filter(|(id, _)| *id != dest.id && self.typed.contains(id))
+                    .map(|(id, _)| *id)
+                    .collect();
+                let joined_type = inputs
+                    .iter()
+                    .map(|id| self.cs.lookup_ssa_type(id).unwrap_or(&Type::Any))
                     .fold(Type::Bottom, |acc, ty| acc.join(ty));
+                // A function IDENTITY survives the phi when every input agrees
+                // — the `f` a HOF helper threads unchanged through `(recur f
+                // (rest s))`. Without it `(f x)` in the loop is a
+                // `runtime_specialize_and_call` per element (respec: 6.7 µs →
+                // 1.16 ms), with it a `DirectCall` to the callee's clone.
+                let identity = inputs.first()
+                    .and_then(|id| self.cs.lookup_ssa_info(id).and_then(|i| i.function_id))
+                    .filter(|fid| inputs.iter().all(|id|
+                        self.cs.lookup_ssa_info(id).and_then(|i| i.function_id) == Some(*fid)));
+                self.cs.set_ssa_function_id(dest.id, identity);
                 Ok(joined_type)
             },
             Instruction::Box { .. } => Ok(Type::Any),
