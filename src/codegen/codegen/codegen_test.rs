@@ -31,6 +31,13 @@ mod codegen_test {
         Tantalisp::new_minimal_prelude(DEBUG_MODE, false, false).expect("Tantalisp init failed")
     }
 
+    /// `MINIMAL_PRELUDE` plus the six `import-native` definitions — only the
+    /// import-native tests pay for those (see `IMPORT_NATIVE_PRELUDE`).
+    fn new_import_native_lisp() -> Tantalisp<'static> {
+        let keep: Vec<&str> = crate::MINIMAL_PRELUDE.iter().chain(crate::IMPORT_NATIVE_PRELUDE).copied().collect();
+        Tantalisp::new_with_prelude_subset(DEBUG_MODE, false, false, &keep).expect("Tantalisp init failed")
+    }
+
     /// The FULL prelude — slow; only for tests exercising deep-prelude names.
     fn new_full_lisp() -> Tantalisp<'static> {
         Tantalisp::new(DEBUG_MODE, false, false).expect("Tantalisp init failed")
@@ -5143,5 +5150,668 @@ mod codegen_test {
             .expect("the user function's specialization must exist");
         f.blocks.iter().flat_map(|bb| bb.instructions.iter()).any(|i| matches!(i,
             Instruction::DirectCall { func, .. } if *func == f.id))
+    }
+
+    // ---------------------------------------------------------------------
+    // FFI step 3 — `defnative` declares; nothing calls yet
+    // (proposals/ffi-implementation.md). Every test ends by evaluating an
+    // ordinary form: a declaration error must never brick the session.
+    // `strlen` is used throughout because it resolves through the global
+    // symbol object on every unix without a `:lib`.
+    // ---------------------------------------------------------------------
+
+    #[test]
+    fn defnative_declares_a_native_and_returns_nil() {
+        let mut lisp = new_bare();
+        assert_eq!(lisp.eval("(defnative strlen [s@CStr] Int)").unwrap(), "nil");
+        assert_eq!(lisp.eval("(+ 1 2)").unwrap(), "3");
+    }
+
+    #[test]
+    fn defnative_of_a_missing_symbol_errors_at_the_declaration_and_the_session_survives() {
+        // The JITDylib resolves lazily, so without the eager dlsym a typo
+        // would compile, link, and fail at first materialization with a
+        // message about the CALLER. The error must name the symbol.
+        let mut lisp = new_bare();
+        let err = lisp.eval("(defnative nope_xyz_123 [s@CStr] Int)").unwrap_err().to_string();
+        assert!(err.contains("nope_xyz_123"), "{err}");
+        assert_eq!(lisp.eval("(+ 1 2)").unwrap(), "3");
+        // and a corrected declaration is accepted afterwards
+        assert_eq!(lisp.eval("(defnative strlen [s@CStr] Int)").unwrap(), "nil");
+    }
+
+    #[test]
+    fn defnative_twice_in_one_namespace_is_idempotent_or_last_wins() {
+        // Redeclaration is a REPL fact of life (and `import-native` twice):
+        // identical is silent, a changed signature warns and wins.
+        let mut lisp = new_bare();
+        lisp.eval("(defnative strlen [s@CStr] Int)").unwrap();
+        lisp.eval("(defnative strlen [s@CStr] Int)").unwrap();
+        assert!(lisp.take_warnings().is_empty());
+        assert_eq!(lisp.eval(r#"(strlen "abc")"#).unwrap(), "3");
+        lisp.eval("(defnative strlen [s@CStr] I32)").unwrap();
+        assert!(lisp.take_warnings().iter().any(|w| w.contains("strlen") && w.contains("signature")));
+        assert_eq!(lisp.eval(r#"(strlen "abcd")"#).unwrap(), "4");
+    }
+
+    #[test]
+    fn defnative_of_one_c_symbol_from_two_namespaces_is_fine() {
+        // Two Lisp bindings, one C symbol, one address. The JIT-side
+        // definition must be idempotent (`LLJit::ensure_absolute_symbol`);
+        // a raw re-define would hit the dylib's duplicate-symbol error on the
+        // second namespace's line — or on the NEXT line, if the definition
+        // is deferred, which is worse.
+        let mut lisp = new_bare();
+        lisp.eval("(defnative strlen [s@CStr] Int)").unwrap();
+        lisp.eval("(in-ns other)").unwrap();
+        assert_eq!(lisp.eval("(defnative strlen [s@CStr] Int)").unwrap(), "nil");
+        assert_eq!(lisp.eval("(+ 1 2)").unwrap(), "3");
+    }
+
+    #[test]
+    fn defnative_rejects_an_unannotated_param() {
+        let mut lisp = new_bare();
+        let err = lisp.eval("(defnative strlen [s] Int)").unwrap_err().to_string();
+        assert!(err.contains("s@CType"), "{err}");
+        assert_eq!(lisp.eval("(+ 1 2)").unwrap(), "3");
+    }
+
+    #[test]
+    fn defnative_malformed_forms_are_usage_errors_not_value_position_errors() {
+        // Before the catch-all arm these fell through to `emit_call`, which
+        // reported "Special form: 'defnative' cannot be used as value" —
+        // true, and useless.
+        let mut lisp = new_bare();
+        for form in [
+            "(defnative strlen)",
+            "(defnative strlen [s@CStr])",
+            "(defnative strlen [s@CStr] Int :lib)",
+            r#"(defnative strlen [s@CStr] Int :lbi "m")"#,
+            r#"(defnative "strlen" [s@CStr] Int)"#,
+        ] {
+            let err = lisp.eval(form).unwrap_err().to_string();
+            assert!(err.contains("defnative: expected"), "{form} → {err}");
+            assert!(!err.contains("cannot be used as value"), "{form} → {err}");
+        }
+        assert_eq!(lisp.eval("(+ 1 2)").unwrap(), "3");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn defnative_with_a_missing_lib_reports_the_dlopen_reason() {
+        let mut lisp = new_bare();
+        let err = lisp.eval(r#"(defnative strlen [s@CStr] Int :lib "definitely_not_a_real_library")"#)
+            .unwrap_err().to_string();
+        assert!(err.contains("definitely_not_a_real_library"), "{err}");
+        assert!(err.contains("dlopen failed"), "{err}");
+        assert_eq!(lisp.eval("(+ 1 2)").unwrap(), "3");
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn defnative_with_an_explicit_lib_resolves() {
+        let mut lisp = new_bare();
+        assert_eq!(
+            lisp.eval(r#"(defnative strlen [s@CStr] Int :lib "/usr/lib/libSystem.B.dylib")"#).unwrap(),
+            "nil");
+    }
+
+    #[test]
+    fn a_native_call_returns_the_c_result() {
+        let mut lisp = new_bare();
+        lisp.eval("(defnative strlen [s@CStr] Int)").unwrap();
+        lisp.eval("(defnative labs [n@Int] Int)").unwrap();
+        lisp.eval("(defnative fabs [x@Float] Float)").unwrap();
+        assert_eq!(lisp.eval(r#"(strlen "hello")"#).unwrap(), "5");
+        assert_eq!(lisp.eval("(labs (- 0 5))").unwrap(), "5");
+        assert_eq!(lisp.eval("(fabs (- 0.0 1.5))").unwrap(), "1.5");
+        assert_eq!(lisp.eval(r#"(+ (strlen "ab") (strlen "cde"))"#).unwrap(), "5");
+        lisp.eval(r#"(def n (strlen "hello"))"#).unwrap();
+        assert_eq!(lisp.eval("(+ n 1)").unwrap(), "6");
+        lisp.eval("(def f (fn [s] (strlen s)))").unwrap();
+        assert_eq!(lisp.eval(r#"(f "abc")"#).unwrap(), "3");
+    }
+
+    #[test]
+    fn a_native_call_with_the_wrong_arity_is_an_error() {
+        let mut lisp = new_bare();
+        lisp.eval("(defnative strlen [s@CStr] Int)").unwrap();
+        let err = lisp.eval(r#"(strlen "a" "b")"#).unwrap_err().to_string();
+        assert!(err.contains("strlen") && err.contains("1"), "{err}");
+        assert_eq!(lisp.eval("(+ 1 2)").unwrap(), "3");
+    }
+
+    #[test]
+    fn defnative_shadows_a_protocol_method_per_namespace() {
+        let mut lisp = new_bare();
+        lisp.eval("(in-ns a)").unwrap();
+        lisp.eval("(defprotocol Len (strlen [x]))").unwrap();
+        lisp.eval("(extend-type String Len (strlen [s] 99))").unwrap();
+        assert_eq!(lisp.eval(r#"(strlen "hi")"#).unwrap(), "99");
+        lisp.eval("(in-ns b)").unwrap();
+        lisp.eval("(defnative strlen [s@CStr] Int)").unwrap();
+        assert!(lisp.take_warnings().is_empty());
+        assert_eq!(lisp.eval(r#"(strlen "hi")"#).unwrap(), "2");
+        assert_eq!(lisp.eval(r#"(a/strlen "hi")"#).unwrap(), "99");
+        lisp.eval("(in-ns a)").unwrap();
+        assert_eq!(lisp.eval(r#"(strlen "hi")"#).unwrap(), "99");
+    }
+
+    #[test]
+    fn defnative_over_a_protocol_method_in_the_same_namespace_warns_and_wins() {
+        let mut lisp = new_bare();
+        lisp.eval("(defprotocol Len (strlen [x]))").unwrap();
+        lisp.eval("(extend-type String Len (strlen [s] 99))").unwrap();
+        lisp.eval("(defnative strlen [s@CStr] Int)").unwrap();
+        let warnings = lisp.take_warnings();
+        assert!(warnings.iter().any(|w| w.contains("strlen") && w.contains("Len")), "{warnings:?}");
+        assert_eq!(lisp.eval(r#"(strlen "hi")"#).unwrap(), "2");
+        assert_eq!(lisp.eval(r#"(satisfies? Len "hi")"#).unwrap(), "true");
+    }
+
+    #[test]
+    fn defprotocol_over_a_native_in_the_same_namespace_warns_and_wins() {
+        let mut lisp = new_bare();
+        lisp.eval("(defnative strlen [s@CStr] Int)").unwrap();
+        assert_eq!(lisp.eval(r#"(strlen "hi")"#).unwrap(), "2");
+        lisp.eval("(defprotocol Len (strlen [x]))").unwrap();
+        let warnings = lisp.take_warnings();
+        assert!(warnings.iter().any(|w| w.contains("strlen") && w.contains("native")), "{warnings:?}");
+        lisp.eval("(extend-type String Len (strlen [s] 99))").unwrap();
+        assert_eq!(lisp.eval(r#"(strlen "hi")"#).unwrap(), "99");
+    }
+
+    #[test]
+    fn a_native_call_promotes_an_int_into_a_float_slot() {
+        let mut lisp = new_bare();
+        lisp.eval("(defnative cos [x@F64] F64)").unwrap();
+        assert_eq!(lisp.eval("(cos 0)").unwrap(), "1.0");
+        assert_eq!(itype(&mut lisp, "(cos 0.0)"), "Float^Native");
+    }
+
+    #[test]
+    fn a_wrapper_narrowed_by_backward_inference_still_promotes() {
+        let mut lisp = new_bare();
+        lisp.eval("(defnative cos [x@F64] F64)").unwrap();
+        lisp.eval("(def my-cos (fn [x] (cos x)))").unwrap();
+        assert_eq!(lisp.eval("(my-cos 0)").unwrap(), "1.0");
+        assert_eq!(lisp.eval("(my-cos 0.0)").unwrap(), "1.0");
+    }
+
+    #[test]
+    fn a_native_call_rejects_a_static_type_mismatch_and_the_session_survives() {
+        let mut lisp = new_bare();
+        lisp.eval("(defnative cos [x@F64] F64)").unwrap();
+        lisp.eval("(defnative labs [n@Int] Int)").unwrap();
+        let err = lisp.eval(r#"(cos "x")"#).unwrap_err().to_string();
+        assert!(err.contains("cos") && err.contains("(x)") && err.contains("String"), "{err}");
+        let err = lisp.eval("(labs 1.5)").unwrap_err().to_string();
+        assert!(err.contains("labs") && err.contains("(n)") && err.contains("Float"), "{err}");
+        assert_eq!(lisp.eval("(+ 1 2)").unwrap(), "3");
+    }
+
+    #[test]
+    fn a_native_call_checks_the_tag_of_a_dynamic_argument() {
+        let mut lisp = new_bare();
+        lisp.eval("(defnative strlen [s@CStr] Int)").unwrap();
+        lisp.eval("(defnative labs [n@Int] Int)").unwrap();
+        lisp.eval(r#"(def xs (list 42 "abc"))"#).unwrap();
+        let err = lisp.eval("(strlen (first xs))").unwrap_err().to_string();
+        assert!(err.contains("type assertion"), "{err}");
+        let err = lisp.eval("(labs (first (rest xs)))").unwrap_err().to_string();
+        assert!(err.contains("type assertion"), "{err}");
+        assert_eq!(lisp.eval("(strlen (first (rest xs)))").unwrap(), "3");
+        assert_eq!(lisp.eval("(labs (first xs))").unwrap(), "42");
+    }
+
+    #[test]
+    fn a_union_with_a_promotable_member_into_a_float_slot_is_rejected_statically() {
+        let mut lisp = new_bare();
+        lisp.eval("(defnative cos [x@F64] F64)").unwrap();
+        lisp.eval(r#"(def xs (list 0 "a"))"#).unwrap();
+        let err = lisp.eval("(cos (first xs))").unwrap_err().to_string();
+        assert!(err.contains("(Int | String)"), "{err}");
+    }
+
+    #[test]
+    fn a_native_call_converts_narrow_int_widths_at_the_boundary() {
+        let mut lisp = new_bare();
+        lisp.eval("(defnative atoi [s@CStr] I32)").unwrap();
+        lisp.eval("(defnative toupper [c@I32] I32)").unwrap();
+        assert_eq!(lisp.eval(r#"(atoi "-42")"#).unwrap(), "-42");
+        assert_eq!(lisp.eval("(toupper 97)").unwrap(), "65");
+    }
+
+    #[test]
+    fn a_native_call_converts_f32_at_the_boundary() {
+        let mut lisp = new_bare();
+        lisp.eval("(defnative fabsf [x@F32] F32)").unwrap();
+        assert_eq!(lisp.eval("(fabsf (- 0.0 2.5))").unwrap(), "2.5");
+    }
+
+    #[test]
+    fn a_native_call_unboxes_a_boxed_global_argument() {
+        let mut lisp = new_bare();
+        lisp.eval("(defnative labs [n@Int] Int)").unwrap();
+        lisp.eval("(def n (- 0 7))").unwrap();
+        assert_eq!(lisp.eval("(labs n)").unwrap(), "7");
+    }
+
+    #[test]
+    fn a_native_call_through_a_hof_specializes_at_runtime() {
+        let mut lisp = new_lisp();
+        lisp.eval("(defnative strlen [s@CStr] Int)").unwrap();
+        assert_eq!(lisp.eval(r#"(map (fn [s] (strlen s)) (list "a" "bb" "ccc"))"#).unwrap(), "(1 2 3)");
+    }
+
+    #[test]
+    fn a_native_in_value_position_is_eta_expanded() {
+        let mut lisp = new_lisp();
+        lisp.eval("(defnative strlen [s@CStr] Int)").unwrap();
+        assert_eq!(lisp.eval(r#"(map strlen (list "a" "bb" "ccc"))"#).unwrap(), "(1 2 3)");
+        lisp.eval("(defnative labs [n@Int] Int)").unwrap();
+        assert_eq!(lisp.eval("(reduce (fn [a b] (+ a b)) 0 (map labs (list -1 -2 3)))").unwrap(), "6");
+        lisp.eval("(defnative getenv [n@CStr] CStr)").unwrap();
+        assert_eq!(lisp.eval(r#"(count (map getenv (list "HOME")))"#).unwrap(), "1");
+    }
+
+    #[test]
+    fn an_undefined_variable_is_named_not_numbered() {
+        let mut lisp = new_bare();
+        let err = lisp.eval("(+ 1 no-such-name)").unwrap_err().to_string();
+        assert!(err.contains("no-such-name"), "{err}");
+        assert!(!err.contains("SymbolId"), "{err}");
+    }
+
+    #[test]
+    fn a_void_native_returns_nil() {
+        let mut lisp = new_bare();
+        lisp.eval("(defnative puts [s@CStr] Void)").unwrap();
+        assert_eq!(lisp.eval(r#"(puts "x")"#).unwrap(), "nil");
+        assert_eq!(itype(&mut lisp, r#"(puts "x")"#), "Nil^Boxed");
+    }
+
+    #[test]
+    fn a_cstr_return_is_copied_and_null_is_nil() {
+        let mut lisp = new_bare();
+        lisp.eval("(defnative strchr [s@CStr c@I32] CStr)").unwrap();
+        assert_eq!(lisp.eval(r#"(strchr "hello" 108)"#).unwrap(), "llo");
+        assert_eq!(lisp.eval(r#"(strchr "hello" 122)"#).unwrap(), "nil");
+        assert_eq!(itype(&mut lisp, r#"(strchr "hello" 108)"#), "String^Boxed");
+        lisp.eval(r#"(def tail (strchr "hello" 108))"#).unwrap();
+        assert_eq!(lisp.eval("(count tail)").unwrap(), "3");
+    }
+
+    #[test]
+    fn passing_a_non_pointer_to_a_ptr_slot_is_a_compile_error() {
+        // `meet(Int, CPtr)` is Bottom by fallthrough — nobody wrote that arm,
+        // so this pins that the lattice gives `(free 42)` a COMPILE error.
+        let mut lisp = new_bare();
+        lisp.eval("(defnative free [p@Ptr] Void)").unwrap();
+        let err = lisp.eval("(free 42)").unwrap_err().to_string();
+        assert!(err.contains("free") && err.contains("(p)") && err.contains("Int"), "{err}");
+        let err = lisp.eval(r#"(free "x")"#).unwrap_err().to_string();
+        assert!(err.contains("String"), "{err}");
+        let err = lisp.eval("(free nil)").unwrap_err().to_string();
+        assert!(err.contains("Nil"), "{err}");
+        assert_eq!(lisp.eval("(+ 1 2)").unwrap(), "3");
+    }
+
+    #[test]
+    fn a_ptr_return_projects_to_cptr() {
+        let mut lisp = new_bare();
+        lisp.eval("(defnative malloc [n@USize] Ptr)").unwrap();
+        assert_eq!(itype(&mut lisp, "(malloc 8)"), "CPtr^Boxed");
+    }
+
+    #[test]
+    fn a_null_pointer_is_falsy_but_not_nil() {
+        let mut lisp = new_lisp();
+        lisp.eval("(defnative malloc [n@USize] Ptr)").unwrap();
+        lisp.eval("(defnative free [p@Ptr] Void)").unwrap();
+        lisp.eval("(defnative getenv [n@CStr] Ptr)").unwrap();
+        lisp.eval("(def live (malloc 8))").unwrap();
+        lisp.eval(r#"(def dead (getenv "TANTALISP_NO_SUCH_VAR"))"#).unwrap();
+        assert!(lisp.eval("live").unwrap().starts_with("#<ptr 0x"), "prints as an address");
+        assert_eq!(lisp.eval("dead").unwrap(), "#<ptr 0x0>");
+        assert_eq!(lisp.eval("(type live)").unwrap(), ":Ptr");
+        // The quartet: NULL is falsy, as in C, but it is not nil.
+        assert_eq!(lisp.eval("(if live 1 2)").unwrap(), "1");
+        assert_eq!(lisp.eval("(if dead 1 2)").unwrap(), "2");
+        assert_eq!(lisp.eval("(null? dead)").unwrap(), "true");
+        assert_eq!(lisp.eval("(null? live)").unwrap(), "false");
+        assert_eq!(lisp.eval("(nil? dead)").unwrap(), "false");
+        // Coherence: the same NULL held in an Any-typed position is falsy too.
+        lisp.eval("(def xs (list dead live))").unwrap();
+        assert_eq!(lisp.eval("(if (first xs) 1 2)").unwrap(), "2");
+        assert_eq!(lisp.eval("(if (first (rest xs)) 1 2)").unwrap(), "1");
+        assert_eq!(lisp.eval("(= live (first (rest xs)))").unwrap(), "true");
+        assert_eq!(lisp.eval("(= live dead)").unwrap(), "false");
+        // A pointer through a HOF specializes as CPtr, not Any.
+        assert_eq!(lisp.eval("(map (fn [p] (null? p)) xs)").unwrap(), "(true false)");
+        // No primop checks its operand statically (the `(keys [1 2])` row);
+        // the tag guard makes it a graceful runtime error, not a segfault.
+        let err = lisp.eval("(null? 42)").unwrap_err().to_string();
+        assert!(err.contains("type assertion"), "{err}");
+        assert_eq!(lisp.eval("(free live)").unwrap(), "nil");
+    }
+
+    #[test]
+    fn a_void_native_in_condition_position_is_statically_false() {
+        let mut lisp = new_bare();
+        lisp.eval("(defnative puts [s@CStr] Void)").unwrap();
+        assert_eq!(lisp.eval(r#"(if (puts "x") 1 2)"#).unwrap(), "2");
+        assert_eq!(lisp.eval(r#"(let [r (puts "x")] (if r 1 2))"#).unwrap(), "2");
+    }
+
+    #[test]
+    fn a_recursive_fn_calling_a_native_runs_end_to_end() {
+        let mut lisp = new_bare();
+        lisp.eval("(defnative fabs [x@F64] F64)").unwrap();
+        lisp.eval("(defnative labs [n@I64] I64)").unwrap();
+        lisp.eval("(def iterf (fn [x n] (if (= n 0) x (iterf (fabs x) (- n 1)))))").unwrap();
+        assert_eq!(lisp.eval("(iterf (- 0.0 1.5) 3)").unwrap(), "1.5");
+        lisp.eval("(def iteri (fn [x n] (if (= n 0) x (iteri (labs x) (- n 1)))))").unwrap();
+        assert_eq!(lisp.eval("(iteri (- 0 5) 3)").unwrap(), "5");
+        // An Any-typed arg specializes AT RUNTIME on its tag; the wrong tag
+        // fails the clone's static check, and THAT error must surface — not
+        // the generic "no function found for function_id=N".
+        lisp.eval(r#"(def xs (list "no" 9))"#).unwrap();
+        assert_eq!(lisp.eval("(iteri (first (rest xs)) 1)").unwrap(), "9");
+        let err = lisp.eval("(iteri (first xs) 1)").unwrap_err().to_string();
+        assert!(err.contains("labs") && err.contains("String"), "{err}");
+        // The same check at build time, on a concrete wrong arg.
+        let err = lisp.eval(r#"(iteri "no" 1)"#).unwrap_err().to_string();
+        assert!(err.contains("labs") && err.contains("String"), "{err}");
+        assert_eq!(lisp.eval("(iteri (- 0 7) 1)").unwrap(), "7");
+    }
+
+    #[test]
+    fn an_unannotated_param_narrows_to_the_native_slot_type() {
+        let mut lisp = new_bare();
+        lisp.eval("(defnative cos [x@F64] F64)").unwrap();
+        lisp.eval("(def deg (fn [x] (* (cos x) 57.3)))").unwrap();
+        lisp.eval("(def s (first (get (fn-type deg) :specializations)))").unwrap();
+        assert_eq!(lisp.eval("(get (first (get s :params)) :type)").unwrap(), "Float");
+        assert_eq!(lisp.eval("(get (first (get s :params)) :rep)").unwrap(), ":Native");
+        assert_eq!(lisp.eval("(deg 0.0)").unwrap(), "57.3");
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn native_load_makes_a_library_searchable_without_lib() {
+        let mut lisp = new_bare();
+        // Control: libbz2 is not in the process image, so the bare name misses…
+        // (this is the ONLY test that loads bz2 — on macOS a shared-cache
+        // dylib stays process-visible once any test has loaded it, and the
+        // import-native tests own sqlite)
+        let err = lisp.eval("(defnative BZ2_bzlibVersion [] CStr)").unwrap_err().to_string();
+        assert!(err.contains("BZ2_bzlibVersion") && err.contains("not found"), "{err}");
+        // …until the library is loaded — then no :lib is needed.
+        assert_eq!(lisp.eval(r#"(native-load "bz2")"#).unwrap(), "nil");
+        lisp.eval("(defnative BZ2_bzlibVersion [] CStr)").unwrap();
+        assert!(lisp.eval("(BZ2_bzlibVersion)").unwrap().starts_with("1."));
+        // Loading again is idempotent, and a bogus name lists every candidate.
+        assert_eq!(lisp.eval(r#"(native-load "bz2")"#).unwrap(), "nil");
+        let err = lisp.eval(r#"(native-load "no-such-lib-xyz")"#).unwrap_err().to_string();
+        assert!(err.contains("libno-such-lib-xyz.dylib") && err.contains("no-such-lib-xyz:"), "{err}");
+        let err = lisp.eval("(native-load)").unwrap_err().to_string();
+        assert!(err.contains("native-load: expected"), "{err}");
+        let err = lisp.eval("native-load").unwrap_err().to_string();
+        assert!(err.contains("cannot be used as value"), "{err}");
+        assert_eq!(lisp.eval("(+ 1 2)").unwrap(), "3");
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn ptr_deref_reads_an_out_parameter_back() {
+        let mut lisp = new_bare();
+        lisp.eval("(defnative malloc [n@USize] Ptr)").unwrap();
+        lisp.eval("(defnative free [p@Ptr] Void)").unwrap();
+        lisp.eval(r#"(native-load "sqlite3")"#).unwrap();
+        lisp.eval("(defnative sqlite3_open [filename@CStr ppDb@Ptr] I32)").unwrap();
+        lisp.eval("(defnative sqlite3_close [db@Ptr] I32)").unwrap();
+        lisp.eval("(def cell (malloc 8))").unwrap();
+        assert_eq!(lisp.eval(r#"(sqlite3_open ":memory:" cell)"#).unwrap(), "0");
+        lisp.eval("(def db (ptr-deref cell Ptr))").unwrap();
+        assert_eq!(lisp.eval("(null? db)").unwrap(), "false");
+        assert_eq!(itype(&mut lisp, "(ptr-deref cell Ptr)"), "CPtr^Boxed");
+        assert_eq!(lisp.eval("(sqlite3_close db)").unwrap(), "0");
+        assert_eq!(lisp.eval("(free cell)").unwrap(), "nil");
+    }
+
+    #[test]
+    fn ptr_set_and_ptr_deref_round_trip_scalars() {
+        let mut lisp = new_bare();
+        lisp.eval("(defnative malloc [n@USize] Ptr)").unwrap();
+        lisp.eval("(def buf (malloc 16))").unwrap();
+        assert_eq!(lisp.eval("(ptr-set! buf I32 (- 0 7))").unwrap(), "nil");
+        assert_eq!(lisp.eval("(ptr-deref buf I32)").unwrap(), "-7");
+        assert_eq!(itype(&mut lisp, "(ptr-deref buf I32)"), "Int^Native");
+        lisp.eval("(ptr-set! (ptr+ buf 8) F64 2.5)").unwrap();
+        assert_eq!(lisp.eval("(ptr-deref (ptr+ buf 8) F64)").unwrap(), "2.5");
+        // An Int promotes into a float slot, as it does at a native call.
+        lisp.eval("(ptr-set! (ptr+ buf 8) F64 3)").unwrap();
+        assert_eq!(lisp.eval("(= (ptr-deref (ptr+ buf 8) F64) 3.0)").unwrap(), "true");
+        // Narrow widths truncate on store and extend by signedness on load.
+        lisp.eval("(ptr-set! buf U8 200)").unwrap();
+        assert_eq!(lisp.eval("(ptr-deref buf U8)").unwrap(), "200");
+        assert_eq!(lisp.eval("(ptr-deref buf I8)").unwrap(), "-56");
+        assert_eq!(lisp.eval("(= (ptr+ buf 8) (ptr+ (ptr+ buf 4) 4))").unwrap(), "true");
+        assert_eq!(itype(&mut lisp, "(ptr+ buf 8)"), "CPtr^Boxed");
+    }
+
+    #[test]
+    fn ptr_access_traps_on_null_and_rejects_a_non_pointer_statically() {
+        let mut lisp = new_bare();
+        lisp.eval("(defnative getenv [n@CStr] Ptr)").unwrap();
+        lisp.eval(r#"(def dead (getenv "TANTALISP_NO_SUCH_VAR"))"#).unwrap();
+        let err = lisp.eval("(ptr-deref dead I32)").unwrap_err().to_string();
+        assert!(err.contains("ptr-deref") && err.contains("NULL"), "{err}");
+        let err = lisp.eval("(ptr-set! dead I32 1)").unwrap_err().to_string();
+        assert!(err.contains("ptr-set!") && err.contains("NULL"), "{err}");
+        let err = lisp.eval("(ptr-deref 42 I32)").unwrap_err().to_string();
+        assert!(err.contains("Ptr") && err.contains("Int"), "{err}");
+        let err = lisp.eval(r#"(ptr-set! dead I32 "x")"#).unwrap_err().to_string();
+        assert!(err.contains("String"), "{err}");
+        let err = lisp.eval("(ptr-deref dead Void)").unwrap_err().to_string();
+        assert!(err.contains("Void"), "{err}");
+        assert_eq!(lisp.eval("(+ 1 2)").unwrap(), "3");
+    }
+
+    #[test]
+    fn error_raises_a_graceful_runtime_error() {
+        let mut lisp = new_bare();
+        let err = lisp.eval(r#"(error "boom")"#).unwrap_err().to_string();
+        assert!(err.contains("boom"), "{err}");
+        assert_eq!(lisp.eval("(+ 1 2)").unwrap(), "3");
+        // An error already pending wins: `error` must not paper over the
+        // first, most specific message (a macro keeps running after a failed
+        // primitive and would otherwise replace "cannot read <x.h>").
+        let err = lisp.eval(r#"(do (spit "/nonexistent-dir-xyz/f" "x") (error "later"))"#).unwrap_err().to_string();
+        assert!(err.contains("spit") && !err.contains("later"), "{err}");
+    }
+
+    #[test]
+    fn spit_writes_a_file() {
+        let mut lisp = new_bare();
+        let path = std::env::temp_dir().join(format!("tantalisp-spit-{}.txt", std::process::id()));
+        lisp.eval(&format!(r#"(spit "{}" "hello\nworld")"#, path.display())).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "hello\nworld");
+        let err = lisp.eval(r#"(spit "/nonexistent-dir-xyz/f" "x")"#).unwrap_err().to_string();
+        assert!(err.contains("spit"), "{err}");
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn native_decls_answers_data_for_a_header() {
+        let mut lisp = new_import_native_lisp();
+        lisp.eval(r#"(def ds (native-decls "sqlite3" "sqlite3.h" []))"#).unwrap();
+        assert!(lisp.eval("(count ds)").unwrap().parse::<i64>().unwrap() > 200);
+        lisp.eval("(def o (some (fn [d] (if (= (get d :name) 'sqlite3_open) d nil)) ds))").unwrap();
+        assert_eq!(lisp.eval("(get o :kind)").unwrap(), ":function");
+        assert_eq!(lisp.eval("(get o :params)").unwrap(), "[(@ filename CStr) (@ ppDb Ptr)]");
+        assert_eq!(lisp.eval("(get o :return)").unwrap(), "I32");
+        lisp.eval("(def m (some (fn [d] (if (= (get d :name) 'sqlite3_mprintf) d nil)) ds))").unwrap();
+        assert_eq!(lisp.eval("(get m :kind)").unwrap(), ":skipped");
+        assert_eq!(lisp.eval("(get m :reason)").unwrap(), "variadic");
+        lisp.eval("(def k (some (fn [d] (if (= (get d :name) 'SQLITE_ROW) d nil)) ds))").unwrap();
+        assert_eq!(lisp.eval("(get k :kind)").unwrap(), ":constant");
+        assert_eq!(lisp.eval("(get k :value)").unwrap(), "100");
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn import_native_binds_constants_and_null_is_a_language_constant() {
+        let mut lisp = new_import_native_lisp();
+        lisp.eval(r#"(import-native "sqlite3" :refer [SQLITE_OK SQLITE_ROW sqlite3_open sqlite3_exec sqlite3_close])"#).unwrap();
+        assert_eq!(lisp.eval("SQLITE_OK").unwrap(), "0");
+        assert_eq!(lisp.eval("SQLITE_ROW").unwrap(), "100");
+        assert_eq!(lisp.eval("NULL").unwrap(), "#<ptr 0x0>");
+        assert_eq!(lisp.eval("(null? NULL)").unwrap(), "true");
+        assert_eq!(lisp.eval("(if NULL 1 2)").unwrap(), "2");
+        assert_eq!(lisp.eval("(nil? NULL)").unwrap(), "false");
+        assert_eq!(itype(&mut lisp, "NULL"), "CPtr^Boxed");
+        lisp.eval("(defnative malloc [n@USize] Ptr)").unwrap();
+        lisp.eval("(def cell (malloc 8))").unwrap();
+        assert_eq!(lisp.eval(r#"(= (sqlite3_open ":memory:" cell) SQLITE_OK)"#).unwrap(), "true");
+        lisp.eval("(def db (ptr-deref cell Ptr))").unwrap();
+        assert_eq!(lisp.eval(r#"(sqlite3_exec db "CREATE TABLE t(n INT)" NULL NULL NULL)"#).unwrap(), "0");
+        assert_eq!(lisp.eval("(sqlite3_close db)").unwrap(), "0");
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn import_native_refer_all_includes_constants() {
+        let mut lisp = new_import_native_lisp();
+        lisp.eval(r#"(import-native "sqlite3")"#).unwrap();
+        assert_eq!(lisp.eval("SQLITE_DONE").unwrap(), "101");
+        assert_eq!(lisp.eval("(+ SQLITE_ROW 1)").unwrap(), "101");
+    }
+
+    #[test]
+    fn import_native_include_path_finds_a_header_off_the_search_path() {
+        let dir = std::env::temp_dir().join(format!("tantalisp-inc-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("tl_inc.h"), "#define TL_ANSWER 42\nunsigned long strlen(const char *s);\n").unwrap();
+        let mut lisp = new_import_native_lisp();
+        let err = lisp.eval(r#"(import-native "sqlite3" :header "tl_inc.h" :refer [strlen])"#).unwrap_err().to_string();
+        assert!(err.contains("tl_inc.h"), "{err}");
+        lisp.eval(&format!(r#"(import-native "sqlite3" :header "tl_inc.h" :include-path ["{}"] :refer [strlen TL_ANSWER])"#, dir.display())).unwrap();
+        assert_eq!(lisp.eval(r#"(strlen "abcd")"#).unwrap(), "4");
+        assert_eq!(lisp.eval("TL_ANSWER").unwrap(), "42");
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn gen_native_bindings_writes_a_requireable_namespace() {
+        std::fs::create_dir_all("target/gentest").unwrap();
+        let mut lisp = new_import_native_lisp();
+        lisp.eval(r#"(gen-native-bindings "sqlite3" target.gentest.sqlite3 "target/gentest/sqlite3.tlsp" :refer [sqlite3_libversion SQLITE_ROW])"#).unwrap();
+        let text = std::fs::read_to_string("target/gentest/sqlite3.tlsp").unwrap();
+        assert!(text.starts_with("(in-ns target.gentest.sqlite3)\n(native-load \"sqlite3\")\n"), "{text}");
+        assert!(text.contains("(defnative sqlite3_libversion [] CStr)"), "{text}");
+        assert!(text.contains("(def SQLITE_ROW 100)"), "{text}");
+        lisp.eval("(require '[target.gentest.sqlite3 :refer [sqlite3_libversion SQLITE_ROW]])").unwrap();
+        assert!(lisp.eval("(sqlite3_libversion)").unwrap().starts_with("3."));
+        assert_eq!(lisp.eval("SQLITE_ROW").unwrap(), "100");
+        // :refer :all writes every binding and the skips as comments.
+        lisp.eval(r#"(gen-native-bindings "sqlite3" target.gentest.sqlite3all "target/gentest/sqlite3all.tlsp")"#).unwrap();
+        let text = std::fs::read_to_string("target/gentest/sqlite3all.tlsp").unwrap();
+        assert!(text.contains(";; skipped sqlite3_mprintf (variadic)"), "{text}");
+        assert!(text.contains("(defnative sqlite3_open [(@ filename CStr) (@ ppDb Ptr)] I32)"), "{text}");
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn import_native_binds_the_named_functions() {
+        let mut lisp = new_import_native_lisp();
+        lisp.eval(r#"(import-native "sqlite3" :refer [sqlite3_libversion sqlite3_libversion_number])"#).unwrap();
+        assert!(lisp.eval("(sqlite3_libversion)").unwrap().starts_with("3."));
+        assert!(lisp.eval("(sqlite3_libversion_number)").unwrap().parse::<i64>().unwrap() > 3000000);
+        let err = lisp.eval("(sqlite3_threadsafe)").unwrap_err().to_string();
+        assert!(err.contains("undefined"), "not referred, so not bound: {err}");
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn import_native_twice_is_idempotent() {
+        let mut lisp = new_import_native_lisp();
+        lisp.eval(r#"(import-native "sqlite3" :refer [sqlite3_libversion])"#).unwrap();
+        lisp.eval(r#"(import-native "sqlite3" :refer [sqlite3_libversion sqlite3_threadsafe])"#).unwrap();
+        assert!(lisp.eval("(sqlite3_libversion)").unwrap().starts_with("3."));
+        assert!(lisp.take_warnings().is_empty(), "an identical redeclaration is silent");
+        // A changed signature is last-wins with a warning, as with protocols.
+        lisp.eval("(defnative sqlite3_libversion [] Ptr)").unwrap();
+        assert!(lisp.take_warnings().iter().any(|w| w.contains("sqlite3_libversion")));
+        assert!(lisp.eval("(sqlite3_libversion)").unwrap().starts_with("#<ptr"));
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn import_native_refer_all_binds_everything_bindable() {
+        let mut lisp = new_import_native_lisp();
+        lisp.eval(r#"(import-native "sqlite3")"#).unwrap();
+        assert!(lisp.eval("(sqlite3_libversion)").unwrap().starts_with("3."));
+        lisp.eval("(sqlite3_threadsafe)").unwrap();
+        let err = lisp.eval(r#"(sqlite3_mprintf "x")"#).unwrap_err().to_string();
+        assert!(err.contains("undefined"), "variadic: skipped, not bound: {err}");
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn import_native_errors_on_an_unbindable_or_unknown_name() {
+        let mut lisp = new_import_native_lisp();
+        let err = lisp.eval(r#"(import-native "sqlite3" :refer [sqlite3_mprintf])"#).unwrap_err().to_string();
+        assert!(err.contains("sqlite3_mprintf") && err.contains("variadic"), "{err}");
+        let err = lisp.eval(r#"(import-native "sqlite3" :refer [no_such_fn])"#).unwrap_err().to_string();
+        assert!(err.contains("no_such_fn"), "{err}");
+        let err = lisp.eval(r#"(import-native "no-such-lib-xyz")"#).unwrap_err().to_string();
+        assert!(err.contains("no-such-lib-xyz"), "{err}");
+        assert_eq!(lisp.eval("(+ 1 2)").unwrap(), "3");
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn ns_import_native_clause_binds_like_a_require() {
+        let mut lisp = new_import_native_lisp();
+        lisp.eval(r#"(ns app (:import-native ["sqlite3" :refer [sqlite3_libversion]]))"#).unwrap();
+        assert!(lisp.eval("(sqlite3_libversion)").unwrap().starts_with("3."));
+    }
+
+    #[test]
+    fn a_wrapper_param_narrows_to_cptr_by_backward_inference() {
+        let mut lisp = new_bare();
+        lisp.eval("(defnative free [p@Ptr] Void)").unwrap();
+        lisp.eval("(def release (fn [p] (free p)))").unwrap();
+        lisp.eval("(def s (first (get (fn-type release) :specializations)))").unwrap();
+        assert_eq!(lisp.eval("(get (first (get s :params)) :type)").unwrap(), "CPtr");
+        assert_eq!(lisp.eval("(get (first (get s :params)) :rep)").unwrap(), ":Boxed");
+    }
+
+    #[test]
+    fn int_char_is_the_inverse_of_char_int() {
+        let mut lisp = new_lisp();
+        assert_eq!(lisp.eval("(int-char 65)").unwrap(), r"\A");
+        assert_eq!(lisp.eval("(int-char 955)").unwrap(), r"\λ");
+        assert_eq!(lisp.eval(r#"(= (int-char 97) (char-at "a" 0))"#).unwrap(), "true");
+        assert_eq!(lisp.eval("(char-int (int-char 955))").unwrap(), "955");
+        assert_eq!(lisp.eval(r#"(map (fn [c] (int-char (+ (char-int c) 1))) "abc")"#).unwrap(), r"(\b \c \d)");
+        lisp.eval("(defnative toupper [c@I32] I32)").unwrap();
+        assert_eq!(
+            lisp.eval(r#"(reduce (fn [acc c] (str acc (int-char (toupper (char-int c))))) "" "hello")"#).unwrap(),
+            "HELLO");
+    }
+
+    #[test]
+    fn extend_type_overriding_a_user_impl_warns_observably() {
+        let mut lisp = new_bare();
+        lisp.eval("(defprotocol Len (len [x]))").unwrap();
+        lisp.eval("(extend-type String Len (len [s] 1))").unwrap();
+        assert!(lisp.take_warnings().is_empty());
+        lisp.eval("(extend-type String Len (len [s] 2))").unwrap();
+        let warnings = lisp.take_warnings();
+        assert!(warnings.iter().any(|w| w.contains("overriding") && w.contains("len")), "{warnings:?}");
+        assert_eq!(lisp.eval(r#"(len "abc")"#).unwrap(), "2");
     }
 }

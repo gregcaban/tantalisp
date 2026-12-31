@@ -1,5 +1,7 @@
 use std::collections::HashMap;
 
+use crate::ir::compilation_state::CompilationState;
+
 use super::instructions::{Function, Instruction};
 use super::ir_types::{Operator, SsaId, Type};
 use super::namespaces::{Namespaces, CORE_NAMESPACE_NAME};
@@ -25,7 +27,7 @@ impl ConstraintSolver {
     /// a `TypeAssert` on a param-valued SSA constrains it to the asserted type
     /// (backward-to-params, §7.2 of the type-annotations proposal).
     /// Returns `Some(refined_params)` if any parameter was narrowed, else `None`.
-    pub fn solve_function(f: &Function, nss: &Namespaces) -> Option<Vec<Type>> {
+    pub fn solve_function(f: &Function, nss: &Namespaces, cs: &CompilationState) -> Option<Vec<Type>> {
         let param_ids: HashMap<SsaId, usize> = f
             .params
             .iter()
@@ -58,6 +60,17 @@ impl ConstraintSolver {
                             if let Some(&pidx) = param_ids.get(arg) {
                                 if let Some(req) = required.get(i) {
                                     narrow(pidx, req, &mut param_types, &mut changed);
+                                }
+                            }
+                        }
+                    },
+                    Instruction::NativeCall { func, args, .. } =>  {
+                        let Some(nat_sig) = cs.native_functions.get(func) else { continue; };
+                        let required = &nat_sig.params;
+                        for (i, arg) in args.iter().enumerate() {
+                            if let Some(&pidx) = param_ids.get(arg) {
+                                if let Some((_, req )) = required.get(i) {
+                                    narrow(pidx, &Type::from(req), &mut param_types, &mut changed);
                                 }
                             }
                         }
@@ -121,7 +134,7 @@ mod constraint_solver_tests {
             }],
             SsaId(0),
         );
-        assert_eq!(ConstraintSolver::solve_function(&f, &Namespaces::new_default()), Some(vec![Type::Int]));
+        assert_eq!(ConstraintSolver::solve_function(&f, &Namespaces::new_default(), &CompilationState::new()), Some(vec![Type::Int]));
     }
 
     #[test]
@@ -136,6 +149,6 @@ mod constraint_solver_tests {
             }],
             SsaId(0),
         );
-        assert_eq!(ConstraintSolver::solve_function(&f, &Namespaces::new_default()), None);
+        assert_eq!(ConstraintSolver::solve_function(&f, &Namespaces::new_default(), &CompilationState::new()), None);
     }
 }

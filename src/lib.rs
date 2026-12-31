@@ -4,6 +4,7 @@ mod evaluator;
 pub mod ir;
 pub mod codegen;
 pub mod macro_expander;
+pub mod ffi;
 
 use std::{fs, path::Path};
 
@@ -52,6 +53,18 @@ pub const MINIMAL_PRELUDE: &[&str] = &[
     "not", "inc", "dec",
     "second", "ffirst", "fnext",
     "last-helper", "last",
+    "cond", "some-helper", "some",
+    "ns-require-forms", "ns-expand-clauses", "ns",
+];
+
+/// The `import-native` definitions (proposals/ffi-import-native.md). NOT in
+/// [`MINIMAL_PRELUDE`]: these six cost ~1.7s per construction (measured
+/// 2026-09-13 — the O(everything-so-far) per-form analysis cost), which the
+/// ~300 tests that never touch them must not pay. The import-native tests
+/// build a session with `new_with_prelude_subset` and both lists.
+pub const IMPORT_NATIVE_PRELUDE: &[&str] = &[
+    "kw-opts", "seq->list", "native-decl-form", "native-find", "native-refer-forms", "import-native",
+    "gen-native-bindings",
 ];
 
 pub struct Tantalisp<'l> {
@@ -104,8 +117,13 @@ impl<'l> Tantalisp<'l> {
     /// should use `new()`; the real fix (a prelude object cache) is
     /// `proposals/stdlib-object-cache.md`.
     pub fn new_minimal_prelude(debug_mode: bool, interpreted_mode: bool, print_ir: bool) -> Result<Self> {
+        Self::new_with_prelude_subset(debug_mode, interpreted_mode, print_ir, MINIMAL_PRELUDE)
+    }
+
+    /// `new_minimal_prelude` with an explicit list of prelude names to keep.
+    pub fn new_with_prelude_subset(debug_mode: bool, interpreted_mode: bool, print_ir: bool, keep: &[&str]) -> Result<Self> {
         let mut lisp = Self::new_without_prelude(debug_mode, interpreted_mode, print_ir)?;
-        lisp.load_prelude_filtered(Some(MINIMAL_PRELUDE))?;
+        lisp.load_prelude_filtered(Some(keep))?;
         Ok(lisp)
     }
 
@@ -300,7 +318,11 @@ impl<'l> Tantalisp<'l> {
     /// interpreter has no compile step to warn from.
     pub fn take_warnings(&mut self) -> Vec<String> {
         match &mut self.backend {
-            Backend::Jit { codegen, .. } => codegen.take_warnings(),
+            Backend::Jit { codegen, cs, .. } => {
+                let mut warnings = std::mem::take(&mut cs.warnings);
+                warnings.extend(codegen.take_warnings());
+                warnings
+            }
             Backend::Interpreted(_) => Vec::new(),
         }
     }
@@ -446,6 +468,13 @@ impl<'l> Tantalisp<'l> {
         let res = self.eval_source(&source);
         self.namespaces.set_current(&current_ns);
         res.map(|_| ())
+    }
+
+    pub(crate) fn native_libs_mut(&mut self) -> Option<&mut crate::ffi::native_libs::NativeLibs> {
+        match &mut self.backend {
+            Backend::Jit { cs, .. } => Some(&mut cs.native_libs),
+            Backend::Interpreted(_) => None,
+        }
     }
 
     fn process_require(&mut self, specs_expr: SExpr) -> Result<()> {

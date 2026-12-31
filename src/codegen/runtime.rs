@@ -15,7 +15,8 @@ pub const TAG_SET: u8 = 8;
 pub const TAG_SYMBOL: u8 =  9;
 pub const TAG_KEYWORD: u8 =  10;
 pub const TAG_FLOAT: u8 = 11;
-// 12–13 reserved for FFI (Ptr/CStruct, ffi.md — not landed).
+pub const TAG_PTR: u8 = 12;
+// 13 reserved for FFI (Ptr/CStruct, ffi.md — not landed).
 /// Native array (native-arrays.md): fixed-length contiguous MUTABLE buffer
 /// of unboxed scalars — claims the slot ffi.md reserved for TAG_CARRAY
 /// because they are the same object. Payload is `*mut ArrayLayout`.
@@ -32,6 +33,7 @@ pub fn array_dispatch_tag(elem_tag: u8) -> u8 { TAG_ARRAY_DISPATCH_BASE + elem_t
 /// `function_id`. See user-defined-types §6.1.
 pub const TAG_RECORD: u8 = 15;
 pub const TAG_CHAR: u8 = 16;
+
 
 // ┌─────────────────┐
 // │ LispVal         │
@@ -219,6 +221,19 @@ fn record_def_info(type_id: u32) -> Option<(String, Vec<String>)> {
     }
 }
 
+/// The `ns/name` a SymbolId interns as, if a Tantalisp is active. `None`
+/// outside an execution window, and the message falls back to the number.
+fn symbol_display_name(symbol_id: u64) -> Option<String> {
+    let ptr = ACTIVE_TANTALISP.with(|slot| slot.get());
+    if ptr.is_null() {
+        return None;
+    }
+    let tantalisp = unsafe { &*(ptr as *const Tantalisp<'_>) };
+    tantalisp.namespaces
+        .symbol_name(crate::ir::ir_types::SymbolId(symbol_id as u32))
+        .map(str::to_string)
+}
+
 // Values currently inside their own `show` call. A show impl that prints or
 // strs its own receiver (directly, or through a cycle) would re-enter this
 // hook forever; inside a value's own show, that value displays through the
@@ -350,7 +365,7 @@ pub(crate) fn set_runtime_error(msg: String) {
 /// original fault so the first, most specific message survives — e.g. calling an
 /// undefined function: `runtime_get_var` already set "undefined variable …", and
 /// the not-callable guard shouldn't clobber it with a vaguer message.
-fn set_runtime_error_if_unset(msg: String) {
+pub(crate) fn set_runtime_error_if_unset(msg: String) {
     RUNTIME_ERROR.with(|slot| {
         let mut slot = slot.borrow_mut();
         if slot.is_none() {
@@ -475,8 +490,7 @@ pub extern "C" fn runtime_get_var(
         if let Some(val) = slots.get(symbol_id as usize) {
             let result = *val;
             if result.is_null() {
-                set_runtime_error(
-                    format!("Error: undefined variable, SymbolId: {}!", symbol_id));
+                set_runtime_error(undefined_variable_message(symbol_id));
                 // return nil (default tag)
                 return alloc_lisp_val();
             }
@@ -485,11 +499,17 @@ pub extern "C" fn runtime_get_var(
           //  eprintln!("  found: {:?}", result);
             result
         } else {
-            set_runtime_error(
-                format!("Error: undefined variable, SymbolId: {}!", symbol_id));
+            set_runtime_error(undefined_variable_message(symbol_id));
             // return nil (default tag)
             alloc_lisp_val()
         }
+    }
+}
+
+fn undefined_variable_message(symbol_id: u64) -> String {
+    match symbol_display_name(symbol_id) {
+        Some(name) => format!("Error: undefined variable: {name}!"),
+        None => format!("Error: undefined variable, SymbolId: {symbol_id}!"),
     }
 }
 
@@ -827,7 +847,7 @@ pub extern "C" fn runtime_specialize_and_call(
         };
 
         if fn_ptr.is_null() {
-            set_runtime_error(
+            set_runtime_error_if_unset(
                 format!("runtime_specialize_and_call: no function found for function_id={}", function_id));
             if !packed_rest.is_null() {
                 lisp_val_decref(packed_rest);
@@ -1685,6 +1705,7 @@ fn lisp_val_equal(a: *mut LispValLayout, b: *mut LispValLayout) -> bool {
             // value breaks on the next write (Clojure's arrays agree).
             // Elementwise compare explicitly via (= (vec a) (vec b)).
             (TAG_ARRAY, TAG_ARRAY) => (*a).data == (*b).data,
+            (TAG_PTR, TAG_PTR) => (*a).data == (*b).data,
             (TAG_SYMBOL, TAG_SYMBOL) =>  lisp_val_data_as_string(a) == lisp_val_data_as_string(b),
             (TAG_KEYWORD, TAG_KEYWORD) =>  lisp_val_data_as_string(a) == lisp_val_data_as_string(b),
             (TAG_STRING, TAG_STRING) =>  lisp_val_data_as_string(a) == lisp_val_data_as_string(b),
@@ -2478,6 +2499,19 @@ pub extern "C" fn runtime_str(args: *const *mut LispValLayout, count: u64) -> *m
     result
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn runtime_string_from_cstr(s: *const i8) -> *mut LispValLayout {
+    if s.is_null() {
+        return alloc_nil();
+    }
+    let result = alloc_lisp_val();
+    unsafe {
+        (*result).tag = TAG_STRING;
+        (*result).data = std::ffi::CStr::from_ptr(s).to_owned().into_raw() as i64;
+    }
+    result
+}
+
 /// `(char-at s i)` — the char starting at BYTE offset `i` of a UTF-8
 /// string. THE low-level primitive StrSeq steps on (byte offsets keep
 /// stepping O(1); the byte width derives from the codepoint in userland).
@@ -2597,6 +2631,146 @@ pub extern "C" fn array_bounds_error_handler(idx: i64, len: i64) {
         "array index out of bounds: index {idx}, length {len}"));
 }
 
+pub extern "C" fn null_pointer_error_handler(op: *const std::os::raw::c_char) {
+    let op = unsafe { std::ffi::CStr::from_ptr(op) }.to_string_lossy();
+    set_runtime_error_if_unset(format!("{op}: NULL pointer"));
+}
+
+// ---- the import-native primitives (proposals/ffi-import-native.md) ----
+
+fn text_of(v: *mut LispValLayout) -> Option<String> {
+    unsafe {
+        if v.is_null() || (*v).tag != TAG_STRING || (*v).data == 0 { return None; }
+        Some(std::ffi::CStr::from_ptr((*v).data as *const std::os::raw::c_char).to_string_lossy().into_owned())
+    }
+}
+
+fn lisp_int(i: i64) -> *mut LispValLayout {
+    let v = alloc_lisp_val();
+    unsafe { (*v).tag = TAG_INT; (*v).data = i; }
+    v
+}
+
+fn lisp_float(f: f64) -> *mut LispValLayout {
+    let v = alloc_lisp_val();
+    unsafe { (*v).tag = TAG_FLOAT; (*v).data = f.to_bits() as i64; }
+    v
+}
+
+fn strings_of(v: *mut LispValLayout) -> Option<Vec<String>> {
+    unsafe {
+        if v.is_null() || (*v).tag == TAG_NIL { return Some(Vec::new()); }
+        if (*v).tag != TAG_VECTOR { return None; }
+        let vec = &*((*v).data as *const TlVector);
+        vec.0.iter().map(|rc| text_of(rc.0)).collect()
+    }
+}
+
+fn lisp_text(tag: u8, s: &str) -> *mut LispValLayout {
+    let v = alloc_lisp_val();
+    unsafe {
+        (*v).tag = tag;
+        (*v).data = std::ffi::CString::new(s).unwrap_or_default().into_raw() as i64;
+    }
+    v
+}
+
+/// A map from keyword names to OWNED values (adopted by the map).
+fn lisp_map(pairs: &[(&str, *mut LispValLayout)]) -> *mut LispValLayout {
+    let keys: Vec<_> = pairs.iter().map(|(k, _)| lisp_text(TAG_KEYWORD, k)).collect();
+    let vals: Vec<_> = pairs.iter().map(|(_, v)| *v).collect();
+    let map = runtime_map_new(keys.as_ptr(), vals.as_ptr(), keys.len() as u64);
+    for k in keys { lisp_val_decref(k); }
+    map
+}
+
+/// `(native-decls "lib" "header.h")` — load the library, read the header
+/// through libclang, and answer one map per declaration:
+/// `{:kind :function :name sym :params [(@ name CType) …] :return CType}` or
+/// `{:kind :skipped :name sym :reason "…"}`. Names and types are SYMBOLS so a
+/// macro can splice them into `defnative` unchanged. A function the loaded
+/// library does not export is `:skipped` too — `:refer :all` must never fail
+/// two hundred bindings over one.
+pub extern "C" fn runtime_native_decls(handle: *mut JitCompilerHandle, lib: *mut LispValLayout, header: *mut LispValLayout, include_paths: *mut LispValLayout) -> *mut LispValLayout {
+    let tantalisp_ptr = unsafe { (*handle).tantalisp_ptr };
+    if tantalisp_ptr.is_null() {
+        set_runtime_error("native-decls called without Tantalisp context".into());
+        return alloc_nil();
+    }
+    let tantalisp = unsafe { &mut *(tantalisp_ptr as *mut Tantalisp<'_>) };
+    let (Some(lib), Some(header), Some(include_paths)) = (text_of(lib), text_of(header), strings_of(include_paths)) else {
+        set_runtime_error("native-decls: expected (native-decls \"lib\" \"header.h\" [\"include-dir\" …])".into());
+        return alloc_nil();
+    };
+    let Some(libs) = tantalisp.native_libs_mut() else {
+        set_runtime_error("native-decls is JIT-only".into());
+        return alloc_nil();
+    };
+    if let Err(e) = libs.load(&lib) {
+        set_runtime_error(e.to_string());
+        return alloc_nil();
+    }
+    let decls = match crate::ffi::header_decls::header_decls(&header, &include_paths) {
+        Ok(d) => d,
+        Err(e) => { set_runtime_error(e.to_string()); return alloc_nil(); }
+    };
+    let skipped = |name: &str, reason: &str| lisp_map(&[
+        ("kind", lisp_text(TAG_KEYWORD, "skipped")),
+        ("name", lisp_text(TAG_SYMBOL, name)),
+        ("reason", lisp_text(TAG_STRING, reason)),
+    ]);
+    let items: Vec<*mut LispValLayout> = decls.into_iter().map(|d| match d {
+        crate::ffi::header_decls::Decl::Skipped { name, reason } => skipped(&name, &reason),
+        crate::ffi::header_decls::Decl::Constant { name, value } => lisp_map(&[
+            ("kind", lisp_text(TAG_KEYWORD, "constant")),
+            ("name", lisp_text(TAG_SYMBOL, &name)),
+            ("value", match value {
+                crate::ffi::header_decls::ConstValue::Int(i) => lisp_int(i),
+                crate::ffi::header_decls::ConstValue::Float(f) => lisp_float(f),
+            }),
+        ]),
+        crate::ffi::header_decls::Decl::Function { name, params, ret } => {
+            if libs.symbol(Some(&lib), &name).is_err() {
+                return skipped(&name, &format!("not exported by {lib}"));
+            }
+            let params: Vec<_> = params.iter().map(|(pname, ctype)| build_list_from_elements(&[
+                lisp_text(TAG_SYMBOL, "@"),
+                lisp_text(TAG_SYMBOL, pname),
+                lisp_text(TAG_SYMBOL, &format!("{ctype:?}")),
+            ])).collect();
+            lisp_map(&[
+                ("kind", lisp_text(TAG_KEYWORD, "function")),
+                ("name", lisp_text(TAG_SYMBOL, &name)),
+                ("params", runtime_vector_new(params.as_ptr(), params.len() as u64)),
+                ("return", lisp_text(TAG_SYMBOL, &format!("{ret:?}"))),
+            ])
+        }
+    }).collect();
+    build_list_from_elements(&items)
+}
+
+/// `(error msg)` — raise a graceful runtime error from Lisp. Execution keeps
+/// going until the form returns (the trap contract), so an error already
+/// pending is the FIRST and most specific one and must survive — a macro
+/// that keeps running on a failed `native-decls` must not paper over it.
+pub extern "C" fn runtime_error(msg: *mut LispValLayout) -> *mut LispValLayout {
+    set_runtime_error_if_unset(text_of(msg).unwrap_or_else(|| lisp_val_to_display_string(msg)));
+    alloc_nil()
+}
+
+/// `(spit path content)` — write a file, overwriting.
+pub extern "C" fn runtime_spit(path: *mut LispValLayout, content: *mut LispValLayout) -> *mut LispValLayout {
+    match (text_of(path), text_of(content)) {
+        (Some(path), Some(content)) => {
+            if let Err(e) = std::fs::write(&path, content) {
+                set_runtime_error_if_unset(format!("spit: cannot write {path}: {e}"));
+            }
+        }
+        _ => set_runtime_error_if_unset("spit: expected (spit \"path\" \"content\")".into()),
+    }
+    alloc_nil()
+}
+
 /// Box one element read from an array buffer (the generic/boxed access path
 /// and display both use this).
 unsafe fn array_elem_boxed(layout: *const ArrayLayout, i: usize) -> *mut LispValLayout {
@@ -2696,6 +2870,7 @@ pub(crate) fn tag_name(tag: u8) -> &'static str {
         TAG_SET => "Set",
         TAG_NIL => "Nil",
         TAG_ARRAY => "Array",
+        TAG_PTR => "Ptr",
         TAG_RECORD => "Record",
         TAG_LAMBDA => "Function",
         TAG_SYMBOL => "Symbol",
@@ -2960,6 +3135,7 @@ pub fn lisp_val_to_display_string(val: *mut LispValLayout) -> String {
                 format!("#array<{}>[{}{} : {}]",
                     tag_name((*layout).elem_tag), elems.join(" "), ellipsis, len)
             }
+            TAG_PTR => format!("#<ptr {:#x}>", (*val).data),
             TAG_RECORD => {
                 // A user Show impl wins over the default form (Show c2) —
                 // this covers every display site at once: REPL results,
@@ -3091,6 +3267,9 @@ fn free_lisp_val(val: *mut LispValLayout) {
         TAG_INT | TAG_FLOAT | TAG_CHAR | TAG_BOOL | TAG_NIL => {
             // No internal data to free
             // Note: LispVal wrapper is freed by caller (lisp_val_decref)
+        }
+        TAG_PTR => {
+            // The pointee is C's (no :owned/:free yet) — only the shell goes
         }
         _ => {
             panic!("FATAL: Attempted to free LispVal with unknown tag {}", tag);
