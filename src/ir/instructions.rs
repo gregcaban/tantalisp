@@ -1,0 +1,938 @@
+use std::collections::HashMap;
+
+
+use super::ir_types::{BlockId, Constant, FunctionId, Operator, SsaId, SymbolId, Type, TypedValue};
+
+
+#[derive(Debug, Clone)]
+pub enum Instruction {
+    // LOAD constant value 
+    Const {
+        dest: TypedValue,
+        value: Constant
+    },
+    // Primitive (BuiltIn) operations (arithmetic, comparison)
+    PrimOp {
+        dest: TypedValue,
+        op: Operator,
+        args: Vec<SsaId>
+    },
+    // Call a statically known function (call direct, enables inlining)
+    DirectCall {
+        dest: TypedValue,
+        func: FunctionId, // Statically known function ID
+        args: Vec<SsaId>
+    },
+    // Call an arbitrary function (indirect, via pointer)
+    Call {
+        dest: TypedValue,
+        func: SsaId,
+        args: Vec<SsaId>
+    },
+    // Make closure (create lambda) - captures environment
+    MakeClosure {
+        dest: TypedValue,
+        func: FunctionId,
+        captures: Vec<SsaId>,
+    },
+    // Create a vector literal 
+    MakeVector {
+        dest: TypedValue,
+        elements: Vec<SsaId>
+    },
+    // Make list
+    MakeList {
+        dest: TypedValue,
+        elements: Vec<SsaId>
+    },
+    // Increment reference count 
+    Retain {
+        value: SsaId
+    },
+    // Decrement reference count (may free)
+    Release {
+        value: SsaId
+    },
+    // Phi node
+    Phi {
+        dest: TypedValue,
+        incoming: Vec<(SsaId, BlockId)>
+    },
+    // Boxing simple vals into BoxedLispVal
+    Box {
+        dest: TypedValue, // Type should always be BoxedLispVal
+        value: SsaId      // value being boxed
+    },
+    Unbox {
+        dest: TypedValue,
+        value: SsaId, 
+        expected_type: Type 
+    },
+    LoadGlobal {
+        dest: TypedValue,
+        sym_id: SymbolId,
+        expected_type: Option<Type>
+    },
+    StoreGlobal {
+        dest: TypedValue,
+        sym_id: SymbolId,
+        val_id: SsaId,
+        expected_type: Option<Type>
+    }
+}
+
+impl Instruction {
+    pub fn dest(&self) -> Option<&TypedValue> {
+        match self {
+            Instruction::Const { dest, .. } 
+                    | Instruction::PrimOp { dest , ..} 
+                    | Instruction::DirectCall { dest, ..} 
+                    | Instruction::Call { dest, ..} 
+                    | Instruction::MakeClosure { dest, ..}
+                    | Instruction::MakeVector { dest, .. } 
+                    | Instruction::MakeList { dest, ..} 
+                    | Instruction::Phi { dest, ..} 
+                    | Instruction::Box { dest,.. } 
+                    | Instruction::Unbox { dest,.. } 
+                    | Instruction::LoadGlobal { dest, .. }
+                    | Instruction::StoreGlobal { dest, ..} => Some(dest),
+            Instruction::Retain { .. } | Instruction::Release { .. } => None
+        }
+    }
+
+    pub fn dest_mut(&mut self) -> Option<&mut TypedValue> {
+        match self {
+            Instruction::Const { dest, .. } 
+            | Instruction::PrimOp { dest , ..} 
+            | Instruction::DirectCall { dest, ..} 
+            | Instruction::Call { dest, ..} 
+            | Instruction::MakeClosure { dest, ..}
+            | Instruction::MakeVector { dest, .. } 
+            | Instruction::MakeList { dest, ..} 
+            | Instruction::Phi { dest, ..} 
+            | Instruction::Box { dest,.. } 
+            | Instruction::Unbox { dest,.. }
+            | Instruction::LoadGlobal { dest, ..}
+            | Instruction::StoreGlobal { dest, .. }=> Some(dest),
+            Instruction::Retain { .. } | Instruction::Release { .. } => None,
+        }
+    }
+
+    /// Returns the SSA values that this instruction **consumes** (takes ownership of).
+    ///
+    /// # Ownership Semantics
+    ///
+    /// In the Tantalisp IR, instructions have two ways of using values:
+    ///
+    /// - **Borrow**: The instruction uses a value but doesn't take ownership.
+    ///   The value must be released at its last use site by the ref-count optimizer.
+    ///   Examples: arithmetic ops, comparisons, function calls, list/vector access.
+    ///
+    /// - **Consume**: The instruction takes ownership and transfers it elsewhere.
+    ///   The value should NOT be released after this instruction - ownership has moved.
+    ///   Instead, the optimizer inserts a `Retain` before the consuming instruction.
+    ///   Examples: list construction, closure captures, storing to globals.
+    ///
+    /// # Reference Counting Integration
+    ///
+    /// The `RefCountOptimizer` uses this method to implement correct memory management:
+    ///
+    /// 1. For each consumed value: `Retain` is inserted **before** the consuming instruction
+    /// 2. For each borrowed value: `Release` is inserted **after** the last use (if not consumed)
+    ///
+    /// This ensures:
+    /// - Consumed values have their refcount incremented (ownership transfer)
+    /// - Borrowed values are released when no longer needed
+    /// - No use-after-free (values aren't released if consumed)
+    /// - No double-free (consumed values aren't released at use site)
+    ///
+    /// # Examples
+    ///
+    /// ```ignore
+    /// // ListNew consumes its elements
+    /// %1 = const 1
+    /// %2 = const 2
+    /// %3 = ListNew(%1, %2)    // consumes %1 and %2
+    /// // Optimizer inserts: retain %1, retain %2 before this instruction
+    /// // No release of %1 or %2 after - ownership transferred to list
+    ///
+    /// // Add borrows its arguments
+    /// %4 = const 3
+    /// %5 = const 4
+    /// %6 = Add(%4, %5)        // borrows %4 and %5
+    /// // No retains inserted
+    /// // Optimizer inserts: release %4, release %5 after last use
+    ///
+    /// // Function calls borrow arguments (caller retains ownership)
+    /// %7 = const 5
+    /// %8 = call @foo(%7)      // borrows %7
+    /// // No retain of %7
+    /// // %7 released at last use in caller
+    /// ```
+    pub fn consumes(&self) -> Vec<SsaId> {
+        match self {
+            // Containers take ownership of their elements
+            Instruction::MakeList {  elements, .. } => elements.clone(),
+            Instruction::MakeVector { elements , ..} => elements.clone(),
+            Instruction::MakeClosure { captures, .. } => captures.clone(),
+
+            // PrimOps that consume their arguments
+            Instruction::PrimOp { op, args, .. } => match op {
+                // List/Vector construction takes ownership of elements
+                Operator::ListNew |
+                Operator::ListCons |
+                Operator::VectorNew |
+                Operator::StringConcat => args.clone(),
+
+                // These operations BORROW (don't consume):
+                // - ListHead/ListTail: Return reference to head/tail, don't own the list
+                // - VectorGet/VectorSet: Access elements without taking ownership
+                // - Arithmetic/Comparisons: Pure operations, don't transfer ownership
+                _ => vec![]
+            }
+
+            // StoreGlobal transfers ownership to the global environment
+            Instruction::StoreGlobal { val_id, .. } => vec![*val_id],
+
+            // All other instructions borrow their inputs
+            _ => vec![],
+        }
+    }
+
+    /// Gett all SSA variables used by this instruction
+    /// very useful for variable lifetime tracking, like during reference counting
+    pub fn uses(&self) -> Vec<SsaId> {
+        match self {
+            Instruction::Const { .. } => vec![],
+            Instruction::PrimOp { args, .. } => args.clone(),
+            Instruction::DirectCall { args, .. } => args.clone(),
+            Instruction::Call { func, args, .. } => {
+                        let mut uses = args.clone();
+                        uses.push(*func);
+                        uses
+                    } ,
+            Instruction::MakeClosure { captures, ..} => captures.clone(),
+            Instruction::MakeVector { elements, .. } => elements.clone(),
+            Instruction::MakeList { elements, .. } => elements.clone(),
+            Instruction::Retain { value } => vec![*value],
+            Instruction::Release { value } => vec![*value],
+            Instruction::Phi { incoming, .. } => incoming
+                                                                                    .iter()
+                                                                                    .map(|(val, _)| *val)
+                                                                                    .collect(),
+            Instruction::Box { value, .. } => vec![*value],
+            Instruction::Unbox { value, ..} => vec![*value],
+            Instruction::LoadGlobal { .. } => vec![],
+            Instruction::StoreGlobal { val_id, .. } => vec![val_id.clone()],
+        }
+    }
+}
+
+/// Terminator instructions (ones that end each Basic Block)
+#[derive(Debug, Clone)]
+pub enum Terminator {
+    /// Function return
+    Return {
+        value: SsaId,
+    },
+    /// Unconditional jump
+    Jump {
+        target: BlockId
+    },
+    /// Conditional jump
+    Branch {
+        condition: SsaId,
+        truthy_block: BlockId,
+        falsy_block: BlockId,
+    },
+    /// Unreachable code (panic, infinite loop ets)
+    Unreachable
+}
+
+impl Terminator {
+    /// Successor blocks
+    pub fn successors(&self) -> Vec<BlockId> {
+        match self {
+            Terminator::Jump { target } => vec![*target],
+            Terminator::Branch { truthy_block,  falsy_block, .. } => vec![*truthy_block, *falsy_block],
+            Terminator::Unreachable | Terminator::Return { .. } => vec![]
+        }
+    }    
+}
+
+
+/// Basic Block 
+#[derive(Debug, Clone)]
+pub struct BasicBlock {
+    pub id: BlockId,
+    pub instructions: Vec<Instruction>,
+    pub terminator: Terminator,
+    /// for caching predecessor blocks, so they don't need to be repeatedly recallculated for various CFG algorithms
+    pub predecessors: Vec<BlockId>
+}
+
+impl BasicBlock {
+    pub fn emit(&mut self, i: Instruction) {
+        self.instructions.push(i);
+    }
+
+    pub fn terminate(&mut self, t: Terminator) {
+        self.terminator = t;
+    }
+}
+
+/// Function in IR 
+#[derive(Debug, Clone)]
+pub struct Function {
+    pub id: FunctionId,
+    pub name: String,
+    pub params: Vec<TypedValue>,  // TypedValue contains (SsId, Type) - perfect for Param
+    pub return_type: Type,
+    pub blocks: Vec<BasicBlock>,
+    pub entry_block: BlockId,
+    pub entry_point: bool,  // True if this is the top-level entry function
+}
+
+impl Function {
+    pub fn is_entry_point(&self) -> bool {
+        self.entry_point
+    }
+
+    pub fn get_type(&self) -> Type {
+        Type::Function {
+            params: self.params.iter().map(|p| p.ty.clone()).collect(),
+            return_type: Box::new(self.return_type.clone())
+        }
+    }
+
+    pub fn find_bloc(&self, id: BlockId) -> Option<&BasicBlock> {
+        self.blocks.iter().find(|bb| bb.id == id)
+    }
+
+    pub fn find_block_mut(&mut self, id: BlockId) -> Option<&mut BasicBlock> {
+        self.blocks.iter_mut().find(|bb| bb.id == id)
+    }
+
+    pub fn find_instruction(&self, id: SsaId) -> Option<&Instruction> {
+        for bb in &self.blocks {
+            for i in &bb.instructions {
+                if i.dest().map(|tv| tv.id) == Some(id) {
+                    return Some(i);
+                }
+            }
+        }
+        None
+    }
+
+    pub fn find_instruction_mut(&mut self, id: SsaId) -> Option<&mut Instruction> {
+        for bb in &mut self.blocks {
+            for i in &mut bb.instructions {
+                if i.dest().map(|tv| tv.id) == Some(id) {
+                    return Some(i);
+                }
+            }
+        }
+        None
+    }
+
+    /// Populate predecessors for each Basic Block in the function
+    pub fn compute_predecessors(&mut self) {
+        // Clear existing 
+        for bb in &mut self.blocks {
+            bb.predecessors.clear();
+        }
+
+        let block_ids: Vec<_> = self.blocks.iter().map(|bb| bb.id).collect();
+        for id in block_ids {
+            let current_bb = self.find_bloc(id).unwrap(); 
+            let successors = current_bb.terminator.successors();
+            for succ_id in successors {
+                if let Some(succ_bb) = self.find_block_mut(succ_id) {
+                    succ_bb.predecessors.push(id);
+                }
+            }
+        }
+    }
+}
+
+
+pub fn find_instruction<'a>(blocks: &'a [BasicBlock], id: SsaId) -> Option<&'a Instruction> {
+    for bb in blocks {
+        for i in &bb.instructions {
+            if i.dest().map(|tv| tv.id) == Some(id) {
+                return Some(i);
+            }
+        }
+    }
+    None
+}
+
+pub fn find_instruction_mut<'a>(blocks: &'a mut [BasicBlock], id: SsaId) -> Option<&'a mut Instruction> {
+    for bb in blocks {
+        for i in &mut bb.instructions {
+            if i.dest().map(|tv| tv.id) == Some(id) {
+                return Some(i);
+            }
+        }
+    }
+    None
+}
+
+#[derive(Clone, Debug)]
+pub struct GlobalBinding {
+    pub name: String,
+    pub ty: Type,
+    pub function_id: Option<FunctionId>
+}
+
+
+#[derive(Clone, Debug)]
+pub struct SsaInfo {
+    pub ty: Type,
+    pub function_id: Option<FunctionId>
+}
+
+
+/// Namespace (module) containing all functions in current compilation unit
+pub struct Namespace {
+    pub functions: HashMap<FunctionId, Function>,
+    // Ssa -> Type (and other metadata)
+    pub ssa_types: HashMap<SsaId, SsaInfo>,
+
+    // global env, SymbolId -> GlobalBinding
+    pub globals: HashMap<SymbolId, GlobalBinding>,
+    // string interning Name -> SymbolId
+    pub symbol_names: HashMap<String, SymbolId>,
+
+    pub lambda_creator_lookup: HashMap<FunctionId, FunctionId>,
+
+
+    pub next_function_id: u32,  
+    pub next_ssa_id: u32,  // Global SSA ID counter (unique across all functions)
+    next_symbol_id: u32,
+
+    pub entry_fn_id: Option<FunctionId>,
+}
+
+impl Namespace {
+
+    pub(crate) fn new() -> Self {
+        Self {
+            functions: HashMap::new(),
+            ssa_types: HashMap::new(),
+            globals: HashMap::new(),
+            symbol_names: HashMap::new(),
+            lambda_creator_lookup: HashMap::new(),
+            next_function_id: 0,
+            next_ssa_id: 0,
+            next_symbol_id: 0,
+            entry_fn_id: None,
+        }
+    }
+
+    pub(crate) fn add_function(&mut self, f: Function) -> FunctionId {
+        let id = f.id;
+        self.functions.insert(id, f);
+        id
+    }
+
+    pub(crate) fn intern_symbol(&mut self, var_id: &str) -> SymbolId {
+        if let Some(&id) = self.symbol_names.get(var_id) {
+            return id;
+        }
+        let id = SymbolId(self.next_symbol_id);
+        self.next_symbol_id += 1;
+        self.symbol_names.insert(var_id.to_string(), id);
+        id
+    }
+
+    /// Look up an existing symbol ID (doesn't intern)
+    pub(crate) fn lookup_symbol_id(&self, name: &str) -> Option<SymbolId> {
+        self.symbol_names.get(name).copied()
+    }
+    
+    pub(crate) fn lookup_function(&self, f_id: FunctionId) -> Option<&Function> {
+        self.functions.get(&f_id)
+    }
+
+    /// Add a global variable definition
+    pub(crate) fn add_def(&mut self, sym_id: SymbolId, name: &str, ssa_id: SsaId, val_type: Type) {
+        self.ssa_types.insert(ssa_id, SsaInfo { ty: val_type.clone(), function_id: None });
+        self.globals.insert(sym_id, GlobalBinding { 
+                name: name.to_string(), 
+                ty: val_type, 
+                function_id: None });
+    }
+
+    pub(crate) fn add_fn_def(&mut self, sym_id: SymbolId, name: &str, ty: &Type,  fn_id: FunctionId)  {
+        self.globals.insert(sym_id, GlobalBinding { 
+            name: name.to_string(), 
+            ty: ty.clone(), function_id: Some(fn_id) });
+    }
+
+    pub(crate) fn add_ssa_info(&mut self, id: SsaId, ty: Type, function_id: Option<FunctionId>) {
+        self.ssa_types.insert(id, SsaInfo { ty , function_id });
+    }
+
+    pub(crate) fn set_ssa_type(&mut self, id: SsaId, ty: Type) {
+        self.ssa_types
+            .entry(id)
+            .and_modify(|e| e.ty = ty.clone())
+            .or_insert(SsaInfo { ty , function_id: None });
+    }
+
+    pub(crate) fn add_lambda_creator(&mut self, lambda_id: FunctionId, creator_id: FunctionId) {
+        self.lambda_creator_lookup.insert(lambda_id, creator_id);
+    }
+
+    pub(crate) fn lookup_lambda_creator(&self, id: &FunctionId) -> Option<&FunctionId> {
+        self.lambda_creator_lookup.get(id)
+    }
+
+    /// Look up a global variable's type info
+    pub(crate) fn lookup_global(&self, sym_id: &SymbolId) -> Option<&Type> {
+        self.globals.get(sym_id).map(|b| &b.ty)
+    }
+
+    pub(crate) fn lookup_global_binding(&self, sym_id: &SymbolId) -> Option<&GlobalBinding> {
+        self.globals.get(sym_id)
+    }
+
+    /// Look up a global variable's type info
+    pub(crate) fn lookup_global_fn(&self, sym_id: SymbolId) -> Option<FunctionId> {
+        self.globals.get(&sym_id).and_then(|b| b.function_id)
+    }
+
+    pub(crate) fn lookup_global_fn_id(&self, f_id: FunctionId) -> Option<&GlobalBinding> {
+        self.globals.iter().find_map(|(_, b)| if let Some(fun_id) = b.function_id {
+            if fun_id == f_id {
+                Some(b)
+            } else {
+                None
+            }
+        } else { None})
+    }
+
+    pub(crate) fn lookup_global_binding_by_fn_id(&self, f_id: FunctionId) -> Option<(&SymbolId, &GlobalBinding)> {
+        self.globals.iter().find_map(|(sym_id, b)| if let Some(fun_id) = b.function_id {
+            if fun_id == f_id {
+                Some((sym_id, b))
+            } else {
+                None
+            }
+        } else { None})
+    }
+
+    pub(crate) fn lookup_global_binding_by_fn_id_mut(&mut self, f_id: FunctionId) -> Option<(&SymbolId, &mut GlobalBinding)> {
+        self.globals.iter_mut().find_map(|(sym_id, b)| if let Some(fun_id) = b.function_id {
+            if fun_id == f_id {
+                Some((sym_id, b))
+            } else {
+                None
+            }
+        } else { None})
+    }
+
+    pub(crate) fn update_global_fn_type(&mut self, f_id: FunctionId, new_type: Type) {
+        self.globals.iter_mut().find_map(|(sym_id, b)| 
+            if let Some(fun_id) = b.function_id {
+            if fun_id == f_id {
+                b.ty = new_type.clone();
+                Some((sym_id, b))
+            } else {
+                None
+            }
+        } else {
+            None
+        });
+    }
+
+    pub(crate) fn lookup_ssa_info(&self, id: &SsaId) -> Option<&SsaInfo> {
+        self.ssa_types.get(id)
+    }
+
+    pub(crate) fn lookup_ssa_type(&self, id: &SsaId) -> Option<&Type> {
+        self.ssa_types.get(id).map(|i| &i.ty)
+    }
+
+    /// Reverse lookup: SymbolId → String (useful for debugging)
+    pub(crate) fn get_symbol_name(&self, id: SymbolId) -> Option<&str> {
+        self.symbol_names.iter()
+            .find(|(_, sym_id)| *sym_id == &id)
+            .map(|(name, _)| name.as_str())
+    }
+    
+    pub(crate) fn set_entry_fn(&mut self, fn_id: FunctionId)  {
+        self.entry_fn_id = Some(fn_id);
+    }
+
+    pub(crate) fn get_entry_fn(&self) -> Option<&Function> {
+        self.entry_fn_id.map(|id| self.functions.get(&id)).flatten()
+    }
+    
+    pub(crate) fn update_ssa_info(&mut self, f_id: FunctionId, new_type: Type)  {
+        // Update all SSA entries that reference this function to have the new type
+        self.ssa_types.iter_mut()
+            .filter(|(_, info)| info.function_id == Some(f_id))
+            .for_each(|(_, info)| {
+                info.ty = new_type.clone()
+            });
+    }
+
+    pub(crate) fn update_function_type(&mut self, f_id: FunctionId, new_type: &Type) {
+        if let Some(fn_def) = self.functions.get_mut(&f_id) {
+            if let Type::Function { params, .. } = new_type {
+                for (i, param_ty) in params.iter().enumerate() {
+                    if i < fn_def.params.len() {
+                        fn_def.params[i].ty = param_ty.clone();
+                    }
+                }
+            }
+        } 
+    }
+    
+    pub(crate) fn all_fns_using_symbol(&self, sym_id: &SymbolId) -> impl Iterator<Item = FunctionId> {
+        self.functions
+            .iter()
+            .filter(|(_, f)| {
+                f.blocks
+                .iter()
+                .any(|bb| {
+                    bb.instructions
+                    .iter()
+                    .any(|instr| matches!(instr, Instruction::LoadGlobal { sym_id:s,  .. } if *sym_id == *s ))
+                })
+            })
+            .map(|(id, _)| *id)
+
+    }
+
+}
+
+// ============================================================================
+// Pretty Printing (LLVM-style IR formatting)
+// ============================================================================
+
+use std::fmt;
+
+fn fn_id_to_string(function_id: Option<FunctionId>) -> String {
+    if let Some(f_id) = function_id { f_id.to_string() } else { "".to_string() }
+}
+
+impl fmt::Display for GlobalBinding {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {} {}", self.name, self.ty, fn_id_to_string(self.function_id))
+    }
+}
+
+impl fmt::Display for SsaInfo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, ":{} {}", self.ty, fn_id_to_string(self.function_id))
+    }
+}
+
+impl fmt::Display for FunctionId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "@f{}", self.0) 
+    }
+}
+
+impl fmt::Display for Instruction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Instruction::Const { dest, value } => {
+                write!(f, "  {}: {} = const ", dest.id, dest.ty)?;
+                match value {
+                    Constant::Int(i) => write!(f, "{}", i),
+                    Constant::Bool(b) => write!(f, "{}", b),
+                    Constant::String(s) => write!(f, "\"{}\"", s.escape_debug()),
+                    Constant::Unit => write!(f, "unit"),
+                    Constant::Nil => write!(f, "nil"),
+                }
+            }
+            Instruction::PrimOp { dest, op, args } => {
+                write!(f, "  {}: {} = {:?}(", dest.id, dest.ty, op)?;
+                for (i, arg) in args.iter().enumerate() {
+                    if i > 0 { write!(f, ", ")?; }
+                    write!(f, "{}", arg)?;
+                }
+                write!(f, ")")
+            }
+            Instruction::DirectCall { dest, func, args } => {
+                write!(f, "  {}: {} = directcall @f{}(", dest.id, dest.ty, func.0)?;
+                for (i, arg) in args.iter().enumerate() {
+                    if i > 0 { write!(f, ", ")?; }
+                    write!(f, "{}", arg)?;
+                }
+                write!(f, ")")
+            }
+            Instruction::Call { dest, func, args } => {
+                write!(f, "  {}: {} = call {}(", dest.id, dest.ty, func)?;
+                for (i, arg) in args.iter().enumerate() {
+                    if i > 0 { write!(f, ", ")?; }
+                    write!(f, "{}", arg)?;
+                }
+                write!(f, ")")
+            }
+            Instruction::MakeClosure { dest, func, captures } => {
+                write!(f, "  {}: {} = makeclosure @f{}[", dest.id, dest.ty, func.0)?;
+                for (i, cap) in captures.iter().enumerate() {
+                    if i > 0 { write!(f, ", ")?; }
+                    write!(f, "{}", cap)?;
+                }
+                write!(f, "]")
+            }
+            Instruction::MakeVector { dest, elements } => {
+                write!(f, "  {}: {} = makevector [", dest.id, dest.ty)?;
+                for (i, elem) in elements.iter().enumerate() {
+                    if i > 0 { write!(f, ", ")?; }
+                    write!(f, "{}", elem)?;
+                }
+                write!(f, "]")
+            }
+            Instruction::MakeList { dest, elements } => {
+                write!(f, "  {}: {} = makelist (", dest.id, dest.ty)?;
+                for (i, elem) in elements.iter().enumerate() {
+                    if i > 0 { write!(f, ", ")?; }
+                    write!(f, "{}", elem)?;
+                }
+                write!(f, ")")
+            }
+            Instruction::Retain { value } => {
+                write!(f, "  retain {}", value)
+            }
+            Instruction::Release { value } => {
+                write!(f, "  release {}", value)
+            }
+            Instruction::Phi { dest, incoming } => {
+                write!(f, "  {}: {} = phi [", dest.id, dest.ty)?;
+                for (i, (val, block)) in incoming.iter().enumerate() {
+                    if i > 0 { write!(f, ", ")?; }
+                    write!(f, "({}, {})", val, block)?;
+                }
+                write!(f, "]")
+            }
+            Instruction::Box { dest, value } => {
+                write!(f, "  {}: {} = box {}", dest.id, dest.ty, value)
+            }
+            Instruction::Unbox { dest, value, expected_type } => {
+                write!(f, "  {}: {} = unbox {} as {}", dest.id, dest.ty, value, expected_type)
+            }
+            Instruction::LoadGlobal { dest, sym_id: id, expected_type } =>
+                 write!(f, "  {}: {} = load_global {}{}", dest.id, dest.ty, *id, 
+                    if let Some(ty) = expected_type { format!(" as {}", ty)} else {"".to_string()}),
+            Instruction::StoreGlobal { dest, sym_id: id, val_id: val, expected_type } => 
+                write!(f, "  {}: {} = store_global {}, {} {}", dest.id, dest.ty, *id, val,
+                    if let Some(ty) = expected_type { format!(" as {}", ty)} else {"".to_string()}),
+        }
+    }
+}
+
+impl fmt::Display for Terminator {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Terminator::Return { value } => {
+                write!(f, "  return {}", value)
+            }
+            Terminator::Jump { target } => {
+                write!(f, "  jump {}", target)
+            }
+            Terminator::Branch { condition, truthy_block, falsy_block } => {
+                write!(f, "  branch {}, {}, {}", condition, truthy_block, falsy_block)
+            }
+            Terminator::Unreachable => {
+                write!(f, "  unreachable")
+            }
+        }
+    }
+}
+
+impl fmt::Display for BasicBlock {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(f, "{}:", self.id)?;
+        for instr in &self.instructions {
+            writeln!(f, "{}", instr)?;
+        }
+        writeln!(f, "{}", self.terminator)
+    }
+}
+
+impl fmt::Display for Function {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Function signature
+        write!(f, "function @f{}(", self.id.0)?;
+        for (i, param) in self.params.iter().enumerate() {
+            if i > 0 { write!(f, ", ")?; }
+            write!(f, "{}: {}", param.id, param.ty)?;
+        }
+        writeln!(f, ") -> {} {{", self.return_type)?;
+
+        // Body
+        if self.blocks.is_empty() {
+            writeln!(f, "  ; runtime stub")?;
+        } else {
+            for block in &self.blocks {
+                write!(f, "{}", block)?;
+            }
+        }
+
+        writeln!(f, "}}")
+    }
+}
+
+impl fmt::Display for Namespace {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(f, "; Namespace IR")?;
+        writeln!(f, "; {} functions, {} symbols, {} globals\n",
+            self.functions.len(),
+            self.symbol_names.len(),
+            self.globals.len())?;
+
+        // Print symbol table
+        if !self.symbol_names.is_empty() {
+            writeln!(f, "; Symbol Table:")?;
+            let mut syms: Vec<_> = self.symbol_names.iter().collect();
+            syms.sort_by_key(|(_, id)| id.0);
+            for (name, id) in syms {
+                writeln!(f, ";   {} = SymbolId({})", name, id.0)?;
+            }
+            writeln!(f)?;
+        }
+
+        // Print global environment
+        if !self.globals.is_empty() {
+            writeln!(f, "; Global Environment:")?;
+            for (sym_id, bnd) in &self.globals {
+                let name = self.get_symbol_name(*sym_id).unwrap_or("?");
+                writeln!(f, ";   {}: {}", name, bnd)?;
+            }
+            writeln!(f)?;
+        }
+
+        // Print SSA type info
+        if !self.ssa_types.is_empty() {
+            writeln!(f, "; SSA Types:")?;
+            let mut ssa_ids: Vec<_> = self.ssa_types.keys().copied().collect();
+            ssa_ids.sort_by_key(|id| id.0);
+            for ssa_id in ssa_ids {
+                let info = &self.ssa_types[&ssa_id];
+                if let Some(fn_id) = info.function_id {
+                    writeln!(f, ";   %{}: {} (fn @f{})", ssa_id.0, info.ty, fn_id.0)?;
+                } else {
+                    writeln!(f, ";   %{}: {}", ssa_id.0, info.ty)?;
+                }
+            }
+            writeln!(f)?;
+        }
+
+        // Print functions in order
+        let mut func_ids: Vec<_> = self.functions.keys().copied().collect();
+        func_ids.sort_by_key(|id| id.0);
+
+        for func_id in func_ids {
+            let func = &self.functions[&func_id];
+            writeln!(f, "{}", func)?;
+        }
+
+        Ok(())
+    }
+}
+
+
+#[cfg(test)]
+mod instructions_tests {
+    use super::*;
+    use Instruction::*;
+
+
+    fn int_val(id: SsaId) -> TypedValue {
+        TypedValue { id, ty: Type::Int }
+    }
+
+    #[test]
+    fn test_compute_predecessors() {
+        let entry_block_id = BlockId(0);
+        let truthy_block_id = BlockId(1);
+        let falsy_block_id = BlockId(2);
+        let merge_block_id = BlockId(3);
+
+        let arg_0 =  SsaId(0);
+        let var_x  = SsaId(1); 
+        let var_cmp =  SsaId(2);
+        let var_t =  SsaId(3);
+        let var_f =  SsaId(4);
+        let ret_var = SsaId(5);
+
+        let merge_bb = BasicBlock {
+            id: merge_block_id,
+            instructions: vec![ 
+                Phi { dest: int_val(ret_var), incoming: vec![
+                    (var_t, truthy_block_id),
+                    (var_f, falsy_block_id)
+                ] }
+            ],
+            terminator: Terminator::Return { value: ret_var },
+            predecessors: vec![]
+        };
+
+        let truthy_bb = BasicBlock { 
+                id: truthy_block_id, 
+                instructions: vec![
+                    Instruction::Const { dest: int_val(var_t), value: Constant::Int(42) }
+                ], 
+                terminator: Terminator::Jump { target: merge_block_id }, 
+                predecessors: vec![] };
+
+        let falsy_bb = BasicBlock { 
+            id: falsy_block_id, 
+            instructions: vec![
+                Instruction::Const { dest: int_val(var_t), value: Constant::Int(-177) }
+            ], 
+            terminator: Terminator::Jump { target: merge_block_id }, 
+            predecessors: vec![] };
+    
+
+        let entry_bb = BasicBlock{
+            id: entry_block_id,
+            instructions: vec![
+                Instruction::Const { dest: int_val(var_x), value: Constant::Int(10) },
+                Instruction::PrimOp { dest: int_val(var_cmp), op: Operator::Eq, args: vec![arg_0, var_x] }
+            ],
+            terminator: Terminator::Branch { condition: var_cmp, truthy_block: truthy_block_id, falsy_block: falsy_block_id },
+            predecessors: vec![],
+        };
+
+        let mut f1 = Function {
+            blocks: vec![entry_bb, truthy_bb, falsy_bb, merge_bb],
+            id: FunctionId(0),
+            name: "f".to_string(),
+            params: vec![ int_val(arg_0) ],
+            return_type: Type::Int,
+            entry_block: entry_block_id,
+            entry_point: false
+        };
+
+        f1.compute_predecessors();
+
+
+        let entry_bb =  f1.find_bloc(entry_block_id).unwrap();
+        assert_eq!(vec![truthy_block_id, falsy_block_id], 
+            entry_bb.terminator.successors());
+
+        assert!(entry_bb.predecessors.is_empty());
+
+        let truthy_bb = f1.find_bloc(truthy_block_id).unwrap();
+        assert_eq!(vec![merge_block_id], truthy_bb.terminator.successors());
+        assert_eq!(vec![entry_block_id], truthy_bb.predecessors);
+
+        let falsy_bb = f1.find_bloc(falsy_block_id).unwrap();
+        assert_eq!(vec![merge_block_id], falsy_bb.terminator.successors());
+        assert_eq!(vec![entry_block_id], falsy_bb.predecessors);
+
+        let merge_bb = f1.find_bloc(merge_block_id).unwrap();
+        assert!(merge_bb.terminator.successors().is_empty()); // function returns here 
+        assert_eq!(vec![truthy_block_id, falsy_block_id], merge_bb.predecessors);
+
+
+    }
+}

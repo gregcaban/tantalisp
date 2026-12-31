@@ -1,11 +1,13 @@
-mod lexer;
-mod parser;
+pub mod lexer;
+pub mod parser;
 mod evaluator;
-mod codegen;
+pub mod ir;
+pub mod codegen;
 
 
 use anyhow::{anyhow, Result};
 use inkwell::context::Context;
+use ir::lower_to_ir;
 use rustyline::error::ReadlineError;
 use rustyline::DefaultEditor;
 use lexer::tokenize;
@@ -22,29 +24,32 @@ pub use codegen::{set_gc_debug_mode, start_gc_monitor};
 pub struct Tantalisp<'l> {
     debug_mode: bool,
     interpreted_mode: bool,
+    print_ir: bool,
     interpreter_env: Option<Environment<'l>>,
     codegen: Option<CodeGen<'l>>
 }
 
 impl<'l> Tantalisp<'l> {
-    pub fn new(debug_mode: bool, interpreted_mode: bool) -> Self {
+    pub fn new(debug_mode: bool, interpreted_mode: bool, print_ir: bool) -> Self {
         if interpreted_mode {
 
-            Self { 
-                debug_mode, 
+            Self {
+                debug_mode,
                 interpreted_mode,
-                interpreter_env: Some(Environment::global()), 
+                print_ir,
+                interpreter_env: Some(Environment::global()),
                 codegen: None,
             }
         } else {
             // allocate Ctx and don't store it, it will outlive codegen
-            // TODO - find a more correct solution, but it's late 
+            // TODO - find a more correct solution, but it's late
             let ctx = Box::leak(Box::new(Context::create()));
 
-            Self { 
-                debug_mode, 
+            Self {
+                debug_mode,
                 interpreted_mode,
-                interpreter_env: None, 
+                print_ir,
+                interpreter_env: None,
                 codegen: Some(CodeGen::new(ctx, debug_mode))
             }
         }
@@ -133,13 +138,43 @@ impl<'l> Tantalisp<'l> {
             println!("AST:\n{}", ast.iter().map(|t| format!("{:?}", t)).collect::<Vec<_>>().join("\n"));
         }
 
+        // Print IR if --print-ir flag is set (for JIT mode only)
+        if self.print_ir && !self.interpreted_mode {
+            use ir::ir_builder::IrLoweringContext;
+            let codegen = self.codegen.as_mut().ok_or(anyhow!("compiled_mode but empty codegen"))?;
+         
+            let mut ns = std::mem::take(&mut codegen.namespace).ok_or(anyhow!("codegen with empty namespace!"))?;
+            
+            let ctx = IrLoweringContext::new(&mut ns);
+            match ctx.lower_program(&ast) {
+                Ok(()) => {
+                    println!("\nIR:\n{}", ns);
+                }
+                Err(e) => {
+                    eprintln!("IR lowering error: {}", e);
+                }
+            }
+            codegen.namespace = Some(ns);
+
+        }
+
         if self.interpreted_mode {
             let result = eval(ast)?;
             println!("Result:\n{}", result);
         } else {
             let codegen = self.codegen.as_mut().ok_or(anyhow!("compiled_mode but empty codegen"))?;
+         
+            let mut ns = std::mem::take(&mut codegen.namespace).ok_or(anyhow!("codegen with empty namespace!"))?;
+            
+            lower_to_ir(
+                &mut ns,
+                &ast,
+                self.debug_mode
+            )?;
 
-            let result = codegen.compile_and_run(&ast)?;
+            codegen.namespace = Some(ns);
+
+            let result = codegen.compile_and_run()?;
             println!("Result:\n{}", result);
 
         }
@@ -159,8 +194,17 @@ impl<'l> Tantalisp<'l> {
 
         } else {
             let codegen = self.codegen.as_mut().ok_or(anyhow!("compiled_mode but empty codegen"))?;
+            let mut ns = std::mem::take(&mut codegen.namespace).ok_or(anyhow!("codegen with empty namespace!"))?;
+            
+            lower_to_ir(
+                &mut ns,
+                &ast,
+                self.debug_mode
+            )?;
+              
+            codegen.namespace = Some(ns);
 
-            let result = codegen.repl_compile(&ast)?;
+            let result = codegen.repl_compile()?;
             println!("{}", result);
         }
 
@@ -193,9 +237,16 @@ impl<'l> Tantalisp<'l> {
                 } else {
                     let codegen = self.codegen.as_mut()
                         .ok_or(anyhow!("compiled_mode but empty codegen"))?;
-                    for expr in ast {
-                        let _ = codegen.repl_compile(&[expr])?;
-                    }
+                    let mut ns = std::mem::take(&mut codegen.namespace).ok_or(anyhow!("codegen with empty namespace!"))?;
+            
+                    lower_to_ir(
+                        &mut ns,
+                        &ast,
+                        self.debug_mode
+                    )?;
+
+                    codegen.namespace = Some(ns);
+                    codegen.repl_compile()?;
                 }
 
                 println!("Loaded standard library from {}", prelude_path);

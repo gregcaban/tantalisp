@@ -1,0 +1,1519 @@
+use std::{
+    collections::HashMap,
+    ffi::{CStr, c_char},
+};
+
+use crate::{
+    ir::{
+        instructions::{self, Function, Instruction, Namespace, Terminator}, ir_types::{BlockId, Constant, FunctionId, FunctionSpecializationInterner, Operator, SpecializationKey, SsaId, SymbolId, Type, TypedValue}
+    },
+    codegen::runtime::{
+        TAG_LIST, alloc_cons_cell, alloc_lisp_val, alloc_string, lisp_val_decref, lisp_val_incref, lisp_val_print_refcount, runtime_get_var, runtime_set_var
+    },
+};
+use anyhow::{Result, anyhow, bail};
+use inkwell::{
+    AddressSpace, IntPredicate, basic_block::BasicBlock, builder::Builder, context::Context, execution_engine::{ExecutionEngine, JitFunction}, module::Module, types::{BasicMetadataTypeEnum, BasicTypeEnum, FunctionType, PointerType, StructType}, values::{BasicMetadataValueEnum, BasicValue, BasicValueEnum, FunctionValue, InstructionValue, IntValue, PhiValue, PointerValue}
+};
+
+#[cfg(target_pointer_width = "64")]
+use super::runtime::ConsCellLayout;
+use super::runtime::{LispValLayout, TAG_BOOL, TAG_INT, TAG_LAMBDA, TAG_NIL, TAG_STRING};
+mod codegen_test;
+
+pub struct CodeGen<'ctx> {
+    ctx: &'ctx Context,
+    module: Module<'ctx>,
+    builder: Builder<'ctx>,
+
+    //the boxed type LispVal
+    lisp_val_type: StructType<'ctx>,
+
+    //Cons cell type for constructing lisp lists
+    cons_cell_type: StructType<'ctx>,
+
+    //handle to ptr_type, because it's used all over the place
+    ptr_type: PointerType<'ctx>,
+
+    //necessary Runtime functions (malloc, free, etc.)
+    alloc_lisp_val_fn: FunctionValue<'ctx>,
+    alloc_cons_cell_fn: FunctionValue<'ctx>,
+    alloc_string_fn: FunctionValue<'ctx>,
+    retain_fn: FunctionValue<'ctx>,
+    release_fn: FunctionValue<'ctx>,
+    print_refcount_fn: FunctionValue<'ctx>,
+    runtime_get_var_fn: FunctionValue<'ctx>,
+    runtime_set_var_fn: FunctionValue<'ctx>,
+
+    memcpy_fn: FunctionValue<'ctx>,
+    //track function parameters during lambda compilation
+    current_function: Option<FunctionValue<'ctx>>,
+    // print debug info like LLVM IR
+    debug: bool,
+
+    pub(crate) namespace: Option<Namespace>,
+    // Runtime symbol table - use raw pointer for stable address
+    runtime_env: *mut Vec<*mut LispValLayout>,
+
+    // Mapping IR Ids to LLVM values
+    ssa_values: HashMap<SsaId, (Type, BasicValueEnum<'ctx>)>,
+    basic_blocks: HashMap<BlockId, BasicBlock<'ctx>>,
+    functions: HashMap<SpecializationKey, FunctionValue<'ctx>>,
+
+    pending_phis: Vec<(PhiValue<'ctx>, Vec<(SsaId, BlockId)>)>,
+    function_interner: FunctionSpecializationInterner,
+
+    // Keep execution engines alive so JIT-compiled code remains valid
+    // Function pointers stored in runtime_env point to code in these engines
+    execution_engines: Vec<ExecutionEngine<'ctx>>,
+}
+
+macro_rules! emit_int_binop {
+    ($self:expr, $arg0:expr, $arg1:expr, $llvm_op: ident, $label: expr) => {{
+        let lhs = $self.get_int_operand($arg0)?;
+        let rhs = $self.get_int_operand($arg1)?;
+        let add_res = $self.builder.$llvm_op(lhs, rhs, $label)?;
+        Ok(add_res.into())
+    }};
+}
+
+macro_rules! emit_int_cmp_binop {
+    ($self:expr, $arg0:expr, $arg1:expr, $llvm_predicate_type: path, $label: expr) => {{
+        let lhs = $self.get_int_operand($arg0)?;
+        let rhs = $self.get_int_operand($arg1)?;
+        let add_res = $self.builder.build_int_compare($llvm_predicate_type, lhs, rhs, $label)?;
+        Ok(add_res.into())
+    }};
+}
+
+impl<'ctx> CodeGen<'ctx> {
+    pub fn repl_compile(&mut self) -> Result<String> {
+
+        if let Some(Some(old_entry_point_fn)) = self.namespace.as_ref().map(|ns|
+                ns.get_entry_fn().and_then(|f| self.module.get_function(&f.name))) {
+            unsafe {
+                old_entry_point_fn.delete();
+            }
+        }
+
+        if self.debug {
+            println!("-------- SSA IR ----------");
+            println!("{}", self.namespace.as_ref()
+                .map(|ns| ns.to_string())
+                .unwrap_or("repl_compile got EMPTY Namespace".to_string()));
+            println!("--------------------------\n");
+        }
+
+        let entry_fn_name = self.emit_ns()?;
+
+
+        if self.debug {
+            println!("-------- LLVM IR ---------");
+            self.module.print_to_stderr();
+            println!("--------------------------");
+        }
+
+        let engine = self.create_execution_engine_for_repl()?;
+
+    
+        unsafe {
+            type MainFunc = unsafe extern "C" fn() -> *mut LispValLayout;
+            // type MainFunc = unsafe extern "C" fn() ->  i32;
+            //get handle to the main function
+            let jit_function: JitFunction<MainFunc> = engine.get_function(&entry_fn_name)?;
+
+            //call it
+            let lisp_val_ptr = jit_function.call();
+            if lisp_val_ptr.is_null() {
+                bail!("JIT returned null pointer");
+            }
+            // TODO - how to print things if we can't depend on result always being a LispVal ?
+            lisp_val_to_string(lisp_val_ptr)
+            // Ok("TODO - Learn how to print results".to_string())
+            // let res = lisp_val_ptr ;
+            // Ok(format!("{}", res))
+        }
+    }
+
+    pub fn compile_and_run(&mut self) -> Result<String> {
+        if self.debug {
+            println!("-------- SSA IR ----------");
+            println!("{}", self.namespace.as_ref()
+                .map(|ns| ns.to_string())
+                .unwrap_or("repl_compile got EMPTY Namespace".to_string()));
+            println!("--------------------------\n");
+        }
+
+        let entry_fn_name = self.emit_ns()?;
+
+        if self.debug {
+            // print LLVM IR
+            println!("-------- LLVM IR ---------");
+            self.module.print_to_stderr();
+            println!("--------------------------");
+        }
+
+        let engine = self.create_execution_engine()?;
+
+        unsafe {
+            type MainFunc = unsafe extern "C" fn() -> *mut LispValLayout;
+            //get handle to the main function
+            let jit_function: JitFunction<MainFunc> = engine.get_function(&entry_fn_name)?;
+
+            //call it
+            let lisp_val_ptr = jit_function.call();
+            if lisp_val_ptr.is_null() {
+                bail!("JIT returned null pointer");
+            }
+            lisp_val_to_string(lisp_val_ptr)
+            // Ok("TODO - Learn how to print results".to_string())
+        }
+    }
+
+    pub fn new(ctx: &'ctx Context, debug_mode: bool) -> Self {
+        let module = ctx.create_module("tantalisp_main");
+        let builder = ctx.create_builder();
+
+        // Ptr type
+        let ptr_type = ctx.ptr_type(AddressSpace::default());
+
+        let lisp_val_type = ctx.opaque_struct_type("LispVal");
+        lisp_val_type.set_body(
+            &[
+                ctx.i8_type().into(),  // tag
+                ctx.i64_type().into(), // union { i32, bool, ptr(String), ptr(List)}
+                ctx.i32_type().into(), // reference count
+            ],
+            false,
+        );
+
+        let cons_cell_type = ctx.opaque_struct_type("ConsCell");
+        cons_cell_type.set_body(&[ptr_type.into(), ptr_type.into()], false);
+
+        //Declare alloc_* fns for LispVal, ConsCell, string etc.
+        let alloc_lisp_val_type = ptr_type.fn_type(&[], false);
+        let alloc_lisp_val_fn = module.add_function("alloc_lisp_val", alloc_lisp_val_type, None);
+
+        let calloc_cons_cell_type = ptr_type.fn_type(&[], false);
+        let alloc_cons_cell_fn =
+            module.add_function("alloc_cons_cell", calloc_cons_cell_type, None);
+
+        let alloc_string_type = ptr_type.fn_type(&[ctx.i64_type().into()], false);
+        let alloc_string_fn = module.add_function("alloc_string", alloc_string_type, None);
+
+        // Declare memcpy: (i8* dest, i8* src, i64 size) -> i8*
+        // void* memcpy(void* dest, const void* src, size_t n)
+        let memcpy_fn_type = ptr_type.fn_type(
+            &[ptr_type.into(), ptr_type.into(), ctx.i64_type().into()],
+            false,
+        );
+        let memcpy = module.add_function("memcpy", memcpy_fn_type, None);
+
+        let incref_type = ctx.void_type().fn_type(&[ptr_type.into()], false);
+        let incref_fn = module.add_function("lisp_val_incref", incref_type, None);
+
+        let decref_type = ctx.void_type().fn_type(&[ptr_type.into()], false);
+        let decref_fn = module.add_function("lisp_val_decref", decref_type, None);
+
+        let print_refcount_type = ctx.void_type().fn_type(&[ptr_type.into()], false);
+        let print_refcount_fn =
+            module.add_function("lisp_val_print_refcount", print_refcount_type, None);
+
+        //declare fn: ptr runtime_get_var(ptr env, u64 symbol_id)
+        let get_var_type = ptr_type.fn_type(&[ptr_type.into(), ctx.i64_type().into()], false);
+
+        let runtime_get_var_fn = module.add_function("runtime_get_var", get_var_type, None);
+
+        // declare: void runtime_set_var(ptr env, u64 symbol_id, ptr value)
+        let set_var_type =
+            ptr_type.fn_type(&[ptr_type.into(), ctx.i64_type().into(), ptr_type.into()], false);
+
+        let runtime_set_var_fn = module.add_function("runtime_set_var", set_var_type, None);
+
+        Self {
+            ctx,
+            module,
+            builder,
+            ptr_type,
+            lisp_val_type,
+            cons_cell_type,
+            alloc_lisp_val_fn,
+            alloc_cons_cell_fn,
+            alloc_string_fn,
+            retain_fn: incref_fn,
+            release_fn: decref_fn,
+            print_refcount_fn,
+            memcpy_fn: memcpy,
+            runtime_get_var_fn,
+            runtime_set_var_fn,
+            current_function: None,
+            runtime_env: Box::into_raw(Box::new(Vec::new())),
+            namespace: Some(Namespace::new()),
+            debug: debug_mode,
+            ssa_values: HashMap::new(),
+            basic_blocks: HashMap::new(),
+            functions: HashMap::new(),
+            execution_engines: Vec::new(),
+            function_interner: FunctionSpecializationInterner::new(),
+            pending_phis: Vec::new(),
+        }
+    }
+
+    fn create_execution_engine(&mut self) -> Result<ExecutionEngine<'ctx>> {
+        self.module
+            .create_jit_execution_engine(inkwell::OptimizationLevel::Aggressive)
+            .map_err(|e| anyhow!("Failed to create JIT execution engine: {}", e))
+    }
+
+    fn create_execution_engine_for_repl(&mut self) -> Result<&ExecutionEngine<'ctx>> {
+        // Clone the module so the original isn't consumed
+        let module_clone = self.module.clone();
+
+        // Create execution engine from the clone
+        let engine = module_clone
+            .create_jit_execution_engine(inkwell::OptimizationLevel::Aggressive)
+            .map_err(|e| anyhow!("Failed to create JIT execution engine: {}", e))?;
+
+        // Register our runtime helper functions with the JIT
+        // This tells the JIT where to find these symbols at runtime
+
+        // Map them to the actual Rust function addresses
+        engine.add_global_mapping(&self.runtime_get_var_fn, runtime_get_var as usize);
+
+        engine.add_global_mapping(&self.runtime_set_var_fn, runtime_set_var as usize);
+
+        engine.add_global_mapping(&self.retain_fn, lisp_val_incref as usize);
+
+        engine.add_global_mapping(&self.release_fn, lisp_val_decref as usize);
+
+        // Map allocation functions
+        engine.add_global_mapping(&self.alloc_lisp_val_fn, alloc_lisp_val as usize);
+
+        engine.add_global_mapping(&self.alloc_cons_cell_fn, alloc_cons_cell as usize);
+
+        engine.add_global_mapping(&self.alloc_string_fn, alloc_string as usize);
+
+        engine.add_global_mapping(&self.print_refcount_fn, lisp_val_print_refcount as usize);
+
+        // Store the engine to keep JIT-compiled code alive
+        // Function pointers stored in runtime_env point to code in these engines
+        self.execution_engines.push(engine);
+
+        Ok(self.execution_engines.last().unwrap())
+    }
+
+
+
+    fn emit_ns(&mut self) -> Result<String> {
+        // Clear state from previous compilation
+        self.functions.clear();
+        self.ssa_values.clear();
+        self.basic_blocks.clear();
+
+        let ns = std::mem::take(&mut self.namespace)
+            .ok_or(anyhow!("emit_ns called with namespace: None"))?;
+        // Two-pass compilation to handle forward references:
+        // Pass 1: Declare all function signatures and register them
+        if self.debug {
+            eprintln!("Pass 1: Registering {} functions", ns.functions.len());
+        }
+        for (key, f) in &ns.functions {
+            let param_types: Vec<_> = f.params.iter().map(|p|p.ty.clone()).collect();
+            if self.debug {
+                eprintln!("  Registering: key={:?}, f.id={:?}, f.name={}, params={:?}", key, f.id, f.name, param_types);
+            }
+            let fn_type = self.compute_fn_signature(&param_types, &f.return_type)?;
+            let fn_val = self.module.add_function(&f.name, fn_type, None);
+            self.add_function(f.id, &param_types, fn_val);
+        }
+
+    
+        // Pass 2: Emit function bodies (now all functions are registered)
+        for (_, f) in &ns.functions {
+            self.emit_fn_body(f, &ns)?;
+        }
+
+        let entry_fn = ns
+            .get_entry_fn()
+            .ok_or(anyhow!("Ns without entry_fn set"))?;
+
+        let entry_fn_name = entry_fn.name.clone();
+        self.namespace = Some(ns);
+        Ok(entry_fn_name)
+    }
+
+    fn emit_fn_body(&mut self, f: &Function, ns: &Namespace) -> Result<()> {
+        // Function already declared and registered in pass 1, just get it
+        let arg_types: Vec<Type> = f.params.iter().map(|p| p.ty.clone()).collect();
+        let fn_val = self.lookup_function(f.id, &arg_types)?;
+
+        self.current_function = Some(fn_val);
+
+        // Register function parameters in SSA map
+        for (i, param) in f.params.iter().enumerate() {
+            let llvm_param = fn_val.get_nth_param(i as u32)
+                .ok_or(anyhow!("Parameter {} not found in LLVM function", i))?;
+            self.ssa_values.insert(param.id, (param.ty.clone(), llvm_param));
+        }
+        
+        self.pending_phis.clear();
+        // First pass, pre-register all basic blocks so they're available for block_id lookup, like for brach and Phi nodes
+        for bb in &f.blocks {
+            let llvm_bb = self.ctx.append_basic_block(fn_val, &bb.id.to_string());
+            self.basic_blocks.insert(bb.id, llvm_bb);  // Register block for phi node lookups
+        }
+
+        for bb in &f.blocks {
+            self.emit_basic_block(&f, bb, ns)?;
+        }
+        self.complete_pending_phis()?;
+
+        if !fn_val.verify(true) {
+            bail!("Function verification failed: {}", f.name);
+        }
+
+        Ok(())
+    }
+
+    fn compute_fn_signature(&self, params: &[Type], return_type: &Type) -> Result<FunctionType<'ctx>> {
+        let param_types: Result<Vec<_>> = params
+            .iter()
+            .map(|ty| self.type_to_metadata_type(&ty))
+            .collect();
+        let param_types = param_types?;
+
+        Ok(
+            match return_type {
+                Type::Int => self.ctx.i32_type().fn_type(&param_types, false),
+                Type::Bool => self.ctx.bool_type().fn_type(&param_types, false),
+                Type::String 
+                | Type::List 
+                | Type::Vector
+                | Type::BoxedLispVal         
+                | Type::Any => self.ptr_type.fn_type(&param_types, false),
+                // TODO check if Type::Function signature checks out with params and return_type passed? 
+                Type::Function { params, .. } => {
+                    let param_types: Result<Vec<_>> = params
+                        .iter()
+                        .map(|ty| self.type_to_metadata_type(&ty))
+                        .collect();
+                    let param_types = param_types?;
+                    self.ptr_type.fn_type(&param_types, false)
+                },
+                // should we throw an error here? 
+                Type::Union(_items) => todo!(),
+                Type::Bottom => todo!(), // I'm sure there is a void type  in LLVM
+        })
+    }
+
+    fn emit_basic_block(&mut self, f: &Function, bb: &instructions::BasicBlock, ns: &Namespace) -> Result<()> {
+        let llvm_bb = self.lookup_block_id(&bb.id)?;
+
+        self.builder.position_at_end(*llvm_bb);
+
+        for i in &bb.instructions {
+            self.emit_instruction(bb, i, ns)?;
+        }
+
+        self.emit_terminator(bb, f.is_entry_point())?;
+        Ok(())
+    }
+      
+    fn emit_instruction(&mut self, _bb: &instructions::BasicBlock, i: &instructions::Instruction, ns: &Namespace) -> Result<()> {
+        match i {
+            Instruction::Const { dest, value } => {
+                        let val = self.emit_constant(value)?;
+                        self.ssa_values.insert(dest.id, (dest.ty.clone(), val) );
+                        Ok(())
+                    },
+            Instruction::PrimOp { dest, op, args } => { 
+                        let val = self.emit_prim_op(op, args, dest)?;
+                        self.ssa_values.insert(dest.id, (dest.ty.clone(), val));
+                        Ok(())
+                    },
+            Instruction::LoadGlobal { dest, sym_id, expected_type } => self.emit_load_global(dest, sym_id, expected_type),
+            Instruction::StoreGlobal { dest, sym_id, val_id, expected_type } => self.emit_store_global(dest, sym_id, val_id, expected_type),
+    
+            Instruction::DirectCall { dest, func, args } => self.emit_direct_call(ns, dest, *func, args),
+            Instruction::Call { dest, func, args } => self.emit_call(ns, dest, func, args),
+            Instruction::MakeClosure { dest, func, captures } => self.emit_lambda(ns, dest, *func, captures),
+            Instruction::MakeVector { .. } => todo!(),
+            Instruction::MakeList { .. } => todo!(),
+            Instruction::Retain { value } => self.emit_retain(value),
+            Instruction::Release { value } => self.emit_release(value),
+            Instruction::Phi { dest, incoming } => self.emit_phi(dest, incoming),
+            Instruction::Box { dest, value } => self.emit_box(dest, value),
+            Instruction::Unbox { dest, value, expected_type } => self.emit_unbox(dest, value, expected_type),
+        }
+    }
+
+    fn emit_load_global(&mut self, dest: &TypedValue, sym_id: &SymbolId, _expected_type: &Option<Type>) -> Result<()> {
+        let func_val = self.runtime_get_var_fn;
+        // get SymbolId int and use it a index into the slot array
+        let SymbolId(slot_index) = *sym_id;
+        let symbol_index_val = self.ctx.i64_type().const_int(slot_index as u64, false);
+        // runtime_env pointer
+        let env_addr = self.runtime_env as u64;
+        let env_ptr = self.builder.build_int_to_ptr(
+            self.ctx.i64_type().const_int(env_addr, false), 
+            self.ptr_type,
+                "env_ptr")?;
+
+        let call_val = self.builder.build_call(func_val, &[
+            env_ptr.into(),
+            symbol_index_val.into()
+        ], "load_global")?;
+        let call_result = call_val.try_as_basic_value().left().ok_or(anyhow!("Failed to get call result as basic value"))?;
+
+        self.ssa_values.insert(dest.id, (dest.ty.clone(), call_result));
+
+        Ok(())
+    }
+
+    fn emit_store_global(&mut self, dest: &TypedValue, sym_id: &SymbolId, val_id: &SsaId, _expected_type: &Option<Type>) -> Result<()> {
+        let func_val = self.runtime_set_var_fn;
+
+        // get SymbolId int and use it a index into the slot array
+        let SymbolId(slot_index) = *sym_id;
+        let symbol_index_val = self.ctx.i64_type().const_int(slot_index as u64, false);
+
+        let arg_val = *self.lookup_ssa_id(val_id)?;
+
+
+        // pointer to runtime_env 
+        let env_addr = self.runtime_env as u64;
+        let env_ptr = self.builder.build_int_to_ptr(
+            self.ctx.i64_type().const_int(env_addr, false), 
+            self.ptr_type,
+                "env_ptr")?;
+
+        let call_val = self.builder.build_call(func_val, &[
+            env_ptr.into(),
+            symbol_index_val.into(),
+            arg_val.into()
+        ], "store_global")?;
+        let call_result = call_val
+                .try_as_basic_value()
+                .left()
+                .ok_or(anyhow!("Failed to get call result as basic value"))?;
+
+        self.ssa_values.insert(dest.id, (dest.ty.clone(), call_result));
+
+
+        Ok(())
+    }
+
+    fn emit_call(&mut self, ns: &Namespace, dest: &TypedValue, func: &SsaId, args: &Vec<SsaId>) -> Result<()> {
+        let (lambda_type, _) = self.lookup_ssa_id_with_type(func)?;
+        let lambda_type = lambda_type.clone();
+
+        let arg_vals: Result<Vec<_>> = args.iter().map(|a| self.lookup_ssa_id(a).copied()).collect();
+        let arg_vals = arg_vals?;
+        let args_metadata: Vec<_> = arg_vals.iter().map(|&a| a.into()).collect();
+        if let Type::Function { params, return_type } = lambda_type {
+            if let Some(func_id) = 
+                    ns.lookup_ssa_info(func).and_then(|i| i.function_id.clone()) {
+                let func_val = self.lookup_function(func_id, &params)?;
+                let call_val = self.builder.build_call(func_val, &args_metadata, "direct_function_call")?;
+                let call_result = call_val.try_as_basic_value().left().ok_or(anyhow!("Failed to get call result as basic value"))?;
+
+                self.ssa_values.insert(dest.id, (dest.ty.clone(), call_result));
+
+            } else {
+                // needs to be an indirect call 
+                let (_, func_val) = self.lookup_ssa_id_with_type(func)?;
+                let fn_type = self.compute_fn_signature(&params, &*return_type)?;
+                let lisp_val_ptr = func_val.into_pointer_value();
+                let func_val_ptr = self.unbox_lambda(lisp_val_ptr)?;
+
+                let call_val = self.builder.build_indirect_call(fn_type, func_val_ptr, &args_metadata, "indirect_function_call")?;
+                let call_result = call_val.try_as_basic_value().left().ok_or(anyhow!("Failed to get call result as basic value"))?;
+
+                self.ssa_values.insert(dest.id, (dest.ty.clone(), call_result));
+            }
+            Ok(())
+
+        } else if Type::Any == lambda_type {
+            if let Some(func_id) = 
+                    ns.lookup_ssa_info(func).and_then(|i| i.function_id.clone()) {
+                let func_id = 
+                        ns.lookup_ssa_info(func).and_then(|i| i.function_id.clone())
+                        .ok_or(anyhow!("unknown FunctionId for Ssa: {}, found: {:?}", func, self.namespace.as_ref().and_then(|ns| ns.lookup_ssa_info(func))))?;
+                let arg_types = args.iter().map(|a| ns.lookup_ssa_type(a).cloned()).collect::<Option<Vec<Type>>>();   
+                let arg_types= arg_types.ok_or(anyhow!("Couldn't find types for one of parameters, ssa_ids: {:?}", args))?;
+                let func_val = self.lookup_function(func_id, &arg_types)?;
+                let call_val = self.builder.build_call(func_val, &args_metadata, "direct_function_call")?;
+                let call_result = call_val.try_as_basic_value().left().ok_or(anyhow!("Failed to get call result as basic value"))?;
+
+                self.ssa_values.insert(dest.id, (dest.ty.clone(), call_result));
+
+            } else {
+                // needs to be an indirect call 
+                
+                let (lambda_type, func_val) = self.lookup_ssa_id_with_type(func)?;
+                if let Type::Function { params, return_type  } = lambda_type { 
+                    let fn_type = self.compute_fn_signature(&params, &*return_type)?;
+                    let lisp_val_ptr = func_val.into_pointer_value();
+                    let func_val_ptr = self.unbox_lambda(lisp_val_ptr)?;
+
+                    let call_val = self.builder.build_indirect_call(fn_type, func_val_ptr, &args_metadata, "indirect_function_call")?;
+                    let call_result = call_val.try_as_basic_value().left().ok_or(anyhow!("Failed to get call result as basic value"))?;
+
+                    self.ssa_values.insert(dest.id, (dest.ty.clone(), call_result));
+                } else {
+                    let arg_types = args.iter().map(|a| ns.lookup_ssa_type(a).cloned()).collect::<Option<Vec<Type>>>();   
+                    let arg_types= arg_types.ok_or(anyhow!("Couldn't find types for one of parameters, ssa_ids: {:?}", args))?;
+                    let fn_type = self.compute_fn_signature(&arg_types, &Type::Any)?; // Since we don't know function return type, assume Type::Any
+                    let lisp_val_ptr = func_val.into_pointer_value();
+                    let func_val_ptr = self.unbox_lambda(lisp_val_ptr)?;
+
+                    let call_val = self.builder.build_indirect_call(fn_type, func_val_ptr, &args_metadata, "indirect_function_call")?;
+                    let call_result = call_val.try_as_basic_value().left().ok_or(anyhow!("Failed to get call result as basic value"))?;
+
+                    self.ssa_values.insert(dest.id, (dest.ty.clone(), call_result));
+                }
+
+            }
+            Ok(())
+        }
+        else {
+            bail!("Invalid type for SsaId: {}, only Type::Function allowed in call position, found: {}", func,  lambda_type)
+        }
+    }
+    
+    fn emit_direct_call(&mut self, ns: &Namespace, dest: &TypedValue, func: FunctionId, args: &Vec<SsaId>) -> Result<()> {
+        let arg_types = args.iter().map(|a| ns.lookup_ssa_type(a).cloned()).collect::<Option<Vec<Type>>>();   
+        let arg_types= arg_types.ok_or(anyhow!("Couldn't find types for one of parameters, ssa_ids: {:?}", args))?;
+            
+        let func_val = self.lookup_function(func, &arg_types)?;
+        let arg_vals: Result<Vec<_>> = args.iter().map(|a| self.lookup_ssa_id(a).copied()).collect();
+        let arg_vals = arg_vals?;
+        let args_metadata: Vec<_> = arg_vals.iter().map(|&a| a.into()).collect();
+        let call_val = self.builder.build_call(func_val, &args_metadata, "direct_function_call")?;
+        let call_result = call_val.try_as_basic_value().left().ok_or(anyhow!("Failed to get call result as basic value"))?;
+        self.ssa_values.insert(dest.id, (dest.ty.clone(), call_result));
+        Ok(())
+    }
+    
+    fn emit_lambda(&mut self, ns: &Namespace, dest: &TypedValue, f_id: FunctionId, captures: &Vec<SsaId>) -> Result<()> {
+        let f = ns.lookup_function(f_id).ok_or(anyhow!("Failied to find FunctionId: {}", f_id))?;
+        // each lambda will be emited at top level Namespace loop, so we just need to look it up here
+        let arg_types:Vec<Type> = f.params.iter().map(|p| p.ty.clone()).collect();
+        if self.debug {
+            eprintln!("emit_lambda: looking up f_id={:?}, f.id={:?}, arg_types={:?}", f_id, f.id, arg_types);
+        }
+        let fn_val = self.lookup_function(f_id, &arg_types)?;
+        // need to box it so it can be returned as value
+        let boxed_lambda = self.box_lambda(fn_val)?;
+        if !captures.is_empty() { 
+            println!("Need to handle closure environment");
+        }
+        self.ssa_values.insert(dest.id, (dest.ty.clone(), boxed_lambda.into()));
+        Ok(())
+    }
+
+    fn function_key(&mut self, id: FunctionId, arg_types: &[Type]) -> SpecializationKey {
+        self.function_interner.intern(id, arg_types)
+    }
+
+    fn add_function(&mut self, id: FunctionId, arg_types: &[Type], fn_val: FunctionValue<'ctx>) {
+        let fn_spec_key = self.function_key(id, &arg_types);
+        self.functions.insert(fn_spec_key, fn_val);  // Register early for MakeClosure lookups
+    }
+
+    fn lookup_function(&mut self, id: FunctionId, arg_types: &[Type]) -> Result<FunctionValue<'ctx>> {
+        let fn_spec_key = self.function_key(id, &arg_types);
+        self.functions.get(&fn_spec_key).ok_or(anyhow!("Function: {:?} not found", id)).copied()
+    }
+    
+    fn emit_unbox(&mut self, dest: &TypedValue, value: &SsaId, expected_type: &Type) -> Result<()> {
+        let lisp_val_ptr = self.lookup_ssa_id(value)?.into_pointer_value();
+        let unboxed = match expected_type {
+            Type::Int => self.unbox_int(lisp_val_ptr)?.into(),
+            Type::Bool => self.unbox_bool(lisp_val_ptr)?.into(),
+            Type::String => self.unbox_string(lisp_val_ptr)?.into(),
+            _ => bail!("Cannot unbox to type: {}", expected_type)
+        };
+        self.ssa_values.insert(dest.id, (expected_type.clone(), unboxed));
+        Ok(())
+    }
+    
+    fn emit_box(&mut self, dest: &TypedValue, value: &SsaId) -> Result<()> {
+        let (ty, val) = self.lookup_ssa_id_with_type(value)?;
+        let ty = ty.clone();
+        let val = *val;
+        let boxed = self.box_value(val, &ty)?;
+        self.ssa_values.insert(dest.id, (dest.ty.clone(), boxed.into()));
+        Ok(())
+    }
+
+    fn box_value(&mut self, val: BasicValueEnum<'ctx>, ty: &Type) -> Result<PointerValue<'ctx>> {
+       match ty {
+            Type::Int => {
+                let int_val = val.into_int_value();
+                self.box_int(int_val)
+            }
+            Type::Bool => {
+                let bool_val = val.into_int_value();
+                self.box_bool(bool_val)
+            }
+            Type::String | Type::List | Type::Vector | Type::BoxedLispVal | Type::Any => {
+                self.call_retain(val)?;
+                // Already a boxed pointer, just pass through
+
+                Ok(val.into_pointer_value())
+            }
+            Type::Function { .. } => {
+                self.call_retain(val)?;
+                Ok(val.into_pointer_value())
+            }
+            Type::Union(types) => {
+                let all_pointer_types = types.iter().all(|ty| !ty.needs_boxing());
+                if all_pointer_types {
+                    self.call_retain(val)?;
+                    Ok(val.into_pointer_value())
+                } else {
+                    bail!("Cannot Box Type::Union with mixed boxed/unboxed types: {}", ty);
+                }
+            }
+            _ => bail!("Cannot box type: {:?}", ty)
+        }
+    }
+    
+    fn emit_phi(&mut self, dest: &TypedValue, incoming: &Vec<(SsaId, BlockId)>) -> Result<()> {
+        let phi_node_type = self.type_to_basic_type(&dest.ty)?;
+        let phi_node = self.builder.build_phi(phi_node_type, "phi_node")?;
+     
+        let cond_result = phi_node.as_basic_value();
+        self.ssa_values.insert(dest.id, (dest.ty.clone(), cond_result));
+        self.pending_phis.push((phi_node, incoming.clone()));
+        Ok(())
+    }
+
+    fn complete_pending_phis(&mut self) -> Result<()> {
+        for (phi_node, incoming ) in std::mem::take(&mut self.pending_phis) {
+            let incoming_pairs: Vec<(&BasicValueEnum<'ctx>, BasicBlock<'ctx>)> = incoming.iter().map(|(ssa_id, block_id)| {
+                let incoming_val = self.lookup_ssa_id(ssa_id)?;
+                let bb = self.lookup_block_id(block_id)?;
+                Ok((incoming_val, *bb))
+            }).collect::<Result<Vec<_>>>()?;
+            // Now build the trait object slice for add_incoming
+            let incoming_trait_objects: Vec<(&dyn BasicValue<'ctx>, BasicBlock<'ctx>)> =
+                incoming_pairs
+                .iter()
+                .map(|(val, bb)| (*val as &dyn BasicValue<'ctx>, *bb))
+                .collect();
+            phi_node.add_incoming(&incoming_trait_objects);
+        }
+        Ok(())
+    }
+
+    fn get_int_operand(&mut self, op_id: SsaId) -> Result<IntValue<'ctx>> {
+        let (ty, op_val) = self.lookup_ssa_id_with_type(&op_id)?;
+        match ty {
+            Type::Int => Ok(op_val.into_int_value()),
+            Type::BoxedLispVal | Type::Any => {
+                self.unbox_int(op_val.into_pointer_value())
+            },
+            _ => bail!("Unexpected type: {} in get_int_operand, only Int, BoxedLispVal and Any are supported!", ty)
+
+        }
+    }
+    
+    fn is_binop(&self, op:&Operator) -> bool {
+        !matches!(op, Operator::ListNew | Operator::ListHead | Operator::ListTail | Operator::ListLen)
+    }
+
+    fn emit_prim_op(&mut self, op: &Operator, args: &[SsaId], dest: &TypedValue) -> Result<BasicValueEnum<'ctx>> {
+        if self.is_binop(op) && args.len() != 2 {
+            bail!("{:?} required exactly 2 arguments, got: {}", op, args.len());
+        }
+        match op {
+            Operator::Add => emit_int_binop!(self, args[0], args[1], build_int_add, "add_int"),
+            Operator::Sub => emit_int_binop!(self, args[0], args[1], build_int_sub, "sub_int"),
+            Operator::Mul => emit_int_binop!(self, args[0], args[1], build_int_mul, "mul_int"),
+            Operator::Div => emit_int_binop!(self, args[0], args[1], build_int_signed_div, "div_int"),
+            Operator::Mod => emit_int_binop!(self, args[0], args[1], build_int_signed_rem, "mod_int"),
+            Operator::Lt => emit_int_cmp_binop!(self, args[0], args[1], IntPredicate::SLT, "lt"),
+            Operator::Gt => emit_int_cmp_binop!(self, args[0], args[1], IntPredicate::SGT, "gt"),
+            Operator::Eq => emit_int_cmp_binop!(self, args[0], args[1], IntPredicate::EQ, "eq"),
+            Operator::Le => emit_int_cmp_binop!(self, args[0], args[1], IntPredicate::SLE, "le"),
+            Operator::Ge => emit_int_cmp_binop!(self, args[0], args[1], IntPredicate::SGE, "ge"),
+            Operator::Ne => emit_int_cmp_binop!(self, args[0], args[1], IntPredicate::NE, "ne"),
+            Operator::And => emit_int_binop!(self, args[0], args[1], build_and, "and"),
+            Operator::Or => emit_int_binop!(self, args[0], args[1], build_or, "or"),
+            Operator::Not => {
+                let arg_val = self.lookup_ssa_id(&args[0])?;
+                let val = arg_val.into_int_value();
+                let res = self.builder.build_not(val, "not")?;
+                Ok(res.into())
+            },
+            Operator::ListNew => {
+                let ptr_vals: Result<Vec<PointerValue>> =  args.iter().map(|ssa_id| { 
+                    let (ty, v) = self.lookup_ssa_id_with_type(ssa_id)?;
+                    let ty = ty.clone();
+                    let v = v.clone();
+                    match ty {
+                        Type::Int => self.box_int(v.into_int_value()),
+                        Type::Bool => self.box_bool(v.into_int_value()),
+                        Type::String => Ok(v.into_pointer_value()),
+                        Type::List => { 
+                            self.emit_retain(ssa_id)?;
+                            Ok(v.into_pointer_value())},
+                        Type::Vector => Ok(v.into_pointer_value()),
+                        Type::BoxedLispVal => Ok(v.into_pointer_value()),
+                        Type::Function { .. } => Ok(v.into_pointer_value()),
+                        Type::Any => Ok(v.into_pointer_value()),
+                        Type::Union(..) => todo!(),
+                        Type::Bottom => todo!(),
+                    }
+                }
+                ).collect();
+                let ptr_vals = ptr_vals?;
+                let list_ptr =   self.box_list(&ptr_vals)?;
+                Ok(list_ptr.as_basic_value_enum())
+            },
+            Operator::ListHead => {
+                match args {
+                    [xs_ssa_id] => {
+                        let (ty, val) = self.lookup_ssa_id_with_type(xs_ssa_id)?;
+                        match ty {
+                            Type::List | Type::BoxedLispVal=> {
+                                let lst_ptr = self.unbox_list(val.into_pointer_value())?;
+                                let head_elem_ptr = self.emit_list_car(lst_ptr)?;
+                                self.call_retain(head_elem_ptr.as_basic_value_enum())?;
+                                if dest.ty != Type::BoxedLispVal {
+                                    let unboxed_head = self.unbox_list(head_elem_ptr)?;
+                                    Ok(unboxed_head.as_basic_value_enum())
+                                } else {
+                                    Ok(head_elem_ptr.as_basic_value_enum())
+                                }
+                                 
+                            }, 
+                            _ => bail!("Operator::ListHead expects argument of type List!")
+                        }
+                        
+                    },
+                    _ => bail!("ListHead expects exactly one input argument")
+                }
+                
+            },
+            Operator::ListCons => {
+                match args {
+                    [new_elem_id, lst_id] => {
+                        let (new_elem_ty    , new_elem_val) = self.lookup_ssa_id_with_type(new_elem_id)?;
+                        let (lst_ty    , lst_val) = self.lookup_ssa_id_with_type(lst_id)?;
+                        // release those borrowed values above by derefing / cloning, so that we can borrow mut self again below
+                        let new_elem_val = *new_elem_val;
+                        let new_elem_ty = new_elem_ty.clone();
+
+                        let lst_val = *lst_val;
+                        let lst_ty = lst_ty.clone();
+                            match lst_ty {
+                                Type::List | Type::BoxedLispVal=> {
+                                    // box_value checks if it needs to box or not
+                                    let new_elem_ptr = self.box_value(new_elem_val, &new_elem_ty)?;
+
+                                    let new_lst_ptr = self.emit_cons(new_elem_ptr, lst_val.into_pointer_value())?;
+                                    self.call_retain(new_lst_ptr.as_basic_value_enum())?;
+                                    if dest.ty != Type::BoxedLispVal {
+                                        let unboxed_new_list = self.unbox_list(new_lst_ptr)?;
+                                        Ok(unboxed_new_list.as_basic_value_enum())
+                                    } else {
+                                        Ok(new_lst_ptr.as_basic_value_enum())
+                                    }
+                                    
+                                }, 
+                                _ => bail!("Operator::ListCons expects argument of type List!")
+                            }
+                        
+                    },
+                    _ => bail!("ListCons expects exactly one input argument")
+                }                
+            },
+            Operator::ListTail => {
+                match args {
+                    [xs_ssa_id] => {
+                        let (ty, val) = self.lookup_ssa_id_with_type(xs_ssa_id)?;
+                        match ty {
+                            Type::List | Type::BoxedLispVal=> {
+                                let lst_ptr = self.unbox_list(val.into_pointer_value())?;
+                                let lst_tail_ptr = self.emit_list_cdr(lst_ptr)?;
+                                self.call_retain(lst_tail_ptr.as_basic_value_enum())?;
+                                if dest.ty != Type::BoxedLispVal {
+                                    let unboxed_head = self.unbox_list(lst_tail_ptr)?;
+                                    Ok(unboxed_head.as_basic_value_enum())
+                                } else {
+                                    Ok(lst_tail_ptr.as_basic_value_enum())
+                                }
+                                 
+                            }, 
+                            _ => bail!("Operator::ListTail expects argument of type List!")
+                        }
+                        
+                    },
+                    _ => bail!("ListTail expects exactly one input argument")
+                }
+                
+            },
+            Operator::ListLen => todo!(),
+            Operator::VectorNew => todo!(),
+            Operator::VectorGet => todo!(),
+            Operator::VectorSet => todo!(),
+            Operator::VectorLen => todo!(),
+            Operator::StringConcat => todo!(),
+            Operator::StringLen => todo!(),
+        }
+    }
+
+    fn emit_constant(&mut self, c: &Constant ) -> Result<BasicValueEnum<'ctx>> {
+        match c {
+            Constant::Int(i) => Ok(self.ctx.i32_type().const_int(*i as u64, true).into()),
+            Constant::Bool(b) => Ok(self.ctx.bool_type().const_int(*b as u64, false).into()),
+            Constant::String(str) =>  self.box_string(str).map(|r| r.into()),
+            Constant::Unit => self.box_nil().map(|p| p.into()), // Could use a null pointer, but really hate the idea and unsure we really have unit types
+            Constant::Nil => self.box_nil().map(|p| p.into()),
+        }
+    }
+
+    fn emit_string_value(&mut self, str: &str) -> Result<PointerValue<'ctx>>{
+        //allocate space for the string itself (null-terminated )
+        let str_len = str.len() + 1; //+1 for null
+        let str_size = self.ctx.i64_type().const_int(str_len as u64, false);
+
+        let str_ptr = self.alloc_string(str_size)?;
+
+        // Create a global constant for the source string, as it will come from literal values in source code (list "a" )
+        // This creates a read-only string in the data section
+        let src_str = self.builder.build_global_string_ptr(str, "str_literal")?;
+
+        //Copy the string data using memcpy
+        //memcpy(dest, src, size)
+        self.builder.build_call(self.memcpy_fn, 
+            &[
+            str_ptr.into(),
+            src_str.as_pointer_value().into(),
+            str_size.into() 
+        ], "memcpy_call")?;
+
+        
+
+        Ok(str_ptr)
+    }
+
+
+    fn emit_retain(&mut self, id: &SsaId) -> Result<()> {
+        let (ty, val) = self.lookup_ssa_id_with_type(id)?;
+        // Only retain pointer types - Int/Bool don't need refcounting
+        if matches!(ty, Type::Int | Type::Bool) {
+            return Ok(());
+        }
+        self.call_retain(*val)?;
+        Ok(())
+    }
+
+    fn call_retain(&mut self, val: BasicValueEnum<'ctx>) -> Result<()>{
+        self.builder.build_call(self.retain_fn, &[val.into()], "retain_call")?;
+        Ok(())
+    }
+
+    fn emit_release(&mut self, id: &SsaId) -> Result<()> {
+        let (ty, val) = self.lookup_ssa_id_with_type(id)?;
+        // Only release pointer types - Int/Bool don't need refcounting
+        if matches!(ty, Type::Int | Type::Bool) {
+            return Ok(());
+        }
+        self.call_release(*val)
+    }
+
+    // Helper to release a BasicValueEnum directly (for call cleanup)
+    fn call_release(&mut self, val: BasicValueEnum<'ctx>) -> Result<()> {
+        self.builder.build_call(self.release_fn, &[val.into()], "release_call")?;
+        Ok(())
+    }
+
+    fn box_lambda(&mut self, func: FunctionValue<'ctx>) -> Result<PointerValue<'ctx>> {
+        let lisp_val_ptr = self.alloc_lisp_val()?;
+
+        // Set tag to TAG_LAMBDA
+        self.lisp_val_set_tag(lisp_val_ptr, TAG_LAMBDA)?;
+
+        // Convert function pointer and store in data field
+        let func_ptr = func.as_global_value().as_pointer_value();
+        self.lisp_val_set_ptr_data(lisp_val_ptr, func_ptr)?;
+
+        Ok(lisp_val_ptr)
+    }
+
+
+    fn box_int(&mut self, value: IntValue<'ctx>) -> Result<PointerValue<'ctx>> {
+        // allocate new value on the heap
+        let new_lisp_val_ptr = self.alloc_lisp_val()?;
+        // set BOOL tag
+        self.lisp_val_set_tag(new_lisp_val_ptr, TAG_INT)?;
+
+        //but first need to extend i32 to i64, as that's the type of data field 
+        // build_int_s_extend - Extends by copying the sign bit (the most significant bit) into all the new high-order bits. This is for signed integers.
+        let i64_value = self.builder.build_int_s_extend(value, self.ctx.i64_type(), "extend")?;
+        self.lisp_val_set_int_data(new_lisp_val_ptr, i64_value)?;
+
+        Ok(new_lisp_val_ptr)
+    }
+
+    fn box_bool(&mut self, value: IntValue<'ctx>) -> Result<PointerValue<'ctx>> {
+        // allocate new value on the heap
+        let new_lisp_val_ptr = self.alloc_lisp_val()?;
+        // set BOOL tag
+        self.lisp_val_set_tag(new_lisp_val_ptr, TAG_BOOL)?;
+
+        //same for box_int
+        //but first need to extend i32 to i64, as that's the type of data field 
+        // build_int_z_extend:        Extends by filling the new high-order bits with zeros. This is for unsigned integers.
+        let i64_value = self.builder.build_int_z_extend(value, self.ctx.i64_type(), "extend")?;
+        self.lisp_val_set_int_data(new_lisp_val_ptr, i64_value)?;
+
+
+        Ok(new_lisp_val_ptr)
+    }
+
+
+    fn emit_string(&mut self, value: &str) -> Result<PointerValue<'ctx>> {
+        let str_len = value.len() + 1; //+1 for null
+        let str_size = self.ctx.i64_type().const_int(str_len as u64, false);
+
+        let str_ptr = self.alloc_string(str_size)?;
+
+        // Create a global constant for the source string, as it will come from literal values in source code (list "a" )
+        // This creates a read-only string in the data section
+        let src_str = self.builder.build_global_string_ptr(value, "str_literal")?;
+
+        //Copy the string data using memcpy
+        //memcpy(dest, src, size)
+        self.builder.build_call(self.memcpy_fn, 
+            &[
+            str_ptr.into(),
+            src_str.as_pointer_value().into(),
+            str_size.into() 
+        ], "memcpy_call")?;
+        Ok(src_str.as_pointer_value())
+    }
+
+    fn box_string(&mut self, value: &str) -> Result<PointerValue<'ctx>> {
+        let new_lisp_val_ptr = self.alloc_lisp_val()?;
+
+        // write STRING_TAG 
+        self.lisp_val_set_tag(new_lisp_val_ptr, TAG_STRING)?;
+
+
+        //allocate space for the string itself (null-terminated )
+        let str_len = value.len() + 1; //+1 for null
+        let str_size = self.ctx.i64_type().const_int(str_len as u64, false);
+
+        let str_ptr = self.alloc_string(str_size)?;
+
+        // Create a global constant for the source string, as it will come from literal values in source code (list "a" )
+        // This creates a read-only string in the data section
+        let src_str = self.builder.build_global_string_ptr(value, "str_literal")?;
+
+        //Copy the string data using memcpy
+        //memcpy(dest, src, size)
+        self.builder.build_call(self.memcpy_fn, 
+            &[
+            str_ptr.into(),
+            src_str.as_pointer_value().into(),
+            str_size.into() 
+        ], "memcpy_call")?;
+        
+
+        // set actual data
+        self.lisp_val_set_ptr_data(new_lisp_val_ptr, str_ptr)?;
+
+        Ok(new_lisp_val_ptr)
+
+    }
+
+    fn box_nil(&mut self) -> Result<PointerValue<'ctx>> {
+        let new_lisp_val_ptr = self.alloc_lisp_val()?;
+        // write NIL_TAG 
+        self.lisp_val_set_tag(new_lisp_val_ptr, TAG_NIL)?;
+
+        Ok(new_lisp_val_ptr)
+    }
+
+     fn box_list(&mut self, exprs: &[PointerValue<'ctx>]) -> Result<PointerValue<'ctx>> {
+        // Build list from right to left so tails can be LispVals
+        // (1 2 3) = cons(1, cons(2, cons(3, nil)))
+
+        let mut tail = self.box_nil()?;  // Start with nil LispVal
+
+        // Iterate backwards through elements
+        for e in exprs.iter().rev() {
+            let cons_cell = self.alloc_cons_cell()?;
+            self.cons_set_head(cons_cell, *e)?;
+            self.cons_set_tail(cons_cell, tail)?;  // tail is a LispVal
+
+            // Wrap this cons cell in a LispVal for the next iteration
+            tail = self.cons_into_lisp_val(cons_cell)?;
+        }
+
+        Ok(tail)  // The final tail is the complete list
+    }
+
+    fn unbox_int(&mut self, lisp_val_ptr: PointerValue<'ctx>) -> Result<IntValue<'ctx>>  {
+        self.lisp_val_check_tag(lisp_val_ptr, TAG_INT)?;
+        let int_val = self.lisp_val_data(lisp_val_ptr)?;
+        // we still need to truncate i64 to i32
+        let value = self.builder.build_int_truncate(int_val, self.ctx.i32_type(), "trunc_i64_i32")?;
+
+        Ok(value)
+    }
+
+    fn unbox_bool(&mut self, lisp_val_ptr: PointerValue<'ctx>) -> Result<IntValue<'ctx>>  {
+        self.lisp_val_check_tag(lisp_val_ptr, TAG_BOOL)?;
+        let int_val = self.lisp_val_data(lisp_val_ptr)?;
+
+        // we still need to truncate i64 to i32
+        let value = self.builder.build_int_truncate(int_val, self.ctx.bool_type(), "trunc_i64_i8")?;
+
+        Ok(value)
+    }
+
+    fn unbox_string(&mut self, lisp_val_ptr: PointerValue<'ctx>) -> Result<PointerValue<'ctx>> {
+        self.lisp_val_check_tag(lisp_val_ptr, TAG_STRING)?;
+
+        let value_ptr = self.lisp_val_data_as_ptr(lisp_val_ptr)?;
+        Ok(value_ptr)
+    }
+
+    fn unbox_list(&mut self, lisp_val_ptr: PointerValue<'ctx>) -> Result<PointerValue<'ctx>> {
+        self.lisp_val_check_tag(lisp_val_ptr, TAG_LIST)?;
+        let value_ptr = self.lisp_val_data_as_ptr(lisp_val_ptr)?;
+        Ok(value_ptr)
+
+    }
+
+    fn unbox_lambda(&mut self, lisp_val_ptr: PointerValue<'ctx>) -> Result<PointerValue<'ctx>> {
+        self.lisp_val_check_tag(lisp_val_ptr, TAG_LAMBDA)?;
+
+        let value_ptr = self.lisp_val_data_as_ptr(lisp_val_ptr)?;
+
+        Ok(value_ptr)
+    }
+
+    /// Convert an IR Type to an Inkwell BasicMetadataTypeEnum
+    fn type_to_metadata_type(&self, ty: &Type) -> Result<BasicMetadataTypeEnum<'ctx>> {
+        Ok(match ty {
+            Type::Int => BasicMetadataTypeEnum::IntType(self.ctx.i32_type()),
+            Type::Bool => BasicMetadataTypeEnum::IntType(self.ctx.bool_type()),
+            Type::String | Type::List | Type::Vector | Type::BoxedLispVal | Type::Any => {
+                // All heap types are pointers to LispVal
+                BasicMetadataTypeEnum::PointerType(self.ptr_type)
+            }
+            Type::Function { .. } => {
+                // Function pointers are also wrapped in LispVal
+                BasicMetadataTypeEnum::PointerType(self.ptr_type)
+            }
+            Type::Union(_) => {
+                // Unions must be boxed to handle multiple types
+                BasicMetadataTypeEnum::PointerType(self.ptr_type)
+            }
+            Type::Bottom => {
+                bail!("Cannot convert Bottom type to LLVM type (unreachable code)")
+            }
+        })
+    }
+
+    /// Convert an IR Type to an Inkwell BasicTypeEnum (for return types, locals)
+    fn type_to_basic_type(&self, ty: &Type) -> Result<BasicTypeEnum<'ctx>> {
+        Ok(match ty {
+            Type::Int => BasicTypeEnum::IntType(self.ctx.i32_type()),
+            Type::Bool => BasicTypeEnum::IntType(self.ctx.bool_type()),
+            Type::String | Type::List | Type::Vector | Type::BoxedLispVal | Type::Any => {
+                BasicTypeEnum::PointerType(self.ptr_type)
+            }
+            Type::Function { .. } => BasicTypeEnum::PointerType(self.ptr_type),
+            Type::Union(_) => BasicTypeEnum::PointerType(self.ptr_type),
+            Type::Bottom => {
+                bail!("Cannot convert Bottom type to LLVM type (unreachable code)")
+            }
+        })
+    }
+    
+    fn emit_terminator(&mut self, bb: &instructions::BasicBlock, is_entry_point_fn: bool) -> Result<InstructionValue<'ctx>> {
+        match bb.terminator  {
+            Terminator::Return { value } =>   { 
+                let (ty, ret_val) = self.lookup_ssa_id_with_type(&value)?;
+                let ty = ty.clone();
+                let ret_val = *ret_val;
+
+                // entry point fn must return BoxedLispVal as per contract with runtime
+                // if necessary, inject a box op
+                let final_ret_val = if is_entry_point_fn {
+                    self.box_value(ret_val, &ty)?.into()
+                } else {
+                    ret_val
+                };
+                // let final_ret_val = ret_val;
+
+                let intr_value = self.builder.build_return(Some(&final_ret_val))?;
+                Ok(intr_value)
+            },
+            Terminator::Jump { target } => {
+                let target_bb = self.lookup_block_id(&target)?;
+                let instr_value = self.builder.build_unconditional_branch(*target_bb)?;
+                Ok(instr_value)
+            },
+            Terminator::Branch { condition, truthy_block, falsy_block } => {
+               let pred_val_int = self.to_truthy(&condition)?;
+                let truthy_bb = self.lookup_block_id(&truthy_block)?;
+                let falsy_bb = self.lookup_block_id(&falsy_block)?;
+
+
+                let instr_val = self.builder
+                        .build_conditional_branch(pred_val_int, *truthy_bb, *falsy_bb)?;    
+                Ok(instr_val)
+            },
+            Terminator::Unreachable => {  
+                let instr_val = self.builder.build_unreachable()?; 
+                Ok(instr_val)
+            } ,
+        }
+    }
+
+    fn to_truthy(&mut self, id: &SsaId) -> Result<IntValue<'ctx>> {
+          let (ty,pred_val) = self.lookup_ssa_id_with_type(id)?;
+          match ty {
+            Type::Int => Ok(self.ctx.bool_type().const_int(1, false)),
+            Type::Bool => Ok(pred_val.into_int_value()),
+            Type::String => Ok(self.ctx.bool_type().const_int(1, false)),
+            Type::List => self.lisp_val_to_truthy(pred_val.into_pointer_value()),
+            Type::Vector => Ok(self.ctx.bool_type().const_int(1, false)),
+            Type::BoxedLispVal => self.lisp_val_to_truthy(pred_val.into_pointer_value()),
+            Type::Function { .. } => Ok(self.ctx.bool_type().const_int(1, false)),
+            Type::Any => self.lisp_val_to_truthy(pred_val.into_pointer_value()),
+            Type::Union(..) => todo!(),
+            Type::Bottom => todo!(),
+        }
+               
+    }
+
+
+    /// Convert any LispVal to a boolean for use in conditionals
+    /// Falsy values: nil (tag 4) and :false (tag 1 with data=0)
+    /// Truthy values: everything else (ints, non-empty strings, lists, lambdas, :true)
+    fn lisp_val_to_truthy(&mut self, lisp_val_ptr: PointerValue<'ctx>) -> Result<IntValue<'ctx>> {
+        let tag = self.lisp_val_tag(lisp_val_ptr)?;
+
+        // Check if tag == TAG_NIL (4)
+        let is_nil = self.builder.build_int_compare(
+            IntPredicate::EQ,
+            tag,
+            self.ctx.i8_type().const_int(TAG_NIL as u64, false),
+            "is_nil"
+        )?;
+
+        // Check if tag == TAG_BOOL (1) AND data == 0
+        let is_bool = self.builder.build_int_compare(
+            IntPredicate::EQ,
+            tag,
+            self.ctx.i8_type().const_int(TAG_BOOL as u64, false),
+            "is_bool_tag"
+        )?;
+
+        let data = self.lisp_val_data(lisp_val_ptr)?;
+        let is_zero = self.builder.build_int_compare(
+            IntPredicate::EQ,
+            data,
+            self.ctx.i64_type().const_int(0, false),
+            "is_zero_data"
+        )?;
+
+        let is_false_bool = self.builder.build_and(is_bool, is_zero, "is_false_bool")?;
+
+        // Falsy if: is_nil OR is_false_bool
+        let is_falsy = self.builder.build_or(is_nil, is_false_bool, "is_falsy")?;
+
+        // Truthy is the opposite of falsy
+        let is_truthy = self.builder.build_not(is_falsy, "is_truthy")?;
+
+        Ok(is_truthy)
+    }
+
+    fn lookup_ssa_id(&self, ssa_id: &SsaId) -> Result<&BasicValueEnum<'ctx>> {
+        self.ssa_values.get(ssa_id).map(|(_, v)| v).ok_or(anyhow!("Expected SsaId: {} not found!", ssa_id))
+    }
+
+    fn lookup_ssa_id_with_type(&self, ssa_id: &SsaId) -> Result<&(Type, BasicValueEnum<'ctx>)> {
+        self.ssa_values.get(ssa_id).ok_or(anyhow!("Expected SsaId: {} not found!", ssa_id))
+    }
+
+    fn lookup_ssa_id_with_type_mut(&mut self, ssa_id: &SsaId) -> Result<&mut(Type, BasicValueEnum<'ctx>)> {
+        self.ssa_values.get_mut(ssa_id).ok_or(anyhow!("Expected SsaId: {} not found!", ssa_id))
+    }
+
+    fn lookup_block_id(&self, block_id: &BlockId) -> Result<&BasicBlock<'ctx>> {
+        self.basic_blocks.get(block_id).ok_or(anyhow!("Expected BlockId: {} not found!", block_id))
+    }
+
+
+    fn emit_list_car(&mut self, cons_cell_ptr: PointerValue<'ctx>) -> Result<PointerValue<'ctx>> {
+        let ptr_type = self.ctx.ptr_type(AddressSpace::default());
+        let head_ptr = self.builder.build_struct_gep(self.cons_cell_type, cons_cell_ptr, 0, "cons_cell_head_ptr")?;
+        let head_load = self.builder.build_load(ptr_type, 
+        head_ptr, "cons_cell_load_head")?;
+
+        Ok(head_load.into_pointer_value())
+    }
+
+    fn emit_list_cdr(&mut self, cons_cell_ptr: PointerValue<'ctx>) -> Result<PointerValue<'ctx>> {
+        let ptr_type = self.ctx.ptr_type(AddressSpace::default());
+
+        // Tail is now a LispVal (either another list or nil), just load and return it!
+        let tail_ptr = self.builder
+            .build_struct_gep(self.cons_cell_type, cons_cell_ptr, 1, "cons_cell_tail_ptr")?;
+        let tail_lisp_val = self.builder.build_load(ptr_type,
+            tail_ptr, "cons_cell_load_tail")?;
+
+        Ok(tail_lisp_val.into_pointer_value())
+    }
+    
+    fn emit_cons(&mut self,new_elem_expr: PointerValue<'ctx>, tail_expr:PointerValue<'ctx>) -> Result<PointerValue<'ctx>> {
+        // Since tail is now a LispVal, we can just use tail_expr directly (nil or list)
+        let new_cons = self.alloc_cons_cell()?;
+        self.cons_set_head(new_cons, new_elem_expr)?;
+        self.cons_set_tail(new_cons, tail_expr)?;  // tail_expr is a LispVal (nil or list)
+
+        let result = self.cons_into_lisp_val(new_cons)?;
+
+        // Cons cell now owns references to both new_elem_expr and tail_expr
+        // Don't decref them - they're now owned by the cons cell
+
+        Ok(result)
+    }
+
+    fn call_alloc_fn(&self, alloc_fn: FunctionValue<'ctx>, args: &[BasicMetadataValueEnum<'ctx>]) -> Result<PointerValue<'ctx>> {
+        let ptr = self.builder
+            .build_call(alloc_fn,  args, "call_alloc_fn")?.try_as_basic_value()
+            .left()
+            .ok_or(anyhow!("Failed to call call_alloc_fn" ))?;
+    
+        let val_ptr = self.builder
+            .build_pointer_cast(ptr.into_pointer_value(), 
+                self.ptr_type, 
+                "cast_to_ptr")?;
+    
+         Ok(val_ptr)   
+    }
+    
+    //Allocate a LispVal on the heap and return a pointer to it
+    fn alloc_lisp_val(&self) -> Result<PointerValue<'ctx>> {
+        let val_ptr = self.call_alloc_fn(self.alloc_lisp_val_fn, &[])?;
+    
+         Ok(val_ptr)   
+
+    }
+
+    fn alloc_cons_cell(&self) -> Result<PointerValue<'ctx>>  { 
+        let val_ptr = self.call_alloc_fn(self.alloc_cons_cell_fn, &[])?;
+    
+        Ok(val_ptr)   
+    }
+
+    fn alloc_string(&self, size: IntValue<'ctx>) -> Result<PointerValue<'ctx>>  { 
+        let val_ptr = self.call_alloc_fn(self.alloc_string_fn, &[size.into()])?;
+    
+        Ok(val_ptr)   
+    }
+
+
+
+    /// --- Candidates for a separate type (struct) for LispValue related operations, but need access &mut self
+    fn lisp_val_tag(&mut self, lisp_val_ptr: PointerValue<'ctx>) -> Result<IntValue<'ctx>> {
+        let tag_ptr = self.builder.build_struct_gep(
+            self.lisp_val_type,
+            lisp_val_ptr,
+            0,
+            "tag_ptr"
+        )?;
+
+        let tag = self.builder.build_load(
+            self.ctx.i8_type(),
+            tag_ptr, "load_tag")?;
+
+
+        Ok(tag.into_int_value())
+    }
+
+    fn lisp_val_data(&mut self, lisp_val_ptr: PointerValue<'ctx>) -> Result<IntValue<'ctx>> {
+        let int_ptr = self.builder.build_struct_gep(self.lisp_val_type, lisp_val_ptr, 1, "data_ptr")?;
+        let data = self.builder.build_load(self.ctx.i64_type(), int_ptr, "load_data_ptr_as_int")?
+        .into_int_value();
+        Ok(data)
+    }
+
+    fn lisp_val_data_as_ptr(&mut self, lisp_val_ptr: PointerValue<'ctx>) -> Result<PointerValue<'ctx>> {
+        let data = self.lisp_val_data(lisp_val_ptr)?;
+        // need to cast that int to pointer for complex types (String, ConsCell etc)
+        let data_ptr = self.builder.build_int_to_ptr(data, self.ctx.ptr_type(AddressSpace::default()), "int_data_to_ptr")?;
+        Ok(data_ptr)
+    }
+
+    fn lisp_val_check_tag(&mut self, lisp_val_ptr: PointerValue<'ctx>, expected_tag: u8) -> Result<()> {
+        let tag = self.lisp_val_tag(lisp_val_ptr)?;
+        let expected_tag = self.ctx.i8_type().const_int(expected_tag as u64, false);
+        self.builder.build_int_compare(IntPredicate::EQ, tag, expected_tag, "is_correct_tag")?;
+        //TODO - branch and throw error, leaving for now
+        Ok(())
+    }
+
+    fn lisp_val_set_tag(&mut self, lisp_val_ptr: PointerValue<'ctx>, tag: u8) -> Result<()> {
+        // get element pointer (GEP) to the first field of the LispVal struct, i.e. the tag in tagged union
+        // build_struct_gep computes the address of the tag field.
+        let tag_ptr = self.builder.build_struct_gep(self.lisp_val_type, 
+            lisp_val_ptr, 0, "tag_ptr")?;
+        // tag value    
+        let tag = self.ctx.i8_type().const_int(tag as u64, false);
+        // write set tag to 0 on new_lisp_val
+        self.builder.build_store(tag_ptr, tag)?;
+        Ok(())
+    }
+
+    fn lisp_val_set_int_data(&mut self, lisp_val: PointerValue<'ctx>, int_val: IntValue<'ctx>) -> Result<()> {
+        //same for actual int value
+        let data_ptr = self.builder
+            .build_struct_gep(self.lisp_val_type, lisp_val, 1, "data_ptr")?;
+
+        self.builder.build_store(data_ptr, int_val)?;
+
+        Ok(())
+    }
+
+    fn lisp_val_set_ptr_data(&mut self, lisp_val: PointerValue<'ctx>, value_ptr: PointerValue<'ctx>) -> Result<()> {
+        let data_ptr = self.builder.build_struct_gep(
+            self.lisp_val_type,
+            lisp_val, 1   , "data_ptr")?;
+
+        // cast our value_ptr to i64 so it can be stored in second field
+        let ptr_as_int = self
+            .builder
+            .build_ptr_to_int(value_ptr, self.ctx.i64_type(), "ptr_to_int")?;
+        
+        self.builder.build_store(data_ptr, ptr_as_int)?;
+        Ok(())
+    }
+
+    fn cons_set_head(&mut self, cons_cell: PointerValue<'ctx>, value: PointerValue<'ctx> ) -> Result<()> {
+        let head_ptr = self.builder
+            .build_struct_gep(self.cons_cell_type, cons_cell, 0, "cons_head_ptr")?;
+        self.builder.build_store(head_ptr, value)?;
+
+        Ok(())
+    }
+
+    fn cons_set_tail(&mut self, cons_cell: PointerValue<'ctx>, value: PointerValue<'ctx>) -> Result<()> {
+        let head_ptr = self.builder
+        .build_struct_gep(self.cons_cell_type, cons_cell, 1, "cons_head_ptr")?;
+        self.builder.build_store(head_ptr, value)?;
+
+        Ok(())
+    }
+
+
+    fn cons_into_lisp_val(&mut self, value: PointerValue<'ctx>) -> Result<PointerValue<'ctx>> {
+        let lisp_val = self.alloc_lisp_val()?;
+        // write LIST_TAG 
+        self.lisp_val_set_tag(lisp_val, TAG_LIST)?;
+
+        let data_ptr = self.builder
+            .build_struct_gep(self.lisp_val_type, lisp_val, 1, "data_ptr")?;
+        self.builder.build_store(data_ptr, value)?;
+
+        Ok(lisp_val)
+    }
+    // ^^ Candidates for a separate type (struct) for LispValue related operations, but need access &mut self
+
+}
+
+#[cfg(target_pointer_width = "64")]
+fn cons_cell_ptr_from_data_ptr(addr: i64) -> *const ConsCellLayout {
+    use super::runtime::ConsCellLayout;
+
+    let addr: usize = addr as u64 as usize;
+    addr as *const ConsCellLayout
+}
+
+fn list_val_data_to_str<'a>(addr: i64) -> Option<&'a str> {
+    let addr: usize = addr as u64 as usize;
+    let data_ptr = addr as *const c_char;
+    if data_ptr.is_null() {
+        None
+    } else {
+        let str = unsafe { CStr::from_ptr(data_ptr).to_str().ok()? };
+        Some(str)
+    }
+}
+
+fn lisp_val_to_string(lisp_val_ptr: *mut LispValLayout) -> Result<String> {
+    let lisp_val = unsafe { &*lisp_val_ptr };
+    match lisp_val.tag {
+        0 => Ok(format!("{}", lisp_val.data as i32)), // Int
+        1 => {
+            // Bool - display as :true or :false
+            if lisp_val.data != 0 {
+                Ok(":true".to_string())
+            } else {
+                Ok(":false".to_string())
+            }
+        }
+        2 => {
+            let str_ptr = list_val_data_to_str(lisp_val.data)
+                .ok_or(anyhow!("Failed to read String out of lisp_val"))?;
+            Ok(str_ptr.to_string())
+        }
+        3 => {
+            // TODO write a Rust Iterator impl for this !!
+            let cons_cell = cons_cell_ptr_from_data_ptr(lisp_val.data);
+            let mut cons_cell_maybe = unsafe { cons_cell.as_ref() };
+            let mut list_contents = vec![];
+            while let Some(cons_cell_ref) = cons_cell_maybe {
+                let current_str = lisp_val_to_string(cons_cell_ref.head)?;
+                list_contents.push(current_str);
+
+                // Tail is now a LispVal, check if it's another list or nil
+                let tail_lisp_val = unsafe { cons_cell_ref.tail.as_ref() };
+                if let Some(tail_val) = tail_lisp_val {
+                    if tail_val.tag == TAG_LIST {
+                        // Extract the cons cell from the tail LispVal
+                        let next_cons_cell = cons_cell_ptr_from_data_ptr(tail_val.data);
+                        cons_cell_maybe = unsafe { next_cons_cell.as_ref() };
+                    } else {
+                        // Tail is nil or something else, stop iteration
+                        cons_cell_maybe = None;
+                    }
+                } else {
+                    cons_cell_maybe = None;
+                }
+            }
+
+            Ok(format!("({})", list_contents.join(" ")))
+        }
+        4 => Ok("nil".to_string()),
+        5 => Ok("#<lambda>".to_string()), // Lambda
+
+        _ => bail!(
+            "Returning other LispVal types not implemented yet, found: {}",
+            lisp_val.tag
+        ),
+    }
+}
+
+impl<'ctx> Drop for CodeGen<'ctx> {
+    fn drop(&mut self) {
+        //Clean up the leaked runtime_env
+        unsafe {
+            let _ = Box::from_raw(self.runtime_env);
+        }
+    }
+}
+
+
