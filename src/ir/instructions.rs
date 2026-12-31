@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+
 use super::ir_types::{BlockId, Constant, FunctionId, Operator, SsaId, SymbolId, Type, TypedValue};
 
 
@@ -61,6 +62,12 @@ pub enum Instruction {
     Release {
         value: SsaId
     },
+    // Runtime type assertion 
+    TypeAssert {
+        dest:TypedValue,
+        value: SsaId,
+        expected_type: Type
+    },
     // Phi node
     Phi {
         dest: TypedValue,
@@ -110,8 +117,9 @@ impl Instruction {
                     | Instruction::Unbox { dest,.. } 
                     | Instruction::LoadGlobal { dest, .. }
                     | Instruction::StoreGlobal { dest, ..}
-                    | Instruction::LoadCapture { dest, .. } => Some(dest),
-            Instruction::Retain { .. } | Instruction::Release { .. } => None
+                    | Instruction::LoadCapture { dest, .. } 
+                    | Instruction::TypeAssert { dest, .. }=> Some(dest),
+            Instruction::Retain { .. } | Instruction::Release { .. }  => None
         }
     }
 
@@ -131,7 +139,8 @@ impl Instruction {
             | Instruction::Unbox { dest,.. }
             | Instruction::LoadGlobal { dest, ..}
             | Instruction::StoreGlobal { dest, .. }
-            | Instruction::LoadCapture { dest, .. } => Some(dest),
+            | Instruction::LoadCapture { dest, .. } 
+            | Instruction::TypeAssert { dest, .. }=> Some(dest),
             Instruction::Retain { .. } | Instruction::Release { .. } => None,
         }
     }
@@ -295,7 +304,9 @@ impl Instruction {
 
             Instruction::Release { value } =>
                 Instruction::Release { value: remap_ssa(value) },
-
+            Instruction::TypeAssert { dest, value, expected_type } => 
+                Instruction::TypeAssert { dest: remap_tv(dest),  value: remap_ssa(value), expected_type: expected_type.clone() },
+                
             Instruction::Phi { dest, incoming } =>
                 Instruction::Phi {
                     dest: remap_tv(dest),
@@ -365,6 +376,7 @@ impl Instruction {
             Instruction::LoadGlobal { .. } => vec![],
             Instruction::StoreGlobal { val_id, .. } => vec![val_id.clone()],
             Instruction::LoadCapture { .. } => vec![],
+            Instruction::TypeAssert { value, .. } => vec![*value],
         }
     }
 }
@@ -560,7 +572,7 @@ pub struct SsaInfo {
     pub function_id: Option<FunctionId>
 }
 
-/// Namespace (module) containing all functions in current compilation unit
+/// Struct containing all functions and other metadata in current compilation unit
 pub struct CompilationState {
     pub functions: HashMap<FunctionId, Function>,
     // Ssa -> Type (and other metadata)
@@ -821,6 +833,7 @@ impl fmt::Display for Instruction {
                     Constant::Unit => write!(f, "unit"),
                     Constant::Nil => write!(f, "nil"),
                     Constant::Symbol(s) => write!(f, "{}", s.escape_debug()),
+                    Constant::Keyword(s) => write!(f, "{}", s.escape_debug()),
                 }
             }
             Instruction::PrimOp { dest, op, args } => {
@@ -915,6 +928,8 @@ impl fmt::Display for Instruction {
                     if let Some(ty) = expected_type { format!(" as {}", ty)} else {"".to_string()}),
             Instruction::LoadCapture { dest, index } =>
                 write!(f, "  {}: {} = load_capture {}", dest.id, dest.ty, index),
+            Instruction::TypeAssert { dest, value, expected_type } => 
+                 write!(f, "{}: {} =  type_assert {}: {}", dest.id, dest.ty, value, expected_type),
         }
     }
 }

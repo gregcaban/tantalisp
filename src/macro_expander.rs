@@ -25,7 +25,8 @@ impl MacroExpander {
     pub fn expand(&mut self, ns: &mut Namespaces,  evaluator: &mut dyn MacroEvaluator, expr: SExpr) -> Result<SExpr> {
         match expr {
             SExpr::Int(_) | 
-            SExpr::Bool(_)|
+            SExpr::Bool(_) |
+            SExpr::Keyword(_, _) |
             SExpr::String(_) => Ok(expr),
             SExpr::Symbol(ns, s) => Ok(SExpr::Symbol(ns, s)),
             SExpr::Vector(sexprs) =>  {
@@ -73,9 +74,24 @@ impl MacroExpander {
     fn expand_list(&mut self, ns: &mut Namespaces, evaluator: &mut dyn MacroEvaluator, exprs: Vec<SExpr>) -> Result<SExpr> {
         match &exprs[..] {
             [e] if is_quote(e) => Ok(SExpr::List(exprs)),
-            [e, SExpr::Symbol(macro_ns, macro_name), SExpr::Vector(params), body] 
+            [e, SExpr::Symbol(macro_ns, macro_name), SExpr::Vector(params), body]
                 if is_defmacro(e) => self.define_macro(ns, macro_ns,
                         macro_name.to_string(), params.to_owned(), body.to_owned() ),
+            // (macroexpand <form>) — a debugging primitive handled here, at the
+            // expansion phase, rather than as a runtime fn. Fully expands <form>
+            // and returns it as data (quoted), so the REPL prints the expansion
+            // instead of evaluating it. The arg is normally quoted —
+            // `(macroexpand '(when x y))` — so peel one `quote` layer to expand
+            // the datum itself, not the `(quote ...)` wrapper.
+            [SExpr::Symbol(mx_ns, mx_name), form]
+                if mx_ns.is_empty() && mx_name == "macroexpand" => {
+                let target = match form {
+                    SExpr::List(xs) if xs.len() == 2 && is_quote(&xs[0]) => xs[1].clone(),
+                    other => other.clone(),
+                };
+                let expanded = self.expand(ns, evaluator, target)?;
+                Ok(SExpr::quoted(expanded))
+            },
             [SExpr::Symbol(macro_ns, macro_sym), args @ ..] if if macro_ns.is_empty()  { ns.resolve_macro(macro_sym).is_some() } else {   ns.resolve_macro_fqs(macro_ns, macro_sym).is_some() } => 
                 self.expand_macro(ns, evaluator, macro_ns, macro_sym, args), 
             _ => {
@@ -118,6 +134,7 @@ impl MacroExpander {
             SExpr::Int(_) |
             SExpr::Bool(_) |
             SExpr::String(_) |
+            SExpr::Keyword(_, _) |
             SExpr::BuiltinFn(_, _) => expr.clone(),
             SExpr::Symbol(ns, s) => {
                 if let Some(i) = params.iter().position(|p| ns.is_empty() && p == s) {
@@ -141,12 +158,19 @@ impl MacroExpander {
 
     fn replace_gensyms(&mut self, expr: &SExpr) -> SExpr {
         match expr {
-            SExpr::Symbol(ns, s) if s.ends_with('#') => {
+            SExpr::Symbol(_ns, s) if s.ends_with('#') => {
                 let unique = self.gensyms.entry(s.clone()).or_insert_with(|| {
                     self.gensym_counter += 1;
                     format!("{}__{}", &s[..s.len()-1], self.gensym_counter)
                 });
-                SExpr::Symbol(ns.to_string(), unique.clone())
+                // A gensym is a unique local introduced by the macro — it never
+                // resolves through namespaces, so emit it UNQUALIFIED (drop the
+                // ns that parse-time hygiene incidentally stamped onto the `t#`
+                // template symbol). Keeping the defining-ns qualification broke
+                // `(let [t# ...] ...)`: `emit_let` rejects qualified binding
+                // names, and a defining-ns-qualified body reference fails to
+                // resolve at a call site in a different namespace.
+                SExpr::Symbol(String::new(), unique.clone())
             }
             SExpr::List(xs) => SExpr::List(xs.iter().map(|e| self.replace_gensyms(e)).collect()),
             SExpr::Vector(xs) => SExpr::Vector(xs.iter().map(|e| self.replace_gensyms(e)).collect()),
@@ -164,7 +188,7 @@ impl MacroExpander {
 mod macro_expander_tests {
     use inkwell::context::Context;
 
-    use crate::{codegen::CodeGen, ir::special_forms::IF, lexer::tokenize, parser::parse};
+    use crate::{codegen::CodeGen, ir::special_forms::{IF, QUOTE, DO}, lexer::tokenize, parser::parse};
 
     use super::*;
 
@@ -364,6 +388,99 @@ mod macro_expander_tests {
 
     // ----- when -----
 
+    // ===== Seam probes for procedural `defn` (Option B) =====
+
+    #[test]
+    fn probe_computed_unquote_first() {
+        // ~(first xs) — a computed expression over a param (NOT a nested unquote).
+        // This is the parser.rs:922 question: does `~(<fn> <param>)` work?
+        let result = expand_with_macro(
+            "(defmacro firstsym [xs] `(quote ~(first xs)))",
+            "(firstsym (a b c))",
+        );
+        // expect (quote a)
+        assert_eq!(result, SExpr::list_of(&[
+            SExpr::symbol(QUOTE),
+            SExpr::symbol("a"),
+        ]));
+    }
+
+    #[test]
+    fn probe_computed_unquote_first_rest() {
+        // ~(first (rest xs)) — nested calls over a param.
+        let result = expand_with_macro(
+            "(defmacro secondsym [xs] `(quote ~(first (rest xs))))",
+            "(secondsym (a b c))",
+        );
+        assert_eq!(result, SExpr::list_of(&[
+            SExpr::symbol(QUOTE),
+            SExpr::symbol("b"),
+        ]));
+    }
+
+    #[test]
+    fn probe_unquote_splice_computed() {
+        // ~@(rest xs) — splice a computed list. This is what a procedural defn
+        // needs for the body forms.
+        let result = expand_with_macro(
+            "(defmacro tailcall [xs] `(do ~@(rest xs)))",
+            "(tailcall (f a b))",
+        );
+        // expect (do a b)
+        assert_eq!(result, SExpr::list_of(&[
+            SExpr::symbol(DO),
+            SExpr::symbol("a"),
+            SExpr::symbol("b"),
+        ]));
+    }
+
+    #[test]
+    fn probe_map_arg_roundtrip() {
+        // A map literal passed to a macro must survive quote + JIT eval +
+        // lisp_val_to_sexpr. Required two fixes: emit_quoted now handles
+        // Map/Set (ir_builder), and lisp_val_to_sexpr handles TAG_MAP/TAG_SET.
+        // NB: symbol map keys are stored as MapKey::String, so the key `a`
+        // round-trips as String("a") (lossy — a pre-existing MapKey limitation).
+        let result = expand_with_macro(
+            "(defmacro idm [m] `(quote ~m))",
+            "(idm {a b})",
+        );
+        assert_eq!(result, SExpr::list_of(&[
+            SExpr::symbol(QUOTE),
+            SExpr::Map(vec![(SExpr::String("a".into()), SExpr::symbol("b"))]),
+        ]));
+    }
+
+    #[test]
+    fn probe_quoted_set_roundtrip() {
+        // Companion to the map fix: quoting a set must also lower + round-trip.
+        let result = expand_with_macro(
+            "(defmacro ids [s] `(quote ~s))",
+            "(ids #{1 2})",
+        );
+        match result {
+            SExpr::List(ref xs) if xs.len() == 2 => match &xs[1] {
+                SExpr::Set(elems) => assert_eq!(elems.len(), 2),
+                other => panic!("expected Set, got {:?}", other),
+            },
+            other => panic!("expected (quote #{{...}}), got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn probe_branching_macro_body() {
+        // A macro body that BRANCHES at expansion time (if over a predicate on a
+        // substituted arg) and returns different forms. Uses existing `=` to
+        // isolate "does branching work" from "does map? exist".
+        let def = "(defmacro pick [n a b] (if (= n 0) `(took-zero ~a) `(took-other ~b)))";
+        // bare template heads are qualified to the macro's ns (hygiene); the
+        // unquoted args (~a/~b) come from the caller and stay bare.
+        let zero = expand_with_macro(def, "(pick 0 x y)");
+        assert_eq!(zero, SExpr::list_of(&[SExpr::qualified_symbol("user", "took-zero"), SExpr::symbol("x")]));
+        let other = expand_with_macro(def, "(pick 1 x y)");
+        assert_eq!(other, SExpr::list_of(&[SExpr::qualified_symbol("user", "took-other"), SExpr::symbol("y")]));
+    }
+
     #[test]
     fn test_when_quasiquote() {
         // (when test body) → (if test body nil)
@@ -383,7 +500,7 @@ mod macro_expander_tests {
     fn test_when_with_literal_body() {
         let result = expand_with_macro(
             "(defmacro when [test body] `(if ~test ~body nil))",
-            "(when :true 42)"
+            "(when true 42)"
         );
         assert_eq!(result, SExpr::list_of(&[
             SExpr::symbol(IF),
@@ -402,15 +519,15 @@ mod macro_expander_tests {
             "(defmacro or [a b] `(let [t# ~a] (if t# t# ~b)))",
             "(or (expensive) fallback)"
         );
-        // t# should become a unique symbol like t__1, qualified to the macro's
-        // defining ns ("user" in tests) by parse-time hygiene on the template.
+        // t# should become a unique symbol like t__1, emitted UNQUALIFIED — a
+        // gensym is a unique local and never resolves through namespaces.
         match &result {
             SExpr::List(items) => {
                 assert_eq!(items[0], SExpr::symbol("let"));
                 // The binding vector should have a gensym'd name
                 if let SExpr::Vector(bindings) = &items[1] {
                     if let SExpr::Symbol(ns, name) = &bindings[0] {
-                        assert_eq!(ns, "user", "gensym should carry macro's defining ns");
+                        assert_eq!(ns, "", "gensym must be unqualified");
                         assert!(name.starts_with("t__"), "expected gensym, got: {}", name);
                     }
                 }
@@ -427,17 +544,17 @@ mod macro_expander_tests {
             "(or x y)"
         );
         // (let [t__N x] (if t__N t__N y)) — extract the gensym and check consistency.
-        // Gensym is qualified to "user" (macro's defining ns) by parse-time hygiene.
+        // Gensym is emitted unqualified (empty ns).
         if let SExpr::List(items) = &result {
             let bindings = match &items[1] { SExpr::Vector(v) => v, _ => panic!("expected vector") };
             let gensym_name = match &bindings[0] {
-                SExpr::Symbol(ns, s) if ns == "user" => s.clone(),
-                _ => panic!("expected user-qualified symbol"),
+                SExpr::Symbol(ns, s) if ns.is_empty() => s.clone(),
+                _ => panic!("expected unqualified gensym symbol"),
             };
             assert!(gensym_name.starts_with("t__"), "expected gensym, got: {}", gensym_name);
 
-            // The if branch should use the same gensym (also user-qualified)
-            let qualified = SExpr::Symbol("user".to_string(), gensym_name.clone());
+            // The if branch should use the same gensym (also unqualified)
+            let qualified = SExpr::Symbol(String::new(), gensym_name.clone());
             if let SExpr::List(if_items) = &items[2] {
                 assert_eq!(if_items[0], SExpr::symbol(IF));
                 assert_eq!(if_items[1], qualified, "condition should match binding");
@@ -463,12 +580,12 @@ mod macro_expander_tests {
         let r2 = e.expand(&mut ns, &mut codegen, source_to_ast("(or c d)").unwrap()).unwrap();
 
         // Extract gensym name from each expansion's let binding.
-        // Gensyms are qualified to macro's defining ns ("user") by parse-time hygiene.
+        // Gensyms are emitted unqualified (empty ns).
         let get_gensym = |result: &SExpr| -> String {
             if let SExpr::List(items) = result {
                 if let SExpr::Vector(bindings) = &items[1] {
                     if let SExpr::Symbol(ns, s) = &bindings[0] {
-                        assert_eq!(ns, "user", "gensym should carry macro's defining ns");
+                        assert_eq!(ns, "", "gensym must be unqualified");
                         return s.clone();
                     }
                 }
@@ -504,9 +621,9 @@ mod macro_expander_tests {
 
     #[test]
     fn test_and_both_exprs() {
-        // (and a b) → (if a b :false)
+        // (and a b) → (if a b false)
         let result = expand_with_macro(
-            "(defmacro and [a b] `(if ~a ~b :false))",
+            "(defmacro and [a b] `(if ~a ~b false))",
             "(and (> x 0) (< x 100))"
         );
         assert_eq!(result, SExpr::list_of(&[
@@ -520,8 +637,8 @@ mod macro_expander_tests {
     #[test]
     fn test_and_with_literals() {
         let result = expand_with_macro(
-            "(defmacro and [a b] `(if ~a ~b :false))",
-            "(and :true :false)"
+            "(defmacro and [a b] `(if ~a ~b false))",
+            "(and true false)"
         );
         assert_eq!(result, SExpr::list_of(&[
             SExpr::symbol(IF),
@@ -552,7 +669,7 @@ mod macro_expander_tests {
     fn test_or_with_literals() {
         let result = expand_with_macro(
             "(defmacro or [a b] `(if ~a ~a ~b))",
-            "(or :false 42)"
+            "(or false 42)"
         );
         assert_eq!(result, SExpr::list_of(&[
             SExpr::symbol(IF),
@@ -689,7 +806,7 @@ mod macro_expander_tests {
         let mut ns = Namespaces::new_default();
 
 
-        let def1 = source_to_ast("(defmacro and [a b] `(if ~a ~b :false))").unwrap();
+        let def1 = source_to_ast("(defmacro and [a b] `(if ~a ~b false))").unwrap();
         e.expand(&mut ns, &mut codegen, def1).unwrap();
 
         let def2 = source_to_ast("(defmacro when [test body] `(if ~test ~body nil))").unwrap();
@@ -739,7 +856,7 @@ mod macro_expander_tests {
         // Single body expression — splice should still work
         let result = expand_with_macro(
             "(defmacro when [test & body] `(if ~test (do ~@body) nil))",
-            "(when :true 42)"
+            "(when true 42)"
         );
         assert_eq!(result, SExpr::list_of(&[
             SExpr::symbol(IF),
@@ -753,7 +870,7 @@ mod macro_expander_tests {
     fn test_when_no_body() {
         let result = expand_with_macro(
             "(defmacro when [test & body] `(if ~test (do ~@body) nil))",
-            "(when :true)"
+            "(when true)"
         );
         assert_eq!(result, SExpr::list_of(&[
             SExpr::symbol(IF),
@@ -853,7 +970,7 @@ mod macro_expander_tests {
         // (and a b c) should expand to nested ifs
         // Blocked: (and) with 0 args panics — no base case
         let _result = expand_with_macro(
-            "(defmacro and [a & rest] `(if ~a (and ~@rest) :false))",
+            "(defmacro and [a & rest] `(if ~a (and ~@rest) false))",
             "(and p q r)"
         );
     }

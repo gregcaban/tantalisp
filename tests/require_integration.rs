@@ -63,7 +63,7 @@ fn require_is_idempotent() {
 #[test]
 fn require_as_creates_resolvable_alias() {
     let mut t = fresh();
-    t.eval("(require '(tests.fixtures.g as g))").unwrap();
+    t.eval("(require '[tests.fixtures.g :as g])").unwrap();
     let result = t.eval("g/hi").unwrap();
     assert_eq!(result, "1");
 }
@@ -71,7 +71,7 @@ fn require_as_creates_resolvable_alias() {
 #[test]
 fn require_refer_imports_bare_names() {
     let mut t = fresh();
-    t.eval("(require '(tests.fixtures.r refer [foo]))").unwrap();
+    t.eval("(require '[tests.fixtures.r :refer [foo]])").unwrap();
     // foo was :refer'd — bare reference resolves
     assert_eq!(t.eval("foo").unwrap(), "7");
     // bar was NOT :refer'd — only the fully qualified form works
@@ -87,4 +87,18 @@ fn require_propagates_missing_namespace_as_error() {
         "require of missing namespace should propagate as Err, got: {:?}",
         result
     );
+}
+
+#[test]
+fn multiple_requires_in_one_form() {
+    // Direct regression guard for the compiler-handle save/restore fix: the
+    // first require recursively compiles the loaded namespace, and its exit
+    // must RESTORE (not null) the outer compiler handle, or the second require
+    // in the same compiled `do` fails with "require called without Tantalisp
+    // context". (The `ns` macro relies on this for multi-spec :require.)
+    let mut t = fresh();
+    t.eval("(do (require '[tests.fixtures.g :as g]) (require '[tests.fixtures.r :refer [foo]]))")
+        .unwrap();
+    assert_eq!(t.eval("g/hi").unwrap(), "1");
+    assert_eq!(t.eval("foo").unwrap(), "7");
 }

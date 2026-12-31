@@ -5,9 +5,9 @@ use std::{
 
 use crate::{
     MacroEvaluator, codegen::runtime::{
-        self, DispatchCache, JitCompilerHandle, TAG_LIST, TAG_SYMBOL, alloc_closure, alloc_cons_cell, alloc_lisp_val, alloc_string, lisp_val_decref, lisp_val_incref, lisp_val_print_refcount, runtime_get_var, runtime_list_concat, runtime_lookup_fn, runtime_map_assoc, runtime_map_contains, runtime_map_dissoc, runtime_map_get, runtime_map_keys, runtime_map_len, runtime_map_merge, runtime_map_new, runtime_map_vals, runtime_poly_assoc, runtime_poly_conj, runtime_poly_contains, runtime_poly_count, runtime_poly_empty_q, runtime_poly_first, runtime_poly_get, runtime_poly_nth, runtime_poly_rest, runtime_poly_seq, runtime_println, runtime_register_fn, runtime_require, runtime_set_add, runtime_set_contains, runtime_set_difference, runtime_set_intersection, runtime_set_len, runtime_set_new, runtime_set_remove, runtime_set_union, runtime_set_var, runtime_specialize_and_call, runtime_vector_get, runtime_vector_len, runtime_vector_new, runtime_vector_push, runtime_vector_set
+        self, DispatchCache, JitCompilerHandle, TAG_KEYWORD, TAG_LIST, TAG_SYMBOL, alloc_closure, alloc_cons_cell, alloc_lisp_val, alloc_string, lisp_val_decref, lisp_val_incref, lisp_val_print_refcount, runtime_equals, runtime_get_var, runtime_list_concat, runtime_lookup_fn, runtime_map_assoc, runtime_map_contains, runtime_map_dissoc, runtime_map_get, runtime_map_keys, runtime_map_len, runtime_map_merge, runtime_map_new, runtime_map_vals, runtime_poly_assoc, runtime_poly_conj, runtime_poly_contains, runtime_poly_count, runtime_poly_empty_q, runtime_poly_first, runtime_poly_get, runtime_poly_nth, runtime_poly_rest, runtime_poly_seq, runtime_println, runtime_register_fn, runtime_require, runtime_set_add, runtime_set_contains, runtime_set_difference, runtime_set_intersection, runtime_set_len, runtime_set_new, runtime_set_remove, runtime_set_union, runtime_set_var, runtime_specialize_and_call, runtime_vector_get, runtime_vector_len, runtime_vector_new, runtime_vector_push, runtime_vector_set, value_not_a_function_error_handler, type_assert_error_handler
     }, ir::{
-        abstract_interpreter::AbstractInterpreter, instructions::{self, CompilationState, Function, Instruction, Terminator}, ir_types::{BlockId, Constant, FunctionId, FunctionSpecializationInterner, Operator, SpecializationKey, SsaId, SymbolId, Type, TypedValue}, lower_to_ir, type_applicator::TypeApplicator
+        abstract_interpreter::AbstractInterpreter, instructions::{self, CompilationState, Function, Instruction, Terminator}, ir_types::{BlockId, Constant, FunctionId, FunctionSpecializationInterner, Operator, SpecializationKey, SsaId, SymbolId, Type, TypedValue}, lower_to_ir, ref_count_optimizer::RefCountOptimizer, type_applicator::TypeApplicator
     }, parser::SExpr
 };
 use crate::ir::namespaces::Namespaces;
@@ -33,6 +33,15 @@ fn specialize_callback(
         let arg_tags = std::slice::from_raw_parts(arg_tags_ptr, arg_count as usize);
         codegen.runtime_specialize(function_id, arg_tags)
     }
+}
+
+/// Snapshot of the JitCompilerHandle fields, captured by `setup_compiler_handle`
+/// and restored by `clear_compiler_handle`, so nested compilation (a `require`
+/// loading a namespace mid-eval) restores the outer context instead of nulling it.
+struct SavedCompilerHandle {
+    specialize_fn: Option<fn(*mut std::ffi::c_void, u32, *const u8, u32) -> *const u8>,
+    compiler_ptr: *mut std::ffi::c_void,
+    tantalisp_ptr: *mut std::ffi::c_void,
 }
 
 pub struct CodeGen<'ctx> {
@@ -65,9 +74,14 @@ pub struct CodeGen<'ctx> {
     runtime_register_function_fn: FunctionValue<'ctx>,
     runtime_lookup_function_fn: FunctionValue<'ctx>,
     runtime_specialize_and_call_fn: FunctionValue<'ctx>,
+    value_not_a_function_error_handler_fn: FunctionValue<'ctx>,
+    type_assert_error_handler_fn: FunctionValue<'ctx>,
 
     // I/O runtime FFI
     runtime_println_fn: FunctionValue<'ctx>,
+
+    // runtime equals
+    runtime_equals_fn: FunctionValue<'ctx>,
 
     // runtime require 
     runtime_require_fn: FunctionValue<'ctx>,
@@ -110,6 +124,11 @@ pub struct CodeGen<'ctx> {
     memcpy_fn: FunctionValue<'ctx>,
     //track function parameters during lambda compilation
     current_function: Option<FunctionValue<'ctx>>,
+    // IR block currently being emitted. Splitters (lisp_val_check_tag's tag trap,
+    // the indirect-call guard) re-point `basic_blocks[current_block_id]` to their
+    // terminal sub-block so successor Phis resolve to the block that actually
+    // branches out and where the value is defined.
+    current_block_id: Option<BlockId>,
     // print debug info like LLVM IR
     debug: bool,
 
@@ -193,7 +212,7 @@ impl<'ctx> CodeGen<'ctx> {
             println!("--------------------------");
         }
 
-        self.setup_compiler_handle(tantalisp_ptr);
+        let saved_handle = self.setup_compiler_handle(tantalisp_ptr);
 
         let engine = self.create_execution_engine_for_repl()?;
 
@@ -203,8 +222,8 @@ impl<'ctx> CodeGen<'ctx> {
 
             let lisp_val_ptr = jit_function.call();
 
-            // Clear compiler handle after execution
-            self.clear_compiler_handle();
+            // Restore the previous compiler handle after execution
+            self.clear_compiler_handle(saved_handle);
             if let Some(err) = runtime::take_runtime_error() {
                 bail!(err);
             }
@@ -221,14 +240,15 @@ impl<'ctx> CodeGen<'ctx> {
 
     pub fn eval_to_sexpr(&mut self, ns: &mut Namespaces, expr: &SExpr, tantalisp_ptr: *mut std::ffi::c_void) -> Result<SExpr> {
 
-        let mut cs = std::mem::take(&mut self.compilation_state).ok_or(anyhow!("codegen with empty namespace!"))?;
-        lower_to_ir(
+        let mut cs = std::mem::take(&mut self.compilation_state).ok_or(anyhow!("codegen with empty CompilationState!"))?;
+        let lower_res = lower_to_ir(
             &mut cs,
                ns,
             &[expr.clone()],
             self.debug
-        )?;      
+        );      
         self.compilation_state = Some(cs);
+        lower_res?;
 
         // Delete old entry function from LLVM module and our tracking maps
         if let Some(ns) = self.compilation_state.as_ref() {
@@ -258,7 +278,7 @@ impl<'ctx> CodeGen<'ctx> {
         }
 
         // Set up compiler handle BEFORE creating engine (avoids borrow conflict)
-        self.setup_compiler_handle(tantalisp_ptr);
+        let saved_handle = self.setup_compiler_handle(tantalisp_ptr);
 
         let engine = self.create_execution_engine_for_repl()?;
 
@@ -268,8 +288,8 @@ impl<'ctx> CodeGen<'ctx> {
 
             let lisp_val_ptr = jit_function.call();
 
-            // Clear compiler handle after execution
-            self.clear_compiler_handle();
+            // Restore the previous compiler handle after execution
+            self.clear_compiler_handle(saved_handle);
             if let Some(err) = runtime::take_runtime_error() {
                 bail!(err);
             }
@@ -323,6 +343,13 @@ impl<'ctx> CodeGen<'ctx> {
             };
             TypeApplicator::rewrite_calls(&mut ns, &mut clone_fn, &spec_cache);
             TypeApplicator::apply_types(&mut ns, &mut clone_fn);
+            // After apply_types (required by normalize_call_args), before
+            // RefCountOptimizer so RC sees the final instruction shape.
+            TypeApplicator::normalize_call_args(&mut ns, &mut clone_fn);
+            if RefCountOptimizer::run(&mut clone_fn).is_err() {
+                self.compilation_state = Some(ns);
+                return std::ptr::null();
+            }
             ns.functions.insert(clone_id, clone_fn);
         }
 
@@ -380,19 +407,31 @@ impl<'ctx> CodeGen<'ctx> {
 
     /// Set up the compiler handle for runtime specialization.
     /// Must be called before JIT execution and cleared after.
-    fn setup_compiler_handle(&mut self, tantalisp_ptr: *mut std::ffi::c_void) {
+    /// Install this CodeGen as the active compiler handle, returning the
+    /// PREVIOUS handle state so it can be restored. A `require` triggers nested
+    /// compilation of the required namespace (eval_source → eval_to_sexpr),
+    /// which sets up its own handle; on exit it must RESTORE the outer handle,
+    /// not null it — otherwise a second `require` in the same compiled form
+    /// (e.g. multi-spec `(:require [a] [b])`) sees a cleared context.
+    fn setup_compiler_handle(&mut self, tantalisp_ptr: *mut std::ffi::c_void) -> SavedCompilerHandle {
         unsafe {
+            let saved = SavedCompilerHandle {
+                specialize_fn: (*self.compiler_handle).specialize_fn,
+                compiler_ptr: (*self.compiler_handle).compiler_ptr,
+                tantalisp_ptr: (*self.compiler_handle).tantalisp_ptr,
+            };
             (*self.compiler_handle).specialize_fn = Some(specialize_callback);
             (*self.compiler_handle).compiler_ptr = self as *mut CodeGen<'ctx> as *mut std::ffi::c_void;
             (*self.compiler_handle).tantalisp_ptr = tantalisp_ptr;
+            saved
         }
     }
 
-    fn clear_compiler_handle(&mut self) {
+    fn clear_compiler_handle(&mut self, saved: SavedCompilerHandle) {
         unsafe {
-            (*self.compiler_handle).specialize_fn = None;
-            (*self.compiler_handle).compiler_ptr = std::ptr::null_mut();
-            (*self.compiler_handle).tantalisp_ptr = std::ptr::null_mut();
+            (*self.compiler_handle).specialize_fn = saved.specialize_fn;
+            (*self.compiler_handle).compiler_ptr = saved.compiler_ptr;
+            (*self.compiler_handle).tantalisp_ptr = saved.tantalisp_ptr;
         }
     }
 
@@ -469,6 +508,10 @@ impl<'ctx> CodeGen<'ctx> {
 
         let runtime_set_var_fn = module.add_function("runtime_set_var", set_var_type, None);
 
+        // declare fn: runtime_equals(ptr lisp_val, ptr lisp_val)
+        let runtime_equals_fn_type = ptr_type.fn_type(&[ptr_type.into(), ptr_type.into()], false);
+        let runtime_equals_fn = module.add_function("runtime_equals", runtime_equals_fn_type, None);
+
         //pub extern "C" fn runtime_register_fn(table_ptr: *mut std::ffi::c_void, function_id: u32, fn_ptr: *const u8) 
         let runtime_register_function_type = ctx.void_type().fn_type(&[
             ptr_type.into(), //function_table_ptr
@@ -499,6 +542,18 @@ impl<'ctx> CodeGen<'ctx> {
         ], false);
         let runtime_specialize_and_call_fn = module.add_function(
             "runtime_specialize_and_call", runtime_specialize_and_call_type, None);
+
+        // value_not_a_function_error_handler(tag: i8) -> ptr  — indirect-call guard
+        let value_not_a_function_error_handler_type =
+            ptr_type.fn_type(&[ctx.i8_type().into()], false);
+        let value_not_a_function_error_handler_fn = module.add_function(
+            "value_not_a_function_error_handler", value_not_a_function_error_handler_type, None);
+
+        // type_assert_error_handler(actual_tag: i8, expected_tag: i8) -> void — checked-unbox trap
+        let type_assert_error_handler_type =
+            ctx.void_type().fn_type(&[ctx.i8_type().into(), ctx.i8_type().into()], false);
+        let type_assert_error_handler_fn = module.add_function(
+            "type_assert_error_handler", type_assert_error_handler_type, None);
 
         // I/O FFI declarations
         let runtime_println_fn = module.add_function("runtime_println",
@@ -601,7 +656,10 @@ impl<'ctx> CodeGen<'ctx> {
             runtime_register_function_fn,
             runtime_lookup_function_fn,
             runtime_specialize_and_call_fn,
+            value_not_a_function_error_handler_fn,
+            type_assert_error_handler_fn,
             runtime_println_fn,
+            runtime_equals_fn,
             runtime_require_fn,
             runtime_list_concat_fn,
             runtime_vector_new_fn,
@@ -637,6 +695,7 @@ impl<'ctx> CodeGen<'ctx> {
             runtime_poly_contains_fn,
             runtime_poly_empty_q_fn,
             current_function: None,
+            current_block_id: None,
             runtime_env: Box::into_raw(Box::new(Vec::new())),
             function_table: Box::into_raw(Box::new(Vec::new())),
             dispatch_cache: Box::into_raw(Box::new(DispatchCache::new())),
@@ -696,9 +755,14 @@ impl<'ctx> CodeGen<'ctx> {
         engine.add_global_mapping(&self.runtime_register_function_fn, runtime_register_fn as *const () as usize);
 
         engine.add_global_mapping(&self.runtime_specialize_and_call_fn, runtime_specialize_and_call as *const () as usize);
+        engine.add_global_mapping(&self.value_not_a_function_error_handler_fn, value_not_a_function_error_handler as *const () as usize);
+        engine.add_global_mapping(&self.type_assert_error_handler_fn, type_assert_error_handler as *const () as usize);
 
         // I/O FFI
         engine.add_global_mapping(&self.runtime_println_fn, runtime_println as *const () as usize);
+
+        // runtime_equals
+        engine.add_global_mapping(&self.runtime_equals_fn, runtime_equals as *const () as usize);
 
         // runtime require FFI
         engine.add_global_mapping(&self.runtime_require_fn, runtime_require as *const () as usize);
@@ -750,65 +814,70 @@ impl<'ctx> CodeGen<'ctx> {
         let ns = std::mem::take(&mut self.compilation_state)
             .ok_or(anyhow!("emit_ns called with namespace: None"))?;
 
-        // Incremental compilation: only compile functions not already emitted
-        let new_functions: Vec<FunctionId> = ns.functions.keys()
-            .filter(|fid| !self.emitted_functions.contains(fid))
-            .cloned()
-            .collect();
+        let res: Result<String> =  (||{
+            // Incremental compilation: only compile functions not already emitted
+            let new_functions: Vec<FunctionId> = ns.functions.keys()
+                .filter(|fid| !self.emitted_functions.contains(fid))
+                .cloned()
+                .collect();
 
-        if self.debug {
-            eprintln!("Pass 1: Registering {} new functions ({} total in namespace)",
-                new_functions.len(), ns.functions.len());
-        }
-
-        // Pass 1: Declare new function signatures (skip originals — they're IR templates only)
-        for fid in &new_functions {
-            let f = &ns.functions[fid];
-            let is_original = !f.is_entry_point() && !ns.clone_origins.contains_key(fid);
-            if is_original {
-                continue;
-            }
-            let has_captures = f.blocks.iter()
-                .flat_map(|bb| bb.instructions.iter())
-                .any(|i| matches!(i, Instruction::LoadCapture { .. }));
-            let param_types: Vec<_> = f.params.iter().map(|p| p.ty.clone()).collect();
-            // Functions with captures need env as first LLVM param for LoadCapture.
-            // All-Any clones of closure targets also need it for uniform indirect call ABI.
-            let is_closure_target_clone = ns.clone_origins.get(fid)
-                .map(|orig| ns.closure_targets.contains(orig))
-                .unwrap_or(false);
-            let needs_env = has_captures || is_closure_target_clone;
-            let llvm_param_types = if needs_env {
-                let mut with_env = vec![Type::Any]; // env ptr
-                with_env.extend(param_types.iter().cloned());
-                with_env
-            } else {
-                param_types.clone()
-            };
             if self.debug {
-                eprintln!("  Registering: f.id={:?}, f.name={}, params={:?}, llvm_params={:?}", f.id, f.name, param_types, llvm_param_types);
+                eprintln!("Pass 1: Registering {} new functions ({} total in namespace)",
+                    new_functions.len(), ns.functions.len());
             }
-            let fn_type = self.compute_fn_signature(&llvm_param_types, &f.return_type)?;
-            let fn_val = self.module.add_function(&f.name, fn_type, None);
-            self.add_function(f.id, &param_types, fn_val);
-        }
 
-        // Pass 2: Emit bodies for new functions (originals are skipped)
-        for fid in &new_functions {
-            let f = &ns.functions[fid];
-            let is_original = !f.is_entry_point() && !ns.clone_origins.contains_key(fid);
-            if is_original {
-                continue;
+            // Pass 1: Declare new function signatures (skip originals — they're IR templates only)
+            for fid in &new_functions {
+                let f = &ns.functions[fid];
+                let is_original = !f.is_entry_point() && !ns.clone_origins.contains_key(fid);
+                if is_original {
+                    continue;
+                }
+                let has_captures = f.blocks.iter()
+                    .flat_map(|bb| bb.instructions.iter())
+                    .any(|i| matches!(i, Instruction::LoadCapture { .. }));
+                let param_types: Vec<_> = f.params.iter().map(|p| p.ty.clone()).collect();
+                // Functions with captures need env as first LLVM param for LoadCapture.
+                // All-Any clones of closure targets also need it for uniform indirect call ABI.
+                let is_closure_target_clone = ns.clone_origins.get(fid)
+                    .map(|orig| ns.closure_targets.contains(orig))
+                    .unwrap_or(false);
+                let needs_env = has_captures || is_closure_target_clone;
+                let llvm_param_types = if needs_env {
+                    let mut with_env = vec![Type::Any]; // env ptr
+                    with_env.extend(param_types.iter().cloned());
+                    with_env
+                } else {
+                    param_types.clone()
+                };
+                if self.debug {
+                    eprintln!("  Registering: f.id={:?}, f.name={}, params={:?}, llvm_params={:?}", f.id, f.name, param_types, llvm_param_types);
+                }
+                let fn_type = self.compute_fn_signature(&llvm_param_types, &f.return_type)?;
+                let fn_val = self.module.add_function(&f.name, fn_type, None);
+                self.add_function(f.id, &param_types, fn_val);
             }
-            self.emit_fn_body(f, &ns)?;
-        }
 
-        let entry_fn = ns
-            .get_entry_fn()
-            .ok_or(anyhow!("Ns without entry_fn set"))?;
+            // Pass 2: Emit bodies for new functions (originals are skipped)
+            for fid in &new_functions {
+                let f = &ns.functions[fid];
+                let is_original = !f.is_entry_point() && !ns.clone_origins.contains_key(fid);
+                if is_original {
+                    continue;
+                }
+                self.emit_fn_body(f, &ns)?;
+            }
 
-        let entry_fn_name = entry_fn.name.clone();
+            let entry_fn = ns
+                .get_entry_fn()
+                .ok_or(anyhow!("Ns without entry_fn set"))?;
+
+            let entry_fn_name = entry_fn.name.clone();
+            Ok(entry_fn_name)
+        })();
+
         self.compilation_state = Some(ns);
+        let entry_fn_name = res?;
         Ok(entry_fn_name)
     }
 
@@ -882,8 +951,8 @@ impl<'ctx> CodeGen<'ctx> {
     }
 
     fn emit_basic_block(&mut self, f: &Function, bb: &instructions::BasicBlock, ns: &CompilationState) -> Result<()> {
+        self.current_block_id = Some(bb.id);
         let llvm_bb = self.lookup_block_id(&bb.id)?;
-
         self.builder.position_at_end(*llvm_bb);
 
         for i in &bb.instructions {
@@ -894,7 +963,7 @@ impl<'ctx> CodeGen<'ctx> {
         Ok(())
     }
       
-    fn emit_instruction(&mut self, _bb: &instructions::BasicBlock, i: &instructions::Instruction, ns: &CompilationState) -> Result<()> {
+    fn emit_instruction(&mut self, bb: &instructions::BasicBlock, i: &instructions::Instruction, ns: &CompilationState) -> Result<()> {
         match i {
             Instruction::Const { dest, value } => {
                         let val = self.emit_constant(value)?;
@@ -911,7 +980,7 @@ impl<'ctx> CodeGen<'ctx> {
             Instruction::StoreGlobal { dest, sym_id, val_id, expected_type } => self.emit_store_global(dest, sym_id, val_id, expected_type),
     
             Instruction::DirectCall { dest, func, args } => self.emit_direct_call(ns, dest, *func, args),
-            Instruction::Call { dest, func, args } => self.emit_call(ns, dest, func, args),
+            Instruction::Call { dest, func, args } => self.emit_call(bb.id, ns, dest, func, args),
             Instruction::MakeClosure { dest, func, captures } => self.emit_lambda(ns, dest, *func, captures),
             Instruction::MakeVector { dest, elements } => {
                 // Allocate a stack array of element pointers, call runtime_vector_new
@@ -924,12 +993,9 @@ impl<'ctx> CodeGen<'ctx> {
                     let arr_type = self.ptr_type.array_type(count as u32);
                     let alloca = self.builder.build_alloca(arr_type, "vec_elems")?;
                     for (i, elem_ssa) in elements.iter().enumerate() {
-                        let (_, elem_val) = self.lookup_ssa_id_with_type(elem_ssa)?;
-                        let elem_ptr = if elem_val.is_pointer_value() {
-                            elem_val.into_pointer_value()
-                        } else {
-                            self.box_int(elem_val.into_int_value())?
-                        };
+                        let (elem_ty, elem_val) = self.lookup_ssa_id_with_type(elem_ssa)?;
+                        let (elem_ty, elem_val) = (elem_ty.clone(), *elem_val);
+                        let elem_ptr = self.box_value_by_type(&elem_ty, elem_val)?;
                         let gep = unsafe {
                             self.builder.build_gep(arr_type, alloca, &[
                                 self.ctx.i64_type().const_zero(),
@@ -998,14 +1064,18 @@ impl<'ctx> CodeGen<'ctx> {
             Instruction::Phi { dest, incoming } => self.emit_phi(dest, incoming),
             Instruction::Box { dest, value } => self.emit_box(dest, value),
             Instruction::Unbox { dest, value, expected_type } => self.emit_unbox(dest, value, expected_type),
+            Instruction::TypeAssert { .. } =>
+                unreachable!("TypeAssert must be lowered to Box/Unbox/elide by TypeApplicator::lower_type_asserts before codegen"),
         }
     }
 
     fn emit_load_capture(&mut self, dest: &TypedValue, index: u32) -> Result<()> {
-        // TODO: Captures are always boxed (*mut LispValLayout), but dest.ty may be refined
-        // (e.g. Type::Int) by type inference. We load a ptr here regardless — if dest.ty
-        // is not BoxedLispVal/Any, type_applicator or type_inference should inject an
-        // explicit Unbox after this instruction.
+        // Captures are always boxed (*mut LispValLayout), and a LoadCapture dest is
+        // ALWAYS BoxedLispVal — it can't be refined to an unboxed type: the IR builder
+        // creates it BoxedLispVal, the abstract interpreter hardcodes its type to
+        // BoxedLispVal, and backward refinement only narrows parameters (a capture dest
+        // is never a param). Consumers unbox as needed (get_int_operand for arithmetic,
+        // normalize_call_args for call args), so no Unbox is needed here.
         // calling convention is that captured_env ptr is always the first parameter
         let captured_env = self.current_function
                             .map(|f| f.get_first_param())
@@ -1108,7 +1178,7 @@ impl<'ctx> CodeGen<'ctx> {
         )?)
     }
 
-    fn emit_call(&mut self, ns: &CompilationState, dest: &TypedValue, func: &SsaId, args: &Vec<SsaId>) -> Result<()> {
+    fn emit_call(&mut self, block_id: BlockId, ns: &CompilationState, dest: &TypedValue, func: &SsaId, args: &Vec<SsaId>) -> Result<()> {
         let (lambda_type, _) = self.lookup_ssa_id_with_type(func)?;
         let lambda_type = lambda_type.clone();
 
@@ -1153,6 +1223,30 @@ impl<'ctx> CodeGen<'ctx> {
             (Type::Function { .. } | Type::Any | Type::BoxedLispVal, _) => {
                 let (_, func_val) = self.lookup_ssa_id_with_type(func)?;
                 let lisp_val_ptr = func_val.into_pointer_value();
+
+                // Guard the callee's tag before treating it as a closure. An
+                // indirect call whose value resolved to a non-function — e.g. an
+                // undefined global (`runtime_get_var` returns nil) or a misused
+                // scalar — must NOT be dereferenced as a ClosureLayout: that reads
+                // `function_id` off a bogus pointer and segfaults. Branch on the
+                // tag: a lambda dispatches normally; anything else lands in
+                // `value_not_a_function_error_handler`, which records a clean error
+                // and yields nil, so this function returns normally and the REPL
+                // reports the error via `take_runtime_error`.
+                let fn_val = self.current_function
+                    .ok_or(anyhow!("emit_call: indirect call without current_function"))?;
+                let tag = self.lisp_val_tag(lisp_val_ptr)?;
+                let is_lambda = self.builder.build_int_compare(
+                    IntPredicate::EQ, tag,
+                    self.ctx.i8_type().const_int(TAG_LAMBDA as u64, false),
+                    "callee_is_lambda")?;
+                let call_bb = self.ctx.append_basic_block(fn_val, "indirect_call");
+                let not_fn_bb = self.ctx.append_basic_block(fn_val, "not_a_function");
+                let merge_bb = self.ctx.append_basic_block(fn_val, "call_merge");
+                self.builder.build_conditional_branch(is_lambda, call_bb, not_fn_bb)?;
+
+                // --- callee is a lambda: dispatch ---
+                self.builder.position_at_end(call_bb);
                 let closure_val_ptr = self.unbox_closure(lisp_val_ptr)?;
                 let function_id_ptr = self.builder.build_struct_gep(
                     self.closure_val_type,
@@ -1206,10 +1300,35 @@ impl<'ctx> CodeGen<'ctx> {
                     ],
                     "specialize_and_call"
                 )?;
-
                 let call_result = call_val.try_as_basic_value().left()
                     .ok_or(anyhow!("Failed to get call result as basic value"))?;
-                self.ssa_values.insert(dest.id, (dest.ty.clone(), call_result));
+                self.builder.build_unconditional_branch(merge_bb)?;
+                let call_bb_end = self.builder.get_insert_block()
+                    .ok_or(anyhow!("no insert block after indirect call"))?;
+
+                // --- callee is not a function: clean error, yield nil ---
+                self.builder.position_at_end(not_fn_bb);
+                let err_val = self.builder.build_call(
+                    self.value_not_a_function_error_handler_fn,
+                    &[tag.into()],
+                    "not_a_function")?
+                    .try_as_basic_value().left()
+                    .ok_or(anyhow!("value_not_a_function_error_handler returned void"))?;
+                self.builder.build_unconditional_branch(merge_bb)?;
+                let not_fn_bb_end = self.builder.get_insert_block()
+                    .ok_or(anyhow!("no insert block after not-a-function handler"))?;
+
+                // --- merge both paths ---
+                self.builder.position_at_end(merge_bb);
+                let phi = self.builder.build_phi(self.ptr_type, "call_result")?;
+                phi.add_incoming(&[(&call_result, call_bb_end), (&err_val, not_fn_bb_end)]);
+                self.ssa_values.insert(dest.id, (dest.ty.clone(), phi.as_basic_value()));
+
+                // This IR block split into multiple LLVM blocks; `merge_bb` is now
+                // its exit. Re-point the block map so the IR-block terminator emits
+                // here and any successor Phi that names this block resolves to the
+                // block that actually branches to it (and where `dest` is defined).
+                self.basic_blocks.insert(block_id, merge_bb);
                 Ok(())
             }
 
@@ -1432,6 +1551,40 @@ impl<'ctx> CodeGen<'ctx> {
             | Operator::And | Operator::Or)
     }
 
+    fn emit_equals(&mut self, args: &[SsaId], negate: bool) -> Result<BasicValueEnum<'ctx>> {
+        let (ty0, _) = self.lookup_ssa_id_with_type(&args[0])?;
+        let (ty1, _) = self.lookup_ssa_id_with_type(&args[1])?;
+        if ty0 == &Type::Int && ty1 == &Type::Int {
+            if negate {
+                emit_int_cmp_binop!(self, args[0], args[1], IntPredicate::NE, "ne")
+            } else {
+                emit_int_cmp_binop!(self, args[0], args[1], IntPredicate::EQ, "eq")
+            }
+            
+        } else {
+            let a0 = self.ensure_boxed(&args[0])?;
+            let a1 = self.ensure_boxed(&args[1])?;
+
+            let result = self.builder.build_call(self.runtime_equals_fn, 
+                &[
+                    a0.into(),
+                    a1.into()
+                ], "runtime_equals")?
+                .try_as_basic_value()
+                .left()
+                .ok_or(anyhow!("runtime_equals error"))?; 
+            let boolean_result = self.unbox_bool(result.into_pointer_value())?;
+            if negate {
+                let res = self.builder.build_not(boolean_result, "not")?;
+                Ok(res.into())
+            } else {
+                Ok(boolean_result.into())
+            }
+            
+            
+        }       
+    }
+
     fn emit_prim_op(&mut self, op: &Operator, args: &[SsaId], dest: &TypedValue) -> Result<BasicValueEnum<'ctx>> {
         if self.is_binop(op) && args.len() != 2 {
             bail!("{:?} required exactly 2 arguments, got: {}", op, args.len());
@@ -1444,10 +1597,10 @@ impl<'ctx> CodeGen<'ctx> {
             Operator::Mod => emit_int_binop!(self, args[0], args[1], build_int_signed_rem, "mod_int"),
             Operator::Lt => emit_int_cmp_binop!(self, args[0], args[1], IntPredicate::SLT, "lt"),
             Operator::Gt => emit_int_cmp_binop!(self, args[0], args[1], IntPredicate::SGT, "gt"),
-            Operator::Eq => emit_int_cmp_binop!(self, args[0], args[1], IntPredicate::EQ, "eq"),
+            Operator::Eq => self.emit_equals(args, false),
             Operator::Le => emit_int_cmp_binop!(self, args[0], args[1], IntPredicate::SLE, "le"),
             Operator::Ge => emit_int_cmp_binop!(self, args[0], args[1], IntPredicate::SGE, "ge"),
-            Operator::Ne => emit_int_cmp_binop!(self, args[0], args[1], IntPredicate::NE, "ne"),
+            Operator::Ne => self.emit_equals(args, true),
             Operator::And => emit_int_binop!(self, args[0], args[1], build_and, "and"),
             Operator::Or => emit_int_binop!(self, args[0], args[1], build_or, "or"),
             Operator::Not => {
@@ -1457,24 +1610,14 @@ impl<'ctx> CodeGen<'ctx> {
                 Ok(res.into())
             },
             Operator::ListNew => {
-                let ptr_vals: Result<Vec<PointerValue>> =  args.iter().map(|ssa_id| { 
+                // ListNew is in consumes(): the RefCountOptimizer Retains each
+                // rc-typed arg before this instruction, so box_value_by_type just
+                // stores the optimizer's ref for heap types (no ad-hoc retain —
+                // that would double-count/leak, as it did only for List).
+                let ptr_vals: Result<Vec<PointerValue>> =  args.iter().map(|ssa_id| {
                     let (ty, v) = self.lookup_ssa_id_with_type(ssa_id)?;
-                    let ty = ty.clone();
-                    let v = v.clone();
-                    match ty {
-                        Type::Int => self.box_int(v.into_int_value()),
-                        Type::Bool => self.box_bool(v.into_int_value()),
-                        Type::String => Ok(v.into_pointer_value()),
-                        Type::List => { 
-                            self.emit_retain(ssa_id)?;
-                            Ok(v.into_pointer_value())},
-                        Type::Vector | Type::Map | Type::Set => Ok(v.into_pointer_value()),
-                        Type::BoxedLispVal => Ok(v.into_pointer_value()),
-                        Type::Function { .. } => Ok(v.into_pointer_value()),
-                        Type::Any => Ok(v.into_pointer_value()),
-                        Type::Union(..) => Ok(v.into_pointer_value()),
-                        Type::Bottom => todo!(),
-                    }
+                    let (ty, v) = (ty.clone(), *v);
+                    self.box_value_by_type(&ty, v)
                 }
                 ).collect();
                 let ptr_vals = ptr_vals?;
@@ -1586,8 +1729,13 @@ impl<'ctx> CodeGen<'ctx> {
                                     // box_value checks if it needs to box or not
                                     let new_elem_ptr = self.box_value(new_elem_val, &new_elem_ty)?;
 
+                                    // emit_cons returns a fresh rc-1 LispVal — already owned,
+                                    // like ListNew's result. The RefCountOptimizer owns this
+                                    // SSA's lifetime (Retain if consumed, Release at last use),
+                                    // so no ad-hoc retain here (that would leak). The latent
+                                    // double-free this previously masked was fixed at its root:
+                                    // runtime-specialized clones now run the RefCountOptimizer.
                                     let new_lst_ptr = self.emit_cons(new_elem_ptr, lst_val.into_pointer_value())?;
-                                    self.call_retain(new_lst_ptr.as_basic_value_enum())?;
                                     if dest.ty != Type::BoxedLispVal {
                                         let unboxed_new_list = self.unbox_list(new_lst_ptr)?;
                                         Ok(unboxed_new_list.as_basic_value_enum())
@@ -1636,12 +1784,9 @@ impl<'ctx> CodeGen<'ctx> {
                 let arr_type = self.ptr_type.array_type(count as u32);
                 let arr_alloca = self.builder.build_alloca(arr_type, "vec_elems")?;
                 for (i, arg_ssa) in args.iter().enumerate() {
-                    let (_, arg_val) = self.lookup_ssa_id_with_type(arg_ssa)?;
-                    let arg_ptr = if arg_val.is_pointer_value() {
-                        arg_val.into_pointer_value()
-                    } else {
-                        self.box_int(arg_val.into_int_value())?
-                    };
+                    let (arg_ty, arg_val) = self.lookup_ssa_id_with_type(arg_ssa)?;
+                    let (arg_ty, arg_val) = (arg_ty.clone(), *arg_val);
+                    let arg_ptr = self.box_value_by_type(&arg_ty, arg_val)?;
                     let gep = unsafe {
                         self.builder.build_gep(arr_type, arr_alloca, &[
                             self.ctx.i64_type().const_zero(),
@@ -1921,6 +2066,7 @@ impl<'ctx> CodeGen<'ctx> {
             Constant::Unit => self.box_nil().map(|p| p.into()), // Could use a null pointer, but really hate the idea and unsure we really have unit types
             Constant::Nil => self.box_nil().map(|p| p.into()),
             Constant::Symbol(str) => self.box_symbol(str).map(|r| r.into()),
+            Constant::Keyword(str) => self.box_keyword(str).map(|r| r.into()),
         }
     }
 
@@ -1985,6 +2131,27 @@ impl<'ctx> CodeGen<'ctx> {
         Ok(closure_val_ptr)
     }
 
+
+    /// Box an SSA value into a heap `LispVal` pointer according to its IR type.
+    /// Unboxed scalars (Int, Bool) get a fresh boxed cell with the correct tag;
+    /// already-boxed/heap types (String, collections, closures, Any) pass through
+    /// as pointers. Every variadic collection constructor (ListNew, MakeVector,
+    /// VectorNew) must use this — boxing every non-pointer element as Int
+    /// silently turned `false`/`:false` into `0` when stored in a vector.
+    fn box_value_by_type(&mut self, ty: &Type, v: BasicValueEnum<'ctx>) -> Result<PointerValue<'ctx>> {
+        match ty {
+            Type::Int => self.box_int(v.into_int_value()),
+            Type::Bool => self.box_bool(v.into_int_value()),
+            Type::String
+            | Type::List
+            | Type::Vector | Type::Map | Type::Set
+            | Type::BoxedLispVal
+            | Type::Function { .. }
+            | Type::Any
+            | Type::Union(..) => Ok(v.into_pointer_value()),
+            Type::Bottom => bail!("cannot box a Bottom-typed value"),
+        }
+    }
 
     fn box_int(&mut self, value: IntValue<'ctx>) -> Result<PointerValue<'ctx>> {
         let new_lisp_val_ptr = self.alloc_lisp_val()?;
@@ -2071,6 +2238,40 @@ impl<'ctx> CodeGen<'ctx> {
 
         // write STRING_TAG 
         self.lisp_val_set_tag(new_lisp_val_ptr, TAG_SYMBOL)?;
+
+
+        //allocate space for the string itself (null-terminated )
+        let str_len = value.len() + 1; //+1 for null
+        let str_size = self.ctx.i64_type().const_int(str_len as u64, false);
+
+        let str_ptr = self.alloc_string(str_size)?;
+
+        // Create a global constant for the source string, as it will come from literal values in source code (list "a" )
+        // This creates a read-only string in the data section
+        let src_str = self.builder.build_global_string_ptr(value, "str_literal")?;
+
+        //Copy the string data using memcpy
+        //memcpy(dest, src, size)
+        self.builder.build_call(self.memcpy_fn, 
+            &[
+            str_ptr.into(),
+            src_str.as_pointer_value().into(),
+            str_size.into() 
+        ], "memcpy_call")?;
+        
+
+        // set actual data
+        self.lisp_val_set_ptr_data(new_lisp_val_ptr, str_ptr)?;
+
+        Ok(new_lisp_val_ptr)
+
+    }
+
+    fn box_keyword(&mut self, value: &str) -> Result<PointerValue<'ctx>> {
+        let new_lisp_val_ptr = self.alloc_lisp_val()?;
+
+        // write STRING_TAG 
+        self.lisp_val_set_tag(new_lisp_val_ptr, TAG_KEYWORD)?;
 
 
         //allocate space for the string itself (null-terminated )
@@ -2266,8 +2467,8 @@ impl<'ctx> CodeGen<'ctx> {
 
 
     /// Convert any LispVal to a boolean for use in conditionals
-    /// Falsy values: nil (tag 4) and :false (tag 1 with data=0)
-    /// Truthy values: everything else (ints, non-empty strings, lists, lambdas, :true)
+    /// Falsy values: nil (tag 4) and false (tag 1 with data=0)
+    /// Truthy values: everything else (ints, non-empty strings, lists, lambdas, true)
     fn lisp_val_to_truthy(&mut self, lisp_val_ptr: PointerValue<'ctx>) -> Result<IntValue<'ctx>> {
         let tag = self.lisp_val_tag(lisp_val_ptr)?;
 
@@ -2434,8 +2635,38 @@ impl<'ctx> CodeGen<'ctx> {
     fn lisp_val_check_tag(&mut self, lisp_val_ptr: PointerValue<'ctx>, expected_tag: u8) -> Result<()> {
         let tag = self.lisp_val_tag(lisp_val_ptr)?;
         let expected_tag = self.ctx.i8_type().const_int(expected_tag as u64, false);
-        self.builder.build_int_compare(IntPredicate::EQ, tag, expected_tag, "is_correct_tag")?;
-        //TODO - branch and throw error, leaving for now
+        let is_ok = self.builder.build_int_compare(IntPredicate::EQ, tag, expected_tag, "is_correct_tag")?;
+        let current_fn = self.current_function
+            .ok_or(anyhow!("lisp_val_check_tag called without current_function set"))?;
+
+        let ok_bb = self.ctx.append_basic_block(current_fn, "tag_ok");
+        let trap_bb = self.ctx.append_basic_block(current_fn, "tag_trap");
+        self.builder.build_conditional_branch(is_ok, ok_bb, trap_bb)?;
+
+        // on failed check, record the error, then bail out of current_fn
+        self.builder.position_at_end(trap_bb);
+        self.builder.build_call(self.type_assert_error_handler_fn, 
+            &[tag.into(), expected_tag.into()], 
+            "type_assert_fail")?;
+        match current_fn.get_type().get_return_type() {
+            Some(t) if t.is_pointer_type() => {
+                let nil = self.box_nil()?;
+                self.builder.build_return(Some(&nil))?;
+            }
+            Some(t) if t.is_int_type() =>  {
+                let zero = t.into_int_type().const_zero();
+                self.builder.build_return(Some(&zero))?;
+            }
+            other => bail!("unexpected return type for tag-trap: {other:?}"),
+        }
+
+        self.builder.position_at_end(ok_bb);
+        // The current IR block split; `ok_bb` is now its exit. Re-point the block
+        // map so successor Phis that name this IR block resolve to `ok_bb` (where
+        // the unboxed value is defined), not the original pre-split LLVM block.
+        if let Some(bid) = self.current_block_id {
+            self.basic_blocks.insert(bid, ok_bb);
+        }
         Ok(())
     }
 
@@ -2531,17 +2762,22 @@ fn lisp_val_to_string(lisp_val_ptr: *mut LispValLayout) -> Result<String> {
     match lisp_val.tag {
         TAG_INT => Ok(format!("{}", lisp_val.data)), // Int (i64)
         TAG_BOOL => {
-            // Bool - display as :true or :false
+            // Bool - display as true or false
             if lisp_val.data != 0 {
-                Ok(":true".to_string())
+                Ok("true".to_string())
             } else {
-                Ok(":false".to_string())
+                Ok("false".to_string())
             }
         }
         TAG_STRING | TAG_SYMBOL => {
             let str_ptr = list_val_data_to_str(lisp_val.data)
                 .ok_or(anyhow!("Failed to read String out of lisp_val"))?;
             Ok(str_ptr.to_string())
+        }
+        TAG_KEYWORD => {
+            let str_ptr = list_val_data_to_str(lisp_val.data)
+                .ok_or(anyhow!("Failed to read String out of lisp_val"))?;
+            Ok(format!(":{}", str_ptr))
         }
         TAG_LIST => {
             // TODO write a Rust Iterator impl for this !!
@@ -2574,18 +2810,19 @@ fn lisp_val_to_string(lisp_val_ptr: *mut LispValLayout) -> Result<String> {
         TAG_LAMBDA => Ok("#<lambda>".to_string()), // Lambda
         TAG_VECTOR => {
             let vec = unsafe { &*(lisp_val.data as *const runtime::TlVector) };
-            let elems: Result<Vec<String>> = vec.0.iter().map(|&e| lisp_val_to_string(e)).collect();
+            let elems: Result<Vec<String>> = vec.0.iter().map(|e| lisp_val_to_string(e.ptr())).collect();
             Ok(format!("[{}]", elems?.join(" ")))
         }
         TAG_MAP => {
             let map = unsafe { &*(lisp_val.data as *const runtime::TlMap) };
-            let pairs: Result<Vec<String>> = map.0.iter().map(|(k, &v)| {
+            let pairs: Result<Vec<String>> = map.0.iter().map(|(k, v)| {
                 let key_str = match k {
                     runtime::MapKey::Int(i) => format!("{}", i),
-                    runtime::MapKey::Bool(b) => if *b { ":true".to_string() } else { ":false".to_string() },
+                    runtime::MapKey::Bool(b) => if *b { "true".to_string() } else { "false".to_string() },
                     runtime::MapKey::String(s) => format!("\"{}\"", s),
+                    runtime::MapKey::Keyword(s) => format!(":{}", s),
                 };
-                let val_str = lisp_val_to_string(v)?;
+                let val_str = lisp_val_to_string(v.ptr())?;
                 Ok(format!("{} {}", key_str, val_str))
             }).collect();
             Ok(format!("{{{}}}", pairs?.join(" ")))
@@ -2594,8 +2831,9 @@ fn lisp_val_to_string(lisp_val_ptr: *mut LispValLayout) -> Result<String> {
             let set = unsafe { &*(lisp_val.data as *const runtime::TlSet) };
             let elems: Vec<String> = set.0.iter().map(|k| match k {
                 runtime::MapKey::Int(i) => format!("{}", i),
-                runtime::MapKey::Bool(b) => if *b { ":true".to_string() } else { ":false".to_string() },
+                runtime::MapKey::Bool(b) => if *b { "true".to_string() } else { "false".to_string() },
                 runtime::MapKey::String(s) => format!("\"{}\"", s),
+                runtime::MapKey::Keyword(s) => format!(":{}", s),
             }).collect();
             Ok(format!("#{{{}}}", elems.join(" ")))
         }
@@ -2627,6 +2865,15 @@ pub fn lisp_val_to_sexpr(lisp_val_ptr: *mut LispValLayout) -> Result<SExpr> {
                 Ok(SExpr::symbol(str_val))
             }
         }
+        TAG_KEYWORD => {
+            let str_val = list_val_data_to_str(lisp_val.data)
+                .ok_or(anyhow!("Failed to read String out of lisp_val"))?;
+            if let Some((ns, sym)) = str_val.split_once('/') {
+                Ok(SExpr::qualified_keyword(ns, sym))
+            } else {
+                Ok(SExpr::keyword(str_val))
+            }
+        }
         TAG_LIST => {
             let cons_cell = cons_cell_ptr_from_data_ptr(lisp_val.data);
             let mut cons_cell_maybe = unsafe { cons_cell.as_ref() };
@@ -2653,9 +2900,22 @@ pub fn lisp_val_to_sexpr(lisp_val_ptr: *mut LispValLayout) -> Result<SExpr> {
             let tl_vec = unsafe { &*(lisp_val.data as *const runtime::TlVector) };
             let mut items = vec![];
             for elem in tl_vec.0.iter() {
-                items.push(lisp_val_to_sexpr(*elem)?);
+                items.push(lisp_val_to_sexpr(elem.ptr())?);
             }
             Ok(SExpr::Vector(items))
+        }
+        TAG_MAP => {
+            let tl_map = unsafe { &*(lisp_val.data as *const runtime::TlMap) };
+            let mut pairs = vec![];
+            for (k, v) in tl_map.0.iter() {
+                pairs.push((runtime::map_key_to_sexpr(k), lisp_val_to_sexpr(v.ptr())?));
+            }
+            Ok(SExpr::Map(pairs))
+        }
+        TAG_SET => {
+            let tl_set = unsafe { &*(lisp_val.data as *const runtime::TlSet) };
+            let elems = tl_set.0.iter().map(runtime::map_key_to_sexpr).collect();
+            Ok(SExpr::Set(elems))
         }
         _ => bail!("lisp_val_to_sexpr: unsupported tag {}", lisp_val.tag),
     }

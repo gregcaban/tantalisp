@@ -111,6 +111,21 @@ pub enum Type {
     Bottom,
 }
 
+/// Ground types pre-registered in every `core` namespace at creation. Stored
+/// inline in `Namespace::types` (no interning / `TypeId` indirection), so
+/// registration needs nothing but the namespace itself. Reintroduce interning
+/// only when user-defined recursive types (`deftype`) require it.
+pub(crate) const GROUND_TYPES: &[(&str, Type)] = &[
+    ("Int", Type::Int),
+    ("Bool", Type::Bool),
+    ("String", Type::String),
+    ("List", Type::List),
+    ("Vector", Type::Vector),
+    ("Map", Type::Map),
+    ("Set", Type::Set),
+    ("Any", Type::Any),
+];
+
 impl Type {
     pub fn is_concrete(&self) -> bool {
         !matches!(self, Type::Any | Type::Bottom | Type::Union(..))
@@ -469,7 +484,8 @@ impl Operator {
         use Operator::*;
         match self {
             Add | Sub | Mul | Div | Mod => vec![Type::Int, Type::Int],
-            Lt | Gt | Le | Ge | Eq | Ne => vec![Type::Int, Type::Int],
+            Lt | Gt | Le | Ge => vec![Type::Int, Type::Int],
+            Eq | Ne => vec![Type::Any, Type::Any],
             And | Or => vec![Type::Bool, Type::Bool],
             Not => vec![Type::Bool],
             ListHead | ListTail | ListLen => vec![Type::List],
@@ -645,6 +661,7 @@ pub enum Constant {
     Bool(bool),
     String(String),
     Symbol(String),
+    Keyword(String),
     Unit, 
     Nil
 }
@@ -658,6 +675,7 @@ impl Constant {
             Constant::Unit => Type::Any, 
             Constant::Nil => Type::List, // technically '() is a list? but also acts as bool 
             Constant::Symbol(_) => Type::BoxedLispVal,
+            Constant::Keyword(_) => Type::BoxedLispVal,
         }
     }
 }
@@ -821,10 +839,15 @@ mod ir_types_tests {
     #[test]
     fn test_required_arg_types_comparison() {
         use Operator::*;
-        for op in [Lt, Gt, Le, Ge, Eq, Ne] {
+        for op in [Lt, Gt, Le, Ge] {
             assert_eq!(op.required_arg_types(), vec![Type::Int, Type::Int],
                 "{:?} should require two Ints", op);
         }
+        for op in [Eq, Ne] {
+            assert_eq!(op.required_arg_types(), vec![Type::Any, Type::Any],
+                "{:?} should require two Any vals", op);
+        }
+         
     }
 
     #[test]

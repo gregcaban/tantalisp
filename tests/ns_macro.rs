@@ -6,7 +6,7 @@
 //!       `(do (in-ns ~ns-name) ~@clauses))
 //!
 //! Both regular clauses (def, defn, let) and quoted-spec clauses
-//! (`(require 'foo)`, `(require '(foo as f))`, etc.) work — the parser
+//! (`(require 'foo)`, `(require '[foo :as f])`, etc.) work — the parser
 //! desugars `'foo` to `(quote foo)`, so the quote survives macro splices.
 //!
 //! The unsupported tests are intentionally `assert!(...is_err())` so they
@@ -86,14 +86,14 @@ fn ns_macro_with_require_bare() {
 #[test]
 fn ns_macro_with_require_as() {
     let mut t = fresh();
-    t.eval("(ns my.app (require '(tests.fixtures.g as g)))").unwrap();
+    t.eval("(ns my.app (require '[tests.fixtures.g :as g]))").unwrap();
     assert_eq!(t.eval("g/hi").unwrap(), "1");
 }
 
 #[test]
 fn ns_macro_with_require_refer() {
     let mut t = fresh();
-    t.eval("(ns my.app (require '(tests.fixtures.r refer [foo])))").unwrap();
+    t.eval("(ns my.app (require '[tests.fixtures.r :refer [foo]]))").unwrap();
     assert_eq!(t.eval("foo").unwrap(), "7");
 }
 
@@ -119,89 +119,110 @@ fn do_form_also_works_for_in_ns_plus_require() {
 }
 
 // ============================================================================
-// NOT implemented — Clojure-style keyword syntax
+// Clojure-style keyword require specs — `:as` / `:refer`
+// ============================================================================
+
+#[test]
+fn require_keyword_as_clause_works() {
+    let mut t = fresh();
+    t.eval("(require '[tests.fixtures.g :as g])").unwrap();
+    assert_eq!(t.eval("g/hi").unwrap(), "1");
+}
+
+#[test]
+fn require_keyword_refer_clause_works() {
+    let mut t = fresh();
+    t.eval("(require '[tests.fixtures.r :refer [foo]])").unwrap();
+    assert_eq!(t.eval("foo").unwrap(), "7");
+}
+
+// ============================================================================
+// `(ns ... (:require ...))` clause form
 // ============================================================================
 //
-// Tantalisp's lexer only accepts `:true` and `:false` after a colon.
-// Real keywords (`:require`, `:as`, `:refer`, `:exclude`) need
-// generalizing `consume_bool` first.
+// The `ns` macro interprets a `(:require ...)` clause (Clojure-style) rather
+// than splicing it verbatim: each spec becomes its own `(require 'spec)` call.
 
 #[test]
-fn unsupported_clojure_keyword_require_syntax_fails() {
+fn ns_require_clause_loads_namespace() {
     let mut t = fresh();
-    let result = t.eval("(ns my.app (:require [tests.fixtures.greet]))");
-    assert!(
-        result.is_err(),
-        "Clojure-style (:require ...) should fail until keywords land — got {:?}",
-        result
-    );
+    t.eval("(ns my.app (:require [tests.fixtures.greet]))").unwrap();
+    assert_eq!(t.eval("tests.fixtures.greet/hello").unwrap(), "42");
 }
 
 #[test]
-fn unsupported_keyword_as_clause_fails() {
+fn ns_require_as_alias() {
     let mut t = fresh();
-    let result = t.eval("(require '[tests.fixtures.g :as g])");
-    assert!(
-        result.is_err(),
-        ":as keyword unsupported — got {:?}",
-        result
-    );
+    t.eval("(ns my.app (:require [tests.fixtures.g :as g]))").unwrap();
+    assert_eq!(t.eval("g/hi").unwrap(), "1");
 }
 
 #[test]
-fn unsupported_keyword_refer_clause_fails() {
+fn ns_require_refer_list() {
     let mut t = fresh();
-    let result = t.eval("(require '[tests.fixtures.r :refer [foo]])");
-    assert!(
-        result.is_err(),
-        ":refer keyword unsupported — got {:?}",
-        result
-    );
+    t.eval("(ns my.app (:require [tests.fixtures.r :refer [foo]]))").unwrap();
+    assert_eq!(t.eval("foo").unwrap(), "7");
+}
+
+#[test]
+fn ns_require_refer_all() {
+    // :refer :all brings in every public symbol of the namespace.
+    let mut t = fresh();
+    t.eval("(ns my.app (:require [tests.fixtures.r :refer :all]))").unwrap();
+    assert_eq!(t.eval("foo").unwrap(), "7");
+    assert_eq!(t.eval("bar").unwrap(), "8");
+}
+
+#[test]
+fn ns_require_combined_as_and_refer() {
+    // One spec can combine :as and :refer (order-independent).
+    let mut t = fresh();
+    t.eval("(ns my.app (:require [tests.fixtures.r :as r :refer [foo]]))").unwrap();
+    assert_eq!(t.eval("foo").unwrap(), "7");      // referred
+    assert_eq!(t.eval("r/bar").unwrap(), "8");    // via alias
+}
+
+#[test]
+fn ns_require_multiple_specs() {
+    // A :require clause with several specs expands to one require call each.
+    let mut t = fresh();
+    t.eval("(ns my.app (:require [tests.fixtures.g :as g] [tests.fixtures.r :refer [foo]]))")
+        .unwrap();
+    assert_eq!(t.eval("g/hi").unwrap(), "1");
+    assert_eq!(t.eval("foo").unwrap(), "7");
 }
 
 // ============================================================================
-// NOT implemented — multi-spec require
+// require-level capabilities (the ns clause expands onto these)
 // ============================================================================
 
 #[test]
-fn unsupported_multiple_specs_in_one_require_fails() {
+fn require_refer_all() {
     let mut t = fresh();
-    let result = t.eval(
-        "(require 'tests.fixtures.greet 'tests.fixtures.g 'tests.fixtures.r)",
-    );
-    assert!(
-        result.is_err(),
-        "multi-spec require unsupported — got {:?}",
-        result
-    );
+    t.eval("(require '[tests.fixtures.r :refer :all])").unwrap();
+    assert_eq!(t.eval("foo").unwrap(), "7");
+    assert_eq!(t.eval("bar").unwrap(), "8");
+}
+
+#[test]
+fn require_combined_as_and_refer() {
+    let mut t = fresh();
+    t.eval("(require '[tests.fixtures.r :as r :refer [foo]])").unwrap();
+    assert_eq!(t.eval("foo").unwrap(), "7");
+    assert_eq!(t.eval("r/bar").unwrap(), "8");
 }
 
 // ============================================================================
-// NOT implemented — :exclude clause on require
+// NOT implemented — :exclude (no exclude capability in Namespaces yet)
 // ============================================================================
 
 #[test]
 fn unsupported_exclude_clause_fails() {
     let mut t = fresh();
-    let result = t.eval("(require '(tests.fixtures.r exclude [foo]))");
+    let result = t.eval("(require '[tests.fixtures.r :exclude [foo]])");
     assert!(
         result.is_err(),
-        ":exclude clause unsupported — got {:?}",
-        result
-    );
-}
-
-// ============================================================================
-// NOT implemented — combined :as + :refer in one spec
-// ============================================================================
-
-#[test]
-fn unsupported_combined_as_and_refer_fails() {
-    let mut t = fresh();
-    let result = t.eval("(require '(tests.fixtures.r as r refer [foo]))");
-    assert!(
-        result.is_err(),
-        "combined as+refer in one spec unsupported — got {:?}",
+        ":exclude unsupported — got {:?}",
         result
     );
 }

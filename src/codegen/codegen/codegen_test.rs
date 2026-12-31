@@ -34,7 +34,7 @@ mod codegen_test {
         let mut ns = Namespaces::new_default();
         let ast = parse(&tokens, &ns)?;
         let mut cs = std::mem::take(&mut codegen.compilation_state)
-            .ok_or(anyhow!("codegen with empty namespace!"))?;
+            .ok_or(anyhow!("codegen with empty CompilationState!"))?;
         lower_to_ir(&mut cs, &mut ns, &ast, DEBUG_MODE)?;
         codegen.compilation_state = Some(cs);
         Ok(())
@@ -59,8 +59,8 @@ mod codegen_test {
     #[test]
     fn test_bool_expr() {
         let mut lisp = new_bare();
-        assert_eq!(lisp.eval(":false").unwrap(), ":false");
-        assert_eq!(lisp.eval(":true").unwrap(), ":true");
+        assert_eq!(lisp.eval("false").unwrap(), "false");
+        assert_eq!(lisp.eval("true").unwrap(), "true");
     }
 
     #[test]
@@ -106,45 +106,170 @@ mod codegen_test {
     #[test]
     fn test_eq_operator() {
         let mut lisp = new_bare();
-        assert_eq!(lisp.eval("(= 1 1)").unwrap(), ":true");
-        assert_eq!(lisp.eval("(= 1 2)").unwrap(), ":false");
+        assert_eq!(lisp.eval("(= 1 1)").unwrap(), "true");
+        assert_eq!(lisp.eval("(= 1 2)").unwrap(), "false");
     }
 
     #[test]
     fn test_ne_operator() {
         let mut lisp = new_bare();
-        assert_eq!(lisp.eval("(!= 1 2)").unwrap(), ":true");
-        assert_eq!(lisp.eval("(!= 1 1)").unwrap(), ":false");
+        assert_eq!(lisp.eval("(!= 1 2)").unwrap(), "true");
+        assert_eq!(lisp.eval("(!= 1 1)").unwrap(), "false");
     }
 
     #[test]
     fn test_lt_operator() {
         let mut lisp = new_bare();
-        assert_eq!(lisp.eval("(< 1 2)").unwrap(), ":true");
-        assert_eq!(lisp.eval("(< 2 1)").unwrap(), ":false");
+        assert_eq!(lisp.eval("(< 1 2)").unwrap(), "true");
+        assert_eq!(lisp.eval("(< 2 1)").unwrap(), "false");
     }
 
     #[test]
     fn test_gt_operator() {
         let mut lisp = new_bare();
-        assert_eq!(lisp.eval("(> 2 1)").unwrap(), ":true");
-        assert_eq!(lisp.eval("(> 1 2)").unwrap(), ":false");
+        assert_eq!(lisp.eval("(> 2 1)").unwrap(), "true");
+        assert_eq!(lisp.eval("(> 1 2)").unwrap(), "false");
     }
 
     #[test]
     fn test_le_operator() {
         let mut lisp = new_bare();
-        assert_eq!(lisp.eval("(<= 1 2)").unwrap(), ":true");
-        assert_eq!(lisp.eval("(<= 1 1)").unwrap(), ":true");
-        assert_eq!(lisp.eval("(<= 2 1)").unwrap(), ":false");
+        assert_eq!(lisp.eval("(<= 1 2)").unwrap(), "true");
+        assert_eq!(lisp.eval("(<= 1 1)").unwrap(), "true");
+        assert_eq!(lisp.eval("(<= 2 1)").unwrap(), "false");
     }
 
     #[test]
     fn test_ge_operator() {
         let mut lisp = new_bare();
-        assert_eq!(lisp.eval("(>= 2 1)").unwrap(), ":true");
-        assert_eq!(lisp.eval("(>= 1 1)").unwrap(), ":true");
-        assert_eq!(lisp.eval("(>= 1 2)").unwrap(), ":false");
+        assert_eq!(lisp.eval("(>= 2 1)").unwrap(), "true");
+        assert_eq!(lisp.eval("(>= 1 1)").unwrap(), "true");
+        assert_eq!(lisp.eval("(>= 1 2)").unwrap(), "false");
+    }
+
+    // ============================================================================
+    // Polymorphic Equality (= / !=) over non-int types
+    //
+    // `=`/`!=` dispatch to runtime_equals for any operand that isn't statically
+    // Int. Covers scalars, collections (structural), cross-type, and nesting.
+    // ============================================================================
+
+    #[test]
+    fn test_eq_int_fast_path() {
+        // both operands statically Int -> fast native compare (no runtime_equals)
+        let mut lisp = new_bare();
+        assert_eq!(lisp.eval("(= 1 1)").unwrap(), "true");
+        assert_eq!(lisp.eval("(= 1 2)").unwrap(), "false");
+        assert_eq!(lisp.eval("(!= 1 2)").unwrap(), "true");
+        assert_eq!(lisp.eval("(!= 1 1)").unwrap(), "false");
+    }
+
+    #[test]
+    fn test_eq_keywords() {
+        let mut lisp = new_bare();
+        assert_eq!(lisp.eval("(= :a :a)").unwrap(), "true");
+        assert_eq!(lisp.eval("(= :a :b)").unwrap(), "false");
+    }
+
+    #[test]
+    fn test_eq_strings() {
+        let mut lisp = new_bare();
+        assert_eq!(lisp.eval("(= \"a\" \"a\")").unwrap(), "true");
+        assert_eq!(lisp.eval("(= \"a\" \"b\")").unwrap(), "false");
+    }
+
+    #[test]
+    fn test_eq_symbols() {
+        let mut lisp = new_bare();
+        assert_eq!(lisp.eval("(= 'a 'a)").unwrap(), "true");
+        assert_eq!(lisp.eval("(= 'a 'b)").unwrap(), "false");
+    }
+
+    #[test]
+    fn test_eq_bools() {
+        let mut lisp = new_bare();
+        assert_eq!(lisp.eval("(= true true)").unwrap(), "true");
+        assert_eq!(lisp.eval("(= true false)").unwrap(), "false");
+        assert_eq!(lisp.eval("(= false false)").unwrap(), "true");
+    }
+
+    #[test]
+    fn test_eq_nil() {
+        let mut lisp = new_bare();
+        assert_eq!(lisp.eval("(= nil nil)").unwrap(), "true");
+    }
+
+    #[test]
+    fn test_eq_distinguishes_types() {
+        // different tags are never equal (no scalar collisions, nil/false/0 distinct)
+        let mut lisp = new_bare();
+        assert_eq!(lisp.eval("(= 'a \"a\")").unwrap(), "false");  // symbol vs string
+        assert_eq!(lisp.eval("(= :a \"a\")").unwrap(), "false");  // keyword vs string
+        assert_eq!(lisp.eval("(= true 1)").unwrap(), "false");    // bool vs int
+        assert_eq!(lisp.eval("(= nil false)").unwrap(), "false"); // nil vs false
+        assert_eq!(lisp.eval("(= nil 0)").unwrap(), "false");     // nil vs int
+        assert_eq!(lisp.eval("(= :a [1 2 3])").unwrap(), "false"); // keyword vs vector
+    }
+
+    #[test]
+    fn test_eq_lists() {
+        let mut lisp = new_bare();
+        assert_eq!(lisp.eval("(= (list 1 2 3) (list 1 2 3))").unwrap(), "true");
+        assert_eq!(lisp.eval("(= (list 1 2 3) (list 1 9 3))").unwrap(), "false");
+        // a prefix of b is not equal (regression guard, both directions)
+        assert_eq!(lisp.eval("(= (list 1 2) (list 1 2 3))").unwrap(), "false");
+        assert_eq!(lisp.eval("(= (list 1 2 3) (list 1 2))").unwrap(), "false");
+    }
+
+    #[test]
+    fn test_eq_vectors() {
+        let mut lisp = new_bare();
+        assert_eq!(lisp.eval("(= [1 2 3] [1 2 3])").unwrap(), "true");
+        assert_eq!(lisp.eval("(= [1 2 3] [1 2 4])").unwrap(), "false");
+        assert_eq!(lisp.eval("(= [1 2 3] [1 2 3 4])").unwrap(), "false"); // length differs
+    }
+
+    #[test]
+    fn test_eq_sets() {
+        // structural, order-independent
+        let mut lisp = new_bare();
+        assert_eq!(lisp.eval("(= #{1 2 3} #{3 2 1})").unwrap(), "true");
+        assert_eq!(lisp.eval("(= #{1 2} #{1 3})").unwrap(), "false");
+    }
+
+    #[test]
+    fn test_eq_maps() {
+        let mut lisp = new_bare();
+        assert_eq!(lisp.eval("(= {:a 1 :b 2} {:b 2 :a 1})").unwrap(), "true"); // order-independent
+        assert_eq!(lisp.eval("(= {:a 1} {:a 2})").unwrap(), "false");          // differing value
+        assert_eq!(lisp.eval("(= {:a 1} {:a 1 :b 2})").unwrap(), "false");     // differing size
+    }
+
+    #[test]
+    fn test_eq_nested_collections() {
+        let mut lisp = new_bare();
+        assert_eq!(lisp.eval("(= [1 2 3 {:a 1}] [1 2 3 {:a 1}])").unwrap(), "true");
+        assert_eq!(lisp.eval("(= [1 2 3 {:a 1}] [1 2 3 {:a 2}])").unwrap(), "false");
+        assert_eq!(lisp.eval("(= {:a [1 2]} {:a [1 2]})").unwrap(), "true");
+    }
+
+    #[test]
+    fn test_eq_across_repl_lines() {
+        // operand pulled from a global defined on an earlier line
+        let mut lisp = new_bare();
+        assert_eq!(lisp.eval("(def x :a)").unwrap(), ":a");
+        assert_eq!(lisp.eval("(def y 42)").unwrap(), "42");
+        assert_eq!(lisp.eval("(= :a x)").unwrap(), "true");
+        assert_eq!(lisp.eval("(= :a y)").unwrap(), "false");
+    }
+
+    #[test]
+    fn test_ne_polymorphic() {
+        let mut lisp = new_bare();
+        assert_eq!(lisp.eval("(!= :a :b)").unwrap(), "true");
+        assert_eq!(lisp.eval("(!= :a :a)").unwrap(), "false");
+        assert_eq!(lisp.eval("(!= [1 2] [1 3])").unwrap(), "true");
+        assert_eq!(lisp.eval("(!= [1 2] [1 2])").unwrap(), "false");
     }
 
     // ============================================================================
@@ -261,12 +386,12 @@ mod codegen_test {
 
     #[test]
     fn test_truthy_false_is_falsy() {
-        assert_result("(if :false 1 2)", "2");
+        assert_result("(if false 1 2)", "2");
     }
 
     #[test]
     fn test_truthy_true_is_truthy() {
-        assert_result("(if :true 1 2)", "1");
+        assert_result("(if true 1 2)", "1");
     }
 
     #[test]
@@ -317,12 +442,12 @@ mod codegen_test {
 
     #[test]
     fn test_do_in_if_branch() {
-        assert_result("(if :true (do 1 2 42) 0)", "42");
+        assert_result("(if true (do 1 2 42) 0)", "42");
     }
 
     #[test]
     fn test_do_in_if_else() {
-        assert_result("(if :false (do 1 2) (do 3 4 99))", "99");
+        assert_result("(if false (do 1 2) (do 3 4 99))", "99");
     }
 
     #[test]
@@ -482,12 +607,12 @@ mod codegen_test {
 
     #[test]
     fn test_prelude_any() {
-        assert_eq!(new_lisp().eval("(any (fn [x] (> x 3)) (list 1 2 3 4 5))").unwrap(), ":true");
+        assert_eq!(new_lisp().eval("(any (fn [x] (> x 3)) (list 1 2 3 4 5))").unwrap(), "true");
     }
 
     #[test]
     fn test_prelude_all() {
-        assert_eq!(new_lisp().eval("(all (fn [x] (> x 0)) (list 1 2 3))").unwrap(), ":true");
+        assert_eq!(new_lisp().eval("(all (fn [x] (> x 0)) (list 1 2 3))").unwrap(), "true");
     }
 
     #[test]
@@ -599,7 +724,7 @@ mod codegen_test {
         assert_result(
             "(def inc (fn [x] (+ x 1))) \
              (def dec (fn [x] (- x 1))) \
-             (def f (if :true inc dec)) \
+             (def f (if true inc dec)) \
              (f 10)",
             "11",
         );
@@ -610,7 +735,7 @@ mod codegen_test {
         assert_result(
             "(def inc (fn [x] (+ x 1))) \
              (def dec (fn [x] (- x 1))) \
-             (def f (if :false inc dec)) \
+             (def f (if false inc dec)) \
              (f 10)",
             "9",
         );
@@ -646,7 +771,7 @@ mod codegen_test {
             "(def inc (fn [x] (+ x 1))) \
              (def dec (fn [x] (- x 1))) \
              (def pick (fn [flag] (if flag inc dec))) \
-             ((pick :true) 41)"
+             ((pick true) 41)"
         ).expect("failed to parse");
         let tantalisp_ptr = std::ptr::null_mut();
         let result = codegen.repl_compile(tantalisp_ptr);
@@ -743,12 +868,12 @@ mod codegen_test {
 
     #[test]
     fn test_map_contains() {
-        assert_result("(contains? {1 10 2 20} 1)", ":true");
+        assert_result("(contains? {1 10 2 20} 1)", "true");
     }
 
     #[test]
     fn test_map_contains_missing() {
-        assert_result("(contains? {1 10 2 20} 99)", ":false");
+        assert_result("(contains? {1 10 2 20} 99)", "false");
     }
 
     #[test]
@@ -771,12 +896,12 @@ mod codegen_test {
 
     #[test]
     fn test_set_contains() {
-        assert_result("(contains? #{1 2 3} 2)", ":true");
+        assert_result("(contains? #{1 2 3} 2)", "true");
     }
 
     #[test]
     fn test_set_contains_missing() {
-        assert_result("(contains? #{1 2 3} 99)", ":false");
+        assert_result("(contains? #{1 2 3} 99)", "false");
     }
 
     #[test]
@@ -868,27 +993,27 @@ mod codegen_test {
 
     #[test]
     fn test_poly_contains_vector() {
-        assert_result("(contains? [10 20 30] 1)", ":true");
+        assert_result("(contains? [10 20 30] 1)", "true");
     }
 
     #[test]
     fn test_poly_contains_map() {
-        assert_result("(contains? {1 10 2 20} 2)", ":true");
+        assert_result("(contains? {1 10 2 20} 2)", "true");
     }
 
     #[test]
     fn test_poly_empty_nil() {
-        assert_result("(empty? '())", ":true");
+        assert_result("(empty? '())", "true");
     }
 
     #[test]
     fn test_poly_empty_vector() {
-        assert_result("(empty? [])", ":true");
+        assert_result("(empty? [])", "true");
     }
 
     #[test]
     fn test_poly_empty_nonempty() {
-        assert_result("(empty? [1 2 3])", ":false");
+        assert_result("(empty? [1 2 3])", "false");
     }
 
     #[test]
@@ -1043,7 +1168,7 @@ mod codegen_test {
     #[test]
     fn test_empty_map_is_truthy() {
         // Empty map {} is truthy (it's a map, not nil) but empty? returns true
-        assert_result("(empty? {})", ":true");
+        assert_result("(empty? {})", "true");
     }
 
     #[test]
@@ -1100,27 +1225,27 @@ mod codegen_test {
 
     #[test]
     fn test_poly_empty_string() {
-        assert_result(r#"(empty? "")"#, ":true");
+        assert_result(r#"(empty? "")"#, "true");
     }
 
     #[test]
     fn test_poly_empty_nonempty_string() {
-        assert_result(r#"(empty? "abc")"#, ":false");
+        assert_result(r#"(empty? "abc")"#, "false");
     }
 
     #[test]
     fn test_poly_empty_list() {
-        assert_result("(empty? (list 1))", ":false");
+        assert_result("(empty? (list 1))", "false");
     }
 
     #[test]
     fn test_poly_empty_empty_list() {
-        assert_result("(empty? '())", ":true");
+        assert_result("(empty? '())", "true");
     }
 
     #[test]
     fn test_poly_empty_set() {
-        assert_result("(empty? #{})", ":true");
+        assert_result("(empty? #{})", "true");
     }
 
     #[test]
@@ -1137,4 +1262,198 @@ mod codegen_test {
     fn test_count_empty_string() {
         assert_result(r#"(count "")"#, "0");
     }
+
+    // ============================================================================
+    // Type Annotations (`name@Type`) — end-to-end: source → result.
+    //
+    // We can't assert the *inferred types* from here, only observable behavior:
+    // (1) annotated forms produce correct values (via the elide / Unbox / Box
+    //     lowering in TypeApplicator::lower_type_asserts), and
+    // (2) inconsistent annotations and call-args are rejected at *compile time*
+    //     (the TypeAssert `meet` in inference + the get_or_create_clone `meet`),
+    //     never reaching codegen.
+    //
+    // NOTE: only the `name@Type` binding form is wired (fn params, let bindings).
+    // Inline expression asserts `(@ expr Type)` are not parser-supported yet.
+    // ============================================================================
+
+    #[test]
+    fn test_annot_param_single() {
+        // Annotated param on an inline lambda, called on the same form.
+        assert_result("((fn [x@Int] (+ x 1)) 41)", "42");
+    }
+
+    #[test]
+    fn test_annot_param_multi() {
+        assert_result("((fn [a@Int b@Int] (+ a b)) 3 4)", "7");
+    }
+
+    #[test]
+    fn test_annot_def_then_call_persists() {
+        // Annotated named function defined, then called on later evals (the
+        // asm.js-style param-annotation workflow: no call site needed to type it).
+        let mut lisp = new_bare();
+        lisp.eval("(def inc (fn [x@Int] (+ x 1)))").unwrap();
+        assert_eq!(lisp.eval("(inc 5)").unwrap(), "6");
+        assert_eq!(lisp.eval("(inc 100)").unwrap(), "101");
+    }
+
+    #[test]
+    fn test_annot_let_scalar_elide() {
+        // value already Int, assert Int → representation-preserving elide path.
+        assert_result("(let [x@Int 5] (+ x 1))", "6");
+    }
+
+    #[test]
+    fn test_annot_let_string_elide() {
+        // value already String (pointer), assert String → elide (both pointers).
+        assert_result(r#"(let [s@String "hi"] s)"#, "hi");
+    }
+
+    #[test]
+    fn test_annot_let_binding_on_call_result() {
+        // Annotated binding whose init is a function-call result (boxed at the
+        // call boundary). Exercises the annotation lowering on a non-literal init.
+        let mut lisp = new_bare();
+        lisp.eval("(def pick (fn [a b] (if (< a 0) a b)))").unwrap();
+        assert_eq!(lisp.eval("(let [x@Int (pick 3 7)] (+ x 100))").unwrap(), "107");
+    }
+
+    #[test]
+    fn test_annot_contradiction_let_binding() {
+        // String value bound to an @Int slot → caught at compile time by the
+        // TypeAssert `meet` in inference (does NOT reach codegen). Fresh instance:
+        // a compile error poisons the REPL compilation_state.
+        let err = new_bare().eval(r#"(let [x@Int "42"] x)"#).unwrap_err().to_string();
+        assert!(err.contains("Type assertion conflict"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn test_annot_contradiction_call_arg_inline() {
+        // Annotated param called with a String literal → get_or_create_clone `meet`
+        // (declared Int vs call-site String = Bottom) rejects it at compile time.
+        let err = new_bare().eval(r#"((fn [x@Int] x) "hello")"#).unwrap_err().to_string();
+        assert!(err.contains("cannot be called with"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn test_annot_contradiction_call_arg_named() {
+        // Same contradiction, but through a named function across evals.
+        let mut lisp = new_bare();
+        lisp.eval("(def f (fn [x@Int] x))").unwrap();
+        let err = lisp.eval(r#"(f "hello")"#).unwrap_err().to_string();
+        assert!(err.contains("cannot be called with"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn test_annot_contradiction_boxed_union_result() {
+        // The init is a call whose static type is a boxed union (if returns Int
+        // OR String) → `meet(BoxedLispVal, Int) = Bottom` rejects the @Int binding
+        // at compile time. Exercises the `meet` on a NON-literal, boxed value.
+        let mut lisp = new_bare();
+        lisp.eval(r#"(def gimme (fn [b] (if b 7 "nope")))"#).unwrap();
+        let err = lisp.eval("(let [x@Int (gimme false)] (+ x 1))").unwrap_err().to_string();
+        assert!(err.contains("Type assertion conflict"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn test_annot_contradiction_global_string() {
+        // A global holding a String, bound to an @Int slot → the LoadGlobal type
+        // (String) meets Int to Bottom at compile time.
+        let mut lisp = new_bare();
+        lisp.eval(r#"(def g "hello")"#).unwrap();
+        let err = lisp.eval("(let [x@Int g] (+ x 1))").unwrap_err().to_string();
+        assert!(err.contains("Type assertion conflict"), "unexpected error: {err}");
+    }
+
+    // ---- prefix `(@ expr Type)` surface ----
+    // The tests above all spell annotations with the `name@Type` sugar. These
+    // compile the explicit form the sugar desugars to, end-to-end. Reader-level
+    // equivalence is pinned in `parser.rs`; these assert the whole pipeline
+    // (reader → ir_builder → inference → codegen) treats the two the same.
+
+    #[test]
+    fn test_annot_prefix_param_binding() {
+        // (fn [(@ x Int)] ...) — annotated param, prefix spelling.
+        assert_result("((fn [(@ x Int)] (+ x 1)) 41)", "42");
+    }
+
+    #[test]
+    fn test_annot_prefix_param_multi() {
+        assert_result("((fn [(@ a Int) (@ b Int)] (+ a b)) 3 4)", "7");
+    }
+
+    #[test]
+    fn test_annot_prefix_param_mixed_with_sugar() {
+        // Both surfaces in one param vector — they lower to the same shape, so
+        // mixing them is meaningless to everything downstream of the reader.
+        assert_result("((fn [(@ a Int) b@Int] (+ a b)) 3 4)", "7");
+    }
+
+    #[test]
+    fn test_annot_prefix_let_binding() {
+        assert_result("(let [(@ x Int) 5] (+ x 1))", "6");
+    }
+
+    #[test]
+    fn test_annot_prefix_let_string() {
+        assert_result(r#"(let [(@ s String) "hi"] s)"#, "hi");
+    }
+
+    #[test]
+    fn test_annot_prefix_def_then_call_persists() {
+        // Prefix twin of test_annot_def_then_call_persists: an annotated param
+        // types the function with no call site, across evals.
+        let mut lisp = new_bare();
+        lisp.eval("(def inc (fn [(@ x Int)] (+ x 1)))").unwrap();
+        assert_eq!(lisp.eval("(inc 5)").unwrap(), "6");
+        assert_eq!(lisp.eval("(inc 100)").unwrap(), "101");
+    }
+
+    #[test]
+    fn test_annot_prefix_inline_on_literal() {
+        // `(@ 5 Int)` in expression position — unreachable via the sugar, which
+        // only annotates symbols. Lowers through lower_list's `@`-head arm.
+        assert_result("(@ 5 Int)", "5");
+        assert_result("(+ (@ 5 Int) 1)", "6");
+    }
+
+    #[test]
+    fn test_annot_prefix_inline_on_call_result() {
+        // Annotation on a computed, boxed value — the case the sugar can't spell.
+        let mut lisp = new_bare();
+        lisp.eval("(def pick (fn [a b] (if (< a 0) a b)))").unwrap();
+        assert_eq!(lisp.eval("(+ (@ (pick 3 7) Int) 100)").unwrap(), "107");
+    }
+
+    #[test]
+    fn test_annot_prefix_contradiction_let_binding() {
+        // Contradictions are caught identically whichever surface spells them
+        // (compare test_annot_contradiction_let_binding). Fresh instance: a
+        // compile error poisons the REPL compilation_state.
+        let err = new_bare().eval(r#"(let [(@ x Int) "42"] x)"#).unwrap_err().to_string();
+        assert!(err.contains("Type assertion conflict"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn test_annot_prefix_contradiction_inline_literal() {
+        // (@ "42" Int) — the inline form's own contradiction path.
+        let err = new_bare().eval(r#"(@ "42" Int)"#).unwrap_err().to_string();
+        assert!(err.contains("Type assertion conflict"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn test_annot_prefix_contradiction_call_arg() {
+        let err = new_bare().eval(r#"((fn [(@ x Int)] x) "hello")"#).unwrap_err().to_string();
+        assert!(err.contains("cannot be called with"), "unexpected error: {err}");
+    }
+
+    // NOTE on the runtime tag-trap (lisp_val_check_tag → type_assert_error_handler):
+    // it is a *backstop* for a value that is statically `Type::Any` yet non-Int at
+    // runtime. Because `meet` rejects every statically-known mismatch above at
+    // compile time (String/BoxedLispVal/Union vs Int all = Bottom), and inference
+    // rarely leaves a genuinely-`Any` value that turns out non-Int, the trap is not
+    // reachable from ordinary source here — so there's no e2e test for its message.
+    // The happy path (correct unboxes never trapping) is covered by the entire
+    // arithmetic/list/HOF suite, which unboxes constantly.
 }
