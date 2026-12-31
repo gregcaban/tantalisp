@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use anyhow::{anyhow, bail, Result};
 use crate::ir::compilation_state::CompilationState;
-use crate::ir::special_forms::{is_aget, is_alength, is_array, is_aset, is_at_op, is_def, is_defmacro, is_defprotocol, is_defsum, is_deftype, is_do, is_extend_type, is_fn, is_if, is_in_ns, is_let, is_make_array, is_match, is_new, is_nil, is_prim_op, is_quote, is_satisfies, is_special_form};
+use crate::ir::special_forms::{is_aget, is_alength, is_array, is_aset, is_at_op, is_def, is_defmacro, is_defprotocol, is_defsum, is_deftype, is_do, is_extend_type, is_fn, is_if, is_in_ns, is_let, is_make_array, is_match, is_new, is_nil, is_prim_op, is_quote, is_satisfies, is_special_form, is_inferred_type, is_fn_type};
 use crate::ir::type_applicator::{coerce, CoerceAction};
 use crate::ir::type_reader::read_type_in_scope;
 use crate::ir::ir_types::{Rep, TypeId, TypeRep};
@@ -10,10 +10,16 @@ use crate::{ir::{instructions::Terminator, ir_types::{Constant, SsaId, SymbolId}
 use crate::ir::namespaces::{CORE_NAMESPACE_NAME, Namespaces, TypeDef};
 use crate::ir::method_table::{MethodEntry, MethodKind, MethodSignature};
 use super::{
-    instructions::{BasicBlock, Function, Instruction},
+    instructions::{BasicBlock, Function, InferredField, Instruction},
     ir_types::{BlockId, FunctionId, Operator, Type, TypedValue},
 };
 
+
+/// A bare keyword S-expression — the building block of the `fn-type` /
+/// `inferred-type` report data.
+fn kw(name: &str) -> SExpr {
+    SExpr::Keyword(String::new(), name.to_string())
+}
 
 pub struct FunctionIrBuilder {
     next_block_id: u32,
@@ -252,7 +258,7 @@ impl<'n> IrLoweringContext<'n> {
 
     fn lower_list(&mut self, items:&[SExpr]) -> Result<SsaId> {
         match items {
-            [] => self.emit_nil(),
+            [] => self.emit_empty_list(),
             [e, SExpr::Symbol(_, ns_name)] if is_in_ns(e) => self.emit_in_ns(ns_name),
             [op, e, ty] if is_at_op(op) => {
                 let id = self.lower_expr(e)?;
@@ -336,6 +342,14 @@ impl<'n> IrLoweringContext<'n> {
                 self.lower_satisfies(proto_form, val_e),
             [e, ..] if is_satisfies(e) =>
                 bail!("satisfies?: expected (satisfies? Protocol value), found {}", SExpr::List(items.to_vec())),
+            // (inferred-type e) — static type + rep of `e`, resolved after inference.
+            [e, val_e] if is_inferred_type(e) => self.lower_inferred_type(val_e),
+            [e, ..] if is_inferred_type(e) =>
+                bail!("inferred-type: expected (inferred-type expr), found {}", SExpr::List(items.to_vec())),
+            // (fn-type f) — the compiled picture of a def'd function, as data.
+            [e, sym_e] if is_fn_type(e) => self.lower_fn_type(sym_e),
+            [e, ..] if is_fn_type(e) =>
+                bail!("fn-type: expected (fn-type function-name), found {}", SExpr::List(items.to_vec())),
             // ---- Native arrays (native-arrays.md Phase A) ----
             [e, ty_form, len_e] if is_make_array(e) => {
                 let elem = self.extract_array_elem_type(ty_form)?;
@@ -506,7 +520,7 @@ impl<'n> IrLoweringContext<'n> {
 
     fn emit_quoted(&mut self, e: &SExpr) -> Result<SsaId> {
          match e {
-                SExpr::List(xs) if xs.is_empty() => self.emit_nil(),
+                SExpr::List(xs) if xs.is_empty() => self.emit_empty_list(),
                 SExpr::List(xs) => {
                     let quoted_xs: Vec<SExpr> = xs.iter()
                         .map(|x| SExpr::quoted(x.clone()))
@@ -1077,6 +1091,248 @@ impl<'n> IrLoweringContext<'n> {
     /// explicit type arguments are accepted and ignored — membership is per
     /// protocol, and the bound arguments a registration carries are inference
     /// information, not part of the runtime question.
+    /// `(inferred-type e)` — emit the operand, then a `InferredType` placeholder whose
+    /// dest is already the `String` the answer will be. The answer itself is
+    /// not knowable here: inference has not run, and the same source lowers
+    /// into every specialized clone with a different one. `TypeApplicator`
+    /// fills it in per clone.
+    fn lower_inferred_type(&mut self, val_e: &SExpr) -> Result<SsaId> {
+        let value = self.lower_expr(val_e)?;
+        // The ANSWER is data — `{:type "Int" :rep :Native}` — so it composes
+        // with `get` instead of only printing, the same reason `(type x)`
+        // answers a keyword. Only the two LEAVES are deferred to the
+        // applicator; the map around them is built here, which keeps that
+        // rewrite a 1:1 instruction replacement.
+        let k_type = self.emit_constant(Type::Any, Constant::Keyword("type".to_string()))?;
+        let v_type = self.emit_inferred_field(value, InferredField::Type, Type::String)?;
+        let k_rep = self.emit_constant(Type::Any, Constant::Keyword("rep".to_string()))?;
+        let v_rep = self.emit_inferred_field(value, InferredField::Rep, Type::Any)?;
+
+        let elements = vec![k_type, v_type, k_rep, v_rep];
+        let dest = self.builder.fresh_ssa(
+            &mut self.compilation_state.next_ssa_id,
+            Type::map(Type::Any, Type::Any));
+        let dest_id = dest.id;
+        let bb = self.current_block()?;
+        bb.emit(Instruction::MakeMap { dest, elements });
+        Ok(dest_id)
+    }
+
+    /// One deferred leaf of `(inferred-type e)` — see `InferredField`.
+    fn emit_inferred_field(&mut self, value: SsaId, field: InferredField, ty: Type)
+        -> Result<SsaId> {
+        let dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, ty);
+        let dest_id = dest.id;
+        let bb = self.current_block()?;
+        bb.emit(Instruction::InferredType { dest, value, field });
+        Ok(dest_id)
+    }
+
+    /// `(fn-type f)` — the compiled picture of a def'd function, as DATA.
+    ///
+    /// Unlike `(inferred-type e)` this needs no deferral: everything it
+    /// reports is already in `CompilationState` by the time this line is
+    /// lowered, because `f` was def'd (and specialized) on an earlier form.
+    /// So it resolves here and lowers as an ordinary map literal.
+    ///
+    /// The point of it is the `:self-calls` counts. Both reverted `bake_for`
+    /// attempts regressed fib from 2.4 ms to 413 ms by turning a `DirectCall`
+    /// self-call into runtime dispatch, and BOTH were caught only by the
+    /// benchmark suite, late. `(get-in (fn-type fib) [… :self-calls :direct])`
+    /// makes that a unit test.
+    fn lower_fn_type(&mut self, sym_e: &SExpr) -> Result<SsaId> {
+        let SExpr::Symbol(ns, sym) = sym_e else {
+            bail!("fn-type: expected a function NAME, found {sym_e}");
+        };
+        let sym_id = self.resolve_symbol(ns, sym)
+            .map_err(|e| anyhow!("fn-type: unknown name '{sym}' ({e})"))?;
+        let fid = self.compilation_state.lookup_global_binding(&sym_id)
+            .and_then(|b| b.function_id)
+            .ok_or_else(|| anyhow!("fn-type: '{sym}' is not a function"))?;
+        let original = self.compilation_state.original_of(fid);
+
+        // Every clone of this original, ordered so the answer is stable —
+        // `specialization_cache` is a HashMap, and a report that reshuffles
+        // between runs cannot be asserted on.
+        let mut specs: Vec<(String, Vec<Type>, FunctionId)> = self.compilation_state
+            .specialization_cache.iter()
+            .filter(|(k, _)| k.func() == original)
+            .map(|(k, cid)| (format!("{:?}", k.abi()), k.param_types().to_vec(), *cid))
+            .collect();
+        specs.sort_by(|a, b| {
+            let key = |x: &(String, Vec<Type>, FunctionId)| (
+                x.0.clone(),
+                x.1.iter().map(|t| format!("{t}")).collect::<Vec<_>>().join(","),
+            );
+            key(a).cmp(&key(b))
+        });
+
+        let spec_entries: Vec<SExpr> = specs.iter()
+            .map(|(abi, _, cid)| self.fn_type_entry(*cid, original, sym_id, Some(abi)))
+            .collect::<Result<_>>()?;
+
+        // A protocol/operator method NAME binds to its synthesized STUB, whose
+        // body is one MethodCall. The `extend-type` impls are separate
+        // functions with no global binding, so without this they are
+        // unreachable by name — and the impl side is exactly where the
+        // boxed<->native dispatch boundary lives, i.e. the seam
+        // `one-abi-source-of-truth.md` fix (b) moves into the IR. A corpus
+        // that could not see it would be blind to the thing it is meant to
+        // pin.
+        let impls = self.fn_type_impls(ns, sym, sym_id)?;
+
+        let report = SExpr::Map(vec![
+            (kw("name"), kw(sym)),
+            (kw("original"), self.fn_type_entry(original, original, sym_id, None)?),
+            (kw("specializations"), SExpr::Vector(spec_entries)),
+            (kw("impls"), SExpr::Vector(impls)),
+        ]);
+        self.lower_expr(&report)
+    }
+
+    /// The `extend-type` rows behind a protocol/operator method name. Empty
+    /// for an ordinary function, so the key is always present and a corpus
+    /// assertion never has to branch on the kind of thing it is looking at.
+    fn fn_type_impls(&self, ns: &str, sym: &str, sym_id: SymbolId) -> Result<Vec<SExpr>> {
+        use crate::ir::method_table::MethodBody;
+        let Some((_, entry)) = self.namespaces.resolve_method(ns, sym) else {
+            return Ok(vec![]);
+        };
+        // Sorted by dispatch types: `impls` is resolution-ordered, which is a
+        // fact about most-specific-wins, not a stable reporting order.
+        let mut rows: Vec<(String, &crate::ir::method_table::MethodImpl)> = entry.impls.iter()
+            .map(|m| (m.dispatch.iter().map(|t| format!("{t}")).collect::<Vec<_>>().join(","), m))
+            .collect();
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut out = Vec::with_capacity(rows.len());
+        for (_, m) in rows {
+            let dispatch = SExpr::Vector(m.dispatch.iter()
+                .map(|t| SExpr::String(self.namespaces.display_type(t)))
+                .collect());
+            let mut fields = vec![
+                (kw("dispatch"), dispatch),
+                (kw("declared-returns"), self.type_rep_map(&m.return_type.ty, m.return_type.rep)),
+            ];
+            match &m.body {
+                // A builtin row — no function to report, and the operator's
+                // own typing rule is authoritative rather than any recorded
+                // per-tuple return.
+                MethodBody::Intrinsic(op) => fields.push((kw("intrinsic"), kw(&format!("{op:?}")))),
+                MethodBody::Function(fid) => {
+                    let fid = *fid;
+                    fields.push((kw("original"), self.fn_type_entry(fid, fid, sym_id, None)?));
+                    let mut specs: Vec<(String, FunctionId)> = self.compilation_state
+                        .specialization_cache.iter()
+                        .filter(|(k, _)| k.func() == fid)
+                        .map(|(k, cid)| (format!("{:?}|{}", k.abi(),
+                            k.param_types().iter().map(|t| format!("{t}"))
+                                .collect::<Vec<_>>().join(",")), *cid))
+                        .collect();
+                    specs.sort_by(|a, b| a.0.cmp(&b.0));
+                    let entries: Vec<SExpr> = specs.iter()
+                        .map(|(tag, cid)| {
+                            let abi = tag.split('|').next().unwrap_or("");
+                            self.fn_type_entry(*cid, fid, sym_id, Some(abi))
+                        })
+                        .collect::<Result<_>>()?;
+                    fields.push((kw("specializations"), SExpr::Vector(entries)));
+                }
+            }
+            out.push(SExpr::Map(fields));
+        }
+        Ok(out)
+    }
+
+    /// One function's row in a `(fn-type f)` report.
+    fn fn_type_entry(&self, fid: FunctionId, original: FunctionId, own_sym: SymbolId,
+        abi: Option<&str>) -> Result<SExpr> {
+        let f = self.compilation_state.functions.get(&fid)
+            .ok_or_else(|| anyhow!("fn-type: function {fid:?} vanished"))?;
+
+        let params: Vec<SExpr> = f.params.iter()
+            .map(|p| self.type_rep_map(&p.ty.ty, p.ty.rep))
+            .collect();
+
+        // `Function` stores the return as a BARE `Type` while params carry a
+        // full `TypeRep`, so the return's rep is not recorded anywhere — it is
+        // re-derived at codegen from `Rep::canonical`, which is also what
+        // `compute_fn_signature` uses. Reporting the same derivation is
+        // honest about what the signature will say; it is NOT a promise that
+        // the terminator agrees, which nothing currently enforces.
+        let returns = self.type_rep_map(&f.return_type, Rep::canonical(&f.return_type));
+
+        // An indirect call is a SELF-call only when its callee SSA came from
+        // a `LoadGlobal` of this function's OWN name. Counting every `Call`
+        // as an indirect self-call is wrong the moment a function takes a
+        // function argument — `(fn [f x] (f (f x)))` has two indirect calls
+        // and zero self-calls, and reporting those as self-calls would make
+        // the bake_for detector fire on a HOF that never regressed.
+        let mut self_globals: HashSet<SsaId> = HashSet::new();
+        for bb in &f.blocks {
+            for i in &bb.instructions {
+                if let Instruction::LoadGlobal { dest, sym_id, .. } = i {
+                    if *sym_id == own_sym { self_globals.insert(dest.id); }
+                }
+            }
+        }
+
+        let (mut sd, mut si) = (0i64, 0i64);          // self-calls
+        let (mut cd, mut ci, mut cm) = (0i64, 0i64, 0i64);  // ALL calls, by kind
+        for bb in &f.blocks {
+            for i in &bb.instructions {
+                match i {
+                    Instruction::DirectCall { func, .. } => {
+                        cd += 1;
+                        if self.compilation_state.original_of(*func) == original { sd += 1; }
+                    }
+                    Instruction::Call { func, .. } => {
+                        ci += 1;
+                        if self_globals.contains(func) { si += 1; }
+                    }
+                    Instruction::MethodCall { .. } => cm += 1,
+                    _ => {}
+                }
+            }
+        }
+
+        let mut fields = vec![
+            (kw("params"), SExpr::Vector(params)),
+            (kw("returns"), returns),
+            // The bake_for detector: `:direct` dropping to 0 is the exact
+            // regression that cost fib 2.4 ms -> 413 ms, twice, caught only
+            // by the benchmark suite.
+            (kw("self-calls"), SExpr::Map(vec![
+                (kw("direct"), SExpr::Int(sd)),
+                (kw("indirect"), SExpr::Int(si)),
+            ])),
+            // Every call in the body by kind — which seam codegen uses, and
+            // so what fix (b) has to keep unchanged. `:method` is an
+            // unresolved protocol dispatch, the seam with the most inline
+            // boxing in codegen today.
+            (kw("calls"), SExpr::Map(vec![
+                (kw("direct"), SExpr::Int(cd)),
+                (kw("indirect"), SExpr::Int(ci)),
+                (kw("method"), SExpr::Int(cm)),
+            ])),
+        ];
+        if let Some(abi) = abi {
+            fields.insert(0, (kw("abi"), kw(abi)));
+        }
+        Ok(SExpr::Map(fields))
+    }
+
+    /// `{:type "Int" :rep :Native}` — the one shape `inferred-type` and
+    /// `fn-type` both answer in. `:type` is a String because static types are
+    /// structured (`List<Int>`, `(Int | Nil)`) and a keyword cannot carry
+    /// that; `:rep` is a keyword because it is a closed two-value set.
+    fn type_rep_map(&self, ty: &Type, rep: Rep) -> SExpr {
+        SExpr::Map(vec![
+            (kw("type"), SExpr::String(self.namespaces.display_type(ty))),
+            (kw("rep"), kw(match rep { Rep::Native => "Native", Rep::Boxed => "Boxed" })),
+        ])
+    }
+
     fn lower_satisfies(&mut self, proto_form: &SExpr, val_e: &SExpr) -> Result<SsaId> {
         let proto_ty = self.extract_type(proto_form)
             .map_err(|e| anyhow!("satisfies?: unknown protocol '{proto_form}' ({e})"))?;
@@ -1610,6 +1866,13 @@ impl<'n> IrLoweringContext<'n> {
         self.emit_constant(Type::list(Type::Bottom), Constant::Nil)
     }
 
+    /// `()` — the empty LIST, not nil. Phase 2 separates them
+    /// (partial-operations-and-optional-types.md §3.2): `(if '() 1 2)` is now
+    /// `1` and `(= '() nil)` is now false, both intended.
+    fn emit_empty_list(&mut self) -> Result<SsaId> {
+        self.emit_constant(Type::list(Type::Bottom), Constant::EmptyList)
+    }
+
     fn emit_type_assert(&mut self, value: SsaId, ty: &Type) -> Result<SsaId> {
         let dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, ty.clone());
         let dest_id = dest.id;
@@ -1714,6 +1977,67 @@ impl<'n> IrLoweringContext<'n> {
             (f_val, f_end_block)
         ] });
         
+        Ok(result_id)
+    }
+
+    /// `(first xs d)` ≡ `(if (empty? s) d (first s))` where `s` is `(seq xs)`,
+    /// built directly on SSA values so it needs no gensym and no `let`.
+    ///
+    /// Both halves go through the method table, so a user `Seqable`/`Seq`
+    /// impl serves them exactly as it serves the bare arity — which is the
+    /// whole reason this is desugared rather than given a dispatch row of its
+    /// own (`Operator::defaulted_arity`).
+    ///
+    /// `d` is lowered by the caller, in the entry block: a call evaluates all
+    /// its arguments, and Clojure's `(nth coll i not-found)` is no different.
+    ///
+    /// The test is `empty?`, NOT the truthiness of `(seq xs)`: `seq` is TOTAL,
+    /// so its result is always truthy and branching on it would take the
+    /// then-arm for an empty collection and trap in `first` — the exact
+    /// behaviour this arity exists to avoid.
+    ///
+    /// With that test, this reads as its own proof: `(first s)` runs only on
+    /// the non-empty arm, so it can never be the call that traps.
+    fn emit_first_with_default(&mut self, ns: &str, coll: SsaId, default: SsaId)
+        -> Result<SsaId> {
+        let coll_ty = self.get_ssa_type(coll)?.ty;
+        let seq_val = self.lower_via_method_table(ns, "seq", vec![coll], &[coll_ty])?
+            .ok_or_else(|| anyhow!("first: core/seq is missing from the method table"))?;
+
+        let truthy_bb = self.builder.fresh_bloc();
+        let falsy_bb = self.builder.fresh_bloc();
+        let merge_bb = self.builder.fresh_bloc();
+
+        let seq_ty0 = self.get_ssa_type(seq_val)?.ty;
+        let is_empty = self.lower_via_method_table(ns, "empty?", vec![seq_val], &[seq_ty0])?
+            .ok_or_else(|| anyhow!("first: core/empty? is missing from the method table"))?;
+
+        // Branches are ordered (empty → default, else → first), so the
+        // TRUTHY arm is the default and the FALSY arm does the read.
+        let entry_bb = self.current_block()?;
+        entry_bb.terminate(Terminator::Branch {
+            condition: is_empty, truthy_block: falsy_bb, falsy_block: truthy_bb });
+
+        self.builder.switch_block(truthy_bb);
+        let seq_ty = self.get_ssa_type(seq_val)?.ty;
+        let t_val = self.lower_via_method_table(ns, "first", vec![seq_val], &[seq_ty])?
+            .ok_or_else(|| anyhow!("first: core/first is missing from the method table"))?;
+        self.current_block()?.terminate(Terminator::Jump { target: merge_bb });
+        let t_end_block = self.builder.current_block;
+
+        self.builder.switch_block(falsy_bb);
+        self.current_block()?.terminate(Terminator::Jump { target: merge_bb });
+        let f_end_block = self.builder.current_block;
+
+        self.builder.switch_block(merge_bb);
+        let phi_type = self.get_ssa_type(t_val)?.ty
+            .join(&self.get_ssa_type(default)?.ty);
+        let result = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, phi_type);
+        let result_id = result.id;
+        self.current_block()?.emit(Instruction::Phi { dest: result, incoming: vec![
+            (t_val, t_end_block),
+            (default, f_end_block),
+        ] });
         Ok(result_id)
     }
 
@@ -2015,6 +2339,21 @@ impl<'n> IrLoweringContext<'n> {
                     }
                     return Ok(acc);
                 }
+                // `(first xs d)` — the defaulted arity, desugared rather
+                // than dispatched. See `Operator::defaulted_arity`: `first`
+                // has real user impls, so an Intrinsic row at arity 2 would
+                // answer for receivers whose arity-1 answer is a Function.
+                // `seeded_operator`, not `intrinsic_core`: core.tlsp's
+                // `(defprotocol (Seq T) (first …))` adoption rebuilds the
+                // rows and clears `intrinsic_core`, so this call would not be
+                // recognised as `first` at all past the prelude.
+                let is_first_with_default = arg_vals.len() == 2 && self.namespaces
+                    .resolve_method(ns, sym)
+                    .and_then(|(_, me)| me.seeded_operator())
+                    .is_some_and(|op| op == Operator::First);
+                if is_first_with_default {
+                    return self.emit_first_with_default(ns, arg_vals[0], arg_vals[1]);
+                }
                 if let Some(id) = self.lower_via_method_table(ns, sym, arg_vals.clone(), &arg_types)? {
                     return Ok(id);
                 }
@@ -2061,7 +2400,14 @@ impl<'n> IrLoweringContext<'n> {
             }
             let rest_elems: Vec<SsaId> = arg_vals.split_off(fixed);
             let rest = if rest_elems.is_empty() {
-                self.emit_nil()?
+                // `()`, not nil. Clojure binds nil for an empty `& xs`, but
+                // that was only expressible here because `Nil` used to be a
+                // subtype of every list; phase 2 made them disjoint, so nil
+                // in a `List<Any>` rest param is now a type ERROR. `()` gives
+                // the same answers to everything that reads it — `(count ())`
+                // is 0, `(cons x ())` is `(x)`, `(seq ())` is nil — and it
+                // makes the declared param type true.
+                self.emit_empty_list()?
             } else {
                 let elem_ty = Type::join_all(
                     rest_elems.iter()

@@ -4,8 +4,8 @@ use crate::ir::compilation_state::{CompilationState, SpecKey};
 use crate::ir::ir_types::SpecAbi;
 use crate::ir::namespaces::{Namespaces, CORE_NAMESPACE_NAME};
 
-use super::instructions::{Function, Instruction, SsaInfo, Terminator};
-use super::ir_types::{BlockId, FunctionId, Rep, SsaId, Type, TypeRep, TypedValue};
+use super::instructions::{Function, InferredField, Instruction, SsaInfo, Terminator};
+use super::ir_types::{BlockId, Constant, FunctionId, Rep, SsaId, Type, TypeRep, TypedValue};
 #[cfg(test)]
 use super::ir_types::Operator;
 
@@ -250,6 +250,304 @@ impl TypeApplicator {
             }
         }
 
+    }
+
+    /// Fix (b), the RESULT half: make the IR say what representation each call
+    /// seam actually DELIVERS, instead of letting codegen reconcile it inline.
+    ///
+    /// `normalize_operand_reps` below covers what an instruction REQUIRES of
+    /// its operands. This covers the other direction, and it is where the bulk
+    /// of `one-abi-source-of-truth.md` group B lived: three seams, each of
+    /// which produces a value in a rep that has nothing to do with the rep the
+    /// dest was inferred at.
+    ///
+    /// | seam | delivers |
+    /// | --- | --- |
+    /// | `Call` (trampoline / `runtime_specialize_and_call`) | always a boxed ptr |
+    /// | `MethodCall` (dynamic dispatch) | always a boxed ptr |
+    /// | `DirectCall` | the CALLEE's return rep — [`TypeRep::of_return`] |
+    ///
+    /// The first two are all-ptr **by construction**: they exist precisely
+    /// because the callee was not statically resolvable, so the ABI is
+    /// `AllBoxed` whatever the callee turns out to be. That is why §4.3's open
+    /// question — "can the IR name a boundary whose callee is unknown until
+    /// runtime?" — needs no new instruction: `Call` and `MethodCall` already
+    /// ARE those boundaries, and their rep is known even though their callee
+    /// is not.
+    ///
+    /// **The rewrite keeps the ORIGINAL dest id and its `TypeRep`**, and gives
+    /// the seam a fresh SSA at the rep it really produces. Nothing downstream
+    /// moves — not a use, not a phi input, not a terminator — so this pass
+    /// cannot perturb the typing that `apply_types` just finished, which is
+    /// the property that makes it safe to run this late.
+    ///
+    /// **What it fixes, with a control.** `(if s (if p true (recur)) false)`
+    /// — a boolean search walk — failed to runtime-specialize with "PHI node
+    /// operands are not the same type", `i1` against the recursive call's
+    /// boxed dest, on the dynamic path only. That is this pass's case exactly:
+    /// the seam delivers `Any^boxed` into a dest inferred `Bool^Native`, and
+    /// codegen had no instruction telling it to reconcile them. Verified by
+    /// running the repro at the previous commit (fails) and here (passes), not
+    /// by assuming the change was responsible.
+    ///
+    /// **Measured, not assumed: 34 fixups across the lib suite**, in both
+    /// directions — `Int`/`Bool`/`Char` arriving boxed into a native dest, and
+    /// one native `Int` arriving into an `Any^boxed` dest. The common paths are
+    /// untouched: a boxed dest coerces `Elide`, and so does a `DirectCall`
+    /// whose dest already sits at the callee's return rep, which is why the ABI
+    /// corpus is byte-identical.
+    ///
+    /// **The landing must be an SSA, not a codegen-invented value.** A seam
+    /// result is owned (+1): `runtime_method_dispatch` passes the callee's
+    /// return value straight through, and a compiled function returns an owned
+    /// reference. An unbox that discards the box needs that box released, and
+    /// `RefCountOptimizer` is keyed on `SsaId`, so it can only place that
+    /// release for a value the IR names. Same argument as
+    /// `normalize_operand_reps` below — refcount correctness, not tidiness.
+    pub fn normalize_seam_results(cs: &mut CompilationState, f: &mut Function) -> Result<()> {
+        struct Fixup {
+            block_idx: usize,
+            instr_idx: usize,
+            seam_dest: TypedValue,
+            landing: Instruction,
+        }
+        let mut fixups: Vec<Fixup> = Vec::new();
+
+        for (block_idx, bb) in f.blocks.iter().enumerate() {
+            for (instr_idx, instr) in bb.instructions.iter().enumerate() {
+                let (dest, delivered) = match instr {
+                    Instruction::Call { dest, .. } | Instruction::MethodCall { dest, .. } =>
+                        (dest, TypeRep::boxed(dest.ty.ty.clone())),
+                    Instruction::DirectCall { dest, func, .. } => {
+                        // A SELF-call must read `f`, not `cs`: `f` is a clone
+                        // held outside the namespace until this pipeline ends,
+                        // and `apply_types` has already finalized its return
+                        // type (and fixed up self-call dests to match), while
+                        // the copy still in `cs.functions` is pre-inference.
+                        let ret = if *func == f.id {
+                            f.return_type.clone()
+                        } else {
+                            match cs.functions.get(func) {
+                                Some(callee) => callee.return_type.clone(),
+                                None => continue,
+                            }
+                        };
+                        (dest, TypeRep::of_return(&ret))
+                    }
+                    _ => continue,
+                };
+
+                // The one resolver, so a seam cannot drift from the decision
+                // `coerce()` makes anywhere else.
+                let action = coerce(&delivered, &dest.ty).with_context(|| format!(
+                    "normalize_seam_results: {} arrives as {delivered} but its dest \
+                     was inferred at {}", dest.id, dest.ty))?;
+                if action == CoerceAction::Elide {
+                    continue;
+                }
+
+                let seam_id = SsaId(cs.next_ssa_id);
+                cs.next_ssa_id += 1;
+                cs.set_ssa_type_and_rep(seam_id, delivered.clone());
+
+                let landing = match action {
+                    CoerceAction::Box =>
+                        Instruction::Box { dest: dest.clone(), value: seam_id },
+                    CoerceAction::UnboxChecked =>
+                        Instruction::Unbox {
+                            dest: dest.clone(),
+                            value: seam_id,
+                            expected_type: dest.ty.ty.clone(),
+                        },
+                    CoerceAction::Coerce { from, to } =>
+                        Instruction::Coerce { dest: dest.clone(), value: seam_id, from, to },
+                    CoerceAction::Elide => unreachable!("elide returned early"),
+                };
+
+                fixups.push(Fixup {
+                    block_idx,
+                    instr_idx,
+                    seam_dest: TypedValue::with_rep(seam_id, delivered),
+                    landing,
+                });
+            }
+        }
+
+        // Reverse order keeps the earlier indices valid while inserting.
+        for fx in fixups.into_iter().rev() {
+            match &mut f.blocks[fx.block_idx].instructions[fx.instr_idx] {
+                Instruction::Call { dest, .. }
+                | Instruction::MethodCall { dest, .. }
+                | Instruction::DirectCall { dest, .. } => *dest = fx.seam_dest,
+                other => unreachable!("fixup index no longer points at a call seam: {other}"),
+            }
+            f.blocks[fx.block_idx].instructions.insert(fx.instr_idx + 1, fx.landing);
+        }
+
+        Ok(())
+    }
+
+    /// Fix (b), first slice: make the IR satisfy the representation each
+    /// instruction REQUIRES of its operands, so codegen only emits what the
+    /// IR says.
+    ///
+    /// `normalize_call_args` already does this for the three CALL seams. This
+    /// is the other half of `one-abi-source-of-truth.md` §4.1: an instruction
+    /// can require a boxed operand without being a call, and `StoreGlobal` is
+    /// the live instance — `(def r (f 1))` where `f` returns `Rep::Native`
+    /// hands `runtime_set_var` a raw `i64` and fails LLVM verification. Both
+    /// ends are individually correct; nothing reconciled them.
+    ///
+    /// **Why here and not in codegen.** `runtime_set_var` increfs its argument
+    /// (it BORROWS), so a box invented inside `emit_store_global` would sit at
+    /// refcount 1 + 1 with nothing to release it: `RefCountOptimizer` is an IR
+    /// pass keyed on `SsaId` and cannot see a value codegen made up. An
+    /// `Instruction::Box` gets its release from the pass whose job that is.
+    /// Refcount correctness is the argument for doing this in the IR — not
+    /// tidiness.
+    ///
+    /// The Box dest keeps the operand's TYPE and changes only its rep
+    /// (`Int^Boxed`, not `Any`). A `def`'d global's recorded type is what the
+    /// next REPL line's `LoadGlobal` reads, so widening it to `Any` here would
+    /// silently de-specialize every later use.
+    pub fn normalize_operand_reps(cs: &mut CompilationState, f: &mut Function) -> Result<()> {
+        /// Which operand slot of an instruction a fixup rewires.
+        enum Slot {
+            StoreGlobalVal,
+            CallArg(usize),
+            MethodArg(usize),
+            PrimOpArg(usize),
+            RecordArg(usize),
+        }
+        struct Fixup {
+            block_idx: usize,
+            instr_idx: usize,
+            slot: Slot,
+            coercion: Instruction,
+            new_val: SsaId,
+        }
+        let mut fixups: Vec<Fixup> = Vec::new();
+
+        for (block_idx, bb) in f.blocks.iter().enumerate() {
+            for (instr_idx, instr) in bb.instructions.iter().enumerate() {
+                // Extend HERE as the remaining boxed-operand sites move off
+                // codegen's inline boxing (`MakeVector`/`MakeMap`/`MakeSet`,
+                // `MakeRecord`, and the map/set primop receivers).
+                let required: Vec<(Slot, SsaId)> = match instr {
+                    Instruction::StoreGlobal { val_id, .. } =>
+                        vec![(Slot::StoreGlobalVal, *val_id)],
+                    // A1/A2 — the two seams whose ABI is all-ptr BY
+                    // CONSTRUCTION, the operand-side mirror of
+                    // `normalize_seam_results`. Dynamic dispatch and the
+                    // trampoline exist precisely because the callee was not
+                    // statically resolvable, so every argument crosses as a
+                    // `*mut LispValLayout` whatever the callee turns out to
+                    // be. `normalize_call_args` cannot cover these: it needs a
+                    // callee's declared param reps, and here there is no
+                    // callee to ask.
+                    Instruction::MethodCall { args, .. } => args.iter().enumerate()
+                        .map(|(i, a)| (Slot::MethodArg(i), *a)).collect(),
+                    Instruction::Call { args, .. } => args.iter().enumerate()
+                        .map(|(i, a)| (Slot::CallArg(i), *a)).collect(),
+                    // The map/set receivers, which hand their operand straight
+                    // to a runtime helper — see `Operator::boxed_arg_slots` for
+                    // why this is its own table and not read off
+                    // `required_arg_types`.
+                    Instruction::PrimOp { op, args, .. } => op.boxed_arg_slots().iter()
+                        .filter_map(|&i| args.get(i).map(|a| (Slot::PrimOpArg(i), *a)))
+                        .collect(),
+                    // A record field slot is a `*mut LispValLayout`, and
+                    // `runtime_record_new` BORROWS the array (it increfs each
+                    // field itself) — so a box invented inside codegen was
+                    // rc 1 + 1 with a single owner: the measured
+                    // one-box-per-native-field leak (92.8 MB at 200k
+                    // records). The IR Box gets its release from
+                    // RefCountOptimizer. Blocked until 2026-08-25 because the
+                    // release it enabled EXPOSED the duplicate-operand double
+                    // release (`(* r r)` = `Mul(%r, %r)` → two Releases at
+                    // one last use), fixed in `insert_ref_count_instr`.
+                    Instruction::MakeRecord { args, .. } => args.iter().enumerate()
+                        .map(|(i, a)| (Slot::RecordArg(i), *a)).collect(),
+                    _ => continue,
+                };
+
+                for (slot, val_id) in required {
+                    let Some(info) = cs.lookup_ssa_info(&val_id) else { continue };
+                    let from = TypeRep { ty: info.ty.clone(), rep: info.rep };
+                    let to = TypeRep::boxed(info.ty.clone());
+
+                    // Consult the one resolver, so this cannot drift from the
+                    // decision `coerce()` makes anywhere else.
+                    match coerce(&from, &to).with_context(|| format!(
+                        "normalize_operand_reps: {val_id} into an instruction \
+                         that requires a boxed operand"))?
+                    {
+                        CoerceAction::Elide => continue,
+                        CoerceAction::Box => {
+                            let boxed_id = SsaId(cs.next_ssa_id);
+                            cs.next_ssa_id += 1;
+                            cs.set_ssa_type_and_rep(boxed_id, to.clone());
+                            fixups.push(Fixup {
+                                block_idx,
+                                instr_idx,
+                                slot,
+                                coercion: Instruction::Box {
+                                    dest: TypedValue::boxed(boxed_id, to.ty.clone()),
+                                    value: val_id,
+                                },
+                                new_val: boxed_id,
+                            });
+                        }
+                        // Boxed is the TOP of the rep lattice for any type: a
+                        // value can always be boxed, so nothing else can be
+                        // required to get there.
+                        other => bail!(
+                            "normalize_operand_reps: {from} -> {to} wanted {other:?}, \
+                             but boxing is the only way into a boxed operand"),
+                    }
+                }
+            }
+        }
+
+        // Apply per INSTRUCTION, in reverse. Grouping matters: one instruction
+        // can have several operands fixed (a 3-arg MethodCall), and inserting
+        // a coercion at `instr_idx` shifts the instruction itself down — so
+        // every slot has to be rewired BEFORE the first insert, or the second
+        // fixup would patch the coercion it just inserted.
+        let mut end = fixups.len();
+        while end > 0 {
+            let (bi, ii) = (fixups[end - 1].block_idx, fixups[end - 1].instr_idx);
+            let mut start = end;
+            while start > 0
+                && fixups[start - 1].block_idx == bi
+                && fixups[start - 1].instr_idx == ii
+            {
+                start -= 1;
+            }
+
+            for fx in &fixups[start..end] {
+                match (&mut f.blocks[bi].instructions[ii], &fx.slot) {
+                    (Instruction::StoreGlobal { val_id, .. }, Slot::StoreGlobalVal) =>
+                        *val_id = fx.new_val,
+                    (Instruction::Call { args, .. }, Slot::CallArg(k)) =>
+                        args[*k] = fx.new_val,
+                    (Instruction::MethodCall { args, .. }, Slot::MethodArg(k)) =>
+                        args[*k] = fx.new_val,
+                    (Instruction::PrimOp { args, .. }, Slot::PrimOpArg(k)) =>
+                        args[*k] = fx.new_val,
+                    (Instruction::MakeRecord { args, .. }, Slot::RecordArg(k)) =>
+                        args[*k] = fx.new_val,
+                    (other, _) => unreachable!(
+                        "operand fixup no longer points at its instruction: {other}"),
+                }
+            }
+            for fx in fixups[start..end].iter().rev() {
+                f.blocks[bi].instructions.insert(ii, fx.coercion.clone());
+            }
+            end = start;
+        }
+
+        Ok(())
     }
 
     /// Insert Box/Unbox instructions before DirectCall/Call sites where arg SSA types
@@ -821,6 +1119,46 @@ impl TypeApplicator {
     /// Register all SSA types from a function's instruction dest types and
     /// normalize phi inputs. Used for originals that skip full type inference
     /// but still need consistent SSA types for codegen.
+    /// Resolve every `(inferred-type e)` — replace the `InferredType` placeholder with the
+    /// `String` constant naming `e`'s finalized `(Type, Rep)`. Must run AFTER
+    /// `apply_types` (the dest types and reps are only final there) and
+    /// before codegen, which has no arm for `InferredType`.
+    ///
+    /// Per FUNCTION, not per source form: the same `(inferred-type x)` in an
+    /// original and in each of its specialized clones resolves separately,
+    /// which is the whole point — it is how you see that a clone
+    /// monomorphized. The original's pristine `lowered_ir` snapshot is taken
+    /// before this runs, so runtime-minted clones still carry the placeholder
+    /// and answer for themselves.
+    ///
+    /// The rep is spelled out (`^Native` / `^Boxed`) rather than following
+    /// the IR-dump convention of leaving Native unmarked: this is read by a
+    /// user who did not write the dump format.
+    pub fn lower_inferred_type(ns: &mut CompilationState, nss: &Namespaces, f: &mut Function) {
+        for bb in &mut f.blocks {
+            for instr in &mut bb.instructions {
+                let Instruction::InferredType { dest, value, field } = instr else { continue };
+                let (ty, rep) = match ns.lookup_ssa_info(value) {
+                    Some(info) => (info.ty.clone(), info.rep),
+                    // No recorded info means nothing ever typed this SSA;
+                    // `Any` is what codegen would assume of it too.
+                    None => (Type::Any, Rep::Boxed),
+                };
+                let value = match field {
+                    // The type renders exactly as an IR dump renders it, so a
+                    // `(inferred-type e)` answer and a `--debug` dump agree
+                    // verbatim. No rep suffix — the rep is its own key now,
+                    // which is also why a function type no longer needs the
+                    // defensive parentheses the string form carried.
+                    InferredField::Type => Constant::String(nss.display_type(&ty)),
+                    InferredField::Rep => Constant::Keyword(
+                        match rep { Rep::Native => "Native", Rep::Boxed => "Boxed" }.to_string()),
+                };
+                *instr = Instruction::Const { dest: dest.clone(), value };
+            }
+        }
+    }
+
     pub fn register_and_normalize(ns: &mut CompilationState, func_id: &FunctionId) {
         let f = match ns.functions.get(func_id) {
             Some(f) => f,
@@ -843,6 +1181,75 @@ impl TypeApplicator {
         ns.functions.insert(*func_id, f);
     }
 
+    /// **The applicator pass pipeline — one list, one order, one place.**
+    ///
+    /// This used to be written out twice: here (build time) and in
+    /// `CodeGen::runtime_specialize` (for clones minted during EXECUTION). The
+    /// two drifted three times — `Narrow` in SP1 c1, `lower_inferred_type` in
+    /// phase 1, and `normalize_operand_reps` would have been the third — and a
+    /// pass missing from the runtime copy is not a compile error but a silent
+    /// miscompile confined to runtime-minted clones, which is the hardest kind
+    /// to attribute. `one-abi-source-of-truth.md` §4.3 asked for this as PART
+    /// of fix (b) rather than after it; this is that.
+    ///
+    /// `abi` is the only thing the two paths ever legitimately disagreed
+    /// about: an `AllBoxed` clone needs a boxed return even when its body now
+    /// computes a native scalar, and no build-time function is `AllBoxed`.
+    pub fn run_pipeline(
+        ns: &mut CompilationState,
+        nss: &Namespaces,
+        f: &mut Function,
+        abi: SpecAbi,
+        spec_cache: &HashMap<SpecKey, FunctionId>,
+    ) -> Result<()> {
+        Self::rewrite_calls(ns, nss, f, spec_cache);
+        Self::apply_types(ns, f, abi);
+        // Right after apply_types, which finalizes the types it reports: an
+        // `(inferred-type e)` inside a lambda reached only through runtime
+        // specialization would otherwise hit codegen's unreachable! arm.
+        Self::lower_inferred_type(ns, nss, f);
+        if abi == SpecAbi::AllBoxed {
+            Self::normalize_boxed_return(ns, f);
+        }
+        Self::insert_numeric_coercions(ns, nss, f);
+        Self::normalize_call_args(ns, f)?;
+        // A TypeAssert (an annotated param) or a Narrow (occurrence narrowing,
+        // present in every `(if s …)` body a HOF pulls through) surviving into
+        // codegen hits its unreachable! arm.
+        Self::lower_type_asserts(ns, f)?;
+        // The rep reconciliation does NOT belong here — see `finalize_reps`,
+        // which must run as a second sweep once EVERY function has been
+        // through this one.
+        Ok(())
+    }
+
+    /// The rep-reconciliation sweep: make every instruction's operands and
+    /// every call seam's result agree with the representation they are
+    /// actually given.
+    ///
+    /// **Why this is a second sweep and not the tail of [`run_pipeline`].**
+    /// A `DirectCall`'s result arrives in the CALLEE's return rep, and a
+    /// function's return type is only finalized by its own `apply_types`. In
+    /// one interleaved pass the answer depends on HashMap iteration order: a
+    /// caller visited before its callee reads a stale `Any`, decides the
+    /// result arrives boxed, and inserts an `Unbox` in front of a native
+    /// `i64`. That is not a hypothetical — it is what the first version of
+    /// this did, and codegen already knew the rule, one loop away, in
+    /// `emit_function_batch`: *declare ALL signatures first, because
+    /// `apply_types` finalizes the return type the signature uses.*
+    ///
+    /// Results before operands, because an instruction can only require a rep
+    /// of an operand that some earlier instruction produced.
+    ///
+    /// MUST precede `RefCountOptimizer`: the whole reason this boxing lives in
+    /// the IR is so the RC pass can see it, and it is keyed on `SsaId`, so it
+    /// cannot see a value codegen invented (one-abi-source-of-truth.md §4.2).
+    pub fn finalize_reps(ns: &mut CompilationState, f: &mut Function) -> Result<()> {
+        Self::normalize_seam_results(ns, f)?;
+        Self::normalize_operand_reps(ns, f)?;
+        Ok(())
+    }
+
     /// Apply types to all functions that need it. Originals get register_and_normalize,
     /// entry functions and clones get full rewrite_calls + apply_types.
     pub fn apply_all(
@@ -851,6 +1258,7 @@ impl TypeApplicator {
         spec_cache: &HashMap<SpecKey, FunctionId>,
     ) -> Result<()> {
         let func_ids: Vec<FunctionId> = ns.functions.keys().copied().collect();
+        let mut rep_sweep: Vec<FunctionId> = Vec::new();
 
         for func_id in func_ids {
             let is_entry = ns.functions.get(&func_id)
@@ -859,12 +1267,9 @@ impl TypeApplicator {
 
             if is_entry || is_clone {
                 let mut function = ns.functions.get(&func_id).unwrap().clone();
-                Self::rewrite_calls(ns, nss, &mut function, spec_cache);
-                Self::apply_types(ns, &mut function, SpecAbi::Canonical);
-                Self::insert_numeric_coercions(ns, nss, &mut function);
-                Self::normalize_call_args(ns, &mut function)?;
-                Self::lower_type_asserts(ns, &mut function)?;
+                Self::run_pipeline(ns, nss, &mut function, SpecAbi::Canonical, spec_cache)?;
                 ns.functions.insert(func_id, function);
+                rep_sweep.push(func_id);
             } else {
                 // Snapshot pristine blocks on originals before any mutation.
                 if let Some(f) = ns.functions.get_mut(&func_id) {
@@ -873,7 +1278,22 @@ impl TypeApplicator {
                     }
                 }
                 Self::register_and_normalize(ns, &func_id);
+                // After the pristine snapshot above, so a runtime clone
+                // minted from `lowered_ir` still resolves for itself.
+                if let Some(mut f) = ns.functions.get(&func_id).cloned() {
+                    Self::lower_inferred_type(ns, nss, &mut f);
+                    ns.functions.insert(func_id, f);
+                }
             }
+        }
+
+        // SECOND SWEEP — every function above has now finalized its return
+        // type, so a call seam can finally be told what rep it delivers. See
+        // `finalize_reps` for why this cannot be folded into the loop above.
+        for func_id in rep_sweep {
+            let mut function = ns.functions.get(&func_id).unwrap().clone();
+            Self::finalize_reps(ns, &mut function)?;
+            ns.functions.insert(func_id, function);
         }
 
         Ok(())
@@ -1055,6 +1475,118 @@ mod lower_type_asserts_tests {
         assert_eq!(f.blocks[0].instructions.len(), 1, "no coercion for a homogeneous op");
         assert!(matches!(&f.blocks[0].instructions[0],
             Instruction::PrimOp { args, .. } if args == &vec![SsaId(0), SsaId(1)]));
+    }
+
+    // ===== Seam results (fix (b), A3) =====
+
+    /// The trampoline hands back a boxed ptr whatever the callee is, but
+    /// `apply_types` records a `Call` dest at the return type's CANONICAL rep.
+    /// That disagreement used to be reconciled inside codegen by
+    /// `land_boxed_result`; it is now an `Unbox` the IR can see.
+    ///
+    /// The property that makes the rewrite safe is asserted explicitly: the
+    /// ORIGINAL dest id survives, at its original rep, so no downstream use,
+    /// phi input or terminator has to move.
+    #[test]
+    fn normalize_seam_results_unboxes_a_native_dest_at_the_trampoline() {
+        let mut ns = CompilationState::new();
+        ns.set_ssa_type(SsaId(0), Type::Function {
+            params: vec![],
+            return_type: Box::new(Type::Int),
+        });
+        ns.set_ssa_type_and_rep(SsaId(1), TypeRep::native(Type::Int));
+        ns.next_ssa_id = 2;
+
+        let mut f = one_block_fn(
+            vec![Instruction::Call {
+                dest: TypedValue::with_rep(SsaId(1), TypeRep::native(Type::Int)),
+                func: SsaId(0),
+                args: vec![],
+                packed: false,
+            }],
+            SsaId(1),
+        );
+
+        TypeApplicator::normalize_seam_results(&mut ns, &mut f).unwrap();
+
+        let instrs = &f.blocks[0].instructions;
+        assert_eq!(instrs.len(), 2, "one landing instruction added");
+        let seam_id = match &instrs[0] {
+            Instruction::Call { dest, .. } => {
+                assert_eq!(dest.ty, TypeRep::boxed(Type::Int),
+                    "the seam now SAYS it delivers a boxed ptr");
+                assert_ne!(dest.id, SsaId(1), "the seam got a fresh SSA");
+                dest.id
+            }
+            other => panic!("expected Call, got {other:?}"),
+        };
+        match &instrs[1] {
+            Instruction::Unbox { dest, value, expected_type } => {
+                assert_eq!(*value, seam_id);
+                assert_eq!(dest.id, SsaId(1), "the ORIGINAL dest id is preserved");
+                assert_eq!(dest.ty, TypeRep::native(Type::Int));
+                assert_eq!(*expected_type, Type::Int);
+            }
+            other => panic!("expected Unbox, got {other:?}"),
+        }
+        // Nothing downstream had to move.
+        assert!(matches!(f.blocks[0].terminator,
+            Terminator::Return { value } if value == SsaId(1)));
+    }
+
+    /// A `DirectCall` arrives in the CALLEE's return rep, so an `Any`-returning
+    /// callee feeding a native dest needs the same landing — and this is the
+    /// case that proves the pass reads the callee rather than assuming boxed.
+    #[test]
+    fn normalize_seam_results_reads_the_callees_return_rep() {
+        let mut ns = CompilationState::new();
+        let mut callee = fn_with_params(1, vec![]);
+        callee.return_type = Type::Any; // canonical rep: Boxed
+        ns.functions.insert(FunctionId(1), callee);
+        ns.set_ssa_type_and_rep(SsaId(0), TypeRep::native(Type::Int));
+        ns.next_ssa_id = 1;
+
+        let mut f = one_block_fn(
+            vec![Instruction::DirectCall {
+                dest: TypedValue::with_rep(SsaId(0), TypeRep::native(Type::Int)),
+                func: FunctionId(1),
+                args: vec![],
+            }],
+            SsaId(0),
+        );
+
+        TypeApplicator::normalize_seam_results(&mut ns, &mut f).unwrap();
+        assert_eq!(f.blocks[0].instructions.len(), 2);
+        assert!(matches!(&f.blocks[0].instructions[1], Instruction::Unbox { dest, .. }
+            if dest.id == SsaId(0)));
+    }
+
+    /// The invariant that keeps the blast radius at zero: a `DirectCall` whose
+    /// dest ALREADY sits at the callee's return rep is left completely alone.
+    /// That is almost every call in a compiled program, and it is why the ABI
+    /// corpus is byte-identical across this change.
+    #[test]
+    fn normalize_seam_results_leaves_an_agreeing_direct_call_untouched() {
+        let mut ns = CompilationState::new();
+        let mut callee = fn_with_params(1, vec![]);
+        callee.return_type = Type::Int; // canonical rep: Native
+        ns.functions.insert(FunctionId(1), callee);
+        ns.set_ssa_type_and_rep(SsaId(0), TypeRep::native(Type::Int));
+        ns.next_ssa_id = 1;
+
+        let mut f = one_block_fn(
+            vec![Instruction::DirectCall {
+                dest: TypedValue::with_rep(SsaId(0), TypeRep::native(Type::Int)),
+                func: FunctionId(1),
+                args: vec![],
+            }],
+            SsaId(0),
+        );
+
+        TypeApplicator::normalize_seam_results(&mut ns, &mut f).unwrap();
+        assert_eq!(f.blocks[0].instructions.len(), 1, "no landing for an agreeing seam");
+        assert!(matches!(&f.blocks[0].instructions[0],
+            Instruction::DirectCall { dest, .. } if dest.id == SsaId(0)));
     }
 
     #[test]

@@ -5,7 +5,7 @@ use std::{
 
 use crate::{
     Backend, Tantalisp, codegen::{orc_jit::LLJit, runtime::{
-        self, DispatchCache, JitCompilerHandle, TAG_FLOAT, TAG_KEYWORD, TAG_LIST, TAG_RECORD, TAG_SYMBOL, alloc_closure, alloc_cons_cell, alloc_lisp_val, alloc_string, lisp_val_decref, lisp_val_incref, lisp_val_print_refcount, runtime_equals, runtime_get_var, runtime_list_concat, runtime_lookup_fn, runtime_map_assoc, runtime_map_contains, runtime_map_dissoc, runtime_map_get, runtime_map_keys, runtime_map_len, runtime_map_merge, runtime_map_new, runtime_map_vals, runtime_nano_time, runtime_poly_assoc, runtime_poly_conj, runtime_poly_contains, runtime_poly_count, runtime_poly_empty_q, runtime_poly_first, runtime_poly_get, runtime_poly_nth, runtime_poly_rest, runtime_poly_seq, runtime_println, runtime_register_fn, runtime_require, runtime_set_add, runtime_set_contains, runtime_set_difference, runtime_set_intersection, runtime_set_len, runtime_set_new, runtime_set_remove, runtime_set_union, runtime_set_var, runtime_specialize_and_call, runtime_str, runtime_vector_get, runtime_vector_len, runtime_vector_new, runtime_vector_push, runtime_vector_set, type_assert_error_handler, value_not_a_function_error_handler
+        self, DispatchCache, JitCompilerHandle, TAG_FLOAT, TAG_KEYWORD, TAG_LIST, TAG_RECORD, TAG_SYMBOL, alloc_closure, alloc_cons_cell, alloc_lisp_val, alloc_string, lisp_val_decref, lisp_val_incref, lisp_val_print_refcount, runtime_equals, runtime_get_var, runtime_list_concat, runtime_lookup_fn, runtime_map_assoc, runtime_map_contains, runtime_map_dissoc, runtime_map_get, runtime_map_keys, runtime_map_len, runtime_map_merge, runtime_map_new, runtime_map_vals, runtime_nano_time, runtime_poly_assoc, runtime_poly_conj, runtime_poly_contains, runtime_poly_count, runtime_poly_empty_q, runtime_poly_first, runtime_poly_get, runtime_poly_get_default, runtime_poly_nth, runtime_poly_nth_default, runtime_poly_rest, runtime_poly_seq, runtime_println, runtime_register_fn, runtime_require, runtime_set_add, runtime_set_contains, runtime_set_difference, runtime_set_intersection, runtime_set_len, runtime_set_new, runtime_set_remove, runtime_set_union, runtime_set_var, runtime_specialize_and_call, runtime_str, runtime_type_keyword, runtime_vector_get, runtime_vector_len, runtime_vector_new, runtime_vector_push, runtime_vector_set, type_assert_error_handler, value_not_a_function_error_handler
     }}, ir::{
         abstract_interpreter::AbstractInterpreter, compilation_state::{CompilationState, SpecKey}, instructions::{self, Function, Instruction, Terminator}, ir_types::{BlockId, Constant, FunctionId, FunctionSpecializationInterner, Operator, Rep, SpecAbi, SpecializationKey, SsaId, SymbolId, Type, TypeId as IrTypeId, TypeRep, TypedValue}, lower_to_ir, ref_count_optimizer::RefCountOptimizer, type_applicator::{CoerceAction, TypeApplicator, coerce}
     }, parser::SExpr
@@ -13,7 +13,7 @@ use crate::{
 use crate::ir::namespaces::Namespaces;
 use anyhow::{Result, anyhow, bail};
 use inkwell::{
-    AddressSpace, FloatPredicate, IntPredicate, basic_block::BasicBlock, builder::Builder, context::Context, module::Module, passes::PassBuilderOptions, targets::{CodeModel, InitializationConfig, RelocMode, Target, TargetMachine}, types::{BasicMetadataTypeEnum, BasicTypeEnum, FunctionType, PointerType, StructType}, values::{BasicMetadataValueEnum, BasicValue, BasicValueEnum, FloatValue, FunctionValue, InstructionValue, IntValue, PhiValue, PointerValue}
+    AddressSpace, FloatPredicate, IntPredicate, basic_block::BasicBlock, builder::Builder, context::Context, module::Module, passes::PassBuilderOptions, targets::{CodeModel, InitializationConfig, RelocMode, Target, TargetMachine}, types::{BasicMetadataTypeEnum, BasicType, BasicTypeEnum, FunctionType, PointerType, StructType}, values::{BasicMetadataValueEnum, BasicValue, BasicValueEnum, FloatValue, FunctionValue, InstructionValue, IntValue, PhiValue, PointerValue}
 };
 
 #[cfg(target_pointer_width = "64")]
@@ -155,11 +155,8 @@ pub(crate) struct RuntimeFns<'ctx> {
     alloc_string_fn: FunctionValue<'ctx>,
     retain_fn: FunctionValue<'ctx>,
     release_fn: FunctionValue<'ctx>,
-    print_refcount_fn: FunctionValue<'ctx>,
     runtime_get_var_fn: FunctionValue<'ctx>,
     runtime_set_var_fn: FunctionValue<'ctx>,
-    runtime_register_function_fn: FunctionValue<'ctx>,
-    runtime_lookup_function_fn: FunctionValue<'ctx>,
     runtime_specialize_and_call_fn: FunctionValue<'ctx>,
     value_not_a_function_error_handler_fn: FunctionValue<'ctx>,
     type_assert_error_handler_fn: FunctionValue<'ctx>,
@@ -177,27 +174,16 @@ pub(crate) struct RuntimeFns<'ctx> {
     runtime_list_concat_fn: FunctionValue<'ctx>,
     runtime_str_fn: FunctionValue<'ctx>,
     runtime_vector_new_fn: FunctionValue<'ctx>,
-    runtime_vector_get_fn: FunctionValue<'ctx>,
-    runtime_vector_set_fn: FunctionValue<'ctx>,
-    runtime_vector_len_fn: FunctionValue<'ctx>,
-    runtime_vector_push_fn: FunctionValue<'ctx>,
     runtime_map_new_fn: FunctionValue<'ctx>,
-    runtime_map_get_fn: FunctionValue<'ctx>,
-    runtime_map_assoc_fn: FunctionValue<'ctx>,
     runtime_map_dissoc_fn: FunctionValue<'ctx>,
-    runtime_map_contains_fn: FunctionValue<'ctx>,
-    runtime_map_len_fn: FunctionValue<'ctx>,
     runtime_map_keys_fn: FunctionValue<'ctx>,
     runtime_map_vals_fn: FunctionValue<'ctx>,
     runtime_map_merge_fn: FunctionValue<'ctx>,
     runtime_set_new_fn: FunctionValue<'ctx>,
-    runtime_set_contains_fn: FunctionValue<'ctx>,
-    runtime_set_add_fn: FunctionValue<'ctx>,
     runtime_set_remove_fn: FunctionValue<'ctx>,
     runtime_set_union_fn: FunctionValue<'ctx>,
     runtime_set_intersection_fn: FunctionValue<'ctx>,
     runtime_set_difference_fn: FunctionValue<'ctx>,
-    runtime_set_len_fn: FunctionValue<'ctx>,
     // Polymorphic collection operations
     runtime_poly_count_fn: FunctionValue<'ctx>,
     runtime_poly_first_fn: FunctionValue<'ctx>,
@@ -207,6 +193,13 @@ pub(crate) struct RuntimeFns<'ctx> {
     runtime_poly_nth_fn: FunctionValue<'ctx>,
     runtime_char_at_fn: FunctionValue<'ctx>,
     runtime_char_int_fn: FunctionValue<'ctx>,
+    runtime_type_keyword_fn: FunctionValue<'ctx>,
+    runtime_empty_list_fn: FunctionValue<'ctx>,
+    // Defaulted arities (§3.1's escape hatch): same walk, a miss yields the
+    // trailing argument instead of a fresh nil.
+    runtime_poly_nth_default_fn: FunctionValue<'ctx>,
+    runtime_poly_get_default_fn: FunctionValue<'ctx>,
+    runtime_char_at_default_fn: FunctionValue<'ctx>,
     runtime_satisfies_fn: FunctionValue<'ctx>,
     runtime_poly_conj_fn: FunctionValue<'ctx>,
     runtime_poly_assoc_fn: FunctionValue<'ctx>,
@@ -301,10 +294,6 @@ impl<'ctx> RuntimeFns<'ctx> {
         let decref_type = ctx.void_type().fn_type(&[ptr_type.into()], false);
         let decref_fn = module.add_function("lisp_val_decref", decref_type, None);
 
-        let print_refcount_type = ctx.void_type().fn_type(&[ptr_type.into()], false);
-        let print_refcount_fn =
-            module.add_function("lisp_val_print_refcount", print_refcount_type, None);
-
         //declare fn: ptr runtime_get_var(ptr env, u64 symbol_id)
         let get_var_type = ptr_type.fn_type(&[ptr_type.into(), ctx.i64_type().into()], false);
 
@@ -319,23 +308,6 @@ impl<'ctx> RuntimeFns<'ctx> {
         // declare fn: runtime_equals(ptr lisp_val, ptr lisp_val)
         let runtime_equals_fn_type = ptr_type.fn_type(&[ptr_type.into(), ptr_type.into()], false);
         let runtime_equals_fn = module.add_function("runtime_equals", runtime_equals_fn_type, None);
-
-        //pub extern "C" fn runtime_register_fn(table_ptr: *mut std::ffi::c_void, function_id: u32, fn_ptr: *const u8)
-        let runtime_register_function_type = ctx.void_type().fn_type(&[
-            ptr_type.into(), //function_table_ptr
-            ctx.i32_type().into(), // function_id
-            ptr_type.into() // function_ptr
-        ], false);
-        let runtime_register_function_fn = module.add_function(
-            "runtime_register_fn", runtime_register_function_type, None);
-
-        //pub extern "C" fn runtime_lookup_fn(table_ptr: *mut std::ffi::c_void, function_id: u32) -> *const u8
-        let runtime_lookup_function_type = ptr_type.fn_type(&[
-            ptr_type.into(), //function_table_ptr
-            ctx.i32_type().into() // function_id
-        ], false);
-        let runtime_lookup_function_fn = module.add_function(
-            "runtime_lookup_fn", runtime_lookup_function_type, None);
 
         // runtime_specialize_and_call(dispatch_cache, fn_table, compiler_handle, closure_ptr,
         //                             function_id, args_ptr, arg_count) -> ptr
@@ -387,30 +359,11 @@ impl<'ctx> RuntimeFns<'ctx> {
         let runtime_vector_new_fn = module.add_function("runtime_vector_new",
             ptr_type.fn_type(&[ptr_type.into(), ctx.i64_type().into()], false), None);
         // Vector: runtime_vector_get(vec_ptr, index) -> ptr
-        let runtime_vector_get_fn = module.add_function("runtime_vector_get",
-            ptr_type.fn_type(&[ptr_type.into(), ctx.i64_type().into()], false), None);
-        // Vector: runtime_vector_set(vec_ptr, index, val) -> ptr
-        let runtime_vector_set_fn = module.add_function("runtime_vector_set",
-            ptr_type.fn_type(&[ptr_type.into(), ctx.i64_type().into(), ptr_type.into()], false), None);
-        // Vector: runtime_vector_len(vec_ptr) -> i64
-        let runtime_vector_len_fn = module.add_function("runtime_vector_len",
-            ctx.i64_type().fn_type(&[ptr_type.into()], false), None);
-        // Vector: runtime_vector_push(vec_ptr, val) -> ptr
-        let runtime_vector_push_fn = module.add_function("runtime_vector_push",
-            ptr_type.fn_type(&[ptr_type.into(), ptr_type.into()], false), None);
         // Map: runtime_map_new(keys_ptr, vals_ptr, count) -> ptr
         let runtime_map_new_fn = module.add_function("runtime_map_new",
             ptr_type.fn_type(&[ptr_type.into(), ptr_type.into(), ctx.i64_type().into()], false), None);
-        let runtime_map_get_fn = module.add_function("runtime_map_get",
-            ptr_type.fn_type(&[ptr_type.into(), ptr_type.into()], false), None);
-        let runtime_map_assoc_fn = module.add_function("runtime_map_assoc",
-            ptr_type.fn_type(&[ptr_type.into(), ptr_type.into(), ptr_type.into()], false), None);
         let runtime_map_dissoc_fn = module.add_function("runtime_map_dissoc",
             ptr_type.fn_type(&[ptr_type.into(), ptr_type.into()], false), None);
-        let runtime_map_contains_fn = module.add_function("runtime_map_contains",
-            ptr_type.fn_type(&[ptr_type.into(), ptr_type.into()], false), None);
-        let runtime_map_len_fn = module.add_function("runtime_map_len",
-            ctx.i64_type().fn_type(&[ptr_type.into()], false), None);
         let runtime_map_keys_fn = module.add_function("runtime_map_keys",
             ptr_type.fn_type(&[ptr_type.into()], false), None);
         let runtime_map_vals_fn = module.add_function("runtime_map_vals",
@@ -420,10 +373,6 @@ impl<'ctx> RuntimeFns<'ctx> {
         // Set FFI
         let runtime_set_new_fn = module.add_function("runtime_set_new",
             ptr_type.fn_type(&[ptr_type.into(), ctx.i64_type().into()], false), None);
-        let runtime_set_contains_fn = module.add_function("runtime_set_contains",
-            ptr_type.fn_type(&[ptr_type.into(), ptr_type.into()], false), None);
-        let runtime_set_add_fn = module.add_function("runtime_set_add",
-            ptr_type.fn_type(&[ptr_type.into(), ptr_type.into()], false), None);
         let runtime_set_remove_fn = module.add_function("runtime_set_remove",
             ptr_type.fn_type(&[ptr_type.into(), ptr_type.into()], false), None);
         let runtime_set_union_fn = module.add_function("runtime_set_union",
@@ -432,8 +381,6 @@ impl<'ctx> RuntimeFns<'ctx> {
             ptr_type.fn_type(&[ptr_type.into(), ptr_type.into()], false), None);
         let runtime_set_difference_fn = module.add_function("runtime_set_difference",
             ptr_type.fn_type(&[ptr_type.into(), ptr_type.into()], false), None);
-        let runtime_set_len_fn = module.add_function("runtime_set_len",
-            ctx.i64_type().fn_type(&[ptr_type.into()], false), None);
 
         // Polymorphic collection operations — all take/return ptr
         let poly_1_fn_type = ptr_type.fn_type(&[ptr_type.into()], false);
@@ -449,13 +396,28 @@ impl<'ctx> RuntimeFns<'ctx> {
         let runtime_char_at_fn = module.add_function("runtime_char_at", poly_2_fn_type, None);
         let runtime_char_int_fn = module.add_function("runtime_char_int",
             ctx.i64_type().fn_type(&[ptr_type.into()], false), None);
+        // (type x) -> boxed Keyword
+        let runtime_type_keyword_fn = module.add_function("runtime_type_keyword", poly_1_fn_type, None);
+        // () — the immortal empty-list singleton (phase 2)
+        let runtime_empty_list_fn = module.add_function("runtime_empty_list",
+            ptr_type.fn_type(&[], false), None);
+        let runtime_poly_nth_default_fn =
+            module.add_function("runtime_poly_nth_default", poly_3_fn_type, None);
+        let runtime_poly_get_default_fn =
+            module.add_function("runtime_poly_get_default", poly_3_fn_type, None);
+        let runtime_char_at_default_fn =
+            module.add_function("runtime_char_at_default", poly_3_fn_type, None);
         // (satisfies? P x) -> boxed Bool; P is a protocol TypeId, not a value
         let runtime_satisfies_fn = module.add_function("runtime_satisfies",
             ptr_type.fn_type(&[ctx.i32_type().into(), ptr_type.into()], false), None);
         let runtime_poly_conj_fn = module.add_function("runtime_poly_conj", poly_2_fn_type, None);
         let runtime_poly_assoc_fn = module.add_function("runtime_poly_assoc", poly_3_fn_type, None);
         let runtime_poly_contains_fn = module.add_function("runtime_poly_contains", poly_2_fn_type, None);
-        let runtime_poly_empty_q_fn = module.add_function("runtime_poly_empty_q", poly_1_fn_type, None);
+        // (empty? c) -> raw i64 0/1, NOT a boxed Bool: it is the guard of every
+        // seq walk, so the dest is Bool^Native and a box would be an
+        // allocation per iteration.
+        let runtime_poly_empty_q_fn = module.add_function("runtime_poly_empty_q",
+            ctx.i64_type().fn_type(&[ptr_type.into()], false), None);
 
         RuntimeFns {
             runtime_array_new_fn,
@@ -476,12 +438,9 @@ impl<'ctx> RuntimeFns<'ctx> {
             alloc_string_fn,
             retain_fn: incref_fn,
             release_fn: decref_fn,
-            print_refcount_fn,
             memcpy_fn: memcpy,
             runtime_get_var_fn,
             runtime_set_var_fn,
-            runtime_register_function_fn,
-            runtime_lookup_function_fn,
             runtime_specialize_and_call_fn,
             value_not_a_function_error_handler_fn,
             type_assert_error_handler_fn,
@@ -492,27 +451,16 @@ impl<'ctx> RuntimeFns<'ctx> {
             runtime_list_concat_fn,
             runtime_str_fn,
             runtime_vector_new_fn,
-            runtime_vector_get_fn,
-            runtime_vector_set_fn,
-            runtime_vector_len_fn,
-            runtime_vector_push_fn,
             runtime_map_new_fn,
-            runtime_map_get_fn,
-            runtime_map_assoc_fn,
             runtime_map_dissoc_fn,
-            runtime_map_contains_fn,
-            runtime_map_len_fn,
             runtime_map_keys_fn,
             runtime_map_vals_fn,
             runtime_map_merge_fn,
             runtime_set_new_fn,
-            runtime_set_contains_fn,
-            runtime_set_add_fn,
             runtime_set_remove_fn,
             runtime_set_union_fn,
             runtime_set_intersection_fn,
             runtime_set_difference_fn,
-            runtime_set_len_fn,
             runtime_poly_count_fn,
             runtime_poly_first_fn,
             runtime_poly_rest_fn,
@@ -521,6 +469,11 @@ impl<'ctx> RuntimeFns<'ctx> {
             runtime_poly_nth_fn,
             runtime_char_at_fn,
             runtime_char_int_fn,
+            runtime_type_keyword_fn,
+            runtime_empty_list_fn,
+            runtime_poly_nth_default_fn,
+            runtime_poly_get_default_fn,
+            runtime_char_at_default_fn,
             runtime_satisfies_fn,
             runtime_poly_conj_fn,
             runtime_poly_assoc_fn,
@@ -528,6 +481,31 @@ impl<'ctx> RuntimeFns<'ctx> {
             runtime_poly_empty_q_fn,
         }
     }
+}
+
+/// Which reference the caller of [`CodeGen::box_value`] receives back.
+///
+/// Boxing a Native scalar always mints a fresh LispVal at rc 1 — an owned
+/// reference either way. The choice only bites on the *pass-through* case,
+/// where the value is already a boxed ptr and "boxing" it is a no-op: does the
+/// caller get a `+1` it must release, or a borrow whose lifetime someone else
+/// already owns?
+///
+/// This distinction used to be implicit in the difference between two
+/// similarly-named functions, which is how it stayed invisible
+/// (`one-abi-source-of-truth.md` §1, group B). Naming it makes each call site
+/// state its intent.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum BoxOwnership {
+    /// The caller receives a reference it is responsible for releasing.
+    /// For values handed to something that TAKES ownership — a cons cell's
+    /// head/tail, a closure capture, a boxed return value.
+    Owned,
+    /// The caller receives a borrow. For values written into an argument
+    /// array the callee only reads, where the `RefCountOptimizer` already
+    /// Retained the SSA for this instruction — an ad-hoc retain here would
+    /// double-count and leak.
+    Borrowed,
 }
 
 pub struct CodeGen<'ctx> {
@@ -587,6 +565,11 @@ pub struct CodeGen<'ctx> {
     emitted_functions: HashSet<FunctionId>,
     pending_phis: Vec<(PhiValue<'ctx>, Vec<(SsaId, BlockId)>)>,
     function_interner: FunctionSpecializationInterner,
+
+    // Compile-time diagnostics (the statically-true-condition lint, and
+    // whatever phase 5b adds next). Printed to stderr as they are raised;
+    // collected here so callers and tests can read them programmatically.
+    warnings: Vec<String>,
 }
 
 /// Binary arithmetic op over two same-typed operands. `$get` is the operand
@@ -821,20 +804,25 @@ impl<'ctx> CodeGen<'ctx> {
             let mut clone_fn = cs.functions.get(id)
                 .ok_or(anyhow!("runtime_specialise: Function not found for clone_id: {id}"))?
                 .clone();
-            TypeApplicator::rewrite_calls(cs, nss, &mut clone_fn, &spec_cache);
-            TypeApplicator::apply_types(cs, &mut clone_fn, *abi);
-            if *abi == SpecAbi::AllBoxed {
-                // The indirect-call ABI needs a boxed return even when the
-                // body now computes a native scalar (see normalize_boxed_return).
-                TypeApplicator::normalize_boxed_return(cs, &mut clone_fn);
-            }
-            TypeApplicator::insert_numeric_coercions(cs, nss, &mut clone_fn);
-            TypeApplicator::normalize_call_args(cs, &mut clone_fn)?;
-            // Was MISSING from this path until SP1 commit 1: a TypeAssert (an
-            // annotated param) or Narrow (occurrence narrowing — present in
-            // every `(if s …)` body a HOF pulls through here) surviving into
-            // codegen hits its unreachable! arm. apply_all order.
-            TypeApplicator::lower_type_asserts(cs, &mut clone_fn)?;
+            // ONE pass list, shared with `apply_all` — this used to be a
+            // hand-maintained second copy and drifted three times; a pass
+            // missing here is a silent miscompile confined to runtime-minted
+            // clones. `abi` is the only thing the two paths legitimately
+            // differ on (one-abi-source-of-truth.md §4.3).
+            TypeApplicator::run_pipeline(cs, nss, &mut clone_fn, *abi, &spec_cache)?;
+            cs.functions.insert(*id, clone_fn);
+        }
+
+        // SECOND SWEEP, for the same reason the emitter declares all
+        // signatures before emitting any body: a call seam's result arrives in
+        // the CALLEE's return rep, and `apply_types` only finalizes that in
+        // the loop above. RefCountOptimizer runs here too — after the boxes
+        // it has to place releases for exist.
+        for (id, _) in &to_compile {
+            let mut clone_fn = cs.functions.get(id)
+                .ok_or(anyhow!("runtime_specialise: clone {id} vanished before the rep sweep"))?
+                .clone();
+            TypeApplicator::finalize_reps(cs, &mut clone_fn)?;
             RefCountOptimizer::run(&mut clone_fn)?;
             cs.functions.insert(*id, clone_fn);
         }
@@ -1077,8 +1065,22 @@ impl<'ctx> CodeGen<'ctx> {
             functions: HashMap::new(),
             emitted_functions: HashSet::new(),
             function_interner: FunctionSpecializationInterner::new(),
-            pending_phis: Vec::new()
+            pending_phis: Vec::new(),
+            warnings: Vec::new(),
         }
+    }
+
+    /// Raise a compile-time warning: printed to stderr immediately, kept in
+    /// `warnings` so callers ([`crate::Tantalisp::take_warnings`]) and tests
+    /// can read it. Diagnostics must be observable, not just printable.
+    fn warn(&mut self, msg: String) {
+        eprintln!("warning: {msg}");
+        self.warnings.push(msg);
+    }
+
+    /// Drain the warnings raised since the last call.
+    pub fn take_warnings(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.warnings)
     }
 
     /// Middle-end IR pass pipeline, run per batch module before the JIT
@@ -1175,6 +1177,11 @@ impl<'ctx> CodeGen<'ctx> {
             sym!(runtime_poly_nth),
             sym!(runtime_char_at, runtime::runtime_char_at),
             sym!(runtime_char_int, runtime::runtime_char_int),
+            sym!(runtime_type_keyword),
+            sym!(runtime_empty_list, runtime::runtime_empty_list),
+            sym!(runtime_poly_nth_default),
+            sym!(runtime_poly_get_default),
+            sym!(runtime_char_at_default, runtime::runtime_char_at_default),
             sym!(runtime_satisfies, runtime::runtime_satisfies),
             sym!(runtime_poly_conj),
             sym!(runtime_poly_assoc),
@@ -1420,16 +1427,24 @@ the function batch was discarded and the session continues", f.name);
             .collect();
         let param_types = param_types?;
 
-        // Return rep is the type's canonical rep for now (a rep field on
-        // Function returns arrives with the M2 boxed-return clone shape).
-        Ok(match (Rep::canonical(return_type), return_type) {
-            (Rep::Native, Type::Int) => self.ctx.i64_type().fn_type(&param_types, false),
-            (Rep::Native, Type::Float) => self.ctx.f64_type().fn_type(&param_types, false),
-            (Rep::Native, Type::Bool) => self.ctx.bool_type().fn_type(&param_types, false),
-            (_, Type::Bottom) | (Rep::Native, _) =>
-                bail!("Cannot compute_fn_signature returning abstract {return_type} type"),
-            (Rep::Boxed, _) => self.ptr_type.fn_type(&param_types, false),
-        })
+        // `Bottom` is the one case where the RETURN position is stricter than
+        // the value position: `metadata_type` happily gives a boxed Bottom a
+        // ptr (it is just an unreachable value flowing through), but a
+        // function whose signature says it returns Bottom is a bug in the
+        // analysis, not something to emit. So it stays a pre-check here
+        // rather than becoming an arm of `llvm_type`.
+        if matches!(return_type, Type::Bottom) {
+            bail!("Cannot compute_fn_signature returning abstract {return_type} type");
+        }
+        // `TypeRep::of_return` is THE rule for a return's rep, shared with
+        // the IR's `normalize_seam_results` so the signature this emits and
+        // the rep a caller expects cannot be derived differently. The LLVM
+        // table is `llvm_type`'s — this arm used to be a third copy of it,
+        // which is how a native `Char` return stayed inexpressible long after
+        // `metadata_type` said `Char` was `i64`.
+        let ret = self.llvm_type(&TypeRep::of_return(return_type))
+            .map_err(|e| anyhow!("Cannot compute_fn_signature returning {return_type}: {e}"))?;
+        Ok(ret.fn_type(&param_types, false))
     }
 
     fn emit_basic_block(&mut self, f: &Function, bb: &instructions::BasicBlock, ns: &CompilationState) -> Result<()> {
@@ -1495,7 +1510,7 @@ the function batch was discarded and the session continues", f.name);
                     for (i, elem_ssa) in elements.iter().enumerate() {
                         let (TypeRep { ty: elem_ty, rep: elem_rep }, elem_val) = self.lookup_ssa_id_with_type(elem_ssa)?;
                         let (elem_ty, elem_rep, elem_val) = (elem_ty.clone(), *elem_rep, *elem_val);
-                        let elem_ptr = self.box_value_by_type(&elem_ty, elem_rep, elem_val)?;
+                        let elem_ptr = self.box_value(elem_val, &elem_ty, elem_rep, BoxOwnership::Borrowed)?;
                         let gep = unsafe {
                             self.builder.build_gep(arr_type, alloca, &[
                                 self.ctx.i64_type().const_zero(),
@@ -1526,10 +1541,10 @@ the function batch was discarded and the session continues", f.name);
                     // box from ANY native value (a native \a key became 97).
                     let (TypeRep { ty: k_ty, rep: k_rep }, k_val) = self.lookup_ssa_id_with_type(&elements[i * 2])?;
                     let (k_ty, k_rep, k_val) = (k_ty.clone(), *k_rep, *k_val);
-                    let k_ptr = self.box_value_by_type(&k_ty, k_rep, k_val)?;
+                    let k_ptr = self.box_value(k_val, &k_ty, k_rep, BoxOwnership::Borrowed)?;
                     let (TypeRep { ty: v_ty, rep: v_rep }, v_val) = self.lookup_ssa_id_with_type(&elements[i * 2 + 1])?;
                     let (v_ty, v_rep, v_val) = (v_ty.clone(), *v_rep, *v_val);
-                    let v_ptr = self.box_value_by_type(&v_ty, v_rep, v_val)?;
+                    let v_ptr = self.box_value(v_val, &v_ty, v_rep, BoxOwnership::Borrowed)?;
                     let k_gep = unsafe { self.builder.build_gep(keys_arr_type, keys_alloca, &[self.ctx.i64_type().const_zero(), self.ctx.i64_type().const_int(i as u64, false)], &format!("mk_{}", i))? };
                     let v_gep = unsafe { self.builder.build_gep(vals_arr_type, vals_alloca, &[self.ctx.i64_type().const_zero(), self.ctx.i64_type().const_int(i as u64, false)], &format!("mv_{}", i))? };
                     self.builder.build_store(k_gep, k_ptr)?;
@@ -1548,7 +1563,7 @@ the function batch was discarded and the session continues", f.name);
                 for (i, elem_ssa) in elements.iter().enumerate() {
                     let (TypeRep { ty: elem_ty, rep: elem_rep }, elem_val) = self.lookup_ssa_id_with_type(elem_ssa)?;
                     let (elem_ty, elem_rep, elem_val) = (elem_ty.clone(), *elem_rep, *elem_val);
-                    let elem_ptr = self.box_value_by_type(&elem_ty, elem_rep, elem_val)?;
+                    let elem_ptr = self.box_value(elem_val, &elem_ty, elem_rep, BoxOwnership::Borrowed)?;
                     let gep = unsafe { self.builder.build_gep(arr_type, arr_alloca, &[self.ctx.i64_type().const_zero(), self.ctx.i64_type().const_int(i as u64, false)], &format!("se_{}", i))? };
                     self.builder.build_store(gep, elem_ptr)?;
                 }
@@ -1591,9 +1606,7 @@ the function batch was discarded and the session continues", f.name);
                     self.ctx.i32_type().const_int(arg_count as u64, false),
                     "method_args_array")?;
                 for (i, a) in args.iter().enumerate() {
-                    let (TypeRep { ty, rep }, val) = self.lookup_ssa_id_with_type(a)?;
-                    let (ty, rep, val) = (ty.clone(), *rep, *val);
-                    let boxed = self.box_value_by_type(&ty, rep, val)?;
+                    let boxed = self.ir_boxed_arg(a, "MethodCall", i)?;
                     let slot = unsafe {
                         self.builder.build_gep(self.ptr_type, args_array, &[
                             self.ctx.i32_type().const_int(i as u64, false)
@@ -1617,26 +1630,20 @@ the function batch was discarded and the session continues", f.name);
                 )?.try_as_basic_value().basic()
                     .ok_or(anyhow!("runtime_method_dispatch returned void"))?;
 
-                // Boxed ptr out of the runtime; unbox if the dest is native.
-                let bound: BasicValueEnum = if dest.rep() == Rep::Native {
-                    let ptr = result.into_pointer_value();
-                    match &dest.ty.ty {
-                        Type::Int => self.unbox_int(ptr)?.into(),
-                        Type::Float => self.unbox_float(ptr)?.into(),
-                        Type::Char => self.unbox_char(ptr)?.into(),
-                        Type::Bool => self.unbox_bool(ptr)?.into(),
-                        other => bail!("MethodCall dest {other} has no native form"),
-                    }
-                } else {
-                    result
-                };
-                self.bind_ssa(dest, bound);
+                // A boxed ptr out of the runtime, and the IR now SAYS so:
+                // `normalize_seam_results` gave this dest the boxed rep and
+                // put any landing coercion in the block as a real instruction.
+                self.bind_ssa(dest, result);
                 Ok(())
             },
             Instruction::MakeRecord { dest, type_id, args } => {
                 // The MakeVector arg-array recipe: alloca an array of boxed
                 // pointers, hand it to the runtime constructor. Args are
-                // borrowed — runtime_record_new acquires its own field refs.
+                // BORROWED — runtime_record_new acquires its own field refs —
+                // which is why the boxing cannot happen here: a codegen box
+                // would be rc 1 + 1 with one owner and leak. The IR carries an
+                // `Instruction::Box` instead, so RefCountOptimizer places the
+                // release (one-abi-source-of-truth.md fix (b)).
                 let count = args.len();
                 let tid_val = self.ctx.i32_type().const_int(type_id.0 as u64, false);
                 let count_val = self.ctx.i32_type().const_int(count as u64, false);
@@ -1646,9 +1653,7 @@ the function batch was discarded and the session continues", f.name);
                     let arr_type = self.ptr_type.array_type(count as u32);
                     let alloca = self.builder.build_alloca(arr_type, "record_fields")?;
                     for (i, arg_ssa) in args.iter().enumerate() {
-                        let (TypeRep { ty, rep }, val) = self.lookup_ssa_id_with_type(arg_ssa)?;
-                        let (ty, rep, val) = (ty.clone(), *rep, *val);
-                        let field_ptr = self.box_value_by_type(&ty, rep, val)?;
+                        let field_ptr = self.ir_boxed_arg(arg_ssa, "MakeRecord", i)?;
                         let gep = unsafe {
                             self.builder.build_gep(arr_type, alloca, &[
                                 self.ctx.i64_type().const_zero(),
@@ -1685,6 +1690,8 @@ the function batch was discarded and the session continues", f.name);
                 self.emit_record_type_id(dest, value),
             Instruction::MatchFail { dest, value } =>
                 self.emit_match_fail(dest, value),
+            Instruction::InferredType { .. } =>
+                unreachable!("InferredType must be lowered to a Const by TypeApplicator::lower_inferred_type before codegen"),
         }
     }
 
@@ -2041,9 +2048,14 @@ the function batch was discarded and the session continues", f.name);
         Ok(())
     }
 
+    /// The only native→native widening the language has.
+    fn build_int_to_float(&mut self, v: IntValue<'ctx>) -> Result<FloatValue<'ctx>> {
+        Ok(self.builder.build_signed_int_to_float(v, self.ctx.f64_type(), "i64 to f64 coercion")?)
+    }
+
     fn emit_int_to_float(&mut self, dest: &TypedValue, value: &SsaId) -> Result<()> {
         let v = self.get_int_operand(*value)?;
-        let f = self.builder.build_signed_int_to_float(v, self.ctx.f64_type(), "i64 to f64 coercion")?;
+        let f = self.build_int_to_float(v)?;
         self.bind_ssa(dest, f.as_basic_value_enum());
         Ok(())
     }
@@ -2260,20 +2272,15 @@ the function batch was discarded and the session continues", f.name);
                 )?;
 
                 for (i, a) in args.iter().enumerate() {
-                    let val = *self.lookup_ssa_id(a)?;
-                    let boxed = if val.is_int_value() {
-                        let ty = if val.into_int_value().get_type() == self.ctx.bool_type() {
-                            Type::Bool
-                        } else {
-                            Type::Int
-                        };
-                        self.box_value(val, &ty, Rep::Native)?
-                    } else if val.is_float_value() {
-                        let ty = Type::Float;
-                        self.box_value(val, &ty, Rep::Native)?
-                    } else {
-                        val.into_pointer_value()
-                    };
+                    // The boxing that used to happen HERE is now an
+                    // `Instruction::Box` the IR carries. It mattered that it
+                    // was rep-driven and not value-kind-driven — native Char
+                    // and native Int are both `i64`, so sniffing the LLVM
+                    // value boxed a Char as TAG_INT, and `(map f "ab")` handed
+                    // its lambda a boxed 97 which keyed
+                    // `runtime_specialize_and_call` on the wrong tag. That
+                    // rule now lives in `coerce()`, one resolver for everyone.
+                    let boxed = self.ir_boxed_arg(a, "indirect call", i)?;
                     let slot = unsafe {
                         self.builder.build_gep(self.ptr_type, args_array, &[
                             self.ctx.i32_type().const_int(i as u64, false)
@@ -2322,25 +2329,13 @@ the function batch was discarded and the session continues", f.name);
                 self.builder.position_at_end(merge_bb);
                 let phi = self.builder.build_phi(self.ptr_type, "call_result")?;
                 phi.add_incoming(&[(&call_result, call_bb_end), (&err_val, not_fn_bb_end)]);
-                // The trampoline ABI returns a boxed ptr, but when the callee's
-                // function type is statically known, `apply_types` records this
-                // dest at the return type's CANONICAL rep — honor it, same
-                // boundary contract as MethodCall's dynamic path. (Found via a
-                // `match` arm calling an immediately-invoked lambda: the raw
-                // ptr flowed into a native-int phi and failed verification.)
-                let bound: BasicValueEnum = if dest.rep() == Rep::Native {
-                    let ptr = phi.as_basic_value().into_pointer_value();
-                    match &dest.ty.ty {
-                        Type::Int => self.unbox_int(ptr)?.into(),
-                        Type::Float => self.unbox_float(ptr)?.into(),
-                        Type::Char => self.unbox_char(ptr)?.into(),
-                        Type::Bool => self.unbox_bool(ptr)?.into(),
-                        other => bail!("indirect-call dest {other} has no native form"),
-                    }
-                } else {
-                    phi.as_basic_value()
-                };
-                self.bind_ssa(dest, bound);
+                // The trampoline ABI returns a boxed ptr and the dest's rep now
+                // says exactly that — `normalize_seam_results` reconciles it in
+                // the IR, where `RefCountOptimizer` can see the box and release
+                // it. (This seam used to reconcile inline against a dest
+                // `apply_types` had recorded at the CANONICAL rep, which both
+                // hid a leak and made the rep a lie.)
+                self.bind_ssa(dest, phi.as_basic_value());
 
                 // This IR block split into multiple LLVM blocks; `merge_bb` is now
                 // its exit. Re-point the block map so the IR-block terminator emits
@@ -2424,7 +2419,7 @@ the function batch was discarded and the session continues", f.name);
             let cap_tr = cap_ty.clone().with_rep(*cap_rep);
             let storable = match coerce(&cap_tr, &TypeRep::boxed(Type::Any))?
             {
-                CoerceAction::Box => self.box_value(captured_val, &cap_tr.ty, Rep::Native)?.into(),
+                CoerceAction::Box => self.box_value(captured_val, &cap_tr.ty, Rep::Native, BoxOwnership::Owned)?.into(),
                 _ => captured_val,
             };
             self.builder.build_store(capture_val_ptr, storable.into_pointer_value())?;
@@ -2464,50 +2459,95 @@ the function batch was discarded and the session continues", f.name);
         Err(anyhow!("Function: {:?} not found with types {:?}", id, arg_types))
     }
     
+    /// **The one answer to "read this boxed ptr as a native `ty`".**
+    ///
+    /// Every arm is a CHECKED unbox — `unbox_*` all call `lisp_val_check_tag`
+    /// first — which is what makes this the honest emission of
+    /// [`CoerceAction::UnboxChecked`].
+    ///
+    /// This table used to be written out three times: here, on
+    /// `MethodCall`'s dynamic-dispatch path, and on the trampoline's
+    /// indirect-call path (`one-abi-source-of-truth.md` §1, group B).
+    ///
+    /// Note the `String` arm: it yields a raw `char*`, and `llvm_type` has no
+    /// `(Native, String)` form, so the two disagree about whether a native
+    /// String exists. Preserved as-is rather than "tidied" — it is a real
+    /// inconsistency, not a typo, and it belongs to the next piece of this
+    /// work rather than to the consolidation.
+    fn unbox_to(&mut self, ptr: PointerValue<'ctx>, ty: &Type) -> Result<BasicValueEnum<'ctx>> {
+        Ok(match ty {
+            Type::Int => self.unbox_int(ptr)?.into(),
+            Type::Float => self.unbox_float(ptr)?.into(),
+            Type::Char => self.unbox_char(ptr)?.into(),
+            Type::Bool => self.unbox_bool(ptr)?.into(),
+            Type::String => self.unbox_string(ptr)?.into(),
+            _ => bail!("Cannot unbox to type: {}", ty)
+        })
+    }
+
     fn emit_unbox(&mut self, dest: &TypedValue, value: &SsaId, expected_type: &Type) -> Result<()> {
         let lisp_val_ptr = self.lookup_ssa_id(value)?.into_pointer_value();
-        let unboxed = match expected_type {
-            Type::Int => self.unbox_int(lisp_val_ptr)?.into(),
-            Type::Float => self.unbox_float(lisp_val_ptr)?.into(),
-            Type::Char => self.unbox_char(lisp_val_ptr)?.into(),
-            Type::Bool => self.unbox_bool(lisp_val_ptr)?.into(),
-            Type::String => self.unbox_string(lisp_val_ptr)?.into(),
-            _ => bail!("Cannot unbox to type: {}", expected_type)
-        };
+        let unboxed = self.unbox_to(lisp_val_ptr, expected_type)?;
         // An unbox result is in the type's canonical rep (native for scalars).
         self.ssa_values.insert(dest.id, (TypeRep::of(expected_type.clone()), unboxed));
         Ok(())
     }
     
     /// Ensure an SSA value is a boxed pointer (for passing to runtime functions)
+    /// Own `ssa` as a boxed ptr, for handing to something that takes
+    /// ownership. See [`boxed_operand`](Self::boxed_operand) for the borrow.
+    ///
+    /// This used to decide boxed-vs-native by asking the LLVM VALUE
+    /// (`is_pointer_value()`) rather than by reading the rep the IR recorded —
+    /// a third copy of `box_value`, arriving at the same answer only for as
+    /// long as the two never disagree. Asking the value kind is the exact
+    /// mistake behind `one-abi-source-of-truth.md` §2 instance 3: native Char,
+    /// Bool and Int are all `i64`, so a value kind cannot tell reps apart in
+    /// general, and where it happens to work it is a coincidence the compiler
+    /// does not check.
     fn ensure_boxed(&mut self, ssa: &SsaId) -> Result<PointerValue<'ctx>> {
-        let (TypeRep { ty, .. }, val) = self.lookup_ssa_id_with_type(ssa)?;
-        let ty = ty.clone();
-        let val = *val;
-        if val.is_pointer_value() {
-            self.call_retain(val)?;
-            Ok(val.into_pointer_value())
-        } else {
-            self.box_value(val, &ty, Rep::Native)
-        }
+        let (TypeRep { ty, rep }, val) = self.lookup_ssa_id_with_type(ssa)?;
+        let (ty, rep, val) = (ty.clone(), *rep, *val);
+        self.box_value(val, &ty, rep, BoxOwnership::Owned)
     }
 
     fn emit_box(&mut self, dest: &TypedValue, value: &SsaId) -> Result<()> {
         let (TypeRep { ty, rep }, val) = self.lookup_ssa_id_with_type(value)?;
         let (ty, rep, val) = (ty.clone(), *rep, *val);
-        let boxed = self.box_value(val, &ty, rep)?;
+        let boxed = self.box_value(val, &ty, rep, BoxOwnership::Owned)?;
         self.bind_ssa(dest, boxed);
         Ok(())
     }
 
-    /// Materialize a value as a boxed LispVal ptr, retaining pass-through
-    /// pointers. Representation-driven: an already-Boxed value passes through
-    /// (whatever its semantic type — including Unions); a Native scalar gets a
-    /// fresh box by type.
-    fn box_value(&mut self, val: BasicValueEnum<'ctx>, ty: &Type, rep: Rep) -> Result<PointerValue<'ctx>> {
+    /// **The one answer to "materialize this value as a boxed LispVal ptr".**
+    ///
+    /// Representation-driven: an already-Boxed value passes through (whatever
+    /// its semantic type — including Unions); a Native scalar gets a fresh box
+    /// by type. A new scalar rep is ONE arm here.
+    ///
+    /// This used to be TWO functions, `box_value` and `box_value_by_type`,
+    /// which read as duplicates but were NOT: the first retained the
+    /// pass-through pointer and the second did not. That difference is
+    /// refcount semantics — whether the caller gets an owned reference or a
+    /// borrow — and encoding it in *which of two similarly-named functions you
+    /// happened to call* is precisely the invisible-agreement problem
+    /// (`one-abi-source-of-truth.md` §1, group B). It is now a parameter, so
+    /// every call site states which it means.
+    fn box_value(
+        &mut self,
+        val: BasicValueEnum<'ctx>,
+        ty: &Type,
+        rep: Rep,
+        own: BoxOwnership,
+    ) -> Result<PointerValue<'ctx>> {
         match rep {
             Rep::Boxed => {
-                self.call_retain(val)?;
+                // The Native arms below mint a FRESH box at rc 1 — already
+                // owned. A pass-through has to be retained to honour that same
+                // contract, but only when the caller asked for ownership.
+                if own == BoxOwnership::Owned {
+                    self.call_retain(val)?;
+                }
                 Ok(val.into_pointer_value())
             }
             Rep::Native => match ty {
@@ -2521,7 +2561,7 @@ the function batch was discarded and the session continues", f.name);
     }
     
     fn emit_phi(&mut self, dest: &TypedValue, incoming: &Vec<(SsaId, BlockId)>) -> Result<()> {
-        let phi_node_type = self.type_to_basic_type(&dest.ty)?;
+        let phi_node_type = self.llvm_type(&dest.ty)?;
         let phi_node = self.builder.build_phi(phi_node_type, "phi_node")?;
      
         let cond_result = phi_node.as_basic_value();
@@ -2581,7 +2621,7 @@ the function batch was discarded and the session continues", f.name);
     fn is_binop(&self, op:&Operator) -> bool {
         matches!(op, Operator::Add | Operator::Sub | Operator::Mul | Operator::Div | Operator::Mod
             | Operator::Lt | Operator::Gt | Operator::Eq | Operator::Le | Operator::Ge | Operator::Ne
-            | Operator::And | Operator::Or)
+            | Operator::Or)
     }
 
     /// After Step 5's coercion pass a numeric binop's operands are homogeneous,
@@ -2707,7 +2747,6 @@ the function batch was discarded and the session continues", f.name);
                 => self.emit_numeric_binop(op, args),
             Operator::Eq => self.emit_equals(args, false),
             Operator::Ne => self.emit_equals(args, true),
-            Operator::And => emit_binop!(self, get_int_operand, args[0], args[1], build_and, "and"),
             Operator::Or => emit_binop!(self, get_int_operand, args[0], args[1], build_or, "or"),
             Operator::Not => {
                 let arg_val = self.lookup_ssa_id(&args[0])?;
@@ -2717,13 +2756,13 @@ the function batch was discarded and the session continues", f.name);
             },
             Operator::ListNew => {
                 // ListNew is in consumes(): the RefCountOptimizer Retains each
-                // rc-typed arg before this instruction, so box_value_by_type just
+                // rc-typed arg before this instruction, so a Borrowed box_value just
                 // stores the optimizer's ref for heap types (no ad-hoc retain —
                 // that would double-count/leak, as it did only for List).
                 let ptr_vals: Result<Vec<PointerValue>> =  args.iter().map(|ssa_id| {
                     let (TypeRep { ty, rep }, v) = self.lookup_ssa_id_with_type(ssa_id)?;
                     let (ty, rep, v) = (ty.clone(), *rep, *v);
-                    self.box_value_by_type(&ty, rep, v)
+                    self.box_value(v, &ty, rep, BoxOwnership::Borrowed)
                 }
                 ).collect();
                 let ptr_vals = ptr_vals?;
@@ -2792,7 +2831,7 @@ the function batch was discarded and the session continues", f.name);
 
                         let val_ptr = match rep {
                             Rep::Boxed => val.into_pointer_value(),
-                            Rep::Native => self.box_value(val, &ty, rep)?
+                            Rep::Native => self.box_value(val, &ty, rep, BoxOwnership::Owned)?
                         };
                         let result = self.builder.build_call(self.rt.runtime_println_fn, &[val_ptr.into()], "println")?
                             .try_as_basic_value().basic().ok_or(anyhow!("runtime_println returned void"))?;
@@ -2851,7 +2890,7 @@ the function batch was discarded and the session continues", f.name);
                         // non-record gracefully.
                         let (TypeRep { ty: recv_ty, rep: recv_rep }, recv_val) = self.lookup_ssa_id_with_type(recv_ssa)?;
                         let (recv_ty, recv_rep, recv_val) = (recv_ty.clone(), *recv_rep, *recv_val);
-                        let recv_ptr = self.box_value_by_type(&recv_ty, recv_rep, recv_val)?;
+                        let recv_ptr = self.box_value(recv_val, &recv_ty, recv_rep, BoxOwnership::Borrowed)?;
                         let name_ptr = self.lookup_ssa_id(name_ssa)?.into_pointer_value();
                         let handle = self.compiler_handle_as_ptr()?;
                         let result = self.builder.build_call(
@@ -2906,7 +2945,7 @@ the function batch was discarded and the session continues", f.name);
                             match lst_ty {
                                 Type::List(..) | Type::Nil | Type::Any | Type::Union(_) => {
                                     // box_value checks if it needs to box or not
-                                    let new_elem_ptr = self.box_value(new_elem_val, &new_elem_ty, new_elem_rep)?;
+                                    let new_elem_ptr = self.box_value(new_elem_val, &new_elem_ty, new_elem_rep, BoxOwnership::Owned)?;
 
                                     // emit_cons returns a fresh rc-1 LispVal — already owned,
                                     // like ListNew's result. The RefCountOptimizer owns this
@@ -2934,8 +2973,8 @@ the function batch was discarded and the session continues", f.name);
                                 // while remaining reachable dynamically. Box
                                 // the tail exactly as the head is boxed.
                                 _ => {
-                                    let new_elem_ptr = self.box_value(new_elem_val, &new_elem_ty, new_elem_rep)?;
-                                    let tail_ptr = self.box_value(lst_val, &lst_ty, lst_rep)?;
+                                    let new_elem_ptr = self.box_value(new_elem_val, &new_elem_ty, new_elem_rep, BoxOwnership::Owned)?;
+                                    let tail_ptr = self.box_value(lst_val, &lst_ty, lst_rep, BoxOwnership::Owned)?;
                                     let new_lst_ptr = self.emit_cons(new_elem_ptr, tail_ptr)?;
                                     if dest.rep() == Rep::Native {
                                         Ok(self.unbox_list(new_lst_ptr)?.as_basic_value_enum())
@@ -2949,32 +2988,6 @@ the function batch was discarded and the session continues", f.name);
                     _ => bail!("ListCons expects exactly one input argument")
                 }                
             },
-            Operator::ListTail => {
-                match args {
-                    [xs_ssa_id] => {
-                        let (TypeRep { ty, .. }, val) = self.lookup_ssa_id_with_type(xs_ssa_id)?;
-                        match ty {
-                            Type::List(..) | Type::Nil | Type::Any | Type::Union(_) => {
-                                let lst_ptr = self.unbox_list(val.into_pointer_value())?;
-                                let lst_tail_ptr = self.emit_list_cdr(lst_ptr)?;
-                                self.call_retain(lst_tail_ptr.as_basic_value_enum())?;
-                                if dest.rep() == Rep::Native {
-                                    let unboxed_head = self.unbox_list(lst_tail_ptr)?;
-                                    Ok(unboxed_head.as_basic_value_enum())
-                                } else {
-                                    Ok(lst_tail_ptr.as_basic_value_enum())
-                                }
-
-                            },
-                            _ => bail!("Operator::ListTail expects argument of type List!")
-                        }
-                        
-                    },
-                    _ => bail!("ListTail expects exactly one input argument")
-                }
-                
-            },
-            Operator::ListLen => todo!(),
             Operator::VectorNew => {
                 // (vec e1 e2 ...) — same as MakeVector but as operator
                 let count = args.len();
@@ -2984,7 +2997,7 @@ the function batch was discarded and the session continues", f.name);
                 for (i, arg_ssa) in args.iter().enumerate() {
                     let (TypeRep { ty: arg_ty, rep: arg_rep }, arg_val) = self.lookup_ssa_id_with_type(arg_ssa)?;
                     let (arg_ty, arg_rep, arg_val) = (arg_ty.clone(), *arg_rep, *arg_val);
-                    let arg_ptr = self.box_value_by_type(&arg_ty, arg_rep, arg_val)?;
+                    let arg_ptr = self.box_value(arg_val, &arg_ty, arg_rep, BoxOwnership::Borrowed)?;
                     let gep = unsafe {
                         self.builder.build_gep(arr_type, arr_alloca, &[
                             self.ctx.i64_type().const_zero(),
@@ -2996,55 +3009,6 @@ the function batch was discarded and the session continues", f.name);
                 Ok(self.builder.build_call(
                     self.rt.runtime_vector_new_fn, &[arr_alloca.into(), count_val.into()], "vec_new"
                 )?.try_as_basic_value().basic().ok_or(anyhow!("runtime_vector_new returned void"))?)
-            },
-            Operator::VectorGet => {
-                // (nth vec idx) -> element
-                if args.len() != 2 { bail!("VectorGet expects 2 args (vec, index)"); }
-                let vec_val = *self.lookup_ssa_id(&args[0])?;
-                let idx_val = *self.lookup_ssa_id(&args[1])?;
-                let idx_i64 = if idx_val.is_int_value() {
-                    idx_val.into_int_value()
-                } else {
-                    self.unbox_int(idx_val.into_pointer_value())?
-                };
-                Ok(self.builder.build_call(
-                    self.rt.runtime_vector_get_fn, &[vec_val.into(), idx_i64.into()], "vec_get"
-                )?.try_as_basic_value().basic().ok_or(anyhow!("runtime_vector_get returned void"))?)
-            },
-            Operator::VectorSet => {
-                // (assoc vec idx val) -> new vec
-                if args.len() != 3 { bail!("VectorSet expects 3 args (vec, index, value)"); }
-                let vec_val = *self.lookup_ssa_id(&args[0])?;
-                let idx_val = *self.lookup_ssa_id(&args[1])?;
-                let new_val = *self.lookup_ssa_id(&args[2])?;
-                let idx_i64 = if idx_val.is_int_value() {
-                    idx_val.into_int_value()
-                } else {
-                    self.unbox_int(idx_val.into_pointer_value())?
-                };
-                let new_ptr = if new_val.is_pointer_value() {
-                    new_val.into_pointer_value()
-                } else {
-                    self.box_int(new_val.into_int_value())?
-                };
-                Ok(self.builder.build_call(
-                    self.rt.runtime_vector_set_fn, &[vec_val.into(), idx_i64.into(), new_ptr.into()], "vec_set"
-                )?.try_as_basic_value().basic().ok_or(anyhow!("runtime_vector_set returned void"))?)
-            },
-            Operator::VectorLen => {
-                // (count vec) -> int
-                if args.len() != 1 { bail!("VectorLen expects 1 arg (vec)"); }
-                let vec_val = *self.lookup_ssa_id(&args[0])?;
-                Ok(self.builder.build_call(
-                    self.rt.runtime_vector_len_fn, &[vec_val.into()], "vec_len"
-                )?.try_as_basic_value().basic().ok_or(anyhow!("runtime_vector_len returned void"))?)
-            },
-            Operator::VectorPush => {
-                if args.len() != 2 { bail!("VectorPush expects 2 args (vec, val)"); }
-                let vec_val = *self.lookup_ssa_id(&args[0])?;
-                let elem_ptr = self.boxed_operand(&args[1])?;
-                Ok(self.builder.build_call(self.rt.runtime_vector_push_fn, &[vec_val.into(), elem_ptr.into()], "vec_push")?
-                    .try_as_basic_value().basic().ok_or(anyhow!("vec_push void"))?)
             },
             Operator::MapNew => {
                 let count = args.len() / 2;
@@ -3064,57 +3028,29 @@ the function batch was discarded and the session continues", f.name);
                 Ok(self.builder.build_call(self.rt.runtime_map_new_fn, &[keys_alloca.into(), vals_alloca.into(), count_val.into()], "map_new")?
                     .try_as_basic_value().basic().ok_or(anyhow!("map_new void"))?)
             },
-            Operator::MapGet => {
-                if args.len() != 2 { bail!("MapGet expects 2 args (map, key)"); }
-                let map_val = *self.lookup_ssa_id(&args[0])?;
-                let key_ptr = self.boxed_operand(&args[1])?;
-                Ok(self.builder.build_call(self.rt.runtime_map_get_fn, &[map_val.into(), key_ptr.into()], "map_get")?
-                    .try_as_basic_value().basic().ok_or(anyhow!("map_get void"))?)
-            },
-            Operator::MapAssoc => {
-                if args.len() != 3 { bail!("MapAssoc expects 3 args (map, key, val)"); }
-                let map_val = *self.lookup_ssa_id(&args[0])?;
-                let key_ptr = self.boxed_operand(&args[1])?;
-                let val_ptr = self.boxed_operand(&args[2])?;
-                Ok(self.builder.build_call(self.rt.runtime_map_assoc_fn, &[map_val.into(), key_ptr.into(), val_ptr.into()], "map_assoc")?
-                    .try_as_basic_value().basic().ok_or(anyhow!("map_assoc void"))?)
-            },
             Operator::MapDissoc => {
                 if args.len() != 2 { bail!("MapDissoc expects 2 args (map, key)"); }
-                let map_val = *self.lookup_ssa_id(&args[0])?;
+                let map_val = self.ir_boxed_arg(&args[0], "dissoc", 0)?;
                 let key_ptr = self.boxed_operand(&args[1])?;
                 Ok(self.builder.build_call(self.rt.runtime_map_dissoc_fn, &[map_val.into(), key_ptr.into()], "map_dissoc")?
                     .try_as_basic_value().basic().ok_or(anyhow!("map_dissoc void"))?)
             },
-            Operator::MapContains => {
-                if args.len() != 2 { bail!("MapContains expects 2 args (map, key)"); }
-                let map_val = *self.lookup_ssa_id(&args[0])?;
-                let key_ptr = self.boxed_operand(&args[1])?;
-                Ok(self.builder.build_call(self.rt.runtime_map_contains_fn, &[map_val.into(), key_ptr.into()], "map_contains")?
-                    .try_as_basic_value().basic().ok_or(anyhow!("map_contains void"))?)
-            },
             Operator::MapKeys => {
                 if args.len() != 1 { bail!("MapKeys expects 1 arg (map)"); }
-                let map_val = *self.lookup_ssa_id(&args[0])?;
+                let map_val = self.ir_boxed_arg(&args[0], "keys", 0)?;
                 Ok(self.builder.build_call(self.rt.runtime_map_keys_fn, &[map_val.into()], "map_keys")?
                     .try_as_basic_value().basic().ok_or(anyhow!("map_keys void"))?)
             },
             Operator::MapVals => {
                 if args.len() != 1 { bail!("MapVals expects 1 arg (map)"); }
-                let map_val = *self.lookup_ssa_id(&args[0])?;
+                let map_val = self.ir_boxed_arg(&args[0], "vals", 0)?;
                 Ok(self.builder.build_call(self.rt.runtime_map_vals_fn, &[map_val.into()], "map_vals")?
                     .try_as_basic_value().basic().ok_or(anyhow!("map_vals void"))?)
             },
-            Operator::MapLen => {
-                if args.len() != 1 { bail!("MapLen expects 1 arg (map)"); }
-                let map_val = *self.lookup_ssa_id(&args[0])?;
-                Ok(self.builder.build_call(self.rt.runtime_map_len_fn, &[map_val.into()], "map_len")?
-                    .try_as_basic_value().basic().ok_or(anyhow!("map_len void"))?)
-            },
             Operator::MapMerge => {
                 if args.len() != 2 { bail!("MapMerge expects 2 args (map1, map2)"); }
-                let m1 = *self.lookup_ssa_id(&args[0])?;
-                let m2 = *self.lookup_ssa_id(&args[1])?;
+                let m1 = self.ir_boxed_arg(&args[0], "merge", 0)?;
+                let m2 = self.ir_boxed_arg(&args[1], "merge", 1)?;
                 Ok(self.builder.build_call(self.rt.runtime_map_merge_fn, &[m1.into(), m2.into()], "map_merge")?
                     .try_as_basic_value().basic().ok_or(anyhow!("map_merge void"))?)
             },
@@ -3131,66 +3067,73 @@ the function batch was discarded and the session continues", f.name);
                 Ok(self.builder.build_call(self.rt.runtime_set_new_fn, &[arr_alloca.into(), count_val.into()], "set_new")?
                     .try_as_basic_value().basic().ok_or(anyhow!("set_new void"))?)
             },
-            Operator::SetContains => {
-                if args.len() != 2 { bail!("SetContains expects 2 args (set, elem)"); }
-                let set_val = *self.lookup_ssa_id(&args[0])?;
-                let elem_ptr = self.boxed_operand(&args[1])?;
-                Ok(self.builder.build_call(self.rt.runtime_set_contains_fn, &[set_val.into(), elem_ptr.into()], "set_contains")?
-                    .try_as_basic_value().basic().ok_or(anyhow!("set_contains void"))?)
-            },
-            Operator::SetAdd => {
-                if args.len() != 2 { bail!("SetAdd expects 2 args (set, elem)"); }
-                let set_val = *self.lookup_ssa_id(&args[0])?;
-                let elem_ptr = self.boxed_operand(&args[1])?;
-                Ok(self.builder.build_call(self.rt.runtime_set_add_fn, &[set_val.into(), elem_ptr.into()], "set_add")?
-                    .try_as_basic_value().basic().ok_or(anyhow!("set_add void"))?)
-            },
             Operator::SetRemove => {
                 if args.len() != 2 { bail!("SetRemove expects 2 args (set, elem)"); }
-                let set_val = *self.lookup_ssa_id(&args[0])?;
+                let set_val = self.ir_boxed_arg(&args[0], "disj", 0)?;
                 let elem_ptr = self.boxed_operand(&args[1])?;
                 Ok(self.builder.build_call(self.rt.runtime_set_remove_fn, &[set_val.into(), elem_ptr.into()], "set_remove")?
                     .try_as_basic_value().basic().ok_or(anyhow!("set_remove void"))?)
             },
             Operator::SetUnion => {
                 if args.len() != 2 { bail!("SetUnion expects 2 args"); }
-                let s1 = *self.lookup_ssa_id(&args[0])?;
-                let s2 = *self.lookup_ssa_id(&args[1])?;
+                let s1 = self.ir_boxed_arg(&args[0], "union", 0)?;
+                let s2 = self.ir_boxed_arg(&args[1], "union", 1)?;
                 Ok(self.builder.build_call(self.rt.runtime_set_union_fn, &[s1.into(), s2.into()], "set_union")?
                     .try_as_basic_value().basic().ok_or(anyhow!("set_union void"))?)
             },
             Operator::SetIntersection => {
                 if args.len() != 2 { bail!("SetIntersection expects 2 args"); }
-                let s1 = *self.lookup_ssa_id(&args[0])?;
-                let s2 = *self.lookup_ssa_id(&args[1])?;
+                let s1 = self.ir_boxed_arg(&args[0], "intersection", 0)?;
+                let s2 = self.ir_boxed_arg(&args[1], "intersection", 1)?;
                 Ok(self.builder.build_call(self.rt.runtime_set_intersection_fn, &[s1.into(), s2.into()], "set_intersection")?
                     .try_as_basic_value().basic().ok_or(anyhow!("set_intersection void"))?)
             },
             Operator::SetDifference => {
                 if args.len() != 2 { bail!("SetDifference expects 2 args"); }
-                let s1 = *self.lookup_ssa_id(&args[0])?;
-                let s2 = *self.lookup_ssa_id(&args[1])?;
+                let s1 = self.ir_boxed_arg(&args[0], "difference", 0)?;
+                let s2 = self.ir_boxed_arg(&args[1], "difference", 1)?;
                 Ok(self.builder.build_call(self.rt.runtime_set_difference_fn, &[s1.into(), s2.into()], "set_difference")?
                     .try_as_basic_value().basic().ok_or(anyhow!("set_difference void"))?)
             },
-            Operator::SetLen => {
-                if args.len() != 1 { bail!("SetLen expects 1 arg (set)"); }
-                let set_val = *self.lookup_ssa_id(&args[0])?;
-                Ok(self.builder.build_call(self.rt.runtime_set_len_fn, &[set_val.into()], "set_len")?
-                    .try_as_basic_value().basic().ok_or(anyhow!("set_len void"))?)
-            },
-            Operator::StringConcat => todo!(),
-            Operator::StringLen => todo!(),
 
             // Polymorphic collection operations — all go through runtime dispatch
-            Operator::Count | Operator::First | Operator::Rest | Operator::Seq | Operator::EmptyQ => {
+            // The defaulted arities (§3.1). Placed BEFORE the bare arms so
+            // the arity, not the operator, picks the runtime entry point.
+            Operator::Nth | Operator::Get | Operator::CharAt if args.len() == 3 => {
+                let a0 = self.ensure_boxed(&args[0])?;
+                let a1 = self.ensure_boxed(&args[1])?;
+                let dflt = self.ensure_boxed(&args[2])?;
+                let (func, name) = match op {
+                    Operator::Nth => (self.rt.runtime_poly_nth_default_fn, "nth_default"),
+                    Operator::Get => (self.rt.runtime_poly_get_default_fn, "get_default"),
+                    Operator::CharAt => (self.rt.runtime_char_at_default_fn, "char_at_default"),
+                    _ => unreachable!(),
+                };
+                Ok(self.builder.build_call(func, &[a0.into(), a1.into(), dflt.into()], name)?
+                    .try_as_basic_value().basic()
+                    .ok_or(anyhow!("{name} returned void"))?)
+            }
+            Operator::EmptyQ => {
+                if args.len() != 1 { bail!("empty? expects 1 argument"); }
+                let coll = self.ensure_boxed(&args[0])?;
+                let raw = self.builder
+                    .build_call(self.rt.runtime_poly_empty_q_fn, &[coll.into()], "empty_q")?
+                    .try_as_basic_value().basic()
+                    .ok_or(anyhow!("runtime_poly_empty_q returned void"))?;
+                let bit = self.builder.build_int_compare(
+                    IntPredicate::NE,
+                    raw.into_int_value(),
+                    self.ctx.i64_type().const_zero(),
+                    "empty_q_bit")?;
+                Ok(bit.into())
+            }
+            Operator::Count | Operator::First | Operator::Rest | Operator::Seq => {
                 let coll = self.ensure_boxed(&args[0])?;
                 let func = match op {
                     Operator::Count => self.rt.runtime_poly_count_fn,
                     Operator::First => self.rt.runtime_poly_first_fn,
                     Operator::Rest => self.rt.runtime_poly_rest_fn,
                     Operator::Seq => self.rt.runtime_poly_seq_fn,
-                    Operator::EmptyQ => self.rt.runtime_poly_empty_q_fn,
                     _ => unreachable!(),
                 };
                 let name = match op {
@@ -3198,11 +3141,16 @@ the function batch was discarded and the session continues", f.name);
                     Operator::First => "first",
                     Operator::Rest => "rest",
                     Operator::Seq => "seq",
-                    Operator::EmptyQ => "empty_q",
                     _ => unreachable!(),
                 };
                 Ok(self.builder.build_call(func, &[coll.into()], name)?
                     .try_as_basic_value().basic().ok_or(anyhow!("{} returned void", name))?)
+            }
+            Operator::TypeName => {
+                if args.len() != 1 { bail!("type expects 1 argument"); }
+                let v = self.ensure_boxed(&args[0])?;
+                Ok(self.builder.build_call(self.rt.runtime_type_keyword_fn, &[v.into()], "type_kw")?
+                    .try_as_basic_value().basic().ok_or(anyhow!("runtime_type_keyword returned void"))?)
             }
             Operator::CharInt => {
                 if args.len() != 1 { bail!("char-int expects 1 argument"); }
@@ -3253,33 +3201,15 @@ the function batch was discarded and the session continues", f.name);
             Constant::String(str) =>  self.box_string(str).map(|r| r.into()),
             Constant::Unit => self.box_nil().map(|p| p.into()), // Could use a null pointer, but really hate the idea and unsure we really have unit types
             Constant::Nil => self.box_nil().map(|p| p.into()),
+            Constant::EmptyList => Ok(self.builder
+                .build_call(self.rt.runtime_empty_list_fn, &[], "empty_list")?
+                .try_as_basic_value().basic()
+                .ok_or(anyhow!("runtime_empty_list returned void"))?),
             Constant::Symbol(str) => self.box_symbol(str).map(|r| r.into()),
             Constant::Keyword(str) => self.box_keyword(str).map(|r| r.into()),
         }
     }
 
-    fn emit_string_value(&mut self, str: &str) -> Result<PointerValue<'ctx>>{
-        //allocate space for the string itself (null-terminated )
-        let str_len = str.len() + 1; //+1 for null
-        let str_size = self.ctx.i64_type().const_int(str_len as u64, false);
-
-        let str_ptr = self.alloc_string(str_size)?;
-
-        // Create a global constant for the source string, as it will come from literal values in source code (list "a" )
-        // This creates a read-only string in the data section
-        let src_str = self.builder.build_global_string_ptr(str, "str_literal")?;
-
-        //Copy the string data using memcpy
-        //memcpy(dest, src, size)
-        self.builder.build_call(self.rt.memcpy_fn, 
-            &[
-            str_ptr.into(),
-            src_str.as_pointer_value().into(),
-            str_size.into() 
-        ], "memcpy_call")?;
-
-        Ok(str_ptr)
-    }
 
 
     fn emit_retain(&mut self, id: &SsaId) -> Result<()> {
@@ -3329,23 +3259,33 @@ the function batch was discarded and the session continues", f.name);
     /// that minted an Int box from any native operand (a native \a key became
     /// 97; a native Bool/Float would corrupt the same way). No retain — the
     /// runtime helpers these feed borrow their arguments.
+    /// Borrow `ssa` as a boxed ptr. The RefCountOptimizer already owns the
+    /// SSA's lifetime, so this must NOT retain — see [`BoxOwnership`].
+    /// Read an operand that the IR has ALREADY made boxed, and refuse to box
+    /// it here if it has not.
+    ///
+    /// The all-ptr seams — dynamic dispatch and the trampoline — used to box
+    /// each argument inline, which meant codegen was inventing a `LispVal` the
+    /// `RefCountOptimizer` could never see (it is an IR pass keyed on
+    /// `SsaId`). `normalize_operand_reps` now inserts a real `Instruction::Box`
+    /// for any native argument, so by the time emission runs every one of them
+    /// is a pointer. Erroring rather than silently boxing is the point: a
+    /// native value reaching here means the IR pass did not run for this
+    /// function, and that is a miscompile to surface, not to paper over.
+    fn ir_boxed_arg(&mut self, ssa: &SsaId, seam: &str, i: usize) -> Result<PointerValue<'ctx>> {
+        let (TypeRep { ty, rep }, val) = self.lookup_ssa_id_with_type(ssa)?;
+        if *rep != Rep::Boxed {
+            bail!("{seam} operand {i} ({ssa}) is {ty}^{rep:?}, but this site requires a \
+                   boxed *mut LispValLayout — `TypeApplicator::normalize_operand_reps` \
+                   should have inserted a Box (one-abi-source-of-truth.md fix (b))");
+        }
+        Ok(val.into_pointer_value())
+    }
+
     fn boxed_operand(&mut self, ssa: &SsaId) -> Result<PointerValue<'ctx>> {
         let (TypeRep { ty, rep }, val) = self.lookup_ssa_id_with_type(ssa)?;
         let (ty, rep, val) = (ty.clone(), *rep, *val);
-        self.box_value_by_type(&ty, rep, val)
-    }
-
-    fn box_value_by_type(&mut self, ty: &Type, rep: Rep, v: BasicValueEnum<'ctx>) -> Result<PointerValue<'ctx>> {
-        match rep {
-            Rep::Boxed => Ok(v.into_pointer_value()),
-            Rep::Native => match ty {
-                Type::Int => self.box_int(v.into_int_value()),
-                Type::Float => self.box_float(v.into_float_value()),
-                Type::Char => self.box_char(v.into_int_value()),
-                Type::Bool => self.box_bool(v.into_int_value()),
-                _ => bail!("cannot box native value of type {ty} — no native form exists for it"),
-            }
-        }
+        self.box_value(val, &ty, rep, BoxOwnership::Borrowed)
     }
 
     fn box_float(&mut self, value: FloatValue<'ctx>) -> Result<PointerValue<'ctx>> {
@@ -3390,27 +3330,6 @@ the function batch was discarded and the session continues", f.name);
         Ok(new_lisp_val_ptr)
     }
 
-
-    fn emit_string(&mut self, value: &str) -> Result<PointerValue<'ctx>> {
-        let str_len = value.len() + 1; //+1 for null
-        let str_size = self.ctx.i64_type().const_int(str_len as u64, false);
-
-        let str_ptr = self.alloc_string(str_size)?;
-
-        // Create a global constant for the source string, as it will come from literal values in source code (list "a" )
-        // This creates a read-only string in the data section
-        let src_str = self.builder.build_global_string_ptr(value, "str_literal")?;
-
-        //Copy the string data using memcpy
-        //memcpy(dest, src, size)
-        self.builder.build_call(self.rt.memcpy_fn, 
-            &[
-            str_ptr.into(),
-            src_str.as_pointer_value().into(),
-            str_size.into() 
-        ], "memcpy_call")?;
-        Ok(src_str.as_pointer_value())
-    }
 
     fn box_string(&mut self, value: &str) -> Result<PointerValue<'ctx>> {
         let new_lisp_val_ptr = self.alloc_lisp_val()?;
@@ -3523,10 +3442,19 @@ the function batch was discarded and the session continues", f.name);
     }
 
      fn box_list(&mut self, exprs: &[PointerValue<'ctx>]) -> Result<PointerValue<'ctx>> {
-        // Build list from right to left so tails can be LispVals
-        // (1 2 3) = cons(1, cons(2, cons(3, nil)))
-
-        let mut tail = self.box_nil()?;  // Start with nil LispVal
+        // Build list from right to left so tails can be LispVals:
+        // (1 2 3) = cons(1, cons(2, cons(3, ()))).
+        //
+        // `()` rather than nil, for both roles — it is the answer for `(list)`,
+        // which must be the same VALUE as `'()`, and it is the chain
+        // terminator, which costs no allocation because the singleton is
+        // immortal. Chains built before phase 2 end in a nil LispVal and still
+        // compare equal: `is_list_end` is the one definition of the end.
+        let mut tail = self.builder
+            .build_call(self.rt.runtime_empty_list_fn, &[], "empty_list")?
+            .try_as_basic_value().basic()
+            .ok_or(anyhow!("runtime_empty_list returned void"))?
+            .into_pointer_value();
 
         // Iterate backwards through elements
         for e in exprs.iter().rev() {
@@ -3595,23 +3523,19 @@ the function batch was discarded and the session continues", f.name);
         Ok(value_ptr)
     }
 
-    /// Convert an IR `(Type, Rep)` pair to an Inkwell BasicMetadataTypeEnum.
-    /// Boxed values are always LispVal ptrs; only Native scalars have a
-    /// register form the type selects.
-    fn metadata_type(&self, tr: &TypeRep) -> Result<BasicMetadataTypeEnum<'ctx>> {
-        Ok(match (tr.rep, &tr.ty) {
-            (Rep::Boxed, _) => BasicMetadataTypeEnum::PointerType(self.ptr_type),
-            (Rep::Native, Type::Int | Type::Char) => BasicMetadataTypeEnum::IntType(self.ctx.i64_type()),
-            (Rep::Native, Type::Float) => BasicMetadataTypeEnum::FloatType(self.ctx.f64_type()),
-            (Rep::Native, Type::Bool) => BasicMetadataTypeEnum::IntType(self.ctx.bool_type()),
-            (Rep::Native, ty) => {
-                bail!("Cannot convert native {} to an LLVM type — no native form exists for it", ty)
-            }
-        })
-    }
-
-    /// Convert an IR `TypeRep` to an Inkwell BasicTypeEnum (for phis, locals).
-    fn type_to_basic_type(&self, tr: &TypeRep) -> Result<BasicTypeEnum<'ctx>> {
+    /// **The one answer to "what LLVM type represents this `TypeRep`?"**
+    ///
+    /// A pure function of `(Type, Rep)` — nothing to do with functions or call
+    /// boundaries. Boxed values are always LispVal ptrs; only Native scalars
+    /// have a register form the type selects.
+    ///
+    /// This used to be THREE hand-written tables — `metadata_type` (params),
+    /// `type_to_basic_type` (phis/locals) and `compute_fn_signature`'s return
+    /// arm — with no check that they agreed. That is why adding `Char` needed
+    /// three edits and the third was only found when a function first tried to
+    /// RETURN one. A new scalar rep is now ONE arm here.
+    /// (`one-abi-source-of-truth.md` §1, group A.)
+    fn llvm_type(&self, tr: &TypeRep) -> Result<BasicTypeEnum<'ctx>> {
         Ok(match (tr.rep, &tr.ty) {
             (Rep::Boxed, _) => BasicTypeEnum::PointerType(self.ptr_type),
             (Rep::Native, Type::Int | Type::Char) => BasicTypeEnum::IntType(self.ctx.i64_type()),
@@ -3621,6 +3545,12 @@ the function batch was discarded and the session continues", f.name);
                 bail!("Cannot convert native {} to an LLVM type — no native form exists for it", ty)
             }
         })
+    }
+
+    /// The argument-position spelling of [`Self::llvm_type`]. Inkwell wants a
+    /// distinct enum for parameters; the ANSWER is the same one.
+    fn metadata_type(&self, tr: &TypeRep) -> Result<BasicMetadataTypeEnum<'ctx>> {
+        Ok(self.llvm_type(tr)?.into())
     }
     
     fn emit_terminator(&mut self, bb: &instructions::BasicBlock, needs_return_boxing: bool) -> Result<InstructionValue<'ctx>> {
@@ -3633,7 +3563,7 @@ the function batch was discarded and the session continues", f.name);
                 // - Entry point functions must return BoxedLispVal per runtime contract
                 // - Functions with Any params must return ptr for indirect call ABI compatibility
                 let final_ret_val = if needs_return_boxing {
-                    self.box_value(ret_val, &ty, rep)?.into()
+                    self.box_value(ret_val, &ty, rep, BoxOwnership::Owned)?.into()
                 } else {
                     ret_val
                 };
@@ -3678,14 +3608,28 @@ the function batch was discarded and the session continues", f.name);
             Type::Bool if rep == Rep::Native => Ok(pred_val.into_int_value()),
             // Statically falsy: nil is the one always-false value.
             Type::Nil => Ok(self.ctx.bool_type().const_int(0, false)),
+            // A statically-known COLLECTION is truthy too since phase 2 —
+            // `{}`/`[]`/`#{}`/`()` have no falsy value — but unlike the
+            // scalar fold above this one gets a WARNING: a bare collection
+            // in condition position is the exact shape a missed phase-4
+            // nil-punning site takes (`(if c … (rest c))` now spins forever),
+            // and the author almost certainly meant the emptiness question.
+            // The else branch is unreachable; the fold makes that honest.
+            Type::List(..) | Type::Vector(..) | Type::Map(..) | Type::Set(..) => {
+                let msg = format!(
+                    "condition of type {ty} is always truthy — a collection is \
+                     never nil/false. If this asks whether it has elements, use \
+                     `(seq …)` or `(not (empty? …))`.");
+                self.warn(msg);
+                Ok(self.ctx.bool_type().const_int(1, false))
+            }
             // Everything boxed with a possibly-falsy runtime value (nil, false):
             // …a protocol-BOUNDED value included. The bound says which methods
             // resolve, never which tag arrived, and nil-punning means a
             // `(Seq T)` may well be nil — so the test is the runtime one.
             // (Reachable since Phase B c3 gives a bounded generic clone real
             // Protocol-typed SSAs; `(if s …)` in such a body lands here.)
-            Type::Bool | Type::List(..) | Type::Vector(..) | Type::Map(..) | Type::Set(..)
-            | Type::Any | Type::Union(..) | Type::Protocol(..) =>
+            Type::Bool | Type::Any | Type::Union(..) | Type::Protocol(..) =>
                 self.lisp_val_to_truthy(pred_val.into_pointer_value()),
             Type::Bottom | Type::Numeric | Type::Var(_) => unreachable!(),
         }
@@ -3769,18 +3713,6 @@ the function batch was discarded and the session continues", f.name);
         Ok(head_load.into_pointer_value())
     }
 
-    fn emit_list_cdr(&mut self, cons_cell_ptr: PointerValue<'ctx>) -> Result<PointerValue<'ctx>> {
-        let ptr_type = self.ctx.ptr_type(AddressSpace::default());
-
-        // Tail is now a LispVal (either another list or nil), just load and return it!
-        let tail_ptr = self.builder
-            .build_struct_gep(self.cons_cell_type, cons_cell_ptr, 1, "cons_cell_tail_ptr")?;
-        let tail_lisp_val = self.builder.build_load(ptr_type,
-            tail_ptr, "cons_cell_load_tail")?;
-
-        Ok(tail_lisp_val.into_pointer_value())
-    }
-    
     fn emit_cons(&mut self,new_elem_expr: PointerValue<'ctx>, tail_expr:PointerValue<'ctx>) -> Result<PointerValue<'ctx>> {
         // Since tail is now a LispVal, we can just use tail_expr directly (nil or list)
         let new_cons = self.alloc_cons_cell()?;
@@ -4177,7 +4109,12 @@ pub fn lisp_val_to_sexpr(lisp_val_ptr: *mut LispValLayout) -> Result<SExpr> {
             }
             Ok(SExpr::List(items))
         }
-        TAG_NIL => Ok(SExpr::List(vec![])),
+        // The `nil` SYMBOL, not an empty list. `SExpr` has no nil variant, and
+        // an empty list used to BE nil so this round-tripped harmlessly —
+        // phase 2 separated them, and a macro returning nil (`(cond)`, `(or)`,
+        // `comment`) was silently yielding `()` instead. `nil` is a special
+        // form, so it lowers straight back to `Constant::Nil`.
+        TAG_NIL => Ok(SExpr::symbol("nil")),
         TAG_LAMBDA => Ok(SExpr::symbol("#<lambda>")),
         // Records have no syntax; mirror the lambda posture (an opaque symbol)
         // rather than erroring, so a macro that merely passes one through

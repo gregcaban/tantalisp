@@ -97,7 +97,7 @@ fn reduce_append_inline_list_does_not_crash() {
 #[test]
 fn indirect_append_recursion_at_scale() {
     assert_evals(
-        "(do (def build (fn [xs] (if xs (append (list (first xs)) (build (rest xs))) (quote ())))) \
+        "(do (def build (fn [xs] (if (empty? xs) (quote ()) (append (list (first xs)) (build (rest xs)))))) \
              (count (build (range 100))))",
         "100",
     );

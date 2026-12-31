@@ -9,7 +9,30 @@ mod codegen_test {
     /// exercise prelude functions (map/filter/reduce/range/reverse/append/concat/…)
     /// or prelude-defined macros (defn/when/unless). Loads ~15 defns per call —
     /// ~8x slower than `new_bare()`.
+    /// `(inferred-type e)` answers DATA — `{:type "Int" :rep :Native}` — so
+    /// this renders it back to the compact `"Int^Native"` spelling the
+    /// assertions read in. Reading the two keys separately (rather than
+    /// asserting on the printed map) is deliberate: map key ORDER is a
+    /// HashMap's to choose, and a test that depends on it is flaky by
+    /// construction.
+    fn itype(lisp: &mut Tantalisp<'_>, expr: &str) -> String {
+        let ty = lisp.eval(&format!("(get (inferred-type {expr}) :type)")).unwrap();
+        let rep = lisp.eval(&format!("(get (inferred-type {expr}) :rep)")).unwrap();
+        format!("{ty}^{}", rep.trim_start_matches(':'))
+    }
+
+    /// Prelude-backed instance for tests — loads `MINIMAL_PRELUDE`, the
+    /// measured closure of what these tests use, because the FULL prelude
+    /// compile (~7s) dominated the suite's wall clock ~80 times over. A test
+    /// that grows a new prelude dependency fails with "Undefined variable" —
+    /// add the name to `MINIMAL_PRELUDE` in lib.rs. A test that genuinely
+    /// needs the whole prelude (the pprint pair) uses `new_full_lisp()`.
     fn new_lisp() -> Tantalisp<'static> {
+        Tantalisp::new_minimal_prelude(DEBUG_MODE, false, false).expect("Tantalisp init failed")
+    }
+
+    /// The FULL prelude — slow; only for tests exercising deep-prelude names.
+    fn new_full_lisp() -> Tantalisp<'static> {
         Tantalisp::new(DEBUG_MODE, false, false).expect("Tantalisp init failed")
     }
 
@@ -398,7 +421,11 @@ mod codegen_test {
 
     #[test]
     fn test_truthy_nil_is_falsy() {
-        assert_result("(if '() 1 2)", "2");
+        // nil is falsy; `'()` is NOT nil since phase 2 — it is the empty
+        // LIST, and a list is truthy (§3.2). `(seq '())` is how you ask.
+        assert_result("(if nil 1 2)", "2");
+        assert_result("(if '() 1 2)", "1");
+        assert_result("(if (empty? '()) 2 1)", "2");
     }
 
     #[test]
@@ -590,7 +617,11 @@ mod codegen_test {
 
     #[test]
     fn test_quoted_empty_list() {
-        assert_result("'()", "nil");
+        // Phase 2 reversed the early `'()`-is-nil call: `'()` is the empty
+        // LIST now, distinct from nil and truthy.
+        assert_result("'()", "()");
+        assert_result("(= '() nil)", "false");
+        assert_result("(list? '())", "true");
     }
 
     #[test]
@@ -876,7 +907,10 @@ mod codegen_test {
 
     #[test]
     fn test_primop_concat_empty() {
-        assert_eq!(new_lisp().eval("(concat '())").unwrap(), "nil");
+        // `()`, not nil — and the same VALUE as `'()`, which is what
+        // `is_list_end` and the builders now guarantee.
+        assert_eq!(new_lisp().eval("(concat '())").unwrap(), "()");
+        assert_eq!(new_lisp().eval("(= (concat '()) '())").unwrap(), "true");
     }
 
     #[test]
@@ -1135,11 +1169,14 @@ mod codegen_test {
         // is an RRB tree, so skip(1) is O(log n) with structural sharing and
         // costs strictly less than materializing n-1 cons cells.
         assert_result("(rest [10 20 30])", "[20 30]");
-        // ...down to the last element, where it returns nil rather than an
-        // empty vector: `(if coll ...)` is the loop guard in reduce/map/filter
-        // and only nil/:false are falsy, so `[]` here would never terminate.
-        assert_result("(rest [10])", "nil");
-        assert_result("(rest [])", "nil");
+        // ...down to the last element, where it now returns the EMPTY vector
+        // rather than nil (§3.2). That reasoning — "`[]` here would never
+        // terminate, because only nil/:false are falsy" — is exactly what
+        // phase 2 addressed: the loop guard moved to `(seq coll)`, which
+        // answers nil on empty, so `rest` no longer has to lie to terminate.
+        assert_result("(rest [10])", "[]");
+        assert_result("(empty? (rest [10]))", "true");
+        assert_result("(rest [])", "[]"); // total: even an empty receiver
         // `seq` remains the explicit conversion to a list.
         assert_result("(seq [10 20 30])", "(10 20 30)");
     }
@@ -1229,33 +1266,110 @@ mod codegen_test {
     }
 
     #[test]
+    fn test_empty_q_answers_in_a_native_bool_rep() {
+        // `empty?` is the guard of EVERY seq walk, so a boxed answer is one
+        // allocation per iteration. `runtime_poly_empty_q` returns a raw i64
+        // for that reason and always said so; `Operator::dest_rep` said
+        // `Boxed` anyway and the emission arm boxed the compare result back
+        // up. Four statements about one boundary, agreeing in pairs and
+        // contradicting across — the exact shape one-abi-source-of-truth.md
+        // exists to remove, and it survived the commit named after it.
+        //
+        // This test pins the REP, not just the answer, because the answer was
+        // right under both settings. Instance 5 reverted the native rep on a
+        // report that it corrupted dynamic dispatch; the §6 experiment ran
+        // every reading of that change at this commit AND at f714426, and
+        // none reproduces — see §6.1 for the configurations tried.
+        let mut lisp = new_bare();
+        assert_eq!(itype(&mut lisp, "(empty? [])"), "Bool^Native");
+        assert_eq!(itype(&mut lisp, "(empty? (seq [1]))"), "Bool^Native",
+            "the dispatched receiver answers in the same rep as the builtin one");
+    }
+
+    #[test]
+    fn test_a_native_empty_q_dest_is_reboxed_where_a_ptr_is_required() {
+        // The other half of the native rep: every position that needs a
+        // LispVal ptr has to box the i1 back. These are the seams that would
+        // silently take a raw i1 as a pointer if the rep were not read —
+        // collection element, ptr-ABI return, first-class value, and a phi
+        // against a native Int and against a boxed value.
+        let mut lisp = new_lisp(); // map/not need the prelude
+        assert_eq!(lisp.eval("(list (empty? []) (empty? [1]))").unwrap(), "(true false)");
+        lisp.eval("(def f (fn [c] (empty? c)))").unwrap();
+        assert_eq!(lisp.eval("(f [])").unwrap(), "true");
+        assert_eq!(lisp.eval("(map empty? (list [] [1] (list)))").unwrap(), "(true false true)");
+        lisp.eval("(def g (fn [c] (if (empty? c) 0 1)))").unwrap();
+        assert_eq!(lisp.eval("(list (g []) (g [1]))").unwrap(), "(0 1)",
+            "phi against a native Int");
+        lisp.eval("(def h (fn [c] (if (empty? c) :e (first c))))").unwrap();
+        assert_eq!(lisp.eval("(list (h []) (h [7]))").unwrap(), "(:e 7)",
+            "phi against a boxed value");
+        assert_eq!(lisp.eval("(not (empty? [1]))").unwrap(), "true");
+    }
+
+    #[test]
     fn test_poly_seq_vector() {
         assert_result("(seq [10 20 30])", "(10 20 30)");
     }
 
     #[test]
     fn test_poly_seq_empty() {
-        assert_result("(seq [])", "nil");
+        // Total: the empty seq, not nil. `empty?` is how you ask.
+        assert_result("(seq [])", "()");
+        assert_result("(empty? (seq []))", "true");
     }
 
     // =====================================================================
     // Collection truthiness / iteration edge cases
     // =====================================================================
 
+    // These three walked a collection with `(if c … (rest c))` and terminated
+    // because `rest` answered nil on exhaustion. Phase 2 made `rest` TOTAL —
+    // it answers the receiver's own empty value, and `{}`/`[]`/`#{}` are all
+    // truthy — so the guard has to test the SEQ, not the collection
+    // (partial-operations-and-optional-types.md §3.2). Written the old way
+    // they now spin forever, which is why `to_truthy` folds a collection
+    // condition to a constant AND warns about it: this is the exact shape a
+    // missed phase-4 site takes, and it is what the warning is for.
+
     #[test]
     fn test_map_truthy_terminates() {
-        // Regression: Type::Map in to_truthy was constant true, causing infinite recursion
-        assert_result("(def walk (fn [c] (if c (walk (rest c)) 0))) (walk {1 10 2 20})", "0");
+        assert_result("(def walk (fn [c] (if (empty? c) 0 (walk (rest c))))) (walk {1 10 2 20})", "0");
     }
 
     #[test]
     fn test_vector_truthy_terminates() {
-        assert_result("(def walk (fn [c] (if c (walk (rest c)) 0))) (walk [1 2 3])", "0");
+        assert_result("(def walk (fn [c] (if (empty? c) 0 (walk (rest c))))) (walk [1 2 3])", "0");
     }
 
     #[test]
     fn test_set_truthy_terminates() {
-        assert_result("(def walk (fn [c] (if c (walk (rest c)) 0))) (walk #{1 2})", "0");
+        assert_result("(def walk (fn [c] (if (empty? c) 0 (walk (rest c))))) (walk #{1 2})", "0");
+    }
+
+    #[test]
+    fn test_a_collection_condition_is_statically_true() {
+        // The other half: a bare collection in condition position has no
+        // falsy value since phase 2, so the else branch is unreachable and
+        // `to_truthy` folds the condition to constant true — WITH a warning,
+        // because this is the exact shape a missed nil-punning migration
+        // takes and the author almost certainly meant `(seq …)`.
+        let mut lisp = new_bare();
+        assert_eq!(lisp.eval("(if [1 2] \"t\" \"f\")").unwrap(), "t");
+        let warns = lisp.take_warnings();
+        assert!(warns.iter().any(|w| w.contains("always truthy") && w.contains("Vector")),
+            "the fold must WARN — a silent fold hides the migration hazard: {warns:?}");
+        assert_eq!(lisp.eval("(if [] \"t\" \"f\")").unwrap(), "t", "an EMPTY vector too");
+        assert_eq!(lisp.eval("(if {} \"t\" \"f\")").unwrap(), "t");
+        assert_eq!(lisp.eval("(if '() \"t\" \"f\")").unwrap(), "t", "…and the empty list");
+        // `seq` is how you ask the question the old idiom meant to ask —
+        // and the honest spellings warn about nothing.
+        lisp.take_warnings();
+        assert_eq!(lisp.eval("(if (empty? []) \"f\" \"t\")").unwrap(), "f");
+        assert_eq!(lisp.eval("(if (empty? '()) \"f\" \"t\")").unwrap(), "f");
+        assert_eq!(lisp.eval("(if (empty? [1]) \"f\" \"t\")").unwrap(), "t");
+        assert_eq!(lisp.take_warnings(), Vec::<String>::new(),
+            "asking the emptiness question properly is not warn-worthy");
     }
 
     // =====================================================================
@@ -1380,17 +1494,23 @@ mod codegen_test {
     }
 
     #[test]
-    fn test_element_read_of_empty_collection_is_nil_not_a_wrong_int() {
-        // `First : List<T> → T` is PARTIAL — `first` of an empty collection is
-        // nil, so typing it `Int` is a claim the runtime can refuse. As a value
-        // it stays nil (Clojure), and only consuming it as an Int traps, with a
-        // message rather than a misread pointer.
-        assert_result("(first (list))", "nil");
-        assert_result("(first (rest (list 1)))", "nil");
+    fn test_element_read_of_empty_collection_traps_at_the_read() {
+        // WAS `…_is_nil_not_a_wrong_int`, and its own comment named the
+        // problem: "typing it `Int` is a claim the runtime can refuse". The
+        // refusal used to land on the CONSUMER — `(+ 1 (first …))` failed with
+        // "type assertion failed", blaming the addition for the empty list.
+        // Phase 3b moves the error to the read, where the bug is.
+        assert!(new_bare().eval("(first (list))").unwrap_err().to_string()
+            .contains("first: empty collection"));
 
         let err = new_bare().eval("(+ 1 (first (rest (list 1))))")
             .unwrap_err().to_string();
-        assert!(err.contains("type assertion failed"), "unexpected error: {err}");
+        assert!(err.contains("first: empty collection"),
+            "the FIRST error recorded wins, and it names the read: {err}");
+
+        // The escape hatch keeps the old reading available, at the call site.
+        assert_result("(first (list) nil)", "nil");
+        assert_result("(first (rest (list 1)) nil)", "nil");
     }
 
     #[test]
@@ -1498,12 +1618,17 @@ mod codegen_test {
 
     #[test]
     fn test_first_empty_vector() {
-        assert_result("(first [])", "nil");
+        // An ACCESS on an empty collection traps (§3.1); the defaulted arity
+        // is how you ask for nil instead.
+        assert!(new_bare().eval("(first [])").is_err());
+        assert_result("(first [] nil)", "nil");
     }
 
     #[test]
     fn test_rest_empty_vector() {
-        assert_result("(rest [])", "nil");
+        // Container-preserving AND total (§6): an empty vector, not nil.
+        assert_result("(rest [])", "[]");
+        assert_result("(empty? (rest []))", "true");
     }
 
     #[test]
@@ -1535,7 +1660,8 @@ mod codegen_test {
 
     #[test]
     fn test_nth_out_of_bounds() {
-        assert_result("(nth [1 2 3] 99)", "nil");
+        assert!(new_bare().eval("(nth [1 2 3] 99)").is_err());
+        assert_result("(nth [1 2 3] 99 nil)", "nil");
     }
 
     // ── Polymorphic ops: comprehensive coverage across collection types ──
@@ -1558,14 +1684,16 @@ mod codegen_test {
 
     #[test]
     fn test_poly_rest_map() {
-        // rest on single-element map returns nil (empty)
-        assert_result("(rest {1 2})", "nil");
+        // `rest` is TOTAL since phase 2 — it answers the receiver's own
+        // EMPTY value, never nil. `{}` is truthy; `(seq {})` is how you ask.
+        assert_result("(rest {1 2})", "{}");
+        assert_result("(empty? (rest {1 2}))", "true");
     }
 
     #[test]
     fn test_poly_rest_set() {
-        // rest on single-element set returns nil (empty)
-        assert_result("(rest #{42})", "nil");
+        assert_result("(rest #{42})", "#{}");
+        assert_result("(empty? (rest #{42}))", "true");
     }
 
     #[test]
@@ -1835,7 +1963,7 @@ mod codegen_test {
     #[test]
     fn test_annot_element_type_reaches_a_specialized_clone() {
         let mut lisp = new_bare();
-        lisp.eval("(def sum-ints (fn [xs@[Int]] (if (seq xs) (+ (first xs) (sum-ints (rest xs))) 0)))")
+        lisp.eval("(def sum-ints (fn [xs@[Int]] (if (empty? xs) 0 (+ (first xs) (sum-ints (rest xs))))))")
             .unwrap();
         assert_eq!(lisp.eval("(sum-ints [1 2 3])").unwrap(), "6");
 
@@ -2155,8 +2283,11 @@ mod codegen_test {
         assert_result("(keyword? (car '(:k)))", "true");
         assert_result("(string? (car (list \"s\")))", "true");
         assert_result("(list? '(1 2))", "true");
-        assert_result("(list? '())", "false"); // empty list is nil
-        assert_result("(nil? '())", "true");
+        // Phase 2 separated them: `'()` is a LIST and is not nil.
+        assert_result("(list? '())", "true");
+        assert_result("(nil? '())", "false");
+        assert_result("(nil? nil)", "true");
+        assert_result("(list? nil)", "false");
         assert_result("(fn? (fn [x] x))", "true");
     }
 
@@ -2185,7 +2316,12 @@ mod codegen_test {
         assert_eq!(lisp.eval("(symbol? (quote a))").unwrap(), "true");
         assert_eq!(lisp.eval("(number? 3)").unwrap(), "true");
         assert_eq!(lisp.eval("(list? (list 1))").unwrap(), "true");
-        assert_eq!(lisp.eval("(nil? (list))").unwrap(), "true");
+        // Phase 2 parity: the empty list is a LIST, not nil — the old
+        // expectation here (`(nil? (list))` → true) pinned the interpreter
+        // DISAGREEING with the JIT, which has answered false since `f714426`.
+        assert_eq!(lisp.eval("(nil? (list))").unwrap(), "false");
+        assert_eq!(lisp.eval("(list? (list))").unwrap(), "true");
+        assert_eq!(lisp.eval("(nil? nil)").unwrap(), "true");
     }
 
     #[test]
@@ -2272,7 +2408,9 @@ mod codegen_test {
         lisp.eval("(deftype Tree [value@Int kids@(list Tree)])").unwrap();
         lisp.eval("(def leaf (Tree 1 (list)))").unwrap();
         assert_eq!(lisp.eval("(Tree 2 (list leaf))").unwrap(),
-            "#Tree{:value 2 :kids (#Tree{:value 1 :kids nil})}");
+            // `(list)` is `()` since phase 2 — the empty list is a value now,
+            // and it is the SAME value as `'()`.
+            "#Tree{:value 2 :kids (#Tree{:value 1 :kids ()})}");
     }
 
     #[test]
@@ -2827,11 +2965,16 @@ mod codegen_test {
         // through its Show impl as the remaining elements)…
         assert_eq!(lisp.eval("(rest (VecSeq [1 2] 0))").unwrap(), "(2)");
         assert_eq!(lisp.eval("(.idx (rest (VecSeq [1 2] 0)))").unwrap(), "1");
-        // …and NIL-PUNS on exhaustion (the SP2 flip: same de-facto law as a
-        // list's tail and Range3 — what terminates (if s …) walks).
-        assert_eq!(lisp.eval("(rest (VecSeq [1] 0))").unwrap(), "nil");
-        // Exhaustion: first is nil, count 0.
-        assert_eq!(lisp.eval("(first (VecSeq [1] 1))").unwrap(), "nil");
+        // …and is TOTAL on exhaustion since phase 2: the cursor advances past
+        // the end, which IS the empty seq. It shows as `()` and keeps its
+        // container type — `(seq …)` is what reports the end now, which is
+        // what terminates the prelude's `(if (seq s) …)` walks.
+        assert_eq!(lisp.eval("(rest (VecSeq [1] 0))").unwrap(), "()");
+        assert_eq!(lisp.eval("(type (rest (VecSeq [1] 0)))").unwrap(), ":VecSeq");
+        assert_eq!(lisp.eval("(empty? (rest (VecSeq [1] 0)))").unwrap(), "true");
+        // Exhaustion: `first` TRAPS (its impl is now just `nth`, whose bounds
+        // check WAS the old nil arm), count 0.
+        assert!(lisp.eval("(first (VecSeq [1] 1))").is_err());
         assert_eq!(lisp.eval("(count (VecSeq [1] 5))").unwrap(), "0");
     }
 
@@ -2850,7 +2993,10 @@ mod codegen_test {
     #[test]
     fn test_vecseq_walks_through_recursion_and_hofs() {
         let mut lisp = new_lisp(); // map needs the prelude
-        lisp.eval("(def vsum (fn [s] (if (first s) (+ (first s) (vsum (rest s))) 0)))").unwrap();
+        // Guarded with `(seq s)`, not `(first s)`: emptiness is a property of
+        // the COLLECTION (§3.1), and testing the element only worked while
+        // `first` answered nil on an empty seq. This is the phase-4 idiom.
+        lisp.eval("(def vsum (fn [s] (if (empty? s) 0 (+ (first s) (vsum (rest s))))))").unwrap();
         assert_eq!(lisp.eval("(vsum (VecSeq [1 2 3] 0))").unwrap(), "6");
         // Dynamic dispatch by record type_id through a HOF, mixed with lists.
         assert_eq!(lisp.eval("(map first (list (VecSeq [7 8] 0) (list 9)))").unwrap(), "(7 9)");
@@ -2882,8 +3028,8 @@ mod codegen_test {
         // A record implementing only Seqable+Seq reduces through the
         // Top-type seq-walk — no Reducible impl of its own.
         lisp.eval("(deftype R3 [n@Int limit@Int])").unwrap();
-        lisp.eval("(extend-type R3 (Seqable Int) (seq [r] (if (< (.n r) (.limit r)) r nil)))").unwrap();
-        lisp.eval("(extend-type R3 (Seq Int) (first [r] (.n r)) (rest [r] (if (< (+ (.n r) 3) (.limit r)) (R3. (+ (.n r) 3) (.limit r)) nil)))").unwrap();
+        lisp.eval("(extend-type R3 (Seqable Int) (seq [r] r))").unwrap();
+        lisp.eval("(extend-type R3 (Seq Int) (first [r] (.n r)) (rest [r] (R3. (+ (.n r) 3) (.limit r))) (empty? [r] (>= (.n r) (.limit r))))").unwrap();
         assert_eq!(lisp.eval("(reduce + 0 (R3. 0 10))").unwrap(), "18");
         assert_eq!(lisp.eval("(sum (R3. 0 10))").unwrap(), "18");
 
@@ -3086,13 +3232,20 @@ mod codegen_test {
 
     #[test]
     fn test_protocol_bound_types_the_generic_body_from_the_declared_sig() {
-        // (first s@(Seq Int)) is (? Int) — the declared `(? T)` with T bound
-        // by the annotation's type argument — where before it was Any.
+        // (first s@(Seq Int)) is Int — the declared `T` with T bound by the
+        // annotation's type argument — where before it was Any.
+        //
+        // Read `(Int | Nil)` until phase 3b: `Seq`'s declaration used to say
+        // `(first [s] (? T))`. It says `T` now and traps on an empty seq
+        // (partial-operations-and-optional-types.md §3.1), so what the bound
+        // propagates got NARROWER. The claim under test — the body is typed
+        // from the DECLARED signature with the protocol variable bound — is
+        // unchanged, and is in fact shown better by a concrete answer.
         let mut lisp = new_bare();
         lisp.eval("(def f (fn [s@(Seq Int)] (first s)))").unwrap();
         let dests = bounded_clone_method_dests(&lisp);
-        assert_eq!(dests, vec!["(Int | Nil)"],
-            "(first s) must type as (? Int), the declared (? T) with T bound");
+        assert_eq!(dests, vec!["Int"],
+            "(first s) must type as Int, the declared T with T bound");
         // …and the dispatch it describes still works, both ways.
         assert_eq!(lisp.eval("(f (list 1 2))").unwrap(), "1");
         assert_eq!(lisp.eval(r#"(f "ab")"#).unwrap(), "\\a");
@@ -3129,7 +3282,7 @@ mod codegen_test {
         // nil-punning means a (Seq T) may be nil. `(if s …)` in a bounded
         // body must therefore emit the runtime test, not a static answer.
         let mut lisp = new_bare();
-        lisp.eval("(def f (fn [s@(Seq Int)] (if s (first s) 0)))").unwrap();
+        lisp.eval("(def f (fn [s@(Seq Int)] (if (empty? s) 0 (first s))))").unwrap();
         assert_eq!(lisp.eval("(f (list 3))").unwrap(), "3");
         assert_eq!(lisp.eval("(f nil)").unwrap(), "0");
     }
@@ -3270,7 +3423,10 @@ mod codegen_test {
         // The same shape through a collection op — `(first xs)` is honest
         // `Int^boxed`, the literal is native. This one is plain idiomatic
         // Lisp, which is how long-lived the bug was.
-        lisp.eval("(def h (fn [xs] (if xs (first xs) 0)))").unwrap();
+        // `(if (seq xs) …)`: a bare `xs` is statically true since phase 2, and
+        // `(first xs)` on an empty one traps since 3b — so the guard has to
+        // test the seq for BOTH halves of the shape to still be exercised.
+        lisp.eval("(def h (fn [xs] (if (empty? xs) 0 (first xs))))").unwrap();
         assert_eq!(lisp.eval("(h (list 3))").unwrap(), "3");
         assert_eq!(lisp.eval("(h nil)").unwrap(), "0");
     }
@@ -3285,30 +3441,40 @@ mod codegen_test {
     #[test]
     fn test_char_primitives() {
         assert_result(r#"(char-at "abc" 0)"#, r"\a");
-        assert_result(r#"(char-at "abc" 3)"#, "nil");
+        // A miss TRAPS at the bare arity (§3.1) and answers the default at
+        // the 3-arity — these two lines used to be one line answering nil.
+        assert!(new_bare().eval(r#"(char-at "abc" 3)"#).is_err());
+        assert_result(r#"(char-at "abc" 3 nil)"#, "nil");
         // Byte offsets: é is 2 bytes; offset 1 decodes it, offset 2 is
-        // mid-sequence → nil (the documented non-boundary contract).
+        // mid-sequence → a miss (the documented non-boundary contract).
         assert_result(r#"(char-at "héllo" 1)"#, r"\é");
-        assert_result(r#"(char-at "héllo" 2)"#, "nil");
+        assert!(new_bare().eval(r#"(char-at "héllo" 2)"#).is_err());
+        assert_result(r#"(char-at "héllo" 2 nil)"#, "nil");
         assert_result(r"(char-int \a)", "97");
         assert_result(r#"(char-int (char-at "héllo" 1))"#, "233");
         // count of a string is CHARS now, not bytes.
         assert_result(r#"(count "héllo")"#, "5");
         // nth on a string is char-indexed (agrees with count/seq).
         assert_result(r#"(nth "héllo" 1)"#, r"\é");
-        assert_result(r#"(nth "abc" 9)"#, "nil");
+        assert!(new_bare().eval(r#"(nth "abc" 9)"#).is_err());
+        assert_result(r#"(nth "abc" 9 nil)"#, "nil");
     }
 
     #[test]
     fn test_string_is_its_own_seq() {
         let mut lisp = new_bare();
         assert_eq!(lisp.eval(r#"(seq "abc")"#).unwrap(), "abc", "identity, no allocation");
-        assert_eq!(lisp.eval(r#"(seq "")"#).unwrap(), "nil");
+        // Total: an empty string is its own (empty) seq.
+        assert_eq!(lisp.eval(r#"(seq "")"#).unwrap(), "");
+        assert_eq!(lisp.eval(r#"(empty? "")"#).unwrap(), "true");
         assert_eq!(lisp.eval(r#"(first "abc")"#).unwrap(), r"\a");
         // rest hands off to the StrSeq cursor, shown as remaining chars.
         assert_eq!(lisp.eval(r#"(rest "abc")"#).unwrap(), r"(\b \c)");
         assert_eq!(lisp.eval(r#"(first (rest (rest "abc")))"#).unwrap(), r"\c");
-        assert_eq!(lisp.eval(r#"(rest (rest (rest "abc")))"#).unwrap(), "nil", "nil-puns at the end");
+        // Total: an exhausted StrSeq, which shows as `()`; `empty?` reports it
+        // (`seq` is total too, so it answers the seq itself, not nil).
+        assert_eq!(lisp.eval(r#"(rest (rest (rest "abc")))"#).unwrap(), "()");
+        assert_eq!(lisp.eval(r#"(empty? (rest (rest (rest "abc"))))"#).unwrap(), "true");
         // Multibyte stepping: count walks chars from the cursor.
         assert_eq!(lisp.eval(r#"(count (rest "héllo"))"#).unwrap(), "4");
         assert_eq!(lisp.eval(r#"(str (rest "abc"))"#).unwrap(), r"(\b \c)");
@@ -3334,8 +3500,13 @@ mod codegen_test {
         let entries = lisp.eval("(seq {:a 1 :b 2})").unwrap();
         assert!(entries == "([:a 1] [:b 2])" || entries == "([:b 2] [:a 1])", "got: {entries}");
         assert_eq!(lisp.eval("(first (seq {:a 1}))").unwrap(), "[:a 1]");
-        assert_eq!(lisp.eval("(seq {})").unwrap(), "nil");
-        assert_eq!(lisp.eval("(seq #{})").unwrap(), "nil");
+        // `seq` is TOTAL: an empty collection yields the EMPTY seq, not nil,
+        // and `empty?` is the question. That is what keeps its result type
+        // concrete (`List<T>`, not `(? …)`), which is what lets a walk's
+        // helper monomorphize.
+        assert_eq!(lisp.eval("(seq {})").unwrap(), "()");
+        assert_eq!(lisp.eval("(seq #{})").unwrap(), "()");
+        assert_eq!(lisp.eval("(empty? (seq {}))").unwrap(), "true");
         // Entries are real 2-vectors: nth into them through a HOF; sum is
         // order-independent by construction.
         assert_eq!(lisp.eval("(sum (map (fn [e] (nth e 1)) {:a 1 :b 2}))").unwrap(), "3");
@@ -3487,13 +3658,17 @@ mod codegen_test {
         let mut lisp = new_bare();
         lisp.eval("(def f (fn [x & xs] (cons x xs)))").unwrap();
         assert_eq!(lisp.eval("(f 1 2 3)").unwrap(), "(1 2 3)");
-        assert_eq!(lisp.eval("(f 1)").unwrap(), "(1)", "empty rest binds nil; cons onto nil");
+        assert_eq!(lisp.eval("(f 1)").unwrap(), "(1)", "empty rest binds (); cons onto ()");
         lisp.eval("(def h (fn [a b & r] (count r)))").unwrap();
-        assert_eq!(lisp.eval("(h 1 2)").unwrap(), "0", "count nil = 0");
+        assert_eq!(lisp.eval("(h 1 2)").unwrap(), "0", "count () = 0");
         assert_eq!(lisp.eval("(h 1 2 3 4 5)").unwrap(), "3");
         // Rest-only.
         lisp.eval("(def g (fn [& xs] xs))").unwrap();
-        assert_eq!(lisp.eval("(g)").unwrap(), "nil");
+        // `()` since phase 2, not nil: the rest param is declared `List<Any>`
+        // and nil is no longer a list, so binding nil is a TYPE ERROR now.
+        // Everything that reads it answers the same — (count ()) is 0,
+        // (cons x ()) is (x), (seq ()) is nil.
+        assert_eq!(lisp.eval("(g)").unwrap(), "()");
         assert_eq!(lisp.eval("(g 7 8)").unwrap(), "(7 8)");
     }
 
@@ -3542,8 +3717,12 @@ mod codegen_test {
         // nil-punning (if s …) recursion resolve through the method table.
         let mut lisp = new_lisp();
         lisp.eval("(deftype Range3 [n@Int limit@Int])").unwrap();
-        lisp.eval("(extend-type Range3 (Seqable Int) (seq [r] (if (< (.n r) (.limit r)) r nil)))").unwrap();
-        lisp.eval("(extend-type Range3 (Seq Int) (first [r] (.n r)) (rest [r] (if (< (+ (.n r) 3) (.limit r)) (Range3 (+ (.n r) 3) (.limit r)) nil)))").unwrap();
+        // A user seq type on the TOTAL protocol: `seq` and `rest` always
+        // answer a seq, `empty?` is the question, `first` is the access. This
+        // is the shape any user type must now take, so it doubles as the
+        // documentation of the contract.
+        lisp.eval("(extend-type Range3 (Seqable Int) (seq [r] r))").unwrap();
+        lisp.eval("(extend-type Range3 (Seq Int) (first [r] (.n r)) (rest [r] (Range3. (+ (.n r) 3) (.limit r))) (empty? [r] (>= (.n r) (.limit r))))").unwrap();
         assert_eq!(lisp.eval("(map (fn [x] (* x 10)) (Range3 0 10))").unwrap(), "(0 30 60 90)");
         assert_eq!(lisp.eval("(filter (fn [x] (> x 2)) (Range3 0 10))").unwrap(), "(3 6 9)");
         assert_eq!(lisp.eval("(reduce + 0 (Range3 0 10))").unwrap(), "18");
@@ -3561,7 +3740,7 @@ mod codegen_test {
         // the intrinsic rows and were rewritten to PrimOps — and (c) a
         // native Int return (the unboxed loop).
         let mut lisp = new_bare();
-        lisp.eval("(def sum-ints (fn [xs] (if xs (+ (first xs) (sum-ints (rest xs))) 0)))").unwrap();
+        lisp.eval("(def sum-ints (fn [xs] (if (empty? xs) 0 (+ (first xs) (sum-ints (rest xs))))))").unwrap();
         assert_eq!(lisp.eval("(sum-ints (list 1 2 3))").unwrap(), "6");
 
         let Backend::Jit { cs, .. } = &lisp.backend else { panic!("JIT expected") };
@@ -3586,9 +3765,13 @@ mod codegen_test {
         let mut lisp = new_bare();
         assert_eq!(lisp.eval("(seq [1 2 3])").unwrap(), "(1 2 3)");
         assert_eq!(lisp.eval("(.idx (seq [1 2 3]))").unwrap(), "0", "a VecSeq record, not a list");
-        assert_eq!(lisp.eval("(seq [])").unwrap(), "nil");
-        // Stepping: rest through the seq nil-puns at the end.
-        assert_eq!(lisp.eval("(rest (seq [7]))").unwrap(), "nil");
+        // `seq` is TOTAL: an empty vector yields an EMPTY VecSeq cursor, shown
+        // as `()`, not nil. `empty?` is the question.
+        assert_eq!(lisp.eval("(seq [])").unwrap(), "()");
+        assert_eq!(lisp.eval("(empty? (seq []))").unwrap(), "true");
+        // Stepping: `rest` is TOTAL too — an exhausted VecSeq, shown as `()`.
+        assert_eq!(lisp.eval("(rest (seq [7]))").unwrap(), "()");
+        assert_eq!(lisp.eval("(empty? (rest (seq [7])))").unwrap(), "true");
         assert_eq!(lisp.eval("(first (rest (seq [7 8])))").unwrap(), "8");
         // Display forms inside a shown seq match list display.
         assert_eq!(lisp.eval(r#"(seq [[1] "a" :k])"#).unwrap(), "([1] a :k)");
@@ -3621,9 +3804,16 @@ mod codegen_test {
         // call stays dynamic and runtime tag dispatch takes the nil to its
         // own specialization.
         let mut lisp = new_bare();
+        //
+        // The widening vehicle is `rest`, which is still `(? (Seq T))`, and
+        // the walk is guarded on the SEQ rather than on `(first s)`: `first`
+        // declares `T` and traps since phase 3b, so an impl returning nil
+        // from it — and a caller testing that nil — is no longer how anything
+        // is written. What the regression is about is untouched: `(rest s)`
+        // is `(? R)`, and that is what reaches the self-call.
         lisp.eval("(deftype R [n@Int limit@Int])").unwrap();
-        lisp.eval("(extend-type R (Seq Int) (first [r] (if (< (.n r) (.limit r)) (.n r) nil)) (rest [r] (if (< (+ (.n r) 1) (.limit r)) (R (+ (.n r) 1) (.limit r)) nil)))").unwrap();
-        lisp.eval("(def rsum (fn [s] (if (first s) (+ (first s) (rsum (rest s))) 0)))").unwrap();
+        lisp.eval("(extend-type R (Seq Int) (first [r] (.n r)) (rest [r] (if (< (+ (.n r) 1) (.limit r)) (R (+ (.n r) 1) (.limit r)) nil)))").unwrap();
+        lisp.eval("(def rsum (fn [s] (if s (+ (first s) (rsum (rest s))) 0)))").unwrap();
         assert_eq!(lisp.eval("(rsum (R 0 4))").unwrap(), "6"); // 0+1+2+3
         // The fitting shape keeps its DirectCall: plain Int self-recursion
         // still specializes (smoke — fib-shaped).
@@ -4200,24 +4390,33 @@ mod codegen_test {
     /// out-of-range `nth` yields a WRONG VALUE (nil read as the integer 0)
     /// and defers a type-assertion error to whatever form runs next.
     #[test]
-    fn nth_declares_a_total_type_it_cannot_honour() {
-        // Untyped, at the top level, the truth still gets through.
-        assert_eq!(new_bare().eval("(nth [1 2] 5)").unwrap(), "nil");
-
-        // Inside a function whose dest is inferred concrete, it does not: the
-        // nil trips the checked unbox that the (wrongly) concrete type
-        // licensed. The user never wrote a type assertion; `nth`'s declared
-        // type wrote one for them.
+    fn nth_honours_its_declared_type_by_trapping() {
+        // WAS `nth_declares_a_total_type_it_cannot_honour`, and it recorded a
+        // real footgun: `nth` declared the element type and returned nil out
+        // of range, so inside a concretely-typed function the nil tripped the
+        // checked unbox that the (wrongly) concrete type licensed. The user
+        // never wrote a type assertion; `nth`'s declared type wrote one for
+        // them, and under `--file` the form even printed `0` — nil's payload
+        // read as an Int — before surfacing an error on the NEXT form.
+        //
+        // Phase 3b (partial-operations-and-optional-types §3.1) closes it the
+        // way the divergence dimension always could: keep the narrow type and
+        // TRAP. Same declared type, no longer a lie.
         let mut lisp = new_bare();
+        assert!(lisp.eval("(nth [1 2] 5)").unwrap_err().to_string()
+            .contains("nth: index 5 out of range"));
+
+        // The shape that used to lie now blames the right operation, at the
+        // right place, whether or not the dest was inferred concrete.
         lisp.eval("(def g (fn [v@[Int] i@Int] (nth v i)))").unwrap();
         let err = lisp.eval("(g [1 2] 5)").unwrap_err().to_string();
-        assert!(err.contains("type assertion failed"),
-            "FOOTGUN: an out-of-range nth traps instead of yielding nil: {err}");
+        assert!(err.contains("nth: index 5 out of range"),
+            "the error must name the out-of-range index, not a type assertion: {err}");
+        assert!(!err.contains("type assertion failed"), "{err}");
 
-        // Worse under `--file`, where the trap handler does not abort the
-        // form: `(println (g [1 2] 5))` prints `0` — nil's payload read as an
-        // Int — and only then surfaces the error, on the NEXT form. A wrong
-        // answer and a misplaced error from one out-of-range index.
+        // And the in-range answer is unchanged — the point is that the type
+        // was always right, only the miss was wrong.
+        assert_eq!(lisp.eval("(g [1 2] 0)").unwrap(), "1");
     }
 
     /// The good half of the cliff: a self-recursive function whose return type
@@ -4233,23 +4432,37 @@ mod codegen_test {
 
     /// FOOTGUN: the same loop, with a `(? Char)` flowing into the accumulator,
     /// loses its `DirectCall` entirely — the self-call becomes a global load
-    /// plus `runtime_specialize_and_call`, once per iteration.
+    /// plus `runtime_specialize_and_call`, once per iteration. Measured cost
+    /// on the equivalent `nth` loop: 127 ms/1M iterations → stack overflow.
     ///
-    /// `char-at` is used rather than a modified `nth` because it ALREADY
-    /// declares `(? Char)`: this cliff is reachable today, with no compiler
-    /// change, by any user who lets a partial operator's result reach a
-    /// self-recursive function's return value. Measured cost on the
-    /// equivalent `nth` loop: 127 ms/1M iterations → stack overflow.
+    /// The union is written `(char-at s i nil)` — the DEFAULTED arity. Until
+    /// phase 3b, plain `(char-at s i)` declared `(? Char)` and this cliff was
+    /// reachable with no compiler change and nothing in the source saying so.
+    /// It is still reachable; what changed is that you now have to ask for the
+    /// union, once, visibly, at the call site. That is the whole claim of
+    /// §3.1 — the cliff is not gone, it is opt-in — and this test is what
+    /// keeps it honest.
     ///
-    /// See `proposals/optional-types-open-problem.md`.
+    /// See `proposals/partial-operations-and-optional-types.md` §5.
     #[test]
     fn a_nilable_return_type_demotes_the_self_call() {
         assert!(!self_call_is_direct("(def walkn (fn [s@String i@Int acc] \
-                                        (if (< i 3) (walkn s (+ i 1) (char-at s i)) acc)))",
+                                        (if (< i 3) (walkn s (+ i 1) (char-at s i nil)) acc)))",
                                      "(walkn \"abc\" 0 nil)"),
             "FOOTGUN: a (? Char) return type demotes the self-call to dynamic \
              dispatch. If this assertion fails the cliff may be FIXED — check \
-             proposals/optional-types-open-problem.md before touching it.");
+             proposals/partial-operations-and-optional-types.md before touching it.");
+    }
+
+    /// The other half of the pair, and the reason 3b is a PERF change: the
+    /// same loop written with the bare (trapping) arity keeps its DirectCall.
+    /// Phase 0 §6 measured this column at 11× the union one.
+    #[test]
+    fn the_trapping_arity_keeps_the_self_call_direct() {
+        assert!(self_call_is_direct("(def walkt (fn [s@String i@Int acc] \
+                                       (if (< i 3) (walkt s (+ i 1) (char-at s i)) acc)))",
+                                    "(walkt \"abc\" 0 nil)"),
+            "a trapping `char-at` declares Char, so the self-call stays direct");
     }
 
     /// Consuming a `(? T)` locally is fine — the union must reach the RETURN
@@ -4258,11 +4471,660 @@ mod codegen_test {
     /// strings with `char-at` on the hot path and specialize correctly.
     #[test]
     fn consuming_a_nilable_locally_is_still_direct() {
+        // The defaulted arity, so there is genuinely a union to discharge —
+        // with the bare (trapping) `char-at` this test would pass vacuously.
+        // This is core.tlsp's own shape: `strseq-count` steps a string this
+        // way on the hot path.
         assert!(self_call_is_direct("(def cnt (fn [s@String i@Int acc@Int] \
-                                       (let [c (char-at s i)] \
+                                       (let [c (char-at s i nil)] \
                                          (if c (cnt s (+ i 1) (+ acc 1)) acc))))",
                                     "(cnt \"abc\" 0 0)"),
             "a (? Char) discharged by an `if` must not demote the self-call");
+    }
+
+    // ============================================================================
+    // Introspection — (type x) / (inferred-type e)
+    // ============================================================================
+
+    #[test]
+    fn test_type_reports_the_runtime_tag_as_a_keyword() {
+        let mut lisp = new_bare();
+        assert_eq!(lisp.eval("(type 5)").unwrap(), ":Int");
+        assert_eq!(lisp.eval("(type 1.5)").unwrap(), ":Float");
+        assert_eq!(lisp.eval("(type \\a)").unwrap(), ":Char");
+        assert_eq!(lisp.eval("(type true)").unwrap(), ":Bool");
+        assert_eq!(lisp.eval("(type \"hi\")").unwrap(), ":String");
+        assert_eq!(lisp.eval("(type :k)").unwrap(), ":Keyword");
+        assert_eq!(lisp.eval("(type nil)").unwrap(), ":Nil");
+        assert_eq!(lisp.eval("(type (list 1 2))").unwrap(), ":List");
+        assert_eq!(lisp.eval("(type [1 2])").unwrap(), ":Vector");
+        assert_eq!(lisp.eval("(type {:a 1})").unwrap(), ":Map");
+        assert_eq!(lisp.eval("(type (hash-set 1))").unwrap(), ":Set");
+        assert_eq!(lisp.eval("(type (fn [x] x))").unwrap(), ":Function");
+        assert_eq!(lisp.eval("(type (make-array Int 2))").unwrap(), ":Array");
+    }
+
+    #[test]
+    fn test_type_of_a_record_is_its_own_name_not_record() {
+        // One TAG_RECORD for every deftype, so the tag alone would answer
+        // `:Record` for all of them — the def table supplies the name.
+        let mut lisp = new_bare();
+        lisp.eval("(deftype Point [x@Int y@Int])").unwrap();
+        assert_eq!(lisp.eval("(type (Point. 1 2))").unwrap(), ":Point");
+        lisp.eval("(defsum Shape (Circle [r@Int]) (Rect [w@Int h@Int]))").unwrap();
+        assert_eq!(lisp.eval("(type (Circle. 3))").unwrap(), ":Circle",
+            "a defsum variant answers with the VARIANT, which is the record");
+    }
+
+    #[test]
+    fn test_type_result_is_a_comparable_keyword() {
+        // The reason (type x) returns a keyword rather than a string: it is
+        // usable as a value, not just printable.
+        let mut lisp = new_bare();
+        assert_eq!(lisp.eval("(= (type 5) :Int)").unwrap(), "true");
+        assert_eq!(lisp.eval("(= (type 5) (type 6))").unwrap(), "true");
+        assert_eq!(lisp.eval("(= (type 5) (type 5.0))").unwrap(), "false");
+    }
+
+    #[test]
+    fn test_type_cannot_see_the_representation() {
+        // Documented limitation: (type x) reads the runtime TAG, so a native
+        // Int and a boxed Int are indistinguishable. `(inferred-type e)` is the half
+        // that can tell them apart.
+        let mut lisp = new_bare();
+        lisp.eval("(def f (fn [x@Int] (type x)))").unwrap();
+        assert_eq!(lisp.eval("(f 5)").unwrap(), ":Int");
+        lisp.eval("(def g (fn [x] (type x)))").unwrap();
+        assert_eq!(lisp.eval("(g 5)").unwrap(), ":Int");
+    }
+
+    #[test]
+    fn test_inferred_type_reports_the_static_type_and_representation() {
+        // The answer is DATA — `{:type "Int" :rep :Native}` — so it is read
+        // with `get` rather than string-matched. That is also why these
+        // assertions do not depend on map key ORDER, which is a HashMap's to
+        // choose and would otherwise make every one of them flaky.
+        let mut lisp = new_bare();
+        for (expr, ty, rep) in [
+            ("5",                 "Int",              ":Native"),
+            ("1.5",               "Float",            ":Native"),
+            ("\"hi\"",             "String",           ":Boxed"),
+            ("(list 1 2)",        "List<Int>",        ":Boxed"),
+            ("[1 2]",             "Vector<Int>",      ":Boxed"),
+            // a phi over two branches is where a union actually shows up
+            ("(if true 1 \"s\")",  "(Int | String)",   ":Boxed"),
+        ] {
+            assert_eq!(lisp.eval(&format!("(get (inferred-type {expr}) :type)")).unwrap(), ty,
+                ":type of {expr}");
+            assert_eq!(lisp.eval(&format!("(get (inferred-type {expr}) :rep)")).unwrap(), rep,
+                ":rep of {expr}");
+        }
+        // …and the rep keyword is a VALUE, comparable with `=`.
+        assert_eq!(lisp.eval("(= :Native (get (inferred-type 5) :rep))").unwrap(), "true");
+    }
+
+    #[test]
+    fn assoc_preserves_the_element_tag_for_every_scalar_type() {
+        // Characterization, NOT a regression test — read the note below
+        // before trusting it to pin anything.
+        //
+        // `assoc` on a vector goes through `Operator::Assoc` and
+        // `runtime_poly_assoc`. It does NOT reach `Operator::VectorSet`:
+        // only `("vec", VectorNew)` has a source-name mapping, and nothing in
+        // `src/` constructs `VectorGet`/`VectorSet` at all — they are dead
+        // code, the same status as `Operator::ListHead`.
+        //
+        // That matters because `VectorSet` *does* contain the boxing-by-LLVM-
+        // value-kind defect (`is_pointer_value()` else `box_int`, which
+        // cannot tell native Char, Bool and Int apart — they are all `i64`).
+        // It was fixed 2026-08-23b, but **an A/B confirmed the pre-fix build
+        // passes this test too**, because this test never reaches it. Anyone
+        // waking `VectorSet` needs a test that actually constructs the
+        // instruction; this one will not warn them.
+        //
+        // What it does cover is worth having on its own: the polymorphic
+        // assoc path preserving the runtime TAG of each scalar type.
+        // `(type x)` is the runtime tag, so it asserts what was stored rather
+        // than what it prints as.
+        let mut lisp = new_bare();
+        assert_eq!(lisp.eval("(type (nth (assoc [1 2] 0 \\a) 0))").unwrap(), ":Char");
+        assert_eq!(lisp.eval("(nth (assoc [1 2] 0 \\a) 0)").unwrap(), "\\a");
+        assert_eq!(lisp.eval("(type (nth (assoc [1 2] 0 true) 0))").unwrap(), ":Bool");
+        assert_eq!(lisp.eval("(type (nth (assoc [1 2] 0 7) 0))").unwrap(), ":Int");
+        assert_eq!(lisp.eval("(type (nth (assoc [1 2] 0 1.5) 0))").unwrap(), ":Float");
+    }
+
+    #[test]
+    fn test_inferred_type_answers_per_specialized_clone() {
+        // The reason it is an instruction resolved after inference rather
+        // than a build-time constant fold: ONE source form, one answer per
+        // clone. This is what makes it the acceptance test for a
+        // monomorphization claim.
+        let mut lisp = new_bare();
+        lisp.eval("(def g (fn [x] (get (inferred-type x) :type)))").unwrap();
+        assert_eq!(lisp.eval("(g 5)").unwrap(), "Int");
+        assert_eq!(lisp.eval("(g \"s\")").unwrap(), "String");
+        assert_eq!(lisp.eval("(g 1.5)").unwrap(), "Float");
+    }
+
+    #[test]
+    fn test_inferred_type_names_records_and_sum_variants() {
+        let mut lisp = new_bare();
+        lisp.eval("(deftype Point [x@Int y@Int])").unwrap();
+        assert_eq!(lisp.eval("(get (inferred-type (Point. 1 2)) :type)").unwrap(), "Point",
+            "the def table is reachable, so not #<record:N>");
+    }
+
+    #[test]
+    fn test_inferred_type_separates_the_lying_access_op_from_the_honest_query_op() {
+        // The pair this instrument exists to make visible
+        // (partial-operations-and-optional-types.md §3.3): `nth` declares the
+        // bare element type today and returns nil out of range — a confessed
+        // lie — while `get` is honest about being partial. Phase 3 makes the
+        // FIRST of these true by trapping; when it lands, this assertion is
+        // unchanged and the comment goes away.
+        let mut lisp = new_bare();
+        lisp.eval("(def v [1 2 3])").unwrap();
+        assert_eq!(lisp.eval("(get (inferred-type (nth v 0)) :type)").unwrap(), "Int");
+        assert_eq!(lisp.eval("(get (inferred-type (get {:a 1} :a)) :type)").unwrap(), "(Int | Nil)");
+    }
+
+    #[test]
+    fn test_inferred_type_survives_the_runtime_specialization_path() {
+        // A lambda handed to a HOF reaches codegen through
+        // `runtime_specialize`, which runs its OWN pass pipeline — the same
+        // place a Narrow used to hit its unreachable! arm (SP1 commit 1).
+        // `lower_inferred_type` has to be in both pipelines or this panics.
+        let mut lisp = new_lisp();
+        assert_eq!(lisp.eval("(map (fn [x] (get (inferred-type x) :type)) (list 1 2))").unwrap(),
+            "(Int Int)");
+        assert_eq!(lisp.eval("(map (fn [x] (get (inferred-type x) :rep)) (list 1 2))").unwrap(),
+            "(:Native :Native)");
+        assert_eq!(lisp.eval("(map (fn [x] (get (inferred-type x) :type)) (list \"a\"))").unwrap(),
+            "(String)");
+    }
+
+    #[test]
+    fn test_inferred_type_is_arity_checked() {
+        let mut lisp = new_bare();
+        assert!(lisp.eval("(inferred-type)").is_err());
+        assert!(lisp.eval("(inferred-type 1 2)").is_err());
+    }
+
+    #[test]
+    fn test_fn_type_reports_specializations_and_call_resolution() {
+        // The instrument phase 5 exists for. It answers DATA, so every
+        // assertion below is a `get`, not a string match — and none of them
+        // depends on map key order.
+        let mut lisp = new_bare();
+        lisp.eval("(def fib (fn [n] (if (<= n 1) 1 (+ (fib (- n 1)) (fib (- n 2))))))").unwrap();
+        assert_eq!(lisp.eval("(fib 10)").unwrap(), "89");
+
+        assert_eq!(lisp.eval("(get (fn-type fib) :name)").unwrap(), ":fib");
+        assert_eq!(lisp.eval("(count (get (fn-type fib) :specializations))").unwrap(), "1",
+            "one concrete call site, one Canonical clone");
+
+        // The specialization monomorphized: Int^Native in and out.
+        lisp.eval("(def s (first (get (fn-type fib) :specializations)))").unwrap();
+        assert_eq!(lisp.eval("(get s :abi)").unwrap(), ":Canonical");
+        assert_eq!(lisp.eval("(get (first (get s :params)) :type)").unwrap(), "Int");
+        assert_eq!(lisp.eval("(get (first (get s :params)) :rep)").unwrap(), ":Native");
+        assert_eq!(lisp.eval("(get (get s :returns) :type)").unwrap(), "Int");
+        assert_eq!(lisp.eval("(get (get s :returns) :rep)").unwrap(), ":Native");
+
+        // THE assertion. Both reverted `bake_for` attempts turned fib's two
+        // self-calls from DirectCall into runtime dispatch — 2.4 ms to 413 ms
+        // — and BOTH were caught only by the benchmark suite, indirectly and
+        // late. This is that regression as a unit test.
+        assert_eq!(lisp.eval("(get (get s :self-calls) :direct)").unwrap(), "2");
+        assert_eq!(lisp.eval("(get (get s :self-calls) :indirect)").unwrap(), "0");
+        // …and the same two calls seen as call KINDS, which is the half that
+        // says WHICH SEAM codegen uses — the thing fix (b) must not change.
+        assert_eq!(lisp.eval("(get (get s :calls) :direct)").unwrap(), "2");
+        assert_eq!(lisp.eval("(get (get s :calls) :indirect)").unwrap(), "0");
+        assert_eq!(lisp.eval("(get (get s :calls) :method)").unwrap(), "0");
+
+        // The ORIGINAL is the before picture: the same two self-calls, but
+        // through LoadGlobal + an indirect Call.
+        assert_eq!(lisp.eval("(get (get (get (fn-type fib) :original) :self-calls) :indirect)")
+            .unwrap(), "2");
+    }
+
+    #[test]
+    fn test_fn_type_does_not_mistake_a_hof_call_for_a_self_call() {
+        // Regression on the report itself. Counting every `Call` as an
+        // indirect SELF-call is right for fib only by coincidence: the moment
+        // a function takes a function ARGUMENT, its calls to that argument
+        // are not self-calls. `(fn [f x] (f (f x)))` has two indirect calls
+        // and ZERO self-calls, and conflating them would make the bake_for
+        // detector fire on a HOF that never regressed — a false alarm in the
+        // one test whose job is catching a silent perf cliff.
+        //
+        // The discriminator: an indirect call is a self-call only when its
+        // callee SSA came from a `LoadGlobal` of this function's OWN name.
+        let mut lisp = new_bare();
+        lisp.eval("(def apply-twice (fn [f x] (f (f x))))").unwrap();
+        assert_eq!(lisp.eval("(apply-twice (fn [y] (* y 2)) 5)").unwrap(), "20");
+        lisp.eval("(def o (get (fn-type apply-twice) :original))").unwrap();
+        assert_eq!(lisp.eval("(get (get o :self-calls) :indirect)").unwrap(), "0",
+            "calls to the f PARAMETER are not self-calls");
+        assert_eq!(lisp.eval("(get (get o :self-calls) :direct)").unwrap(), "0");
+        assert_eq!(lisp.eval("(get (get o :calls) :indirect)").unwrap(), "2",
+            "…but they ARE two indirect calls, and :calls says so");
+    }
+
+    #[test]
+    fn test_fn_type_on_a_protocol_method_reports_the_stub_and_its_dispatch() {
+        // The protocol dispatch seam — where fix (b) does most of its work,
+        // and the reason a corpus workload cannot be only map/filter/reduce.
+        //
+        // LIMITATION, asserted rather than assumed: a protocol method NAME
+        // binds to its synthesized STUB (body: one `MethodCall`), not to any
+        // `extend-type` impl. The impls are separate functions with no global
+        // binding, so `(fn-type bump)` cannot reach them and the impl's own
+        // `Cell^Boxed -> Int^Native` boundary is NOT covered here. What IS
+        // covered is the fact that matters most for (b): the call stayed an
+        // unresolved `MethodCall`, i.e. it goes through dynamic dispatch.
+        //
+        // Reaching the impls would mean `fn-type` consulting the method table
+        // for the name — worth doing before the corpus is used as (b)'s
+        // acceptance test, since the impl side is exactly the boxing (b)
+        // moves into the IR.
+        let mut lisp = new_bare();
+        lisp.eval("(deftype Cell [n@Int])").unwrap();
+        lisp.eval("(defprotocol (Bump T) (bump [c] T))").unwrap();
+        lisp.eval("(extend-type Cell (Bump Int) (bump [c] (+ (.n c) 1)))").unwrap();
+        assert_eq!(lisp.eval("(bump (Cell. 1))").unwrap(), "2");
+
+        lisp.eval("(def o (get (fn-type bump) :original))").unwrap();
+        assert_eq!(lisp.eval("(get (get o :calls) :method)").unwrap(), "1",
+            "the stub's body IS the dispatch");
+        assert_eq!(lisp.eval("(get (get o :calls) :direct)").unwrap(), "0",
+            "not devirtualized — this is the dynamic seam");
+        assert_eq!(lisp.eval("(count (get (fn-type bump) :specializations))").unwrap(), "0",
+            "a direct call does not specialize the STUB; see the note above");
+    }
+
+    #[test]
+    fn test_fn_type_reaches_extend_type_impls_and_shows_the_dispatch_seam() {
+        // The impls are reachable by the method NAME via the method table —
+        // without this the corpus would cover the dispatch but not the impl,
+        // and the impl is where fix (b)'s boxing lives.
+        //
+        // What it makes visible is the seam itself, as a DISAGREEMENT between
+        // two separately recorded facts:
+        //
+        //   :declared-returns  Int^Boxed   <- the dispatch boundary's contract
+        //   :specializations   Int^Native  <- what the impl actually returns
+        //
+        // Codegen reconciles those inline today. Fix (b) moves that into the
+        // IR, and this assertion is what says the reconciliation still lands
+        // in the same place afterwards.
+        let mut lisp = new_bare();
+        lisp.eval("(deftype Cell [n@Int])").unwrap();
+        lisp.eval("(defprotocol (Bump T) (bump [c] T))").unwrap();
+        lisp.eval("(extend-type Cell (Bump Int) (bump [c] (+ (.n c) 1)))").unwrap();
+        assert_eq!(lisp.eval("(bump (Cell. 1))").unwrap(), "2");
+
+        assert_eq!(lisp.eval("(count (get (fn-type bump) :impls))").unwrap(), "1");
+        lisp.eval("(def i (first (get (fn-type bump) :impls)))").unwrap();
+        assert_eq!(lisp.eval("(first (get i :dispatch))").unwrap(), "Cell");
+
+        // The two halves of the seam.
+        assert_eq!(lisp.eval("(get (get i :declared-returns) :rep)").unwrap(), ":Boxed",
+            "the dispatch boundary is all-ptr by construction");
+        lisp.eval("(def is (first (get i :specializations)))").unwrap();
+        assert_eq!(lisp.eval("(get (get is :returns) :type)").unwrap(), "Int");
+        assert_eq!(lisp.eval("(get (get is :returns) :rep)").unwrap(), ":Native",
+            "…while the impl clone answers natively — codegen bridges these inline");
+        assert_eq!(lisp.eval("(get (first (get is :params)) :type)").unwrap(), "Cell");
+    }
+
+    #[test]
+    fn test_def_of_a_native_call_result_boxes_at_the_store() {
+        // `one-abi-source-of-truth.md` fix (b), first slice. A `DirectCall`
+        // whose result is `Rep::Native` used to be handed straight to
+        // `runtime_set_var` as an `i64`: "Call parameter type does not match
+        // function signature". Both ends were individually correct — the
+        // callee really does return `Int^Native`, `runtime_set_var` really
+        // does take a ptr — and nothing reconciled them.
+        //
+        // The reconciliation is an `Instruction::Box` inserted by
+        // `normalize_operand_reps`, NOT an inline box in `emit_store_global`.
+        // That is not a style preference: `runtime_set_var` increfs its
+        // argument (it borrows), so a box codegen invented would sit at
+        // refcount 1 + 1 with nothing to release it — `RefCountOptimizer` is
+        // an IR pass keyed on `SsaId` and cannot see a value codegen made up.
+        // In the IR it gets its retain/release from the pass whose job that is.
+        let mut lisp = new_bare();
+        lisp.eval("(def f (fn [x@Int] (+ x 1)))").unwrap();
+        assert_eq!(lisp.eval("(def r (f 1))").unwrap(), "2");
+        assert_eq!(lisp.eval("r").unwrap(), "2");
+        // …and the stored value is still usable as an Int afterwards, which is
+        // why the Box keeps the operand's TYPE and changes only its rep
+        // (`Int^Boxed`, not `Any` — a global's recorded type is what the next
+        // line's LoadGlobal reads).
+        assert_eq!(lisp.eval("(+ r 10)").unwrap(), "12");
+        // Float too — the same seam, a different native rep.
+        lisp.eval("(def g (fn [x@Float] (* x 2.0)))").unwrap();
+        assert_eq!(lisp.eval("(def rf (g 1.5))").unwrap(), "3.0");
+        assert_eq!(lisp.eval("(+ rf 1.0)").unwrap(), "4.0");
+    }
+
+    #[test]
+    fn test_pprint_breaks_only_where_a_collection_nests() {
+        // `println` puts a nested value on ONE line, which is unreadable past
+        // two levels — and `(fn-type f)` answers exactly that. `pprint` breaks
+        // a collection across lines ONLY when it contains another collection,
+        // so a leaf like `{:type "Int" :rep :Native}` stays inline where the
+        // break would be pure noise.
+        let mut lisp = new_full_lisp(); // pp-str lives past the minimal subset
+        // leaf collections: inline, no newline at all
+        assert_eq!(lisp.eval("(pp-str [1 2 3] 0)").unwrap(), "[1 2 3]");
+        assert_eq!(lisp.eval("(pp-str (list 1 2) 0)").unwrap(), "(1 2)");
+        // nesting: broken, and the inner leaf still inline
+        assert_eq!(lisp.eval("(pp-str [[1 2]] 0)").unwrap(), "[\n  [1 2]\n]");
+        // strings are QUOTED, unlike the ordinary printer — `{:type "Int"}`
+        // and a bare `Int` are different answers and unquoted output cannot
+        // say which one you got.
+        assert_eq!(lisp.eval("(pp-str \"hi\" 0)").unwrap(), "\"hi\"");
+        assert_eq!(lisp.eval("(pp-str [\"a\"] 0)").unwrap(), "[\"a\"]");
+        // empty collections do not sprout a blank line
+        assert_eq!(lisp.eval("(pp-str [] 0)").unwrap(), "[]");
+        assert_eq!(lisp.eval("(pp-str {} 0)").unwrap(), "{}");
+    }
+
+    #[test]
+    fn test_pprint_formats_a_scalar_with_no_boxing_workaround() {
+        // `pprint` used to route its argument through `pp-boxed`
+        // (`(first (list x) nil)` — a union, whose rep is boxed and which
+        // `meet` cannot erase). Without it, a statically scalar argument
+        // specialized `pp-str` with `x@Int` and its UNREACHABLE `(keys x)`
+        // branch was compiled against an Int receiver: `runtime_map_keys(i64)`,
+        // an LLVM verification failure.
+        //
+        // `one-abi-source-of-truth.md` fix (b) removed the need: the map/set
+        // operators declare their receiver boxed (`Operator::boxed_arg_slots`)
+        // instead of passing whatever `lookup_ssa_id` returns, so the dead
+        // branch compiles and would merely trap if reached. `pp-boxed` is
+        // deleted; this test is what stops it coming back.
+        //
+        // The other half of the old note — an annotation cannot WIDEN, so
+        // `(@ x Any)` is elided — is a separate bug and is still open, pinned
+        // by `an_annotation_can_widen_the_representation`.
+        let mut lisp = new_full_lisp(); // pp-str lives past the minimal subset
+        assert_eq!(lisp.eval("(pp-str 5 0)").unwrap(), "5",
+            "a bare scalar reaches pp-str with no union wrapper");
+        assert_eq!(lisp.eval("(pp-str \"hi\" 0)").unwrap(), "\"hi\"");
+        // the shape that actually failed to compile: a dead collection branch
+        // specialized on a scalar
+        assert_eq!(lisp.eval("(do (defn pp2 [x] (if (map? x) (count (keys x)) (str x))) (pp2 5))")
+            .unwrap(), "5");
+        // …and a collection still formats through the same path
+        assert_eq!(lisp.eval("(pp-str [[1]] 0)").unwrap(), "[\n  [1]\n]");
+    }
+
+    #[test]
+    fn test_fn_type_impls_covers_intrinsic_rows_and_is_empty_for_a_plain_fn() {
+        let mut lisp = new_bare();
+        // `count` is an adopted polymorphic operator: user `Function` impls
+        // (the seq cursors) alongside one `Intrinsic` row per builtin type.
+        // Both kinds report, and the ORDER is sorted by dispatch type — the
+        // `impls` vec itself is resolution-ordered (most-specific-wins),
+        // which is a fact about dispatch, not a stable reporting order.
+        assert_eq!(lisp.eval("(first (get (first (get (fn-type count) :impls)) :dispatch))")
+            .unwrap(), "VecSeq");
+        assert_eq!(lisp.eval("(get (nth (get (fn-type count) :impls) 2) :intrinsic)")
+            .unwrap(), ":Count", "a builtin row names its operator, and has no function");
+        // A plain function has no rows, so the key is always present and a
+        // corpus assertion never branches on what kind of name it was given.
+        lisp.eval("(def plain (fn [x] x))").unwrap();
+        assert_eq!(lisp.eval("(count (get (fn-type plain) :impls))").unwrap(), "0");
+    }
+
+    #[test]
+    fn test_fn_type_original_is_the_uninferred_one() {
+        // Originals are never inferred (they are the template every clone is
+        // built from), so the `:original` row is all-`Any^Boxed` and its
+        // self-calls go through LoadGlobal + an indirect Call. Reporting it
+        // next to the specializations is what makes "did this monomorphize?"
+        // answerable rather than a guess.
+        let mut lisp = new_bare();
+        lisp.eval("(def fib (fn [n] (if (<= n 1) 1 (+ (fib (- n 1)) (fib (- n 2))))))").unwrap();
+        lisp.eval("(fib 5)").unwrap();
+        lisp.eval("(def o (get (fn-type fib) :original))").unwrap();
+        assert_eq!(lisp.eval("(get (first (get o :params)) :type)").unwrap(), "Any");
+        assert_eq!(lisp.eval("(get (first (get o :params)) :rep)").unwrap(), ":Boxed");
+        assert_eq!(lisp.eval("(get (get o :self-calls) :direct)").unwrap(), "0");
+        assert_eq!(lisp.eval("(get (get o :self-calls) :indirect)").unwrap(), "2");
+    }
+
+    #[test]
+    fn test_fn_type_sees_a_second_specialization() {
+        // Two concrete arg types, two Canonical clones — and the ORDER is
+        // stable, because `specialization_cache` is a HashMap and an
+        // unsorted report cannot be asserted on at all.
+        let mut lisp = new_bare();
+        lisp.eval("(def twice (fn [x] (+ x x)))").unwrap();
+        lisp.eval("(twice 5)").unwrap();
+        lisp.eval("(twice 1.5)").unwrap();
+        assert_eq!(lisp.eval("(count (get (fn-type twice) :specializations))").unwrap(), "2");
+        // sorted by (abi, param types) — Float before Int, deterministically
+        lisp.eval("(def ss (get (fn-type twice) :specializations))").unwrap();
+        assert_eq!(lisp.eval("(get (first (get (nth ss 0) :params)) :type)").unwrap(), "Float");
+        assert_eq!(lisp.eval("(get (first (get (nth ss 1) :params)) :type)").unwrap(), "Int");
+    }
+
+    #[test]
+    fn test_fn_type_is_function_only_and_arity_checked() {
+        // Function-only by construction: there is no specialization or call
+        // resolution to report about an expression, which is exactly why the
+        // family splits `(inferred-type e)` from `(fn-type f)`.
+        let mut lisp = new_bare();
+        assert!(lisp.eval("(fn-type)").is_err());
+        assert!(lisp.eval("(fn-type (+ 1 2))").is_err(), "not a name");
+        assert!(lisp.eval("(fn-type nope)").is_err(), "unknown name");
+        lisp.eval("(def x 5)").unwrap();
+        assert!(lisp.eval("(fn-type x)").is_err(), "a non-function global");
+    }
+
+    // ============================================================================
+    // Defaulted arities — phase 3a of partial-operations-and-optional-types
+    // ============================================================================
+
+    #[test]
+    fn test_defaulted_arity_returns_the_default_on_a_miss() {
+        let mut lisp = new_bare();
+        assert_eq!(lisp.eval("(nth [1 2 3] 1 99)").unwrap(), "2");
+        assert_eq!(lisp.eval("(nth [1 2 3] 5 99)").unwrap(), "99");
+        assert_eq!(lisp.eval("(nth (list 1 2) 5 :none)").unwrap(), ":none");
+        assert_eq!(lisp.eval("(nth [1 2] -1 99)").unwrap(), "99",
+            "a negative index is out of range, not a huge unsigned one");
+        assert_eq!(lisp.eval("(first [1 2] 99)").unwrap(), "1");
+        assert_eq!(lisp.eval("(first [] 99)").unwrap(), "99");
+        assert_eq!(lisp.eval("(first nil 99)").unwrap(), "99");
+        assert_eq!(lisp.eval("(get {:a 1} :a 0)").unwrap(), "1");
+        assert_eq!(lisp.eval("(get {:a 1} :zz 0)").unwrap(), "0");
+        assert_eq!(lisp.eval("(get [10 20] 5 :oob)").unwrap(), ":oob");
+        assert_eq!(lisp.eval("(char-at \"abc\" 0 \\?)").unwrap(), "\\a");
+        assert_eq!(lisp.eval("(char-at \"abc\" 9 \\?)").unwrap(), "\\?");
+    }
+
+    #[test]
+    fn test_defaulted_arity_types_the_result_as_t_join_default() {
+        // The ONE rule §3.1 promises: `T ⊔ typeof(d)`. A non-nil default
+        // therefore REMOVES the union `get` carries at the bare arity, and a
+        // nil default derives the optional type instead of special-casing it.
+        let mut lisp = new_bare();
+        assert_eq!(itype(&mut lisp, "(get {:a 1} :zz 0)"), "Int^Boxed",
+            "a concrete default sheds the Nil the bare `get` carries");
+        assert_eq!(itype(&mut lisp, "(get {:a 1} :zz)"), "(Int | Nil)^Boxed",
+            "…which the bare arity still has");
+        assert_eq!(itype(&mut lisp, "(nth [1 2] 5 99)"), "Int^Boxed");
+        // A nil default DERIVES the optional type — `(? Char)`, spelled out.
+        //
+        // This read `(Char | List<Bottom>)` between phases 3a and 2, because a
+        // nil LITERAL was typed `List(Bottom)` under the '()-is-nil
+        // identification. Phase 2 gave `'()` its own value, so `Constant::Nil`
+        // is `Type::Nil` and the union says what it means. The fix landed at
+        // the SOURCE, which is why it was left alone in 3a rather than
+        // papered over at the join.
+        assert_eq!(itype(&mut lisp, "(char-at \"a\" 0 nil)"),
+            "(Char | Nil)^Boxed");
+    }
+
+    #[test]
+    fn test_first_with_a_default_dispatches_through_user_seq_impls() {
+        // `first` is the one member of the family with real user impls, so
+        // its defaulted arity is DESUGARED to `(if (seq xs) (first xs) d)`
+        // rather than given an Intrinsic dispatch row — a row would answer
+        // for a receiver whose arity-1 answer comes from a Function impl.
+        // `String`/`VecSeq`/`StrSeq` in core.tlsp are exactly that case, and
+        // an Intrinsic row silently returned the DEFAULT for all of them.
+        let mut lisp = new_lisp();
+        assert_eq!(lisp.eval("(first \"abc\" \\?)").unwrap(), "\\a");
+        assert_eq!(lisp.eval("(first \"\" \\?)").unwrap(), "\\?");
+        assert_eq!(lisp.eval("(first (seq [1 2]) 99)").unwrap(), "1", "VecSeq receiver");
+        assert_eq!(lisp.eval("(first (seq []) 99)").unwrap(), "99");
+        // …and the aliases come along, because they seed the same rows.
+        assert_eq!(lisp.eval("(head [1] 9)").unwrap(), "1");
+        assert_eq!(lisp.eval("(car [] 9)").unwrap(), "9");
+    }
+
+    #[test]
+    fn test_get_with_a_default_reaches_records_and_sets() {
+        let mut lisp = new_bare();
+        lisp.eval("(deftype P [x@Int])").unwrap();
+        assert_eq!(lisp.eval("(get (P. 7) :x 0)").unwrap(), "7");
+        assert_eq!(lisp.eval("(get (P. 7) :zz 0)").unwrap(), "0");
+        assert_eq!(lisp.eval("(get (hash-set 1 2) 3 :nope)").unwrap(), ":nope");
+        assert_eq!(lisp.eval("(get (hash-set 1 2) 2 :nope)").unwrap(), "2");
+    }
+
+    #[test]
+    fn test_bare_arities_are_unchanged_by_the_defaulted_ones() {
+        // `dispatch_match` requires exact arity, so the two rows cannot
+        // shadow each other. This is the regression guard for that.
+        let mut lisp = new_bare();
+        assert_eq!(lisp.eval("(nth [1 2] 0)").unwrap(), "1");
+        assert_eq!(lisp.eval("(first [1 2])").unwrap(), "1");
+        assert_eq!(lisp.eval("(get {:a 1} :a)").unwrap(), "1");
+        assert_eq!(lisp.eval("(char-at \"ab\" 1)").unwrap(), "\\b");
+        // …and the bare misses trap (3b), which is what the defaulted arity
+        // above exists to opt out of.
+        assert!(lisp.eval("(nth [1 2] 9)").is_err());
+        assert!(lisp.eval("(first [])").is_err());
+    }
+
+    // ============================================================================
+    // Access operators trap — phase 3b of partial-operations-and-optional-types
+    // ============================================================================
+
+    /// The error a form leaves behind, or "" if it succeeded. Traps use the
+    /// graceful contract (record + return nil + surface at the REPL boundary),
+    /// so they arrive as an Err from `eval`, not a panic.
+    fn err_of(lisp: &mut Tantalisp<'static>, src: &str) -> String {
+        match lisp.eval(src) {
+            Ok(v) => panic!("expected `{src}` to trap, got {v}"),
+            Err(e) => e.to_string(),
+        }
+    }
+
+    #[test]
+    fn test_first_traps_on_an_empty_collection() {
+        // §4.1's complaint about the old behaviour was "pinned by a comment
+        // rather than a test". A trap is observable where a silently-wrong
+        // nil is not — THAT is what makes the narrow type honest.
+        let mut lisp = new_bare();
+        assert!(err_of(&mut lisp, "(first [])").contains("first: empty collection"));
+        assert!(err_of(&mut lisp, "(first (list))").contains("first: empty collection"));
+        assert!(err_of(&mut lisp, "(first nil)").contains("first: empty collection"),
+            "nil-punning does NOT survive on an access operator");
+        assert!(err_of(&mut lisp, "(first {})").contains("first: empty collection"));
+    }
+
+    #[test]
+    fn test_nth_traps_out_of_range_and_names_the_length() {
+        let mut lisp = new_bare();
+        let e = err_of(&mut lisp, "(nth [1 2] 5)");
+        assert!(e.contains("nth: index 5 out of range"), "{e}");
+        assert!(e.contains("length 2"), "the message names the length: {e}");
+        assert!(err_of(&mut lisp, "(nth (list 1) 9)").contains("out of range"));
+        assert!(err_of(&mut lisp, "(nth [1 2] -1)").contains("index -1 out of range"),
+            "a negative index is out of range, not a huge unsigned one");
+    }
+
+    #[test]
+    fn test_char_at_traps_past_the_end() {
+        let mut lisp = new_bare();
+        assert!(err_of(&mut lisp, "(char-at \"ab\" 9)").contains("char-at: byte offset 9"));
+    }
+
+    #[test]
+    fn test_the_defaulted_arity_is_the_escape_hatch_from_the_trap() {
+        // Trapping is only safe BECAUSE this exists — the pair is the point.
+        let mut lisp = new_bare();
+        assert_eq!(lisp.eval("(first [] 0)").unwrap(), "0");
+        assert_eq!(lisp.eval("(nth [1 2] 5 0)").unwrap(), "0");
+        assert_eq!(lisp.eval("(char-at \"ab\" 9 nil)").unwrap(), "nil");
+    }
+
+    #[test]
+    fn test_query_operators_still_answer_nil() {
+        // The other half of §2's split: `get`/`seq` are QUERIES, a miss is a
+        // normal outcome, and they report it in the value dimension. If this
+        // ever starts trapping, the split has collapsed.
+        let mut lisp = new_bare();
+        assert_eq!(lisp.eval("(get {:a 1} :zz)").unwrap(), "nil");
+        assert_eq!(lisp.eval("(get [1 2] 9)").unwrap(), "nil");
+        // `seq` USED to be listed here as a query answering nil. It is total
+        // now — the emptiness question moved to `empty?`, which answers a
+        // Bool rather than encoding the answer in a widened return type.
+        assert_eq!(lisp.eval("(seq [])").unwrap(), "()");
+        assert_eq!(lisp.eval("(empty? [])").unwrap(), "true");
+    }
+
+    #[test]
+    fn test_access_operators_declare_the_element_type_not_an_option() {
+        // The §3.1 acceptance test, and the other half of phase 1's
+        // `test_inferred_type_separates_the_lying_access_op_from_the_honest_query_op`
+        // — same assertion, true for a different reason now.
+        let mut lisp = new_bare();
+        lisp.eval("(def v [1 2 3])").unwrap();
+        assert_eq!(itype(&mut lisp, "(nth v 0)"), "Int^Boxed");
+        assert_eq!(itype(&mut lisp, "(char-at \"a\" 0)"), "Char^Boxed",
+            "was (? Char) — the one type the library confessed to in a comment");
+        assert_eq!(itype(&mut lisp, "(get {:a 1} :a)"), "(Int | Nil)^Boxed",
+            "…while the query operator keeps its union");
+    }
+
+    #[test]
+    fn test_native_char_survives_an_indirect_call() {
+        // Regression for a latent bug the traps made reachable: the arg array
+        // for `runtime_specialize_and_call` boxed by LLVM VALUE KIND, and a
+        // native Char is an i64 exactly like a native Int — so `(map f "ab")`
+        // handed its lambda a TAG_INT 97, which then keyed specialization on
+        // the wrong type. Found with `(inferred-type c)` inside the lambda.
+        let mut lisp = new_lisp();
+        assert_eq!(lisp.eval("(map (fn [c] c) \"ab\")").unwrap(), "(\\a \\b)");
+        assert_eq!(lisp.eval("(map (fn [c] (type c)) \"ab\")").unwrap(), "(:Char :Char)");
+        // …and a function may now RETURN a native Char at all (compute_fn_signature
+        // had no Char arm; nothing could return one before char-at narrowed).
+        assert_eq!(lisp.eval("(take 2 \"hello\")").unwrap(), "(\\h \\e)");
+    }
+
+    #[test]
+    fn test_nil_returning_accessors_opt_in_at_their_definition() {
+        // Clojure-compatible: (second [1]) is nil, not an error. The prelude
+        // says so with `first`'s defaulted arity, which is the escape hatch
+        // working as designed — visible at the definition, not hidden in the
+        // primitive.
+        let mut lisp = new_lisp();
+        assert_eq!(lisp.eval("(second (list 1))").unwrap(), "nil");
+        assert_eq!(lisp.eval("(second (list 1 2))").unwrap(), "2");
+        assert_eq!(lisp.eval("(ffirst (list))").unwrap(), "nil");
+        assert_eq!(lisp.eval("(fnext (list 1))").unwrap(), "nil");
+        assert_eq!(lisp.eval("(last (list))").unwrap(), "nil");
     }
 
     /// Define `def_src`, call it via `call_src`, and report whether the

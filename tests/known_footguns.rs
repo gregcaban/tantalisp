@@ -1,18 +1,23 @@
 //! Minimal repros for the memory-corruption bugs found while writing the core
 //! library (`proposals/core-stdlib.md` §9.2).
 //!
-//! **These tests assert the CORRECT behaviour and therefore FAIL today.** They
-//! are `#[ignore]`d so the suite stays green, and exist for two reasons:
+//! **2026-08-25 (branch close-out): the refcount cluster is CLOSED.** The
+//! "ONE borrowed-vs-owned investigation" hunch was nearly right — it was TWO
+//! mechanical bugs in `RefCountOptimizer`/`needs_rc`, not an ownership-model
+//! flaw: (1) the release loop counted uses per SLOT, so a value passed twice
+//! to one instruction (aliased args, `(* r r)`) was released twice; (2)
+//! `Type::needs_rc` said boxed `Map`/`Set` need no RC, making Map-typed SSAs
+//! invisible to the pass while the same values got full RC traffic wherever
+//! they were `Any`-typed. Fixing (1) also unblocked the MakeRecord field-box
+//! leak fix that (1) had corrupted. The formerly-`#[ignore]`d tests now run
+//! un-ignored as regression guards — do not weaken their assertions.
 //!
-//! 1. Per `proposals/optional-types-open-problem.md` §0 — a known defect
-//!    recorded only in a prose doc is a trap the next reader inherits. A
-//!    runnable repro is the cheapest way to make one visible.
-//! 2. All four look like ONE borrowed-vs-owned investigation. Whoever takes it
-//!    on wants a test set, not four paragraphs to re-derive. This is it:
+//! Still `#[ignore]`d, still open (neither is a refcount bug):
+//! `an_annotation_can_widen_the_representation` (design problem —
+//! `proposals/annotation-widening-open-problem.md`) and
+//! `assoc_on_a_record_respects_the_field_type` (missing validation).
 //!
 //!        cargo test --test known_footguns -- --ignored --test-threads=1
-//!
-//! When a fix lands, drop the `#[ignore]` — do not weaken the assertion.
 //!
 //! Subprocess harness on purpose: these corrupt the heap, and the panic comes
 //! back across the `extern "C"` boundary as a non-unwinding abort that
@@ -32,20 +37,23 @@ fn assert_survives(src: &str, expected: &str, bug: &str) {
 }
 
 /// §9.2(d) — one `let`-bound record handed to TWO parameters of a recursive
-/// function is released once per parameter.
+/// function was released once per parameter.
 ///
-/// A list is immune (cons cells are not records), which is why the prelude's
-/// `cycle` materializes to a list before stepping.
+/// **FIXED 2026-08-25 (branch close-out)** — `Instruction::uses()` preserves
+/// argument SLOTS, so a value passed twice appeared twice, and
+/// `RefCountOptimizer::insert_ref_count_instr`'s release loop pushed its
+/// last-use Release once per occurrence. The loop now dedups per VALUE.
+/// The prelude's `cycle` no longer needs its materialize-to-list workaround
+/// (kept for now; it is merely a preference).
 #[test]
-#[ignore = "known bug: aliased record argument double-frees"]
 fn aliased_record_argument_is_not_double_freed() {
     assert_survives(
         "(defn cyc [n@Int s orig] \
            (if (> n 0) \
-             (if s (cons (first s) (cyc (- n 1) (rest s) orig)) \
-                   (cons (first orig) (cyc (- n 1) (rest orig) orig))) \
+             (if (empty? s) (cons (first orig) (cyc (- n 1) (rest orig) orig)) \
+                   (cons (first s) (cyc (- n 1) (rest s) orig))) \
              '())) \
-         (defn cycx [n@Int coll] (let [s (seq coll)] (if s (cyc n s s) '()))) \
+         (defn cycx [n@Int coll] (let [s (seq coll)] (if (empty? s) '() (cyc n s s)))) \
          (println (cycx 4 [1 2]))",
         "(1 2 1 2)",
         "aliased record arg: each param is released once, so a value bound to \
@@ -53,14 +61,22 @@ fn aliased_record_argument_is_not_double_freed() {
     );
 }
 
-/// §9.2(e) — a heap-collection accumulator that becomes `nil` is
-/// over-released. A scalar accumulator is unaffected, and the same shape in a
-/// DIRECT recursive call also fails, so this is not purely a closure-boundary
-/// issue.
+/// §9.2(e) — a heap-collection accumulator replaced through a seq-walking
+/// recursion was over-released. The `nil` in the original report was a red
+/// herring: replacing the accumulator with a FRESH MAP crashed identically,
+/// and so did the direct (closure-free) form.
 ///
-/// The prelude's `get-in` short-circuits on nil to avoid it.
+/// **FIXED 2026-08-25 (branch close-out)** — `Type::needs_rc` said a boxed
+/// `Map`/`Set` needs NO refcounting (an arm carried forward mechanically for
+/// years; `Vector` sat in the `true` list all along). Every Map-typed SSA was
+/// invisible to the RefCountOptimizer while the same VALUE flowing through an
+/// `Any`-typed SSA got full retain/release traffic: a specialized clone's
+/// borrowed `Map` param flowed into its return phi WITHOUT the
+/// ownership-transfer retain, the caller's `Any`-typed dest released it, and
+/// the accumulator was freed while still referenced. Map/Set (and Protocol)
+/// now refcount like Vector. The prelude's `get-in` nil short-circuit is no
+/// longer load-bearing.
 #[test]
-#[ignore = "known bug: heap accumulator becoming nil is over-released"]
 fn accumulator_may_become_nil() {
     assert_survives(
         "(println (reduce (fn [acc x] nil) {:a 1} [:x]))",
@@ -71,11 +87,12 @@ fn accumulator_may_become_nil() {
 }
 
 /// §9.2(f) — `assoc` on a collection reached through an INDIRECT call
-/// double-frees. Called directly in a recursive helper it is fine, which is
-/// why `frequencies`/`group-by` work while the `reduce`-based
-/// `update-vals`/`select-keys`/`merge-with`/`into` had to be rewritten.
+/// double-freed. Same root as (e) above — the receiver map crossed between
+/// `Map`-typed SSAs (no RC) and `Any`-typed SSAs (full RC) and the imbalance
+/// was an over-release. **FIXED 2026-08-25** by the same `needs_rc` change.
+/// The `reduce`-based `update-vals`/`select-keys`/`merge-with`/`into`
+/// rewrites can be reverted to their natural forms when next touched.
 #[test]
-#[ignore = "known bug: assoc through a reducing fn double-frees"]
 fn assoc_through_an_indirect_call_is_safe() {
     assert_survives(
         "(println (reduce (fn [acc k] (assoc acc k 1)) {} (list :a)))",
@@ -100,26 +117,33 @@ fn assoc_through_an_indirect_call_is_safe() {
 // `into` rather than a fourth. Left unasserted rather than shipped as a repro
 // that does not repro.
 
-/// §9.2(g) — a `(if s (if p true (recur)) false)` walk fails to
+/// §9.2(g) — a `(if s (if p true (recur)) false)` walk failed to
 /// runtime-specialize: "PHI node operands are not the same type", `i1` against
 /// the recursive call's boxed dest, on the dynamic path only.
 ///
-/// The prelude expresses `member?` through `any` to avoid it.
+/// **FIXED by `one-abi-source-of-truth.md` fix (b) A3** — the seam delivered
+/// `Any^boxed` into a dest inferred `Bool^Native` and codegen had no
+/// instruction telling it to reconcile them, so the raw ptr reached a native
+/// phi. `normalize_seam_results` now lands it as an `Unbox`; the fixup counter
+/// shows the pass firing on exactly this clone, and the repro fails at the
+/// preceding commit. Kept here, un-`#[ignore]`d, as the regression guard.
+///
+/// The prelude still expresses `member?` through `any`; that is now a
+/// preference rather than a workaround.
 #[test]
-#[ignore = "known bug: bool-vs-recursive-call phi fails to runtime-specialize"]
 fn a_boolean_search_walk_specializes() {
     // The two-function shape is load-bearing: `mem` alone specializes fine.
     // The failure needs a caller that reaches it on the dynamic path — here
     // the `distinct` walk that found it originally.
     assert_survives(
         "(defn mem [x s] \
-           (if s (if (= (first s) x) true (mem x (rest s))) false)) \
+           (if (empty? s) false (if (= (first s) x) true (mem x (rest s))))) \
          (defn dh [s seen] \
-           (if s \
+           (if (empty? s) \
+             '() \
              (if (mem (first s) seen) \
                (dh (rest s) seen) \
-               (cons (first s) (dh (rest s) (cons (first s) seen)))) \
-             '())) \
+               (cons (first s) (dh (rest s) (cons (first s) seen)))))) \
          (println (dh (seq [1 2 1 3]) '()))",
         "(1 2 3)",
         "the (if s (if p true (recur)) false) shape fails to runtime-specialize: \
@@ -182,4 +206,75 @@ fn assoc_on_a_record_respects_the_field_type() {
     assert!(ok, "crashed: {out}");
     assert!(!out.contains("#P{:x str}"),
         "a type-changing assoc must not silently produce an ill-typed record: {out}");
+}
+
+/// A type predicate does not NARROW, so an unreachable branch used to be
+/// compiled against the specialized type — `(keys x)` with a statically `Int`
+/// receiver emitted `runtime_map_keys(i64)` and failed LLVM verification.
+///
+/// **FIXED by `one-abi-source-of-truth.md` fix (b)** — the trigger was always
+/// the REP, not the type. The map/set operators read their receiver with a
+/// bare `lookup_ssa_id` and handed whatever they found to a runtime helper;
+/// they now declare it boxed (`Operator::boxed_arg_slots`), so a native
+/// receiver is boxed by the recorded rep, the branch compiles, and it merely
+/// traps if it is ever reached — which `receiver_tag_ok` already does
+/// gracefully. Kept here, un-`#[ignore]`d, as the regression guard.
+///
+/// `pp-boxed` — the prelude's `(first (list x) nil)` union workaround — was
+/// deleted with this, as this test's earlier note predicted. The OTHER half of
+/// that note, `an_annotation_can_widen_the_representation`, is a separate bug
+/// and remains open.
+#[test]
+fn a_dead_collection_branch_does_not_break_a_scalar_specialization() {
+    assert_survives(
+        "(defn pp [x] (if (map? x) (count (keys x)) (str x))) (println (pp 5))",
+        "5",
+        "a type predicate does not narrow, so `(keys x)` in the UNREACHABLE branch \
+         is compiled with an Int receiver: runtime_map_keys(i64) fails verification");
+}
+
+/// The widening half of the annotation asymmetry, on its own.
+///
+/// `(@ x Int)` on an `Any` value inserts a checked unbox and works. `(@ x Any)`
+/// on an `Int` should force the boxed representation and does nothing:
+/// `TypeAssert` infers `current.meet(expected)`, `meet` with the top type is
+/// the identity, and the coercion is then `Elide`.
+#[test]
+#[ignore = "known bug: an annotation cannot widen — (@ x Any) is elided"]
+fn an_annotation_can_widen_the_representation() {
+    assert_survives(
+        "(println (get (inferred-type (@ 5 Any)) :rep))",
+        ":Boxed",
+        "(@ x Any) should force the boxed rep; it is dropped, so this says :Native");
+}
+
+/// A record's field boxes were over-released — masked by a leak that left a
+/// spare reference behind. **BOTH halves FIXED 2026-08-25 (branch close-out).**
+///
+/// The leak: `MakeRecord` BORROWS its fields (`runtime_record_new` increfs
+/// each one), so the box codegen minted inline for a NATIVE field sat at
+/// rc 1 + 1 with a single owner — one leaked box per native field, linear and
+/// unbounded (was 92.8 MB at 200k records, 132.1 MB at 800k). Fixed the way
+/// `one-abi-source-of-truth.md` fix (b) prescribed: `normalize_operand_reps`
+/// now inserts an `Instruction::Box` for `MakeRecord`'s args, so
+/// `RefCountOptimizer` places the release. Re-measured: maxRSS 81.0 MB at
+/// 200k vs 80.2 MB at 800k — flat.
+///
+/// The over-release the 2026-08-24 attempt exposed (this exact repro answered
+/// 2043 from freed memory) was the duplicate-operand release bug: `(* r r)`
+/// is `Mul(%r, %r)`, `uses()` listed `%r` twice, and the release loop pushed
+/// TWO Releases at one last use. The bare bind `(Circle [r] r)` was fine
+/// because it uses `%r` once. Fixed by the per-VALUE dedup in
+/// `insert_ref_count_instr` — the same fix as the aliased-argument test
+/// above, which is why the two bugs always were one investigation.
+#[test]
+fn a_record_field_box_is_not_over_released() {
+    assert_survives(
+        "(defsum Shape (Circle [r@Int]) (Rect [w@Int h@Int])) \
+         (def area (fn [s] (match s (Circle [r] (* r r)) (Rect [w h] (* w h))))) \
+         (println (area (Circle 3)))",
+        "9",
+        "with MakeRecord's field boxing moved into the IR this reads freed memory \
+         and answers 2043; the bare bind `(Circle [r] r)` stays correct because it \
+         never unboxes");
 }
