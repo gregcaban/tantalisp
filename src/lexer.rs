@@ -1,7 +1,38 @@
 use std::{iter::Peekable, str::Chars};
 
-use anyhow::{bail, Result};
+use anyhow::{bail, anyhow, Result};
 
+#[derive(PartialEq, Debug)]
+pub enum Token {
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    String(String),
+    Symbol(String),
+    Keyword(String),
+    LeftParen,
+    RightParen,
+    LeftBracket,
+    RightBracket,
+    LeftBrace,
+    RightBrace,
+    HashBrace,  // #{
+    Quote,    // '
+    QuasiQuote, // `
+    Unquote,  // ~
+    UnquoteSplice, // ~@
+    At, // @
+}
+
+impl Token {
+    pub fn string(s: &str) -> Token {
+        Token::String(s.to_string())
+    }
+
+    pub fn symbol(s: &str) -> Token {
+        Token::Symbol(s.to_string())
+    }
+}
 
 pub struct Tokenizer<'a> {
     chars: Peekable<Chars<'a>>
@@ -32,10 +63,47 @@ impl<'a> Tokenizer<'a> {
         res
     }
 
-    fn consume_int(&mut self) -> Result<Token> {
-        let num_char = self.consume_while(|ch| ch.is_ascii_digit());
-        let num = num_char.parse()?;
-        Ok(Token::Int(num))
+    fn consume_number(&mut self) -> Result<Token> {
+        let mut text = String::new();
+        if matches!(self.peek(), Some(&'-') | Some(&'+')) {
+            text.push(self.consume().ok_or_else(|| { anyhow!("Failed to consume number")})?); // consume leading '+' | '-' sign
+        }
+        let int_part = self.consume_while(|ch| ch.is_ascii_digit());
+        // if no digits folow sign
+       
+        if int_part.is_empty() {
+             // Consume the rest as a symbol, for cases like `-`, `+`, `-foo`, `->`. 
+            text.push_str(&self.consume_while(|c| is_symbol_char(&c)));
+            return Ok(Token::Symbol(text));
+        }
+        text.push_str(&int_part);
+        if self.peek() == Some(&'.') {
+            self.consume(); // consume '.'
+            let frac_part = self.consume_while(|ch| ch.is_ascii_digit()); 
+            text.push('.');
+            text.push_str(&frac_part);
+
+            if matches!(self.peek(), Some(&'e') | Some(&'E')) {
+                self.consume(); // consume 'e'|'E'
+                let mut exp_sign = String::new();
+                if matches!(self.peek(), Some(&'-') | Some(&'+')) {
+                    exp_sign.push(self.consume()
+                        .ok_or_else(|| {anyhow!("Invalid float exponent, '{}e'", text)})?); // consume '+' | '-' exp sign 
+                }
+                let digits = self.consume_while(|ch| {ch.is_ascii_digit()});
+                if digits.is_empty() {
+                    bail!("Invalid float exponent, '{}e{}'", text, exp_sign);
+                }
+                text.push('e');
+                text.push_str(&exp_sign);
+                text.push_str(&digits);
+            }
+
+            Ok(Token::Float(text.parse()?))
+        } 
+        else {
+            Ok(Token::Int(text.parse()?))
+        }
     }
 
     fn consume_string(&mut self) -> Result<Token> {
@@ -132,37 +200,6 @@ impl<'a> Tokenizer<'a> {
     }
 }
 
-#[derive(PartialEq, Debug)]
-pub enum Token {
-    Bool(bool),
-    Int(i64),
-    String(String),
-    Symbol(String),
-    Keyword(String),
-    LeftParen,
-    RightParen,
-    LeftBracket,
-    RightBracket,
-    LeftBrace,
-    RightBrace,
-    HashBrace,  // #{
-    Quote,    // '
-    QuasiQuote, // `
-    Unquote,  // ~
-    UnquoteSplice, // ~@
-    At, // @
-}
-
-impl Token {
-    pub fn string(s: &str) -> Token {
-        Token::String(s.to_string())
-    }
-
-    pub fn symbol(s: &str) -> Token {
-        Token::Symbol(s.to_string())
-    }
-}
-
 fn is_symbol_char(c: &char) -> bool {
     match c {
         '(' | ')' | '[' | ']' | '{' | '}' | '"' | '\'' | ',' | ';' | '~' | '@' => false,
@@ -192,7 +229,7 @@ impl<'a> Iterator for Tokenizer<'a> {
             '#' => self.consume_hash(),
             '"' => self.consume_string(), 
             ':' => self.consume_keyword(),
-            '0'..='9' => self.consume_int(),
+            '0'..='9' | '+' | '-' => self.consume_number(),
             c if is_symbol_char(c) => self.consume_symbol(),
             c => Err(anyhow::anyhow!("Unexpected character: {}", c))
         })
@@ -334,6 +371,53 @@ mod lexer_tests {
     #[test]
     fn multiple_ints_with_spaces() {
         assert_eq!(tokenize("1 22 333").unwrap(), vec![Int(1), Int(22), Int(333)])
+    }
+
+    // ===== Signed / Negative Literal Tests =====
+
+    #[test]
+    fn negative_int() {
+        assert_eq!(tokenize("-3").unwrap(), vec![Int(-3)]);
+        assert_eq!(tokenize("-12345").unwrap(), vec![Int(-12345)]);
+    }
+
+    #[test]
+    fn positive_signed_int() {
+        assert_eq!(tokenize("+3").unwrap(), vec![Int(3)]);
+    }
+
+    #[test]
+    fn negative_float() {
+        assert_eq!(tokenize("-3.5").unwrap(), vec![Float(-3.5)]);
+        assert_eq!(tokenize("-1.0e3").unwrap(), vec![Float(-1000.0)]);
+        assert_eq!(tokenize("-1.5e-2").unwrap(), vec![Float(-0.015)]);
+    }
+
+    #[test]
+    fn negative_literal_in_call() {
+        // (+ -3 1) — the `+` head stays a symbol, `-3` is a negative literal
+        assert_eq!(tokenize("(+ -3 1)").unwrap(),
+            vec![LeftParen, Token::symbol("+"), Int(-3), Int(1), RightParen]);
+    }
+
+    #[test]
+    fn bare_operators_stay_symbols() {
+        // A sign not followed by a digit is an operator/symbol, never a number.
+        assert_eq!(tokenize("-").unwrap(), vec![Token::symbol("-")]);
+        assert_eq!(tokenize("+").unwrap(), vec![Token::symbol("+")]);
+        assert_eq!(tokenize("(- 3 1)").unwrap(),
+            vec![LeftParen, Token::symbol("-"), Int(3), Int(1), RightParen]);
+        assert_eq!(tokenize("(+ 1 2)").unwrap(),
+            vec![LeftParen, Token::symbol("+"), Int(1), Int(2), RightParen]);
+    }
+
+    #[test]
+    fn sign_prefixed_symbols() {
+        // `-foo` and `->` are symbols, not numbers.
+        assert_eq!(tokenize("-foo").unwrap(), vec![Token::symbol("-foo")]);
+        assert_eq!(tokenize("->").unwrap(), vec![Token::symbol("->")]);
+        assert_eq!(tokenize("(- -foo 1)").unwrap(),
+            vec![LeftParen, Token::symbol("-"), Token::symbol("-foo"), Int(1), RightParen]);
     }
 
     #[test]

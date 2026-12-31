@@ -4,16 +4,16 @@ use std::{
 };
 
 use crate::{
-    MacroEvaluator, codegen::runtime::{
-        self, DispatchCache, JitCompilerHandle, TAG_KEYWORD, TAG_LIST, TAG_SYMBOL, alloc_closure, alloc_cons_cell, alloc_lisp_val, alloc_string, lisp_val_decref, lisp_val_incref, lisp_val_print_refcount, runtime_equals, runtime_get_var, runtime_list_concat, runtime_lookup_fn, runtime_map_assoc, runtime_map_contains, runtime_map_dissoc, runtime_map_get, runtime_map_keys, runtime_map_len, runtime_map_merge, runtime_map_new, runtime_map_vals, runtime_poly_assoc, runtime_poly_conj, runtime_poly_contains, runtime_poly_count, runtime_poly_empty_q, runtime_poly_first, runtime_poly_get, runtime_poly_nth, runtime_poly_rest, runtime_poly_seq, runtime_println, runtime_register_fn, runtime_require, runtime_set_add, runtime_set_contains, runtime_set_difference, runtime_set_intersection, runtime_set_len, runtime_set_new, runtime_set_remove, runtime_set_union, runtime_set_var, runtime_specialize_and_call, runtime_vector_get, runtime_vector_len, runtime_vector_new, runtime_vector_push, runtime_vector_set, value_not_a_function_error_handler, type_assert_error_handler
+    Backend, Tantalisp, codegen::runtime::{
+        self, DispatchCache, JitCompilerHandle, TAG_FLOAT, TAG_KEYWORD, TAG_LIST, TAG_SYMBOL, alloc_closure, alloc_cons_cell, alloc_lisp_val, alloc_string, lisp_val_decref, lisp_val_incref, lisp_val_print_refcount, runtime_equals, runtime_get_var, runtime_list_concat, runtime_lookup_fn, runtime_map_assoc, runtime_map_contains, runtime_map_dissoc, runtime_map_get, runtime_map_keys, runtime_map_len, runtime_map_merge, runtime_map_new, runtime_map_vals, runtime_poly_assoc, runtime_poly_conj, runtime_poly_contains, runtime_poly_count, runtime_poly_empty_q, runtime_poly_first, runtime_poly_get, runtime_poly_nth, runtime_poly_rest, runtime_poly_seq, runtime_println, runtime_register_fn, runtime_require, runtime_set_add, runtime_set_contains, runtime_set_difference, runtime_set_intersection, runtime_set_len, runtime_set_new, runtime_set_remove, runtime_set_union, runtime_set_var, runtime_specialize_and_call, runtime_vector_get, runtime_vector_len, runtime_vector_new, runtime_vector_push, runtime_vector_set, type_assert_error_handler, value_not_a_function_error_handler
     }, ir::{
-        abstract_interpreter::AbstractInterpreter, instructions::{self, CompilationState, Function, Instruction, Terminator}, ir_types::{BlockId, Constant, FunctionId, FunctionSpecializationInterner, Operator, SpecializationKey, SsaId, SymbolId, Type, TypedValue}, lower_to_ir, ref_count_optimizer::RefCountOptimizer, type_applicator::TypeApplicator
+        abstract_interpreter::AbstractInterpreter, instructions::{self, CompilationState, Function, Instruction, Terminator}, ir_types::{BlockId, Constant, FunctionId, FunctionSpecializationInterner, Operator, SpecializationKey, SsaId, SymbolId, Type::self, TypedValue}, lower_to_ir, ref_count_optimizer::RefCountOptimizer, type_applicator::TypeApplicator
     }, parser::SExpr
 };
 use crate::ir::namespaces::Namespaces;
 use anyhow::{Result, anyhow, bail};
 use inkwell::{
-    AddressSpace, IntPredicate, basic_block::BasicBlock, builder::Builder, context::Context, execution_engine::{ExecutionEngine, JitFunction}, module::Module, types::{BasicMetadataTypeEnum, BasicTypeEnum, FunctionType, PointerType, StructType}, values::{BasicMetadataValueEnum, BasicValue, BasicValueEnum, FunctionValue, InstructionValue, IntValue, PhiValue, PointerValue}
+    AddressSpace, FloatPredicate, IntPredicate, basic_block::BasicBlock, builder::Builder, context::Context, execution_engine::{ExecutionEngine, JitFunction}, module::Module, types::{BasicMetadataTypeEnum, BasicTypeEnum, FunctionType, PointerType, StructType}, values::{BasicMetadataValueEnum, BasicValue, BasicValueEnum, FloatValue, FunctionValue, InstructionValue, IntValue, PhiValue, PointerValue}
 };
 
 #[cfg(target_pointer_width = "64")]
@@ -22,26 +22,46 @@ use super::runtime::{LispValLayout, TAG_BOOL, TAG_INT, TAG_LAMBDA, TAG_MAP, TAG_
 mod codegen_test;
 
 /// FFI callback for runtime specialization. Cast compiler_ptr back to CodeGen and delegate.
-fn specialize_callback(
-    compiler_ptr: *mut std::ffi::c_void,
+fn specialize_trampoline(
+    tantalisp_ptr: *mut std::ffi::c_void,
     function_id: u32,
     arg_tags_ptr: *const u8,
     arg_count: u32,
 ) -> *const u8 {
+    if tantalisp_ptr.is_null() {
+        return std::ptr::null();
+    }
     unsafe {
-        let codegen = &mut *(compiler_ptr as *mut CodeGen);
+        let t = &mut *(tantalisp_ptr as *mut Tantalisp);
+        let Backend::Jit { codegen, cs } = &mut t.backend else {
+            return std::ptr::null();
+        }; 
         let arg_tags = std::slice::from_raw_parts(arg_tags_ptr, arg_count as usize);
-        codegen.runtime_specialize(function_id, arg_tags)
+        codegen.runtime_specialize(cs, function_id, arg_tags)
     }
 }
 
 /// Snapshot of the JitCompilerHandle fields, captured by `setup_compiler_handle`
-/// and restored by `clear_compiler_handle`, so nested compilation (a `require`
-/// loading a namespace mid-eval) restores the outer context instead of nulling it.
-struct SavedCompilerHandle {
-    specialize_fn: Option<fn(*mut std::ffi::c_void, u32, *const u8, u32) -> *const u8>,
-    compiler_ptr: *mut std::ffi::c_void,
-    tantalisp_ptr: *mut std::ffi::c_void,
+/// and restored on Drop, so nested compilation (a `require` loading a namespace
+/// mid-eval) restores the outer context instead of nulling it. Drop-based restore
+/// covers error and panic paths, not just success — an early `?` between setup
+/// and execution can no longer leave a stale pointer installed.
+///
+/// Holds the raw handle pointer rather than borrowing CodeGen, so the guard
+/// doesn't block `&mut self` use during the execution window.
+struct CompilerHandleScope {
+    handle: *mut JitCompilerHandle,
+    saved_specialize_fn: Option<fn(*mut std::ffi::c_void, u32, *const u8, u32) -> *const u8>,
+    saved_tantalisp_ptr: *mut std::ffi::c_void,
+}
+
+impl Drop for CompilerHandleScope {
+    fn drop(&mut self) {
+        unsafe {
+            (*self.handle).specialize_fn = self.saved_specialize_fn;
+            (*self.handle).tantalisp_ptr = self.saved_tantalisp_ptr;
+        }
+    }
 }
 
 pub struct CodeGen<'ctx> {
@@ -132,7 +152,6 @@ pub struct CodeGen<'ctx> {
     // print debug info like LLVM IR
     debug: bool,
 
-    pub(crate) compilation_state: Option<CompilationState>,
     // Runtime symbol table - use raw pointer for stable address
     runtime_env: *mut Vec<*mut LispValLayout>,
     // Runtime Function table (FunctionId -> FunctionPointer) lookup
@@ -155,55 +174,80 @@ pub struct CodeGen<'ctx> {
     // Keep execution engines alive so JIT-compiled code remains valid
     // Function pointers stored in runtime_env point to code in these engines
     execution_engines: Vec<ExecutionEngine<'ctx>>,
-    pub(crate) tantalisp_ptr: *mut std::ffi::c_void,  // transient, null when not in eval_form
 }
 
-macro_rules! emit_int_binop {
-    ($self:expr, $arg0:expr, $arg1:expr, $llvm_op: ident, $label: expr) => {{
-        let lhs = $self.get_int_operand($arg0)?;
-        let rhs = $self.get_int_operand($arg1)?;
-        let add_res = $self.builder.$llvm_op(lhs, rhs, $label)?;
-        Ok(add_res.into())
+/// Binary arithmetic op over two same-typed operands. `$get` is the operand
+/// accessor (`get_int_operand` / `get_float_operand`) that selects the int vs
+/// float path; `$llvm_op` is the matching builder method (`build_int_add`,
+/// `build_float_add`, …).
+macro_rules! emit_binop {
+    ($self:expr, $get:ident, $arg0:expr, $arg1:expr, $llvm_op:ident, $label:expr) => {{
+        let lhs = $self.$get($arg0)?;
+        let rhs = $self.$get($arg1)?;
+        Ok($self.builder.$llvm_op(lhs, rhs, $label)?.into())
     }};
 }
 
-macro_rules! emit_int_cmp_binop {
-    ($self:expr, $arg0:expr, $arg1:expr, $llvm_predicate_type: path, $label: expr) => {{
-        let lhs = $self.get_int_operand($arg0)?;
-        let rhs = $self.get_int_operand($arg1)?;
-        let add_res = $self.builder.build_int_compare($llvm_predicate_type, lhs, rhs, $label)?;
-        Ok(add_res.into())
+/// Comparison binop. `$get` selects the path, `$cmp` is the builder method
+/// (`build_int_compare` / `build_float_compare`), `$pred` its predicate — use an
+/// ordered `FloatPredicate::O*` for floats so a NaN operand yields false (IEEE).
+macro_rules! emit_cmp_binop {
+    ($self:expr, $get:ident, $arg0:expr, $arg1:expr, $cmp:ident, $pred:expr, $label:expr) => {{
+        let lhs = $self.$get($arg0)?;
+        let rhs = $self.$get($arg1)?;
+        Ok($self.builder.$cmp($pred, lhs, rhs, $label)?.into())
     }};
 }
 
-impl<'ctx> MacroEvaluator for CodeGen<'ctx> {
-    fn eval(&mut self, ns: &mut Namespaces,  expr: &SExpr) -> Result<SExpr> {
-        self.eval_to_sexpr(ns, expr, self.tantalisp_ptr)
-    }
+/// Compile-time dispatch table for numeric binops. Each row maps an `Operator`
+/// to its int and float implementations; the macro expands every row into the
+/// unboxed-int and unboxed-float arms (float selected by `prim_op_is_float`).
+/// This is the single source of the operator→impl mapping — the seed of the
+/// Julia-style numeric method table. Add a numeric type by adding a column here.
+///   `arith` rows: (int builder, float builder, label base) — label gets `_int`/`_float`.
+///   `cmp`   rows: (IntPredicate, ordered FloatPredicate, label).
+macro_rules! numeric_binop {
+    ($self:expr, $op:expr, $args:expr,
+        arith { $($aop:ident => ($iop:ident, $fop:ident, $lbl:literal)),* $(,)? }
+        cmp   { $($cop:ident => ($ipred:expr, $fpred:expr, $clbl:literal)),* $(,)? }
+    ) => {
+        match $op {
+            $(
+                Operator::$aop if $self.prim_op_is_float($args)? =>
+                    emit_binop!($self, get_float_operand, $args[0], $args[1], $fop, concat!($lbl, "_float")),
+                Operator::$aop =>
+                    emit_binop!($self, get_int_operand, $args[0], $args[1], $iop, concat!($lbl, "_int")),
+            )*
+            $(
+                Operator::$cop if $self.prim_op_is_float($args)? =>
+                    emit_cmp_binop!($self, get_float_operand, $args[0], $args[1], build_float_compare, $fpred, $clbl),
+                Operator::$cop =>
+                    emit_cmp_binop!($self, get_int_operand, $args[0], $args[1], build_int_compare, $ipred, $clbl),
+            )*
+            other => unreachable!("emit_numeric_binop reached with non-numeric operator {other:?}"),
+        }
+    };
 }
+
 
 impl<'ctx> CodeGen<'ctx> {
-    pub fn repl_compile(&mut self, tantalisp_ptr: *mut std::ffi::c_void) -> Result<String> {
+    pub fn repl_compile(&mut self, cs: &mut CompilationState, tantalisp_ptr: *mut std::ffi::c_void) -> Result<String> {
 
         // Delete old entry function from LLVM module and our tracking maps
-        if let Some(ns) = self.compilation_state.as_ref() {
-            if let Some(entry_fn) = ns.get_entry_fn() {
-                if let Some(llvm_fn) = self.module.get_function(&entry_fn.name) {
-                    unsafe { llvm_fn.delete(); }
-                }
-                self.emitted_functions.remove(&entry_fn.id);
+        if let Some(entry_fn) = cs.get_entry_fn() {
+            if let Some(llvm_fn) = self.module.get_function(&entry_fn.name) {
+                unsafe { llvm_fn.delete(); }
             }
+            self.emitted_functions.remove(&entry_fn.id);
         }
 
         if self.debug {
             println!("-------- SSA IR ----------");
-            println!("{}", self.compilation_state.as_ref()
-                .map(|ns| ns.to_string())
-                .unwrap_or("repl_compile got EMPTY Namespace".to_string()));
+            println!("{}", cs.to_string());
             println!("--------------------------\n");
         }
 
-        let entry_fn_name = self.emit_ns()?;
+        let entry_fn_name = self.emit_ns(cs)?;
 
 
         if self.debug {
@@ -212,18 +256,16 @@ impl<'ctx> CodeGen<'ctx> {
             println!("--------------------------");
         }
 
-        let saved_handle = self.setup_compiler_handle(tantalisp_ptr);
-
         let engine = self.create_execution_engine_for_repl()?;
 
         unsafe {
             type MainFunc = unsafe extern "C" fn() -> *mut LispValLayout;
             let jit_function: JitFunction<MainFunc> = engine.get_function(&entry_fn_name)?;
 
+            // Guard restores the previous handle on drop (success, `?`, or panic).
+            let _handle_scope = self.setup_compiler_handle(tantalisp_ptr);
             let lisp_val_ptr = jit_function.call();
 
-            // Restore the previous compiler handle after execution
-            self.clear_compiler_handle(saved_handle);
             if let Some(err) = runtime::take_runtime_error() {
                 bail!(err);
             }
@@ -238,37 +280,30 @@ impl<'ctx> CodeGen<'ctx> {
         }
     }
 
-    pub fn eval_to_sexpr(&mut self, ns: &mut Namespaces, expr: &SExpr, tantalisp_ptr: *mut std::ffi::c_void) -> Result<SExpr> {
+    pub fn eval_to_sexpr(&mut self, cs: &mut CompilationState, ns: &mut Namespaces, expr: &SExpr, tantalisp_ptr: *mut std::ffi::c_void) -> Result<SExpr> {
 
-        let mut cs = std::mem::take(&mut self.compilation_state).ok_or(anyhow!("codegen with empty CompilationState!"))?;
-        let lower_res = lower_to_ir(
-            &mut cs,
-               ns,
+        lower_to_ir(
+                cs,
+                ns,
             &[expr.clone()],
             self.debug
-        );      
-        self.compilation_state = Some(cs);
-        lower_res?;
+        )?;      
 
         // Delete old entry function from LLVM module and our tracking maps
-        if let Some(ns) = self.compilation_state.as_ref() {
-            if let Some(entry_fn) = ns.get_entry_fn() {
-                if let Some(llvm_fn) = self.module.get_function(&entry_fn.name) {
-                    unsafe { llvm_fn.delete(); }
-                }
-                self.emitted_functions.remove(&entry_fn.id);
+        if let Some(entry_fn) = cs.get_entry_fn() {
+            if let Some(llvm_fn) = self.module.get_function(&entry_fn.name) {
+                unsafe { llvm_fn.delete(); }
             }
+            self.emitted_functions.remove(&entry_fn.id);
         }
 
         if self.debug {
             println!("-------- SSA IR ----------");
-            println!("{}", self.compilation_state.as_ref()
-                .map(|ns| ns.to_string())
-                .unwrap_or("repl_compile got EMPTY Namespace".to_string()));
+            println!("{}", cs.to_string());
             println!("--------------------------\n");
         }
 
-        let entry_fn_name = self.emit_ns()?;
+        let entry_fn_name = self.emit_ns(cs)?;
 
 
         if self.debug {
@@ -277,19 +312,16 @@ impl<'ctx> CodeGen<'ctx> {
             println!("--------------------------");
         }
 
-        // Set up compiler handle BEFORE creating engine (avoids borrow conflict)
-        let saved_handle = self.setup_compiler_handle(tantalisp_ptr);
-
         let engine = self.create_execution_engine_for_repl()?;
 
         unsafe {
             type MainFunc = unsafe extern "C" fn() -> *mut LispValLayout;
             let jit_function: JitFunction<MainFunc> = engine.get_function(&entry_fn_name)?;
 
+            // Guard restores the previous handle on drop (success, `?`, or panic).
+            let _handle_scope = self.setup_compiler_handle(tantalisp_ptr);
             let lisp_val_ptr = jit_function.call();
 
-            // Restore the previous compiler handle after execution
-            self.clear_compiler_handle(saved_handle);
             if let Some(err) = runtime::take_runtime_error() {
                 bail!(err);
             }
@@ -300,10 +332,7 @@ impl<'ctx> CodeGen<'ctx> {
         }
     }
 
-    /// Runtime specialization: compile a new version of a function for specific arg types.
-    /// Called from the JitCompilerHandle callback during JIT execution.
-    /// Returns the function pointer for the new specialization, or null on failure.
-    fn runtime_specialize(&mut self, function_id: u32, arg_tags: &[u8]) -> *const u8 {
+    fn runtime_specialize_inner(&mut self, cs: &mut CompilationState,  function_id: u32, arg_tags: &[u8]) -> Result<usize> {
         let func_id = FunctionId(function_id);
 
         // For indirect calls, always use all-Any params. The function body
@@ -314,53 +343,39 @@ impl<'ctx> CodeGen<'ctx> {
         let param_types: Vec<Type> = vec![Type::Any; param_count];
         let no_fn_ids: Vec<Option<FunctionId>> = vec![None; param_count];
 
-        // Take namespace for mutable access (same pattern as emit_ns)
-        let mut ns = match std::mem::take(&mut self.compilation_state) {
-            Some(ns) => ns,
-            None => return std::ptr::null(),
-        };
-
         // Create specialized clone and analyze
-        let mut ai = AbstractInterpreter::new(&mut ns);
-        let _ret_type = match ai.analyze_function(func_id, &param_types, &no_fn_ids) {
-            Ok(t) => t,
-            Err(_) => { self.compilation_state = Some(ns); return std::ptr::null(); }
-        };
+        let mut ai = AbstractInterpreter::new(cs);
+        ai.analyze_function(func_id, &param_types, &no_fn_ids)?;
+
+
         let spec_cache = ai.take_spec_cache();
 
         // Find the clone that was created
         let cache_key = (func_id, param_types.clone(), no_fn_ids);
-        let clone_id = match spec_cache.get(&cache_key) {
-            Some(&(cid, _)) => cid,
-            None => { self.compilation_state = Some(ns); return std::ptr::null(); }
-        };
+        let &(clone_id, _) = spec_cache.get(&cache_key).ok_or(anyhow!("runtime_specialise: Empty spec_cache for {:?}", cache_key))?;
 
         // Apply types to the clone
         {
-            let mut clone_fn = match ns.functions.get(&clone_id) {
-                Some(f) => f.clone(),
-                None => { self.compilation_state = Some(ns); return std::ptr::null(); }
-            };
-            TypeApplicator::rewrite_calls(&mut ns, &mut clone_fn, &spec_cache);
-            TypeApplicator::apply_types(&mut ns, &mut clone_fn);
-            // After apply_types (required by normalize_call_args), before
-            // RefCountOptimizer so RC sees the final instruction shape.
-            TypeApplicator::normalize_call_args(&mut ns, &mut clone_fn);
-            if RefCountOptimizer::run(&mut clone_fn).is_err() {
-                self.compilation_state = Some(ns);
-                return std::ptr::null();
-            }
-            ns.functions.insert(clone_id, clone_fn);
+            let clone_fn = cs.functions.get(&clone_id).ok_or(anyhow!("runtime_specialise: Function not found for clone_id: {} ", clone_id))?;
+            let mut clone_fn = clone_fn.clone();
+            TypeApplicator::rewrite_calls(cs, &mut clone_fn, &spec_cache);
+            TypeApplicator::apply_types(cs, &mut clone_fn);
+            // Same pass order as apply_all (two-paths rule): coercions after
+            // apply_types, then arg normalization, then RC on the final shape.
+            TypeApplicator::insert_numeric_coercions(cs, &mut clone_fn);
+            TypeApplicator::normalize_call_args(cs, &mut clone_fn)?;
+            RefCountOptimizer::run(&mut clone_fn)?;
+            cs.functions.insert(clone_id, clone_fn);
         }
 
         // Declare the LLVM function
         let (fn_name, _clone_param_types) = {
-            let f = &ns.functions[&clone_id];
+            let f = &cs.functions[&clone_id];
             let has_captures = f.blocks.iter()
                 .flat_map(|bb| bb.instructions.iter())
                 .any(|i| matches!(i, Instruction::LoadCapture { .. }));
-            let is_closure_target_clone = ns.clone_origins.get(&clone_id)
-                .map(|orig| ns.closure_targets.contains(orig))
+            let is_closure_target_clone = cs.clone_origins.get(&clone_id)
+                .map(|orig| cs.closure_targets.contains(orig))
                 .unwrap_or(false);
             let clone_param_types: Vec<Type> = f.params.iter().map(|p| p.ty.clone()).collect();
             let needs_env = has_captures || is_closure_target_clone;
@@ -372,10 +387,7 @@ impl<'ctx> CodeGen<'ctx> {
                 clone_param_types.clone()
             };
 
-            let fn_type = match self.compute_fn_signature(&llvm_param_types, &f.return_type) {
-                Ok(t) => t,
-                Err(_) => { self.compilation_state = Some(ns); return std::ptr::null(); }
-            };
+            let fn_type =  self.compute_fn_signature(&llvm_param_types, &f.return_type)?;
             let fn_val = self.module.add_function(&f.name, fn_type, None);
             self.add_function(clone_id, &clone_param_types, fn_val);
             (f.name.clone(), clone_param_types)
@@ -383,25 +395,33 @@ impl<'ctx> CodeGen<'ctx> {
 
         // Emit function body
         {
-            let f = &ns.functions[&clone_id];
-            if let Err(_) = self.emit_fn_body(f, &ns) {
-                self.compilation_state = Some(ns);
-                return std::ptr::null();
-            }
+            let f = &cs.functions[&clone_id];
+            self.emit_fn_body(f, cs)?;
+
         }
 
-        // Put namespace back
-        self.compilation_state = Some(ns);
-
         // Create a new execution engine from the updated module
-        match self.create_execution_engine_for_repl() {
-            Ok(engine) => {
-                match engine.get_function_address(&fn_name) {
-                    Ok(addr) => addr as *const u8,
-                    Err(_) => std::ptr::null(),
-                }
+        self.create_execution_engine_for_repl().and_then(|engine| {
+             match engine.get_function_address(&fn_name) {
+                Ok(addr) => Ok(addr),
+                Err(e) => bail!(e),
             }
-            Err(_) => std::ptr::null(),
+        })
+
+    }
+
+    /// Runtime specialization: compile a new version of a function for specific arg types.
+    /// Called from the JitCompilerHandle callback during JIT execution.
+    /// Returns the function pointer for the new specialization, or null on failure.
+    fn runtime_specialize(&mut self, cs: &mut CompilationState,  function_id: u32, arg_tags: &[u8]) -> *const u8 {
+        match self.runtime_specialize_inner(cs, function_id, arg_tags) {
+            Ok(addr) => addr as *const u8,
+            Err(e) => {
+                // Null tells the caller to fall back to the all-Any function-table
+                // entry; the error itself would otherwise vanish, so surface it.
+                eprintln!("runtime_specialize failed for function_id={}: {}", function_id, e);
+                std::ptr::null()
+            },
         }
     }
 
@@ -413,25 +433,17 @@ impl<'ctx> CodeGen<'ctx> {
     /// which sets up its own handle; on exit it must RESTORE the outer handle,
     /// not null it — otherwise a second `require` in the same compiled form
     /// (e.g. multi-spec `(:require [a] [b])`) sees a cleared context.
-    fn setup_compiler_handle(&mut self, tantalisp_ptr: *mut std::ffi::c_void) -> SavedCompilerHandle {
+    #[must_use = "the guard restores the previous handle on drop — binding it to _ restores immediately"]
+    fn setup_compiler_handle(&mut self, tantalisp_ptr: *mut std::ffi::c_void) -> CompilerHandleScope {
         unsafe {
-            let saved = SavedCompilerHandle {
-                specialize_fn: (*self.compiler_handle).specialize_fn,
-                compiler_ptr: (*self.compiler_handle).compiler_ptr,
-                tantalisp_ptr: (*self.compiler_handle).tantalisp_ptr,
+            let scope = CompilerHandleScope {
+                handle: self.compiler_handle,
+                saved_specialize_fn: (*self.compiler_handle).specialize_fn,
+                saved_tantalisp_ptr: (*self.compiler_handle).tantalisp_ptr,
             };
-            (*self.compiler_handle).specialize_fn = Some(specialize_callback);
-            (*self.compiler_handle).compiler_ptr = self as *mut CodeGen<'ctx> as *mut std::ffi::c_void;
+            (*self.compiler_handle).specialize_fn = Some(specialize_trampoline);
             (*self.compiler_handle).tantalisp_ptr = tantalisp_ptr;
-            saved
-        }
-    }
-
-    fn clear_compiler_handle(&mut self, saved: SavedCompilerHandle) {
-        unsafe {
-            (*self.compiler_handle).specialize_fn = saved.specialize_fn;
-            (*self.compiler_handle).compiler_ptr = saved.compiler_ptr;
-            (*self.compiler_handle).tantalisp_ptr = saved.tantalisp_ptr;
+            scope
         }
     }
 
@@ -701,10 +713,8 @@ impl<'ctx> CodeGen<'ctx> {
             dispatch_cache: Box::into_raw(Box::new(DispatchCache::new())),
             compiler_handle: Box::into_raw(Box::new(JitCompilerHandle {
                 specialize_fn: None,
-                compiler_ptr: std::ptr::null_mut(),
                 tantalisp_ptr: std::ptr::null_mut(),
             })),
-            compilation_state: Some(CompilationState::new()),
             debug: debug_mode,
             ssa_values: HashMap::new(),
             basic_blocks: HashMap::new(),
@@ -712,8 +722,7 @@ impl<'ctx> CodeGen<'ctx> {
             emitted_functions: HashSet::new(),
             execution_engines: Vec::new(),
             function_interner: FunctionSpecializationInterner::new(),
-            pending_phis: Vec::new(),
-            tantalisp_ptr: std::ptr::null_mut()
+            pending_phis: Vec::new()
         }
     }
 
@@ -810,74 +819,66 @@ impl<'ctx> CodeGen<'ctx> {
 
 
 
-    fn emit_ns(&mut self) -> Result<String> {
-        let ns = std::mem::take(&mut self.compilation_state)
-            .ok_or(anyhow!("emit_ns called with namespace: None"))?;
+    fn emit_ns(&mut self, ns: &mut CompilationState) -> Result<String> {
+        // Incremental compilation: only compile functions not already emitted
+        let new_functions: Vec<FunctionId> = ns.functions.keys()
+            .filter(|fid| !self.emitted_functions.contains(fid))
+            .cloned()
+            .collect();
 
-        let res: Result<String> =  (||{
-            // Incremental compilation: only compile functions not already emitted
-            let new_functions: Vec<FunctionId> = ns.functions.keys()
-                .filter(|fid| !self.emitted_functions.contains(fid))
-                .cloned()
-                .collect();
+        if self.debug {
+            eprintln!("Pass 1: Registering {} new functions ({} total in namespace)",
+                new_functions.len(), ns.functions.len());
+        }
 
+        // Pass 1: Declare new function signatures (skip originals — they're IR templates only)
+        for fid in &new_functions {
+            let f = &ns.functions[fid];
+            let is_original = !f.is_entry_point() && !ns.clone_origins.contains_key(fid);
+            if is_original {
+                continue;
+            }
+            let has_captures = f.blocks.iter()
+                .flat_map(|bb| bb.instructions.iter())
+                .any(|i| matches!(i, Instruction::LoadCapture { .. }));
+            let param_types: Vec<_> = f.params.iter().map(|p| p.ty.clone()).collect();
+            // Functions with captures need env as first LLVM param for LoadCapture.
+            // All-Any clones of closure targets also need it for uniform indirect call ABI.
+            let is_closure_target_clone = ns.clone_origins.get(fid)
+                .map(|orig| ns.closure_targets.contains(orig))
+                .unwrap_or(false);
+            let needs_env = has_captures || is_closure_target_clone;
+            let llvm_param_types = if needs_env {
+                let mut with_env = vec![Type::Any]; // env ptr
+                with_env.extend(param_types.iter().cloned());
+                with_env
+            } else {
+                param_types.clone()
+            };
             if self.debug {
-                eprintln!("Pass 1: Registering {} new functions ({} total in namespace)",
-                    new_functions.len(), ns.functions.len());
+                eprintln!("  Registering: f.id={:?}, f.name={}, params={:?}, llvm_params={:?}", f.id, f.name, param_types, llvm_param_types);
             }
+            let fn_type = self.compute_fn_signature(&llvm_param_types, &f.return_type)?;
+            let fn_val = self.module.add_function(&f.name, fn_type, None);
+            self.add_function(f.id, &param_types, fn_val);
+        }
 
-            // Pass 1: Declare new function signatures (skip originals — they're IR templates only)
-            for fid in &new_functions {
-                let f = &ns.functions[fid];
-                let is_original = !f.is_entry_point() && !ns.clone_origins.contains_key(fid);
-                if is_original {
-                    continue;
-                }
-                let has_captures = f.blocks.iter()
-                    .flat_map(|bb| bb.instructions.iter())
-                    .any(|i| matches!(i, Instruction::LoadCapture { .. }));
-                let param_types: Vec<_> = f.params.iter().map(|p| p.ty.clone()).collect();
-                // Functions with captures need env as first LLVM param for LoadCapture.
-                // All-Any clones of closure targets also need it for uniform indirect call ABI.
-                let is_closure_target_clone = ns.clone_origins.get(fid)
-                    .map(|orig| ns.closure_targets.contains(orig))
-                    .unwrap_or(false);
-                let needs_env = has_captures || is_closure_target_clone;
-                let llvm_param_types = if needs_env {
-                    let mut with_env = vec![Type::Any]; // env ptr
-                    with_env.extend(param_types.iter().cloned());
-                    with_env
-                } else {
-                    param_types.clone()
-                };
-                if self.debug {
-                    eprintln!("  Registering: f.id={:?}, f.name={}, params={:?}, llvm_params={:?}", f.id, f.name, param_types, llvm_param_types);
-                }
-                let fn_type = self.compute_fn_signature(&llvm_param_types, &f.return_type)?;
-                let fn_val = self.module.add_function(&f.name, fn_type, None);
-                self.add_function(f.id, &param_types, fn_val);
+        // Pass 2: Emit bodies for new functions (originals are skipped)
+        for fid in &new_functions {
+            let f = &ns.functions[fid];
+            let is_original = !f.is_entry_point() && !ns.clone_origins.contains_key(fid);
+            if is_original {
+                continue;
             }
+            self.emit_fn_body(f, &ns)?;
+        }
 
-            // Pass 2: Emit bodies for new functions (originals are skipped)
-            for fid in &new_functions {
-                let f = &ns.functions[fid];
-                let is_original = !f.is_entry_point() && !ns.clone_origins.contains_key(fid);
-                if is_original {
-                    continue;
-                }
-                self.emit_fn_body(f, &ns)?;
-            }
+        let entry_fn = ns
+            .get_entry_fn()
+            .ok_or(anyhow!("Ns without entry_fn set"))?;
 
-            let entry_fn = ns
-                .get_entry_fn()
-                .ok_or(anyhow!("Ns without entry_fn set"))?;
+        let entry_fn_name = entry_fn.name.clone();
 
-            let entry_fn_name = entry_fn.name.clone();
-            Ok(entry_fn_name)
-        })();
-
-        self.compilation_state = Some(ns);
-        let entry_fn_name = res?;
         Ok(entry_fn_name)
     }
 
@@ -934,6 +935,7 @@ impl<'ctx> CodeGen<'ctx> {
         Ok(
             match return_type {
                 Type::Int => self.ctx.i64_type().fn_type(&param_types, false),
+                Type::Float => self.ctx.f64_type().fn_type(&param_types, false),
                 Type::Bool => self.ctx.bool_type().fn_type(&param_types, false),
                 Type::String
                 | Type::List
@@ -946,7 +948,7 @@ impl<'ctx> CodeGen<'ctx> {
                 Type::Function { .. } => self.ptr_type.fn_type(&param_types, false),
                 // After collapse_union, remaining Unions are all-pointer types
                 Type::Union(_) => self.ptr_type.fn_type(&param_types, false),
-                Type::Bottom => todo!(), // I'm sure there is a void type  in LLVM
+                Type::Bottom | Type::Numeric => bail!("Cannot compute_fn_signature returning abstract {return_type} type"), // I'm sure there is a void type  in LLVM
         })
     }
 
@@ -1066,9 +1068,24 @@ impl<'ctx> CodeGen<'ctx> {
             Instruction::Unbox { dest, value, expected_type } => self.emit_unbox(dest, value, expected_type),
             Instruction::TypeAssert { .. } =>
                 unreachable!("TypeAssert must be lowered to Box/Unbox/elide by TypeApplicator::lower_type_asserts before codegen"),
+            Instruction::Coerce { dest, value, from, to } => {
+                match (from, to) {
+                    (Type::Int, Type::Float) => {
+                        self.emit_int_to_float(dest, value)
+                    }
+                    (from, to) => bail!("Instruction::Coerce {from} -> {to} reached codegen with no valid emit path.")
+                }
+            },
         }
     }
 
+    fn emit_int_to_float(&mut self, dest: &TypedValue, value: &SsaId) -> Result<()> {
+        let v = self.get_int_operand(*value)?;
+        let f = self.builder.build_signed_int_to_float(v, self.ctx.f64_type(), "i64 to f64 coercion")?;
+        self.ssa_values.insert(dest.id, (dest.ty.clone(), f.as_basic_value_enum()));
+        Ok(())
+    }
+    
     fn emit_load_capture(&mut self, dest: &TypedValue, index: u32) -> Result<()> {
         // Captures are always boxed (*mut LispValLayout), and a LoadCapture dest is
         // ALWAYS BoxedLispVal — it can't be refined to an unboxed type: the IR builder
@@ -1442,6 +1459,7 @@ impl<'ctx> CodeGen<'ctx> {
         let lisp_val_ptr = self.lookup_ssa_id(value)?.into_pointer_value();
         let unboxed = match expected_type {
             Type::Int => self.unbox_int(lisp_val_ptr)?.into(),
+            Type::Float => self.unbox_float(lisp_val_ptr)?.into(),
             Type::Bool => self.unbox_bool(lisp_val_ptr)?.into(),
             Type::String => self.unbox_string(lisp_val_ptr)?.into(),
             _ => bail!("Cannot unbox to type: {}", expected_type)
@@ -1477,6 +1495,10 @@ impl<'ctx> CodeGen<'ctx> {
             Type::Int => {
                 let int_val = val.into_int_value();
                 self.box_int(int_val)
+            }
+            Type::Float => {
+                let float_val = val.into_float_value();
+                self.box_float(float_val)
             }
             Type::Bool => {
                 let bool_val = val.into_int_value();
@@ -1544,6 +1566,17 @@ impl<'ctx> CodeGen<'ctx> {
 
         }
     }
+
+    fn get_float_operand(&mut self, op_id: SsaId) -> Result<FloatValue<'ctx>> {
+        let (ty, op_val) = self.lookup_ssa_id_with_type(&op_id)?;
+        match ty {
+            Type::Float => Ok(op_val.into_float_value()),
+            Type::BoxedLispVal | Type::Any => {
+                self.unbox_float(op_val.into_pointer_value())
+            },
+            _ => bail!("Unexpected type: {} in get_int_operand, only Int, BoxedLispVal and Any are supported!", ty)
+        }
+    }
     
     fn is_binop(&self, op:&Operator) -> bool {
         matches!(op, Operator::Add | Operator::Sub | Operator::Mul | Operator::Div | Operator::Mod
@@ -1551,14 +1584,31 @@ impl<'ctx> CodeGen<'ctx> {
             | Operator::And | Operator::Or)
     }
 
+    /// After Step 5's coercion pass a numeric binop's operands are homogeneous,
+    /// so `args[0]`'s resolved type selects the int vs float codegen path.
+    /// (Comparisons can't key off `dest.ty` — that's always `Bool`.)
+    fn prim_op_is_float(&mut self, args: &[SsaId]) -> Result<bool> {
+        // Any Float operand selects the float flavor (mirrors result_type's
+        // promotion rule): boxed operands are unboxed by get_float_operand with
+        // a tag check. Checking only args[0] would pick the int flavor for
+        // (Boxed, Float) against a Float-typed dest.
+        for a in args {
+            let (ty, _) = self.lookup_ssa_id_with_type(a)?;
+            if *ty == Type::Float {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     fn emit_equals(&mut self, args: &[SsaId], negate: bool) -> Result<BasicValueEnum<'ctx>> {
         let (ty0, _) = self.lookup_ssa_id_with_type(&args[0])?;
         let (ty1, _) = self.lookup_ssa_id_with_type(&args[1])?;
         if ty0 == &Type::Int && ty1 == &Type::Int {
             if negate {
-                emit_int_cmp_binop!(self, args[0], args[1], IntPredicate::NE, "ne")
+                emit_cmp_binop!(self, get_int_operand, args[0], args[1], build_int_compare, IntPredicate::NE, "ne")
             } else {
-                emit_int_cmp_binop!(self, args[0], args[1], IntPredicate::EQ, "eq")
+                emit_cmp_binop!(self, get_int_operand, args[0], args[1], build_int_compare, IntPredicate::EQ, "eq")
             }
             
         } else {
@@ -1585,24 +1635,38 @@ impl<'ctx> CodeGen<'ctx> {
         }       
     }
 
+    /// Dispatch a numeric arithmetic/comparison binop to its int or float
+    /// implementation via the `numeric_binop!` compile-time table.
+    fn emit_numeric_binop(&mut self, op: &Operator, args: &[SsaId]) -> Result<BasicValueEnum<'ctx>> {
+        numeric_binop! { self, op, args,
+            arith {
+                Add => (build_int_add,        build_float_add, "add"),
+                Sub => (build_int_sub,        build_float_sub, "sub"),
+                Mul => (build_int_mul,        build_float_mul, "mul"),
+                Div => (build_int_signed_div, build_float_div, "div"),
+                Mod => (build_int_signed_rem, build_float_rem, "mod"),
+            }
+            cmp {
+                Lt => (IntPredicate::SLT, FloatPredicate::OLT, "lt"),
+                Gt => (IntPredicate::SGT, FloatPredicate::OGT, "gt"),
+                Le => (IntPredicate::SLE, FloatPredicate::OLE, "le"),
+                Ge => (IntPredicate::SGE, FloatPredicate::OGE, "ge"),
+            }
+        }
+    }
+
     fn emit_prim_op(&mut self, op: &Operator, args: &[SsaId], dest: &TypedValue) -> Result<BasicValueEnum<'ctx>> {
         if self.is_binop(op) && args.len() != 2 {
             bail!("{:?} required exactly 2 arguments, got: {}", op, args.len());
         }
         match op {
-            Operator::Add => emit_int_binop!(self, args[0], args[1], build_int_add, "add_int"),
-            Operator::Sub => emit_int_binop!(self, args[0], args[1], build_int_sub, "sub_int"),
-            Operator::Mul => emit_int_binop!(self, args[0], args[1], build_int_mul, "mul_int"),
-            Operator::Div => emit_int_binop!(self, args[0], args[1], build_int_signed_div, "div_int"),
-            Operator::Mod => emit_int_binop!(self, args[0], args[1], build_int_signed_rem, "mod_int"),
-            Operator::Lt => emit_int_cmp_binop!(self, args[0], args[1], IntPredicate::SLT, "lt"),
-            Operator::Gt => emit_int_cmp_binop!(self, args[0], args[1], IntPredicate::SGT, "gt"),
+            Operator::Add | Operator::Sub | Operator::Mul | Operator::Div | Operator::Mod
+            | Operator::Lt | Operator::Gt | Operator::Le | Operator::Ge
+                => self.emit_numeric_binop(op, args),
             Operator::Eq => self.emit_equals(args, false),
-            Operator::Le => emit_int_cmp_binop!(self, args[0], args[1], IntPredicate::SLE, "le"),
-            Operator::Ge => emit_int_cmp_binop!(self, args[0], args[1], IntPredicate::SGE, "ge"),
             Operator::Ne => self.emit_equals(args, true),
-            Operator::And => emit_int_binop!(self, args[0], args[1], build_and, "and"),
-            Operator::Or => emit_int_binop!(self, args[0], args[1], build_or, "or"),
+            Operator::And => emit_binop!(self, get_int_operand, args[0], args[1], build_and, "and"),
+            Operator::Or => emit_binop!(self, get_int_operand, args[0], args[1], build_or, "or"),
             Operator::Not => {
                 let arg_val = self.lookup_ssa_id(&args[0])?;
                 let val = arg_val.into_int_value();
@@ -2061,6 +2125,7 @@ impl<'ctx> CodeGen<'ctx> {
     fn emit_constant(&mut self, c: &Constant ) -> Result<BasicValueEnum<'ctx>> {
         match c {
             Constant::Int(i) => Ok(self.ctx.i64_type().const_int(*i as u64, true).into()),
+            Constant::Float(f) => Ok(self.ctx.f64_type().const_float(*f).into()),
             Constant::Bool(b) => Ok(self.ctx.bool_type().const_int(*b as u64, false).into()),
             Constant::String(str) =>  self.box_string(str).map(|r| r.into()),
             Constant::Unit => self.box_nil().map(|p| p.into()), // Could use a null pointer, but really hate the idea and unsure we really have unit types
@@ -2132,15 +2197,11 @@ impl<'ctx> CodeGen<'ctx> {
     }
 
 
-    /// Box an SSA value into a heap `LispVal` pointer according to its IR type.
-    /// Unboxed scalars (Int, Bool) get a fresh boxed cell with the correct tag;
-    /// already-boxed/heap types (String, collections, closures, Any) pass through
-    /// as pointers. Every variadic collection constructor (ListNew, MakeVector,
-    /// VectorNew) must use this — boxing every non-pointer element as Int
-    /// silently turned `false`/`:false` into `0` when stored in a vector.
+
     fn box_value_by_type(&mut self, ty: &Type, v: BasicValueEnum<'ctx>) -> Result<PointerValue<'ctx>> {
         match ty {
             Type::Int => self.box_int(v.into_int_value()),
+            Type::Float => self.box_float(v.into_float_value()),
             Type::Bool => self.box_bool(v.into_int_value()),
             Type::String
             | Type::List
@@ -2149,8 +2210,18 @@ impl<'ctx> CodeGen<'ctx> {
             | Type::Function { .. }
             | Type::Any
             | Type::Union(..) => Ok(v.into_pointer_value()),
-            Type::Bottom => bail!("cannot box a Bottom-typed value"),
+            Type::Bottom | Type::Numeric => bail!("cannot box a {ty}-typed value"),
         }
+    }
+
+    fn box_float(&mut self, value: FloatValue<'ctx>) -> Result<PointerValue<'ctx>> {
+        let new_lisp_val_ptr = self.alloc_lisp_val()?;
+        self.lisp_val_set_tag(new_lisp_val_ptr, TAG_FLOAT)?;
+        // bit cast float64 to int64
+        let bits = self.builder
+            .build_bit_cast(value, self.ctx.i64_type(), "f64 bit cast to i64")?;
+        self.lisp_val_set_int_data(new_lisp_val_ptr, bits.into_int_value())?;
+        Ok(new_lisp_val_ptr)
     }
 
     fn box_int(&mut self, value: IntValue<'ctx>) -> Result<PointerValue<'ctx>> {
@@ -2335,6 +2406,15 @@ impl<'ctx> CodeGen<'ctx> {
         Ok(int_val)
     }
 
+    fn unbox_float(&mut self, lisp_val_ptr: PointerValue<'ctx>) -> Result<FloatValue<'ctx>> {
+        self.lisp_val_check_tag(lisp_val_ptr, TAG_FLOAT)?;
+        let bits = self.lisp_val_data(lisp_val_ptr)?;
+        let float_val = self.builder
+            .build_bit_cast(bits, self.ctx.f64_type(), "i64 bits to f64")?;
+        Ok(float_val.into_float_value())
+    }
+
+
     fn unbox_bool(&mut self, lisp_val_ptr: PointerValue<'ctx>) -> Result<IntValue<'ctx>>  {
         self.lisp_val_check_tag(lisp_val_ptr, TAG_BOOL)?;
         let int_val = self.lisp_val_data(lisp_val_ptr)?;
@@ -2371,6 +2451,7 @@ impl<'ctx> CodeGen<'ctx> {
     fn type_to_metadata_type(&self, ty: &Type) -> Result<BasicMetadataTypeEnum<'ctx>> {
         Ok(match ty {
             Type::Int => BasicMetadataTypeEnum::IntType(self.ctx.i64_type()),
+            Type::Float => BasicMetadataTypeEnum::FloatType(self.ctx.f64_type()),
             Type::Bool => BasicMetadataTypeEnum::IntType(self.ctx.bool_type()),
             Type::String | Type::List | Type::Vector | Type::Map | Type::Set | Type::BoxedLispVal | Type::Any => {
                 // All heap types are pointers to LispVal
@@ -2384,8 +2465,8 @@ impl<'ctx> CodeGen<'ctx> {
                 // Unions must be boxed to handle multiple types
                 BasicMetadataTypeEnum::PointerType(self.ptr_type)
             }
-            Type::Bottom => {
-                bail!("Cannot convert Bottom type to LLVM type (unreachable code)")
+            Type::Bottom | Type::Numeric => {
+                bail!("Cannot convert {} type to LLVM type (unreachable code)", ty)
             }
         })
     }
@@ -2394,14 +2475,15 @@ impl<'ctx> CodeGen<'ctx> {
     fn type_to_basic_type(&self, ty: &Type) -> Result<BasicTypeEnum<'ctx>> {
         Ok(match ty {
             Type::Int => BasicTypeEnum::IntType(self.ctx.i64_type()),
+            Type::Float => BasicTypeEnum::FloatType(self.ctx.f64_type()),
             Type::Bool => BasicTypeEnum::IntType(self.ctx.bool_type()),
             Type::String | Type::List | Type::Vector | Type::Map | Type::Set | Type::BoxedLispVal | Type::Any => {
                 BasicTypeEnum::PointerType(self.ptr_type)
             }
             Type::Function { .. } => BasicTypeEnum::PointerType(self.ptr_type),
             Type::Union(_) => BasicTypeEnum::PointerType(self.ptr_type),
-            Type::Bottom => {
-                bail!("Cannot convert Bottom type to LLVM type (unreachable code)")
+            Type::Bottom | Type::Numeric => {
+                bail!("Cannot convert {} type to LLVM type (unreachable code)", ty)
             }
         })
     }
@@ -2452,6 +2534,7 @@ impl<'ctx> CodeGen<'ctx> {
           let (ty,pred_val) = self.lookup_ssa_id_with_type(id)?;
           match ty {
             Type::Int => Ok(self.ctx.bool_type().const_int(1, false)),
+            Type::Float => Ok(self.ctx.bool_type().const_int(1, false)),
             Type::Bool => Ok(pred_val.into_int_value()),
             Type::String => Ok(self.ctx.bool_type().const_int(1, false)),
             Type::List => self.lisp_val_to_truthy(pred_val.into_pointer_value()),
@@ -2460,9 +2543,8 @@ impl<'ctx> CodeGen<'ctx> {
             Type::Function { .. } => Ok(self.ctx.bool_type().const_int(1, false)),
             Type::Any => self.lisp_val_to_truthy(pred_val.into_pointer_value()),
             Type::Union(..) => self.lisp_val_to_truthy(pred_val.into_pointer_value()),
-            Type::Bottom => todo!(),
+            Type::Bottom | Type::Numeric=> unreachable!(),
         }
-
     }
 
 
@@ -2657,6 +2739,10 @@ impl<'ctx> CodeGen<'ctx> {
                 let zero = t.into_int_type().const_zero();
                 self.builder.build_return(Some(&zero))?;
             }
+            Some(t) if t.is_float_type() =>  {
+                let zero = t.into_float_type().const_zero();
+                self.builder.build_return(Some(&zero))?;
+            }
             other => bail!("unexpected return type for tag-trap: {other:?}"),
         }
 
@@ -2761,6 +2847,8 @@ fn lisp_val_to_string(lisp_val_ptr: *mut LispValLayout) -> Result<String> {
     let lisp_val = unsafe { &*lisp_val_ptr };
     match lisp_val.tag {
         TAG_INT => Ok(format!("{}", lisp_val.data)), // Int (i64)
+        // {:?} keeps the float distinguishable from Int: 4.0 prints "4.0", not "4"
+        TAG_FLOAT => Ok(format!("{:?}", f64::from_bits(lisp_val.data as u64))),
         TAG_BOOL => {
             // Bool - display as true or false
             if lisp_val.data != 0 {

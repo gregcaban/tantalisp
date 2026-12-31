@@ -19,8 +19,8 @@ pub fn infer_namespace(namespace: &mut CompilationState) -> Result<()> {
         let mut ai = AbstractInterpreter::new(namespace);
 
         // Pass 1: Forward analysis (recursive from entry function)
-        if let Some(entry_fn_id) = ai.namespace.entry_fn_id {
-            let entry = ai.namespace.functions.get(&entry_fn_id).unwrap();
+        if let Some(entry_fn_id) = ai.cs.entry_fn_id {
+            let entry = ai.cs.functions.get(&entry_fn_id).unwrap();
             let param_types: Vec<Type> = entry.params.iter().map(|p| p.ty.clone()).collect();
             let param_fn_ids: Vec<Option<FunctionId>> = vec![None; param_types.len()];
             ai.analyze_function(entry_fn_id, &param_types, &param_fn_ids)?;
@@ -36,7 +36,7 @@ pub fn infer_namespace(namespace: &mut CompilationState) -> Result<()> {
     }; // ai drops here, releasing &mut namespace
 
     // Pass 3: Apply types to IR
-    TypeApplicator::apply_all(namespace, &spec_cache);
+    TypeApplicator::apply_all(namespace, &spec_cache)?;
 
     Ok(())
 }
@@ -80,17 +80,17 @@ fn track_closures(namespace: &mut CompilationState) -> Result<()> {
 /// original functions. If `(+ a b)` appears in a function body, we know
 /// `a` and `b` must be `Int` — even without a call site.
 fn backward_refine(ai: &mut AbstractInterpreter) -> Result<()> {
-    let refinements: Vec<(FunctionId, Vec<Type>)> = ai.namespace.functions
+    let refinements: Vec<(FunctionId, Vec<Type>)> = ai.cs.functions
         .iter()
         .filter(|(id, _)| {
-            let is_entry = ai.namespace.functions.get(id)
+            let is_entry = ai.cs.functions.get(id)
                 .map(|f| f.is_entry_point()).unwrap_or(false);
-            let is_clone = ai.namespace.clone_origins.contains_key(id);
+            let is_clone = ai.cs.clone_origins.contains_key(id);
             !(is_entry || is_clone)
         })
         .filter(|(id, _)| {
             // Skip functions that were already forward-analyzed via a call site
-            !ai.namespace.specialization_cache.keys().any(|(orig, _, _)| orig == *id)
+            !ai.cs.specialization_cache.keys().any(|(orig, _, _)| orig == *id)
         })
         .filter_map(|(id, f)| {
             ConstraintSolver::solve_function(f).map(|params| (*id, params))
@@ -313,6 +313,11 @@ mod type_inference_tests {
 
     #[test]
     fn test_backward_inference_from_operators() {
+        // Post-numeric-tower contract (Step 4): arithmetic constrains params to
+        // the abstract `Numeric` (Int | Float), not Int — `(+ a b)` genuinely
+        // admits Float args. Numeric is not concrete, so backward inference must
+        // NOT mint a speculative [Int, Int] clone for an uncalled def; the def
+        // compiles via the generic path and specializes at the first call site.
         let source = r#"
 (def add (fn [a b] (+ a b)))"#;
 
@@ -335,12 +340,18 @@ mod type_inference_tests {
         assert_eq!(original.return_type, Type::BoxedLispVal,
             "Originals return BoxedLispVal for ptr ABI");
 
-        // A specialized clone now exists with [Int, Int] params from backward inference
-        let clone = find_specialized_function(&ir, 2, &[Type::Int, Type::Int])
-            .expect("Backward inference should have created a clone with [Int, Int] params");
+        // No speculative concrete clone: params solve to Numeric (abstract).
+        assert!(find_specialized_function(&ir, 2, &[Type::Int, Type::Int]).is_none(),
+            "Uncalled arithmetic def must not get a speculative [Int, Int] clone \
+             (params solve to the abstract Numeric)");
 
-        assert_eq!(clone.return_type, Type::Int,
-            "Clone return type should be Int from arithmetic");
+        // And no Numeric may survive into any function's signature or return type.
+        for f in ir.functions.values() {
+            assert!(f.params.iter().all(|p| p.ty != Type::Numeric),
+                "Numeric param leaked into {}", f.name);
+            assert_ne!(f.return_type, Type::Numeric,
+                "Numeric return type leaked into {}", f.name);
+        }
     }
 
     #[test]

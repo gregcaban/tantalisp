@@ -1,10 +1,6 @@
 #[cfg(test)]
 mod codegen_test {
-    use crate::ir::namespaces::Namespaces;
-    use crate::{lexer::tokenize, parser::parse, codegen::CodeGen, Tantalisp};
-    use crate::{ir::lower_to_ir};
-    use anyhow::{anyhow, Result};
-    use inkwell::context::Context;
+    use crate::Tantalisp;
 
     const DEBUG_MODE: bool = false;
 
@@ -28,17 +24,6 @@ mod codegen_test {
         Tantalisp::new_without_prelude(DEBUG_MODE, false, false)
     }
 
-
-    fn source_to_ir(codegen: &mut CodeGen, source: &str) -> Result<()> {
-        let tokens = tokenize(source)?;
-        let mut ns = Namespaces::new_default();
-        let ast = parse(&tokens, &ns)?;
-        let mut cs = std::mem::take(&mut codegen.compilation_state)
-            .ok_or(anyhow!("codegen with empty CompilationState!"))?;
-        lower_to_ir(&mut cs, &mut ns, &ast, DEBUG_MODE)?;
-        codegen.compilation_state = Some(cs);
-        Ok(())
-    }
 
     /// Compile and evaluate a single expression, assert the display output.
     /// Uses `new_bare()` — most assert_result callers don't need prelude.
@@ -310,6 +295,19 @@ mod codegen_test {
     #[test]
     fn test_repl_inc_fn_def_should_work() {
         assert_result("(def inc (fn [x] (+ x 1)))", "#<lambda>");
+    }
+
+    /// Step 3/4 gate (numeric tower): an *uncalled* two-param arithmetic def
+    /// must compile via the generic path and produce a lambda without panicking.
+    /// Both params are constrained only by `+`, so backward inference should NOT
+    /// emit a specialized clone for the uncalled def (verified via --print-ir:
+    /// `f` stays `(Any, Any) -> BoxedLispVal`, no `(Int,Int)->Int` clone).
+    /// Once `+` requires `Numeric` (Step 4), the params solve to the abstract
+    /// `Numeric`, which `is_concrete()` excludes — so the no-clone outcome is
+    /// preserved, just for the "right" reason.
+    #[test]
+    fn test_uncalled_binary_arith_def_compiles_generically() {
+        assert_result("(def f (fn [x y] (+ x y)))", "#<lambda>");
     }
 
     #[test]
@@ -639,6 +637,60 @@ mod codegen_test {
     }
 
     #[test]
+    fn test_float_arithmetic_and_division_split() {
+        let mut t = new_lisp();
+        assert_eq!(t.eval("(+ 1.5 2.5)").unwrap(), "4.0");
+        assert_eq!(t.eval("(/ 7 2)").unwrap(), "3");      // Int division truncates
+        assert_eq!(t.eval("(/ 7.0 2)").unwrap(), "3.5");  // Float division is true division
+        assert_eq!(t.eval("(+ 1 2.5)").unwrap(), "3.5");  // Int operand promotes (Coerce)
+        assert_eq!(t.eval("(< 1 2.5)").unwrap(), "true"); // mixed compare promotes
+    }
+
+    #[test]
+    fn test_float_equality_semantics() {
+        let mut t = new_lisp();
+        assert_eq!(t.eval("(= 2.0 2.0)").unwrap(), "true");
+        assert_eq!(t.eval("(= 2 2.0)").unwrap(), "false");        // Clojure cross-tag rule
+        assert_eq!(t.eval("(= (/ 0.0 0.0) (/ 0.0 0.0))").unwrap(), "false"); // NaN != NaN
+    }
+
+    #[test]
+    fn test_float_specialization_distinct_clones() {
+        // Same def specializes per concrete numeric type (the SpecKey free lunch).
+        let mut t = new_lisp();
+        t.eval("(def addf (fn [x y] (+ x y)))").unwrap();
+        assert_eq!(t.eval("(addf 1 2)").unwrap(), "3");
+        assert_eq!(t.eval("(addf 1.5 2.5)").unwrap(), "4.0");
+    }
+
+    #[test]
+    fn test_float_map_with_float_lambda() {
+        assert_eq!(new_lisp().eval("(map (fn [x] (* x 2.0)) (list 1.5 2.5))").unwrap(),
+            "(3.0 5.0)");
+    }
+
+    #[test]
+    fn test_float_reduce_eta_plus() {
+        // The numeric-tower roadmap target: a Float accumulator threads through
+        // reduce's specialization chain (result_type promotes [Float, Boxed] to
+        // Float; the boxed element side unboxes via tag-checked unbox_float).
+        assert_eq!(new_lisp().eval("(reduce + 0.0 (list 1.5 2.5))").unwrap(), "4.0");
+    }
+
+    #[test]
+    fn test_float_reduce_mixed_int_elements_traps_gracefully() {
+        // Documented F1 degradation (§5e of numeric-tower-implementation): the
+        // Float acc promotes the op to float flavor, and boxed *Int* elements
+        // hit the unbox_float tag trap — a graceful type error, never garbage
+        // bits or a crash. The designed exits are typed collections (compile
+        // time) and tag-typed runtime specialization (runtime); when either
+        // lands, this becomes 6.0 and the test should be inverted.
+        let err = new_lisp().eval("(reduce + 0.0 (list 1 2 3))").unwrap_err();
+        assert!(err.to_string().contains("type assertion failed"),
+            "expected graceful tag-trap error, got: {err}");
+    }
+
+    #[test]
     fn test_primop_eta_reduce_mul() {
         // Same for `*` — ensures wrapper-per-op is cached correctly.
         assert_eq!(new_lisp().eval("(reduce * 1 (list 1 2 3 4))").unwrap(), "24");
@@ -763,22 +815,23 @@ mod codegen_test {
     #[test]
     fn test_dispatch_cache_populated_on_indirect_call() {
         // Codegen-internals test: pokes at codegen.dispatch_cache after execution.
-        // Keeps the direct CodeGen path — must not go through Tantalisp::eval.
-        let mut ctx = Context::create();
-        let mut codegen = CodeGen::new(&mut ctx, DEBUG_MODE);
-
-        source_to_ir(&mut codegen,
+        // Runtime specialization reaches the compiler through the Tantalisp
+        // back-pointer, so this must run inside a real Tantalisp — the Backend
+        // enum lets us reach the codegen internals afterwards.
+        let mut lisp = new_bare();
+        let result = lisp.eval(
             "(def inc (fn [x] (+ x 1))) \
              (def dec (fn [x] (- x 1))) \
              (def pick (fn [flag] (if flag inc dec))) \
              ((pick true) 41)"
-        ).expect("failed to parse");
-        let tantalisp_ptr = std::ptr::null_mut();
-        let result = codegen.repl_compile(tantalisp_ptr);
+        );
         assert!(result.is_ok(), "dispatch cache test failed: {:?}", result.err());
         assert_eq!(result.unwrap(), "42");
 
         // The dispatch cache should have an entry after the indirect call
+        let crate::Backend::Jit { codegen, .. } = &lisp.backend else {
+            panic!("expected JIT backend");
+        };
         let cache = unsafe { &*codegen.dispatch_cache };
         assert!(!cache.cache.is_empty(), "dispatch cache should be populated after indirect call");
     }
@@ -1354,6 +1407,45 @@ mod codegen_test {
         lisp.eval(r#"(def gimme (fn [b] (if b 7 "nope")))"#).unwrap();
         let err = lisp.eval("(let [x@Int (gimme false)] (+ x 1))").unwrap_err().to_string();
         assert!(err.contains("Type assertion conflict"), "unexpected error: {err}");
+    }
+
+    // ============================================================================
+    // Session recovery after compile errors (the old `compilation_state`
+    // take/restore poisoning — now structurally impossible: `cs` lives in
+    // `Backend::Jit`, never `mem::take`n. See proposals/compiler-state-ownership.md)
+    // ============================================================================
+
+    #[test]
+    fn test_session_survives_compile_error() {
+        // The original poisoning repro: any lower_to_ir error used to leave
+        // compilation_state = None, and EVERY later form failed with
+        // "codegen with empty namespace!" until restart.
+        let mut lisp = new_bare();
+        assert!(lisp.eval(r#"(let [x@Int "42"] x)"#).is_err());
+        assert_eq!(lisp.eval("(+ 1 2)").unwrap(), "3");
+        // State carried across the error is intact, not just fresh evals:
+        lisp.eval("(def n 40)").unwrap();
+        assert!(lisp.eval(r#"(let [y@Int "nope"] y)"#).is_err());
+        assert_eq!(lisp.eval("(+ n 2)").unwrap(), "42");
+    }
+
+    #[test]
+    fn test_session_survives_repeated_and_corrected_error() {
+        // Same *corrected* form re-evaluates after failing (exercises recovery
+        // when the failed attempt already touched cs/LLVM declarations), and a
+        // repeated identical error stays graceful rather than compounding.
+        let mut lisp = new_bare();
+        assert!(lisp.eval(r#"(let [x@Int "42"] x)"#).is_err());
+        assert!(lisp.eval(r#"(let [x@Int "42"] x)"#).is_err());
+        assert_eq!(lisp.eval("(let [x@Int 42] x)").unwrap(), "42");
+    }
+
+    #[test]
+    fn test_interpreter_backend_smoke() {
+        // Backend::Interpreted through the same enum-dispatched eval path.
+        let mut lisp = Tantalisp::new_without_prelude(DEBUG_MODE, true, false);
+        lisp.eval("(def inc (fn [x] (+ x 1)))").unwrap();
+        assert_eq!(lisp.eval("(inc 41)").unwrap(), "42");
     }
 
     #[test]

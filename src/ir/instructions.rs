@@ -68,6 +68,13 @@ pub enum Instruction {
         value: SsaId,
         expected_type: Type
     },
+    // Numeric coercion 
+    Coerce { 
+        dest: TypedValue,
+        value: SsaId,
+        from: Type,
+        to: Type
+    }, 
     // Phi node
     Phi {
         dest: TypedValue,
@@ -118,7 +125,8 @@ impl Instruction {
                     | Instruction::LoadGlobal { dest, .. }
                     | Instruction::StoreGlobal { dest, ..}
                     | Instruction::LoadCapture { dest, .. } 
-                    | Instruction::TypeAssert { dest, .. }=> Some(dest),
+                    | Instruction::TypeAssert { dest, .. } 
+                    | Instruction::Coerce { dest, ..  } => Some(dest),
             Instruction::Retain { .. } | Instruction::Release { .. }  => None
         }
     }
@@ -140,7 +148,8 @@ impl Instruction {
             | Instruction::LoadGlobal { dest, ..}
             | Instruction::StoreGlobal { dest, .. }
             | Instruction::LoadCapture { dest, .. } 
-            | Instruction::TypeAssert { dest, .. }=> Some(dest),
+            | Instruction::TypeAssert { dest, .. }
+            | Instruction::Coerce { dest, ..  } => Some(dest),
             Instruction::Retain { .. } | Instruction::Release { .. } => None,
         }
     }
@@ -304,8 +313,10 @@ impl Instruction {
 
             Instruction::Release { value } =>
                 Instruction::Release { value: remap_ssa(value) },
-            Instruction::TypeAssert { dest, value, expected_type } => 
+            Instruction::TypeAssert { dest, value, expected_type } =>
                 Instruction::TypeAssert { dest: remap_tv(dest),  value: remap_ssa(value), expected_type: expected_type.clone() },
+            Instruction::Coerce { dest, value, from, to } =>
+                Instruction::Coerce { dest: remap_tv(dest), value: remap_ssa(value), from: from.clone(), to: to.clone() },
                 
             Instruction::Phi { dest, incoming } =>
                 Instruction::Phi {
@@ -377,6 +388,7 @@ impl Instruction {
             Instruction::StoreGlobal { val_id, .. } => vec![val_id.clone()],
             Instruction::LoadCapture { .. } => vec![],
             Instruction::TypeAssert { value, .. } => vec![*value],
+            Instruction::Coerce { value, .. } => vec![*value],
         }
     }
 }
@@ -580,8 +592,6 @@ pub struct CompilationState {
 
     // global env, SymbolId -> GlobalBinding
     pub globals: HashMap<SymbolId, GlobalBinding>,
-    // string interning Name -> SymbolId
-    pub symbol_names: HashMap<String, SymbolId>,
 
     pub lambda_creator_lookup: HashMap<FunctionId, FunctionId>,
 
@@ -602,7 +612,6 @@ pub struct CompilationState {
 
     pub next_function_id: u32,
     pub next_ssa_id: u32,  // Global SSA ID counter (unique across all functions)
-    next_symbol_id: u32,
 
     pub entry_fn_id: Option<FunctionId>,
 }
@@ -614,7 +623,6 @@ impl CompilationState {
             functions: HashMap::new(),
             ssa_types: HashMap::new(),
             globals: HashMap::new(),
-            symbol_names: HashMap::new(),
             lambda_creator_lookup: HashMap::new(),
             closure_targets: HashSet::new(),
             clone_origins: HashMap::new(),
@@ -622,7 +630,6 @@ impl CompilationState {
             primop_wrappers: HashMap::new(),
             next_function_id: 0,
             next_ssa_id: 0,
-            next_symbol_id: 0,
             entry_fn_id: None,
         }
     }
@@ -632,18 +639,6 @@ impl CompilationState {
         self.functions.insert(id, f);
         id
     }
-
-    pub(crate) fn intern_symbol(&mut self, ns: &str, var_id: &str) -> SymbolId {
-        let fqs = format!("{}/{}", ns, var_id); // fully qualified symbol
-        if let Some(&id) = self.symbol_names.get(&fqs) {
-            return id;
-        }
-        let id = SymbolId(self.next_symbol_id);
-        self.next_symbol_id += 1;
-        self.symbol_names.insert(fqs, id);
-        id
-    }
-
     
     pub(crate) fn lookup_function(&self, f_id: FunctionId) -> Option<&Function> {
         self.functions.get(&f_id)
@@ -705,13 +700,6 @@ impl CompilationState {
 
     pub(crate) fn lookup_ssa_type(&self, id: &SsaId) -> Option<&Type> {
         self.ssa_types.get(id).map(|i| &i.ty)
-    }
-
-    /// Reverse lookup: SymbolId → String (useful for debugging)
-    pub(crate) fn get_symbol_name(&self, id: SymbolId) -> Option<&str> {
-        self.symbol_names.iter()
-            .find(|(_, sym_id)| *sym_id == &id)
-            .map(|(name, _)| name.as_str())
     }
     
     pub(crate) fn set_entry_fn(&mut self, fn_id: FunctionId)  {
@@ -828,6 +816,7 @@ impl fmt::Display for Instruction {
                 write!(f, "  {}: {} = const ", dest.id, dest.ty)?;
                 match value {
                     Constant::Int(i) => write!(f, "{}", i),
+                    Constant::Float(v) => write!(f, "{}", v),
                     Constant::Bool(b) => write!(f, "{}", b),
                     Constant::String(s) => write!(f, "\"{}\"", s.escape_debug()),
                     Constant::Unit => write!(f, "unit"),
@@ -928,8 +917,10 @@ impl fmt::Display for Instruction {
                     if let Some(ty) = expected_type { format!(" as {}", ty)} else {"".to_string()}),
             Instruction::LoadCapture { dest, index } =>
                 write!(f, "  {}: {} = load_capture {}", dest.id, dest.ty, index),
-            Instruction::TypeAssert { dest, value, expected_type } => 
+            Instruction::TypeAssert { dest, value, expected_type } =>
                  write!(f, "{}: {} =  type_assert {}: {}", dest.id, dest.ty, value, expected_type),
+            Instruction::Coerce { dest, value, from, to } =>
+                 write!(f, "  {}: {} = coerce {} ({} -> {})", dest.id, dest.ty, value, from, to),
         }
     }
 }
@@ -989,28 +980,15 @@ impl fmt::Display for Function {
 impl fmt::Display for CompilationState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(f, "; Namespace IR")?;
-        writeln!(f, "; {} functions, {} symbols, {} globals\n",
+        writeln!(f, "; {} functions, {} globals\n",
             self.functions.len(),
-            self.symbol_names.len(),
             self.globals.len())?;
-
-        // Print symbol table
-        if !self.symbol_names.is_empty() {
-            writeln!(f, "; Symbol Table:")?;
-            let mut syms: Vec<_> = self.symbol_names.iter().collect();
-            syms.sort_by_key(|(_, id)| id.0);
-            for (name, id) in syms {
-                writeln!(f, ";   {} = SymbolId({})", name, id.0)?;
-            }
-            writeln!(f)?;
-        }
 
         // Print global environment
         if !self.globals.is_empty() {
             writeln!(f, "; Global Environment:")?;
-            for (sym_id, bnd) in &self.globals {
-                let name = self.get_symbol_name(*sym_id).unwrap_or("?");
-                writeln!(f, ";   {}: {}", name, bnd)?;
+            for bnd in self.globals.values() {
+                writeln!(f, ";   {}", bnd)?;
             }
             writeln!(f)?;
         }

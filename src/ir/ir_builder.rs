@@ -371,6 +371,7 @@ impl<'n> IrLoweringContext<'n> {
     pub fn lower_expr(&mut self, expr: &SExpr) -> Result<SsaId> {
         match expr {
             SExpr::Int(i)  =>  self.emit_constant(Type::Int, Constant::Int(*i)),
+            SExpr::Float(f) => self.emit_constant(Type::Float, Constant::Float(*f)),
             SExpr::Bool(b) => self.emit_constant( Type::Bool, Constant::Bool(*b)),
             SExpr::String(s) =>  self.emit_constant( Type::String, Constant::String(s.clone())),
             SExpr::Keyword(ns, k) => self.emit_constant(Type::BoxedLispVal, Constant::Keyword(self.keyword_fqn(ns, k))),
@@ -450,21 +451,17 @@ impl<'n> IrLoweringContext<'n> {
         if self.namespaces.is_current(ns) {
             self.namespaces
                 .resolve(sym)
-                .unwrap_or_else(|| {
-                    // intern new symbol, assume it's forward reference
-                    let ns = if ns.is_empty() { &self.namespaces.current_name.clone() } else { ns };
-                    let sym_id = self.compilation_state
-                                            .intern_symbol(ns, sym);
-                    self.namespaces.define_qualified_symbol(&ns, sym, sym_id);
-                    sym_id
+                .or_else(|| {
+                    self.namespaces.resolve_or_intern(ns, sym)
                 })
+                .ok_or_else(|| anyhow!("failed to resolve_or_intern: {}/{}", ns, sym))
         } else {
             // 
             self.namespaces
                 .resolve_fqs(ns, sym)
-                .ok_or_else(|| anyhow!("Undefined symbol: {}/{}", ns, sym))?
+                .ok_or_else(|| anyhow!("Undefined symbol: {}/{}", ns, sym))
         };
-        Ok(sym_id)
+        sym_id
     }
     
     /// Emit a MakeClosure that wraps a binary primop. Lazily constructs (and
@@ -485,10 +482,9 @@ impl<'n> IrLoweringContext<'n> {
     }
 
     fn lower_def(&mut self,  sym: &str,  val_expr: &SExpr) -> Result<SsaId> {
-        // intern symbol
-        let sym_id = self.compilation_state.intern_symbol(&self.namespaces.current_name, sym);
-        // register symbol in current namespace
-        self.namespaces.define_symbol(sym, sym_id);
+        let sym_id = self.namespaces
+            .resolve_or_intern("", sym)  // "" = current namespace
+            .ok_or_else(|| anyhow!("lower_def: current namespace missing for '{}'", sym))?;
 
         let val_id = self.lower_expr(val_expr)?;
 
@@ -509,6 +505,11 @@ impl<'n> IrLoweringContext<'n> {
         } else {
             val_id
         };
+
+        // Numeric is an inference-side constraint; the stored value is boxed
+        // with an unknown concrete flavor, so the binding is honestly Any.
+        // Registering Numeric would make a later LoadGlobal try to unbox it.
+        let val_type = if val_type == Type::Numeric { Type::Any } else { val_type };
 
         let dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, Type::BoxedLispVal);
         let dest_id = dest.id;

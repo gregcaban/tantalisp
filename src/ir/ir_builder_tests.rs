@@ -5,13 +5,18 @@ use crate::ir::namespaces::Namespaces;
 use crate::ir::ir_types::{FunctionId, Type, Operator, Constant};
 use anyhow::Result;
 
-/// Helper to lower a single expression and get the resulting namespace
+/// Helper to lower a single expression and get the resulting compilation state
 fn lower_expr_to_namespace(expr: &SExpr) -> Result<CompilationState> {
+    lower_exprs_to_namespace(&[expr.clone()])
+}
+
+/// Helper for tests that also need the interner/defs state
+fn lower_exprs_full(exprs: &[SExpr]) -> Result<(CompilationState, Namespaces)> {
     let mut cs = CompilationState::new();
     let mut ns = Namespaces::new_default();
     let ctx = IrLoweringContext::new(&mut cs, &mut ns);
-    ctx.lower_program(&[expr.clone()])?;
-    Ok(cs)
+    ctx.lower_program(exprs)?;
+    Ok((cs, ns))
 }
 
 /// Helper to lower multiple expressions and get the resulting namespace
@@ -222,21 +227,16 @@ mod ir_lowering_tests {
             SExpr::Int(42),
         ]);
 
-        let ns = lower_expr_to_namespace(&expr).expect("Failed to lower");
+        let (cs, nss) = lower_exprs_full(&[expr]).expect("Failed to lower");
 
         // Check that symbol was interned (qualified to current ns "user")
-        assert!(ns.symbol_names.contains_key("user/x"), "Symbol 'user/x' should be interned");
+        let x_sym_id = nss.resolve_fqs("user", "x").expect("Symbol 'user/x' should be interned");
 
-        let x_sym_id = ns.symbol_names.get("user/x").unwrap();
-
-        // Check that global_env has the entry
-        assert!(ns.lookup_global(x_sym_id).is_some(), "global_env should have entry for 'x'");
-
-        // Check that it has the right type
-        let x_type = ns.lookup_global(x_sym_id).unwrap();
+        // Check that global_env has the entry, with the right type
+        let x_type = cs.lookup_global(&x_sym_id).expect("global_env should have entry for 'x'");
         assert_eq!(x_type, &Type::Int, "Variable 'x' should have type Int");
 
-        let toplevel = get_toplevel_function(&ns).expect("No toplevel function");
+        let toplevel = get_toplevel_function(&cs).expect("No toplevel function");
 
         // Should have DirectCall to runtime_set_var
         let set_var_count = count_instructions(toplevel, |inst| {
@@ -734,14 +734,14 @@ mod ir_lowering_tests {
             SExpr::list_of(&[SExpr::symbol("def"), SExpr::symbol("y"), SExpr::Bool(true)]),
         ];
 
-        let ns = lower_exprs_to_namespace(&exprs).expect("Failed to lower");
+        let (cs, nss) = lower_exprs_full(&exprs).expect("Failed to lower");
 
         // Check global_env has correct types (symbols qualified to current ns "user")
-        let x_sym = ns.symbol_names.get("user/x").expect("user/x should be interned");
-        let y_sym = ns.symbol_names.get("user/y").expect("user/y should be interned");
+        let x_sym = nss.resolve_fqs("user", "x").expect("user/x should be interned");
+        let y_sym = nss.resolve_fqs("user", "y").expect("user/y should be interned");
 
-        let x_type = &ns.lookup_global(x_sym).expect("x should be in global_env");
-        let y_type = &ns.lookup_global(y_sym).expect("y should be in global_env");
+        let x_type = &cs.lookup_global(&x_sym).expect("x should be in global_env");
+        let y_type = &cs.lookup_global(&y_sym).expect("y should be in global_env");
 
         assert_eq!(*x_type, &Type::Int, "x should have Type::Int");
         assert_eq!(*y_type, &Type::Bool, "y should have Type::Bool");
@@ -877,6 +877,33 @@ mod ir_lowering_tests {
     }
 
     #[test]
+    fn test_forward_ref_then_def_share_symbol_id() {
+        // (def f g) references g before it exists — the forward ref interns
+        // user/g; the later (def g 1) must reuse that same SymbolId, so f's
+        // LoadGlobal and g's global binding stay connected.
+        let exprs = vec![
+            SExpr::list_of(&[SExpr::symbol("def"), SExpr::symbol("f"), SExpr::symbol("g")]),
+            SExpr::list_of(&[SExpr::symbol("def"), SExpr::symbol("g"), SExpr::Int(1)]),
+        ];
+
+        let (cs, nss) = lower_exprs_full(&exprs).expect("Failed to lower");
+
+        let g_sym = nss.resolve_fqs("user", "g").expect("user/g should be interned");
+        assert!(cs.lookup_global(&g_sym).is_some(), "g's global binding must be keyed by the forward-ref id");
+
+        // The LoadGlobal emitted for the forward reference must use the same id
+        let toplevel = get_toplevel_function(&cs).expect("No toplevel function");
+        let loads: Vec<_> = toplevel.blocks.iter()
+            .flat_map(|bb| &bb.instructions)
+            .filter_map(|inst| match inst {
+                Instruction::LoadGlobal { sym_id, .. } => Some(*sym_id),
+                _ => None,
+            })
+            .collect();
+        assert!(loads.contains(&g_sym), "forward-ref LoadGlobal must reference the same SymbolId as g's def");
+    }
+
+    #[test]
     fn test_multiple_defs_and_lookups() {
         let exprs = vec![
             SExpr::list_of(&[SExpr::symbol("def"), SExpr::symbol("a"), SExpr::Int(1)]),
@@ -893,15 +920,17 @@ mod ir_lowering_tests {
             ]),
         ];
 
-        let ns = lower_exprs_to_namespace(&exprs).expect("Failed to lower");
+        let (cs, nss) = lower_exprs_full(&exprs).expect("Failed to lower");
 
-        // All three variables should be in global_env (qualified to current ns "user")
-        assert_eq!(ns.symbol_names.len(), 3, "Should have 3 interned symbols");
-        assert!(ns.symbol_names.contains_key("user/a"));
-        assert!(ns.symbol_names.contains_key("user/b"));
-        assert!(ns.symbol_names.contains_key("user/c"));
+        // All three variables should be interned with distinct ids (qualified to current ns "user")
+        let a_sym = nss.resolve_fqs("user", "a").expect("user/a should be interned");
+        let b_sym = nss.resolve_fqs("user", "b").expect("user/b should be interned");
+        let c_sym = nss.resolve_fqs("user", "c").expect("user/c should be interned");
+        assert_ne!(a_sym, b_sym);
+        assert_ne!(b_sym, c_sym);
+        assert_ne!(a_sym, c_sym);
 
-        let toplevel = get_toplevel_function(&ns).expect("No toplevel function");
+        let toplevel = get_toplevel_function(&cs).expect("No toplevel function");
 
         // Should have 3 runtime_set_var calls
         let set_count = count_instructions(toplevel, |inst| {
