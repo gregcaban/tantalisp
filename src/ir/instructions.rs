@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 
 use super::ir_types::{BlockId, Constant, FunctionId, Operator, SsaId, SymbolId, Type, TypedValue};
@@ -40,6 +40,16 @@ pub enum Instruction {
         dest: TypedValue,
         elements: Vec<SsaId>
     },
+    // Create a map literal {k1 v1 k2 v2 ...}
+    MakeMap {
+        dest: TypedValue,
+        elements: Vec<SsaId>  // [k1, v1, k2, v2, ...]
+    },
+    // Create a set literal #{e1 e2 ...}
+    MakeSet {
+        dest: TypedValue,
+        elements: Vec<SsaId>
+    },
     // Make list
     MakeList {
         dest: TypedValue,
@@ -78,6 +88,10 @@ pub enum Instruction {
         sym_id: SymbolId,
         val_id: SsaId,
         expected_type: Option<Type>
+    },
+    LoadCapture {
+        dest: TypedValue,
+        index: u32
     }
 }
 
@@ -89,31 +103,37 @@ impl Instruction {
                     | Instruction::DirectCall { dest, ..} 
                     | Instruction::Call { dest, ..} 
                     | Instruction::MakeClosure { dest, ..}
-                    | Instruction::MakeVector { dest, .. } 
-                    | Instruction::MakeList { dest, ..} 
+                    | Instruction::MakeVector { dest, .. }
+                    | Instruction::MakeMap { dest, .. }
+                    | Instruction::MakeSet { dest, .. }
+                    | Instruction::MakeList { dest, ..}
                     | Instruction::Phi { dest, ..} 
                     | Instruction::Box { dest,.. } 
                     | Instruction::Unbox { dest,.. } 
                     | Instruction::LoadGlobal { dest, .. }
-                    | Instruction::StoreGlobal { dest, ..} => Some(dest),
+                    | Instruction::StoreGlobal { dest, ..}
+                    | Instruction::LoadCapture { dest, .. } => Some(dest),
             Instruction::Retain { .. } | Instruction::Release { .. } => None
         }
     }
 
     pub fn dest_mut(&mut self) -> Option<&mut TypedValue> {
         match self {
-            Instruction::Const { dest, .. } 
-            | Instruction::PrimOp { dest , ..} 
-            | Instruction::DirectCall { dest, ..} 
-            | Instruction::Call { dest, ..} 
+            Instruction::Const { dest, .. }
+            | Instruction::PrimOp { dest , ..}
+            | Instruction::DirectCall { dest, ..}
+            | Instruction::Call { dest, ..}
             | Instruction::MakeClosure { dest, ..}
-            | Instruction::MakeVector { dest, .. } 
-            | Instruction::MakeList { dest, ..} 
-            | Instruction::Phi { dest, ..} 
-            | Instruction::Box { dest,.. } 
+            | Instruction::MakeVector { dest, .. }
+            | Instruction::MakeMap { dest, .. }
+            | Instruction::MakeSet { dest, .. }
+            | Instruction::MakeList { dest, ..}
+            | Instruction::Phi { dest, ..}
+            | Instruction::Box { dest,.. }
             | Instruction::Unbox { dest,.. }
             | Instruction::LoadGlobal { dest, ..}
-            | Instruction::StoreGlobal { dest, .. }=> Some(dest),
+            | Instruction::StoreGlobal { dest, .. }
+            | Instruction::LoadCapture { dest, .. } => Some(dest),
             Instruction::Retain { .. } | Instruction::Release { .. } => None,
         }
     }
@@ -174,6 +194,8 @@ impl Instruction {
             // Containers take ownership of their elements
             Instruction::MakeList {  elements, .. } => elements.clone(),
             Instruction::MakeVector { elements , ..} => elements.clone(),
+            Instruction::MakeMap { elements, .. } => elements.clone(),
+            Instruction::MakeSet { elements, .. } => elements.clone(),
             Instruction::MakeClosure { captures, .. } => captures.clone(),
 
             // PrimOps that consume their arguments
@@ -182,6 +204,8 @@ impl Instruction {
                 Operator::ListNew |
                 Operator::ListCons |
                 Operator::VectorNew |
+                Operator::MapNew |
+                Operator::SetNew |
                 Operator::StringConcat => args.clone(),
 
                 // These operations BORROW (don't consume):
@@ -199,6 +223,122 @@ impl Instruction {
         }
     }
 
+    /// Clone this instruction with remapped SSA IDs and Block IDs.
+    /// FunctionIds (DirectCall targets, MakeClosure func) are NOT remapped —
+    /// they reference other functions, not local SSAs.
+    pub fn remap(
+        &self,
+        ssa: &HashMap<SsaId, SsaId>,
+        blocks: &HashMap<BlockId, BlockId>,
+    ) -> Instruction {
+        let remap_ssa = |id: &SsaId| -> SsaId { ssa.get(id).copied().unwrap_or(*id) };
+        let remap_tv = |tv: &TypedValue| -> TypedValue {
+            TypedValue { id: remap_ssa(&tv.id), ty: tv.ty.clone() }
+        };
+
+        match self {
+            Instruction::Const { dest, value } =>
+                Instruction::Const { dest: remap_tv(dest), value: value.clone() },
+
+            Instruction::PrimOp { dest, op, args } =>
+                Instruction::PrimOp {
+                    dest: remap_tv(dest),
+                    op: op.clone(),
+                    args: args.iter().map(&remap_ssa).collect(),
+                },
+
+            Instruction::DirectCall { dest, func, args } =>
+                Instruction::DirectCall {
+                    dest: remap_tv(dest),
+                    func: *func,
+                    args: args.iter().map(&remap_ssa).collect(),
+                },
+
+            Instruction::Call { dest, func, args } =>
+                Instruction::Call {
+                    dest: remap_tv(dest),
+                    func: remap_ssa(func),
+                    args: args.iter().map(&remap_ssa).collect(),
+                },
+
+            Instruction::MakeClosure { dest, func, captures } =>
+                Instruction::MakeClosure {
+                    dest: remap_tv(dest),
+                    func: *func,
+                    captures: captures.iter().map(&remap_ssa).collect(),
+                },
+
+            Instruction::MakeVector { dest, elements } =>
+                Instruction::MakeVector {
+                    dest: remap_tv(dest),
+                    elements: elements.iter().map(&remap_ssa).collect(),
+                },
+
+            Instruction::MakeMap { dest, elements } =>
+                Instruction::MakeMap {
+                    dest: remap_tv(dest),
+                    elements: elements.iter().map(&remap_ssa).collect(),
+                },
+
+            Instruction::MakeSet { dest, elements } =>
+                Instruction::MakeSet {
+                    dest: remap_tv(dest),
+                    elements: elements.iter().map(&remap_ssa).collect(),
+                },
+
+            Instruction::MakeList { dest, elements } =>
+                Instruction::MakeList {
+                    dest: remap_tv(dest),
+                    elements: elements.iter().map(&remap_ssa).collect(),
+                },
+
+            Instruction::Retain { value } =>
+                Instruction::Retain { value: remap_ssa(value) },
+
+            Instruction::Release { value } =>
+                Instruction::Release { value: remap_ssa(value) },
+
+            Instruction::Phi { dest, incoming } =>
+                Instruction::Phi {
+                    dest: remap_tv(dest),
+                    incoming: incoming.iter().map(|(id, blk)| {
+                        (remap_ssa(id), blocks.get(blk).copied().unwrap_or(*blk))
+                    }).collect(),
+                },
+
+            Instruction::Box { dest, value } =>
+                Instruction::Box { dest: remap_tv(dest), value: remap_ssa(value) },
+
+            Instruction::Unbox { dest, value, expected_type } =>
+                Instruction::Unbox {
+                    dest: remap_tv(dest),
+                    value: remap_ssa(value),
+                    expected_type: expected_type.clone(),
+                },
+
+            Instruction::LoadGlobal { dest, sym_id, expected_type } =>
+                Instruction::LoadGlobal {
+                    dest: remap_tv(dest),
+                    sym_id: *sym_id,
+                    expected_type: expected_type.clone(),
+                },
+
+            Instruction::StoreGlobal { dest, sym_id, val_id, expected_type } =>
+                Instruction::StoreGlobal {
+                    dest: remap_tv(dest),
+                    sym_id: *sym_id,
+                    val_id: remap_ssa(val_id),
+                    expected_type: expected_type.clone(),
+                },
+
+            Instruction::LoadCapture { dest, index } =>
+                Instruction::LoadCapture {
+                    dest: remap_tv(dest),
+                    index: *index,
+                },
+        }
+    }
+
     /// Gett all SSA variables used by this instruction
     /// very useful for variable lifetime tracking, like during reference counting
     pub fn uses(&self) -> Vec<SsaId> {
@@ -213,6 +353,8 @@ impl Instruction {
                     } ,
             Instruction::MakeClosure { captures, ..} => captures.clone(),
             Instruction::MakeVector { elements, .. } => elements.clone(),
+            Instruction::MakeMap { elements, .. } => elements.clone(),
+            Instruction::MakeSet { elements, .. } => elements.clone(),
             Instruction::MakeList { elements, .. } => elements.clone(),
             Instruction::Retain { value } => vec![*value],
             Instruction::Release { value } => vec![*value],
@@ -224,6 +366,7 @@ impl Instruction {
             Instruction::Unbox { value, ..} => vec![*value],
             Instruction::LoadGlobal { .. } => vec![],
             Instruction::StoreGlobal { val_id, .. } => vec![val_id.clone()],
+            Instruction::LoadCapture { .. } => vec![],
         }
     }
 }
@@ -250,6 +393,30 @@ pub enum Terminator {
 }
 
 impl Terminator {
+    /// Clone this terminator with remapped SSA IDs and Block IDs.
+    pub fn remap(
+        &self,
+        ssa: &HashMap<SsaId, SsaId>,
+        blocks: &HashMap<BlockId, BlockId>,
+    ) -> Terminator {
+        let remap_ssa = |id: &SsaId| -> SsaId { ssa.get(id).copied().unwrap_or(*id) };
+        let remap_blk = |id: &BlockId| -> BlockId { blocks.get(id).copied().unwrap_or(*id) };
+
+        match self {
+            Terminator::Return { value } =>
+                Terminator::Return { value: remap_ssa(value) },
+            Terminator::Jump { target } =>
+                Terminator::Jump { target: remap_blk(target) },
+            Terminator::Branch { condition, truthy_block, falsy_block } =>
+                Terminator::Branch {
+                    condition: remap_ssa(condition),
+                    truthy_block: remap_blk(truthy_block),
+                    falsy_block: remap_blk(falsy_block),
+                },
+            Terminator::Unreachable => Terminator::Unreachable,
+        }
+    }
+
     /// Successor blocks
     pub fn successors(&self) -> Vec<BlockId> {
         match self {
@@ -291,6 +458,9 @@ pub struct Function {
     pub blocks: Vec<BasicBlock>,
     pub entry_block: BlockId,
     pub entry_point: bool,  // True if this is the top-level entry function
+    /// Pristine copy of blocks before apply_types mutates them.
+    /// Used by clone_function to produce clean clones for runtime specialization.
+    pub lowered_ir: Option<Vec<BasicBlock>>,
 }
 
 impl Function {
@@ -406,6 +576,15 @@ pub struct Namespace {
 
     pub lambda_creator_lookup: HashMap<FunctionId, FunctionId>,
 
+    /// Original function IDs that appear in MakeClosure — callable indirectly.
+    /// These need env as first LLVM param even without LoadCapture.
+    pub closure_targets: HashSet<FunctionId>,
+
+    /// Maps cloned FunctionIds to their original FunctionId (persists across REPL lines)
+    pub clone_origins: HashMap<FunctionId, FunctionId>,
+
+    /// Type specialization cache: (original_fn_id, refined_param_types, param_fn_ids) → clone_id
+    pub specialization_cache: HashMap<(FunctionId, Vec<Type>, Vec<Option<FunctionId>>), FunctionId>,
 
     pub next_function_id: u32,  
     pub next_ssa_id: u32,  // Global SSA ID counter (unique across all functions)
@@ -423,6 +602,9 @@ impl Namespace {
             globals: HashMap::new(),
             symbol_names: HashMap::new(),
             lambda_creator_lookup: HashMap::new(),
+            closure_targets: HashSet::new(),
+            clone_origins: HashMap::new(),
+            specialization_cache: HashMap::new(),
             next_function_id: 0,
             next_ssa_id: 0,
             next_symbol_id: 0,
@@ -591,6 +773,74 @@ impl Namespace {
         } 
     }
     
+    /// Clone a function with fresh SSA IDs but same Block IDs.
+    /// Returns the clone (not yet inserted into self.functions)
+    /// and the SSA remap table so the caller can propagate type info.
+    pub fn clone_function(
+        &mut self,
+        original_id: FunctionId,
+    ) -> Option<(Function, HashMap<SsaId, SsaId>)> {
+        let original = self.functions.get(&original_id)?.clone();
+
+        let new_fn_id = FunctionId(self.next_function_id);
+        self.next_function_id += 1;
+
+        // Clone from lowered_ir (pristine pre-apply_types blocks) when available,
+        // falling back to current blocks for functions that haven't been through apply_types yet.
+        let source_blocks = original.lowered_ir.as_ref().unwrap_or(&original.blocks);
+
+        // Build SSA remap table
+        let mut ssa_remap: HashMap<SsaId, SsaId> = HashMap::new();
+        let empty_block_remap: HashMap<BlockId, BlockId> = HashMap::new();
+
+        // Allocate fresh SSA IDs for params
+        for p in &original.params {
+            let new_ssa = SsaId(self.next_ssa_id);
+            self.next_ssa_id += 1;
+            ssa_remap.insert(p.id, new_ssa);
+        }
+
+        // Allocate fresh SSA IDs for instruction dests
+        for bb in source_blocks {
+            for instr in &bb.instructions {
+                if let Some(dest) = instr.dest() {
+                    let new_ssa = SsaId(self.next_ssa_id);
+                    self.next_ssa_id += 1;
+                    ssa_remap.insert(dest.id, new_ssa);
+                }
+            }
+        }
+
+        // Build cloned function with remapped SSA IDs, same Block IDs
+        let new_params: Vec<TypedValue> = original.params.iter().map(|p| {
+            TypedValue { id: ssa_remap[&p.id], ty: p.ty.clone() }
+        }).collect();
+
+        let new_blocks: Vec<BasicBlock> = source_blocks.iter().map(|bb| {
+            BasicBlock {
+                id: bb.id,
+                instructions: bb.instructions.iter()
+                    .map(|i| i.remap(&ssa_remap, &empty_block_remap))
+                    .collect(),
+                terminator: bb.terminator.remap(&ssa_remap, &empty_block_remap),
+                predecessors: bb.predecessors.clone(),
+            }
+        }).collect();
+
+        let cloned = Function {
+            id: new_fn_id,
+            name: format!("{}_{}", original.name, new_fn_id.0),
+            params: new_params,
+            return_type: original.return_type.clone(),
+            blocks: new_blocks,
+            entry_block: original.entry_block,
+            entry_point: false,
+            lowered_ir: None,
+        };
+
+        Some((cloned, ssa_remap))
+    }
+
     pub(crate) fn all_fns_using_symbol(&self, sym_id: &SymbolId) -> impl Iterator<Item = FunctionId> {
         self.functions
             .iter()
@@ -690,6 +940,22 @@ impl fmt::Display for Instruction {
                 }
                 write!(f, "]")
             }
+            Instruction::MakeMap { dest, elements } => {
+                write!(f, "  {}: {} = makemap {{", dest.id, dest.ty)?;
+                for (i, elem) in elements.iter().enumerate() {
+                    if i > 0 { write!(f, ", ")?; }
+                    write!(f, "{}", elem)?;
+                }
+                write!(f, "}}")
+            }
+            Instruction::MakeSet { dest, elements } => {
+                write!(f, "  {}: {} = makeset #{{", dest.id, dest.ty)?;
+                for (i, elem) in elements.iter().enumerate() {
+                    if i > 0 { write!(f, ", ")?; }
+                    write!(f, "{}", elem)?;
+                }
+                write!(f, "}}")
+            }
             Instruction::MakeList { dest, elements } => {
                 write!(f, "  {}: {} = makelist (", dest.id, dest.ty)?;
                 for (i, elem) in elements.iter().enumerate() {
@@ -721,9 +987,11 @@ impl fmt::Display for Instruction {
             Instruction::LoadGlobal { dest, sym_id: id, expected_type } =>
                  write!(f, "  {}: {} = load_global {}{}", dest.id, dest.ty, *id, 
                     if let Some(ty) = expected_type { format!(" as {}", ty)} else {"".to_string()}),
-            Instruction::StoreGlobal { dest, sym_id: id, val_id: val, expected_type } => 
+            Instruction::StoreGlobal { dest, sym_id: id, val_id: val, expected_type } =>
                 write!(f, "  {}: {} = store_global {}, {} {}", dest.id, dest.ty, *id, val,
                     if let Some(ty) = expected_type { format!(" as {}", ty)} else {"".to_string()}),
+            Instruction::LoadCapture { dest, index } =>
+                write!(f, "  {}: {} = load_capture {}", dest.id, dest.ty, index),
         }
     }
 }
@@ -909,7 +1177,8 @@ mod instructions_tests {
             params: vec![ int_val(arg_0) ],
             return_type: Type::Int,
             entry_block: entry_block_id,
-            entry_point: false
+            entry_point: false,
+            lowered_ir: None,
         };
 
         f1.compute_predecessors();

@@ -1,6 +1,7 @@
 use std::{cmp::Ordering, collections::HashMap, fmt::{self, Display}};
 
-
+/// Key for specialization cache: (original FunctionId, param types, param fn_ids)
+pub type SpecKey = (FunctionId, Vec<Type>, Vec<Option<FunctionId>>);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SsaId(pub u32);
@@ -90,6 +91,10 @@ pub enum Type {
     List,
     // Vector (heap-allocated collection)
     Vector,
+    // Map (heap-allocated persistent hash map)
+    Map,
+    // Set (heap-allocated persistent hash set)
+    Set,
     // LispVal struct wrapping dynamic type (heap-allocated)
     BoxedLispVal, 
     Function {
@@ -183,9 +188,9 @@ impl Type {
 
         match (self, other) {
             // Any absorbs other type and LUB must be the top
-            (Any, _) | (_, Any) => Any, 
+            (Any, _) | (_, Any) => Any,
             // if Bottom is involved, then LUB is the other type (identity)
-            (Bottom, ty) | (ty, Bottom) => ty.clone(), 
+            (Bottom, ty) | (ty, Bottom) => ty.clone(),
             // if both are the same type, just return it
             (ty1, ty2) if ty1 == ty2 => ty1.clone(),
             // Simplify unions
@@ -194,12 +199,7 @@ impl Type {
                 all_types.extend(types2.clone());
                 all_types.sort();
                 all_types.dedup();
-                if all_types.len() == 1 {
-                    // managed to reduce 2 unions to single type
-                    all_types[0].clone()
-                } else {
-                    Union(all_types)
-                }
+                Self::collapse_union(all_types)
             },
             (Union(types), ty) | (ty, Union(types)) => {
                 let mut all_types = types.clone();
@@ -208,22 +208,33 @@ impl Type {
                     all_types.sort();
                     all_types.dedup();
                 }
-                Union(all_types)
+                Self::collapse_union(all_types)
             },
-            // for 2 different concrete types, create a Union
-            (ty1, ty2) if ty1.is_concrete() && ty1.is_concrete() => {
+            // for 2 different concrete types, create a Union (or collapse if mixed representations)
+            (ty1, ty2) if ty1.is_concrete() && ty2.is_concrete() => {
                 let mut types = vec![ty1.clone(), ty2.clone()];
-                // Without sorting, these are "different" types:
-                //      Union(Int, String)
-                //      Union(String, Int)
                 types.sort();
                 types.dedup();
-                Union(types)
+                Self::collapse_union(types)
             },
-            // finally, need to default to Any if we can't join more precisely 
+            // finally, need to default to Any if we can't join more precisely
             _ => Any,
 
         }
+    }
+
+    /// If a union contains types with incompatible LLVM representations
+    /// (some need boxing like Int/Bool, some are already pointers like List/String/BoxedLispVal),
+    /// collapse to BoxedLispVal since everything can be represented as a boxed pointer.
+    /// Even Int + Bool collapses because they have different LLVM bit widths (i32 vs i1).
+    fn collapse_union(types: Vec<Type>) -> Type {
+        if types.len() == 1 {
+            return types.into_iter().next().unwrap();
+        }
+
+        // All unions collapse to BoxedLispVal — they all share ptr representation
+        // and codegen doesn't handle Union types in most places
+        Type::BoxedLispVal
     }
 
 
@@ -295,6 +306,8 @@ impl fmt::Display for Type {
             Type::String => write!(f, "String"),
             Type::List => write!(f, "List"),
             Type::Vector => write!(f, "Vector"),
+            Type::Map => write!(f, "Map"),
+            Type::Set => write!(f, "Set"),
             Type::BoxedLispVal => write!(f, "BoxedLispVal"),
             Type::Function { params, return_type } => {
                 write!(f, "(")?;
@@ -330,6 +343,8 @@ impl Ord for Type {
             (String, String) => Ordering::Equal,
             (List, List) => Ordering::Equal,
             (Vector, Vector) => Ordering::Equal,
+            (Map, Map) => Ordering::Equal,
+            (Set, Set) => Ordering::Equal,
             (BoxedLispVal, BoxedLispVal) => Ordering::Equal,
             (Any, Any) => Ordering::Equal,
             (Bottom, Bottom) => Ordering::Equal,
@@ -359,7 +374,13 @@ impl Ord for Type {
             
             (Vector, _) => Ordering::Less,
             (_, Vector) => Ordering::Greater,
-            
+
+            (Map, _) => Ordering::Less,
+            (_, Map) => Ordering::Greater,
+
+            (Set, _) => Ordering::Less,
+            (_, Set) => Ordering::Greater,
+
             (BoxedLispVal, _) => Ordering::Less,
             (_, BoxedLispVal) => Ordering::Greater,
             
@@ -397,12 +418,88 @@ pub enum Operator {
         VectorGet,
         VectorSet,
         VectorLen,
-        // String operations 
+        VectorPush,
+        // Map operations
+        MapNew,
+        MapGet,
+        MapAssoc,
+        MapDissoc,
+        MapContains,
+        MapKeys,
+        MapVals,
+        MapLen,
+        MapMerge,
+        // Set operations
+        SetNew,
+        SetContains,
+        SetAdd,
+        SetRemove,
+        SetUnion,
+        SetIntersection,
+        SetDifference,
+        SetLen,
+        // String operations
         StringConcat,
         StringLen,
+        // Polymorphic collection operations (runtime tag dispatch)
+        Count,       // count: any collection or string → Int
+        Conj,        // conj: add element (type-aware)
+        First,       // first: first element or nil
+        Rest,        // rest: remaining elements as list
+        Get,         // get: by key/index, nil if missing
+        Assoc,       // assoc: set by key/index → same collection type
+        ContainsQ,   // contains?: membership/key check → Bool
+        EmptyQ,      // empty?: is collection empty → Bool
+        Seq,         // seq: collection → list (or nil if empty)
+        Nth,         // nth: by index (list + vector only)
 }
 
 impl Operator {
+    /// Returns the types required for each argument by this operator.
+    /// Used by backward type inference to refine parameters from Any
+    /// when their usage context reveals the required type.
+    pub fn required_arg_types(&self) -> Vec<Type> {
+        use Operator::*;
+        match self {
+            Add | Sub | Mul | Div | Mod => vec![Type::Int, Type::Int],
+            Lt | Gt | Le | Ge | Eq | Ne => vec![Type::Int, Type::Int],
+            And | Or => vec![Type::Bool, Type::Bool],
+            Not => vec![Type::Bool],
+            ListHead | ListTail | ListLen => vec![Type::List],
+            ListCons => vec![Type::Any, Type::List],
+            ListNew => vec![],
+            VectorGet => vec![Type::Vector, Type::Int],
+            VectorSet => vec![Type::Vector, Type::Int, Type::Any],
+            VectorLen => vec![Type::Vector],
+            VectorNew => vec![],
+            VectorPush => vec![Type::Vector, Type::Any],
+            MapNew => vec![],
+            MapGet => vec![Type::Map, Type::Any],
+            MapAssoc => vec![Type::Map, Type::Any, Type::Any],
+            MapDissoc => vec![Type::Map, Type::Any],
+            MapContains => vec![Type::Map, Type::Any],
+            MapKeys => vec![Type::Map],
+            MapVals => vec![Type::Map],
+            MapLen => vec![Type::Map],
+            MapMerge => vec![Type::Map, Type::Map],
+            SetNew => vec![],
+            SetContains => vec![Type::Set, Type::Any],
+            SetAdd => vec![Type::Set, Type::Any],
+            SetRemove => vec![Type::Set, Type::Any],
+            SetUnion => vec![Type::Set, Type::Set],
+            SetIntersection => vec![Type::Set, Type::Set],
+            SetDifference => vec![Type::Set, Type::Set],
+            SetLen => vec![Type::Set],
+            StringConcat => vec![Type::String, Type::String],
+            StringLen => vec![Type::String],
+            // Polymorphic ops: first arg is any collection, no backward narrowing
+            Count | EmptyQ | Seq | First | Rest => vec![Type::BoxedLispVal],
+            Conj => vec![Type::BoxedLispVal, Type::BoxedLispVal],
+            Get | ContainsQ | Nth => vec![Type::BoxedLispVal, Type::BoxedLispVal],
+            Assoc => vec![Type::BoxedLispVal, Type::BoxedLispVal, Type::BoxedLispVal],
+        }
+    }
+
     //compute result type of primitive operation
     pub fn result_type(&self, arg_types: &[Type]) -> Type {
         use Operator::*;
@@ -433,8 +530,39 @@ impl Operator {
             VectorGet => Type::Any,
             VectorSet => Type::Any,
             VectorNew => Type::Vector,
+            VectorPush => Type::Vector,
+            MapNew | MapAssoc | MapDissoc | MapMerge => Type::Map,
+            MapGet => Type::BoxedLispVal,
+            MapContains => Type::BoxedLispVal,
+            MapKeys | MapVals => Type::List,
+            MapLen => Type::Int,
+            SetNew | SetAdd | SetRemove | SetUnion | SetIntersection | SetDifference => Type::Set,
+            SetContains => Type::BoxedLispVal,
+            SetLen => Type::Int,
             StringConcat => Type::String,
             StringLen => Type::Int,
+            // Polymorphic ops: refine result type when collection type is known
+            Count => Type::BoxedLispVal, // runtime returns boxed int (ptr)
+            EmptyQ | ContainsQ => Type::BoxedLispVal, // runtime returns boxed bool (ptr)
+            First | Get | Nth => Type::BoxedLispVal, // element type unknown without generics
+            Rest => match arg_types.first() {
+                Some(Type::Vector) => Type::Vector,
+                Some(Type::List) => Type::List,
+                _ => Type::BoxedLispVal,
+            },
+            Seq => Type::BoxedLispVal, // always returns list or nil
+            Conj => match arg_types.first() {
+                Some(Type::Vector) => Type::Vector,
+                Some(Type::List) => Type::List,
+                Some(Type::Set) => Type::Set,
+                Some(Type::Map) => Type::Map,
+                _ => Type::BoxedLispVal,
+            },
+            Assoc => match arg_types.first() {
+                Some(Type::Vector) => Type::Vector,
+                Some(Type::Map) => Type::Map,
+                _ => Type::BoxedLispVal,
+            },
         }
     }
 }
@@ -449,7 +577,7 @@ pub struct TypedValue {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Constant {
-    Int(i32),
+    Int(i64),
     Bool(bool),
     String(String),
     Unit, 
@@ -475,22 +603,39 @@ mod ir_types_tests {
     #[test]
     fn test_type_join(){
         use Type::*;
-        assert_eq!(Union(vec![Int, String]), Union(vec![Int, String]).join(&Int));
-        assert_eq!(Union(vec![Int, String]), Int.join(&Union(vec![Int, String])));
-        assert_eq!(Union(vec![Int, Bool]), Bool.join(&Int));
-        assert_eq!(Union(vec![Int, Bool]), Int.join(&Bool));
-        
-        assert_eq!(Union(vec![Int, Bool, String, Vector, Union(vec![Bool, Vector]) ]), 
-            Union(vec![Int, String, Union(vec![Bool, Vector])])
-                .join(&Union(vec![Vector, Int, Bool ])));
 
-        // .join with Bottom type acts as identity
+        // Same type joins with itself
+        assert_eq!(Int, Int.join(&Int));
+        assert_eq!(String, String.join(&String));
+
+        // Bottom is identity for join
         assert_eq!(String, String.join(&Bottom));
         assert_eq!(String, Bottom.join(&String));
 
-        // Any always dominates teh .join 
-        assert_eq!(Any, Union(vec![Int, String, Union(vec![Bool, Vector])]).join(&Any));
+        // Any always dominates
         assert_eq!(Any, Any.join(&Vector));
+
+        // All unions collapse to BoxedLispVal (same ptr representation)
+        assert_eq!(BoxedLispVal, List.join(&String));
+        assert_eq!(BoxedLispVal, String.join(&List));
+        assert_eq!(BoxedLispVal, BoxedLispVal.join(&Vector));
+
+        // Mixed boxed/unboxed collapses to BoxedLispVal
+        assert_eq!(BoxedLispVal, Bool.join(&String));
+        assert_eq!(BoxedLispVal, Int.join(&List));
+        assert_eq!(BoxedLispVal, Bool.join(&BoxedLispVal));
+        assert_eq!(BoxedLispVal, Int.join(&BoxedLispVal));
+
+        // Even Int + Bool collapses (different LLVM bit widths: i32 vs i1)
+        assert_eq!(BoxedLispVal, Int.join(&Bool));
+        assert_eq!(BoxedLispVal, Bool.join(&Int));
+
+        // Union + incompatible type collapses
+        assert_eq!(BoxedLispVal, Union(vec![String, List]).join(&Int));
+        assert_eq!(BoxedLispVal, Int.join(&Union(vec![String, List])));
+
+        // Any dominates union
+        assert_eq!(Any, Union(vec![String, List]).join(&Any));
     }
 
     #[test]
@@ -596,6 +741,74 @@ mod ir_types_tests {
             return_type: Box::new(String) 
         }));
 
-    }   
+    }
 
+    #[test]
+    fn test_required_arg_types_arithmetic() {
+        use Operator::*;
+        for op in [Add, Sub, Mul, Div, Mod] {
+            assert_eq!(op.required_arg_types(), vec![Type::Int, Type::Int],
+                "{:?} should require two Ints", op);
+        }
+    }
+
+    #[test]
+    fn test_required_arg_types_comparison() {
+        use Operator::*;
+        for op in [Lt, Gt, Le, Ge, Eq, Ne] {
+            assert_eq!(op.required_arg_types(), vec![Type::Int, Type::Int],
+                "{:?} should require two Ints", op);
+        }
+    }
+
+    #[test]
+    fn test_required_arg_types_logical() {
+        use Operator::*;
+        assert_eq!(And.required_arg_types(), vec![Type::Bool, Type::Bool]);
+        assert_eq!(Or.required_arg_types(), vec![Type::Bool, Type::Bool]);
+        assert_eq!(Not.required_arg_types(), vec![Type::Bool]);
+    }
+
+    #[test]
+    fn test_required_arg_types_list() {
+        use Operator::*;
+        assert_eq!(ListNew.required_arg_types(), vec![]);
+        assert_eq!(ListCons.required_arg_types(), vec![Type::Any, Type::List]);
+        assert_eq!(ListHead.required_arg_types(), vec![Type::List]);
+        assert_eq!(ListTail.required_arg_types(), vec![Type::List]);
+        assert_eq!(ListLen.required_arg_types(), vec![Type::List]);
+    }
+
+    #[test]
+    fn test_required_arg_types_vector() {
+        use Operator::*;
+        assert_eq!(VectorNew.required_arg_types(), vec![]);
+        assert_eq!(VectorGet.required_arg_types(), vec![Type::Vector, Type::Int]);
+        assert_eq!(VectorSet.required_arg_types(), vec![Type::Vector, Type::Int, Type::Any]);
+        assert_eq!(VectorLen.required_arg_types(), vec![Type::Vector]);
+    }
+
+    #[test]
+    fn test_required_arg_types_string() {
+        use Operator::*;
+        assert_eq!(StringConcat.required_arg_types(), vec![Type::String, Type::String]);
+        assert_eq!(StringLen.required_arg_types(), vec![Type::String]);
+    }
+
+    #[test]
+    fn test_required_vs_result_consistency() {
+        // Verify that required_arg_types and result_type are consistent:
+        // passing the required types should produce a concrete result
+        use Operator::*;
+        for op in [Add, Sub, Mul, Div, Mod] {
+            let required = op.required_arg_types();
+            let result = op.result_type(&required);
+            assert_eq!(result, Type::Int, "{:?} with required args should return Int", op);
+        }
+        for op in [Lt, Gt, Le, Ge, Eq, Ne, And, Or] {
+            let required = op.required_arg_types();
+            let result = op.result_type(&required);
+            assert_eq!(result, Type::Bool, "{:?} with required args should return Bool", op);
+        }
+    }
 }

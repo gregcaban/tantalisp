@@ -83,6 +83,7 @@ impl FunctionIrBuilder {
             blocks: self.blocks,
             entry_block: BlockId(ENTRY_BLOCK_ID),
             entry_point: is_entry_point,
+            lowered_ir: None,
         }
     }
 }
@@ -133,13 +134,16 @@ pub struct IrLoweringContext<'n> {
 
 macro_rules! emit_collection {
     ($self:expr, $collection_type:path, $instruction_type:ident, $elements_exprs:expr) => {{
-            let elements = $self.lower_sequence($elements_exprs)?;
+            let elements: Vec<SsaId> = $elements_exprs
+                .iter()
+                .map(|e| $self.lower_expr(e))
+                .collect::<Result<Vec<_>>>()?;
             let dest = $self.builder.fresh_ssa(&mut $self.namespace.next_ssa_id, $collection_type);
             let dest_id = dest.id;
             let bb = $self.current_block()?;
             bb.emit(Instruction::$instruction_type { dest: dest, elements: elements });
             Ok(dest_id)
-        
+
     }};
 }
 
@@ -230,6 +234,19 @@ impl<'n> IrLoweringContext<'n> {
                 _ => bail!("Quoted expressions Not Implemented YET")            
             },
             SExpr::Vector(sexprs) => emit_collection!(self, Type::Vector, MakeVector, &sexprs),
+            SExpr::Map(pairs) => {
+                // Flatten pairs into [k1, v1, k2, v2, ...]
+                let flat: Vec<SExpr> = pairs.iter()
+                    .flat_map(|(k, v)| [k.clone(), v.clone()])
+                    .collect();
+                let elements = self.lower_sequence(&flat)?;
+                let dest = self.builder.fresh_ssa(&mut self.namespace.next_ssa_id, Type::Map);
+                let dest_id = dest.id;
+                let bb = self.current_block()?;
+                bb.emit(Instruction::MakeMap { dest, elements });
+                Ok(dest_id)
+            },
+            SExpr::Set(elems) => emit_collection!(self, Type::Set, MakeSet, &elems),
             SExpr::BuiltinFn(_, _) => bail!("BuiltinFn is only used in Interpreted mode!"),
         }
     }
@@ -360,9 +377,12 @@ impl<'n> IrLoweringContext<'n> {
         f_end_block.terminate(Terminator::Jump { target: merge_bb });
         let f_end_block = self.builder.current_block;
 
-        // merge with Phi node
+        // merge with Phi node — compute type from incoming values
         self.builder.switch_block(merge_bb);
-        let result = self.builder.fresh_ssa(&mut self.namespace.next_ssa_id, Type::Any);
+        let t_type = self.get_ssa_type(t_val)?;
+        let f_type = self.get_ssa_type(f_val)?;
+        let phi_type = t_type.join(&f_type);
+        let result = self.builder.fresh_ssa(&mut self.namespace.next_ssa_id, phi_type);
         let result_id = result.id;
         let merge_block = self.current_block()?;
         merge_block.emit(Instruction::Phi { dest: result, incoming: vec![
@@ -428,6 +448,30 @@ impl<'n> IrLoweringContext<'n> {
         self.namespace.next_function_id += 1;
         self.current_function_id = fun_id;
 
+        let param_names: HashSet<String> = params.iter().filter_map(|p| match p {
+             SExpr::Symbol(sym) => Some(sym.clone()),
+             _ => None
+         })
+         .collect();
+        // recursively traverse body, keeping track of declared params to find free variables
+        // i.e. variables used that are not a parameter
+        let free_variables = self.collect_free_vars(body, &param_names);
+
+        // only collect free_variables that were in local env of previous outer scope (parent functions params)
+        let captured_free_variables:Vec<String> = free_variables
+             .iter()
+             .filter(|v| old_env.get(*v).is_some())
+             .cloned()
+             .collect();
+
+        // Populate env with LoadCapture SSAs for captured vars
+        for (i, var_name) in captured_free_variables.iter().enumerate() {
+            let dest = self.builder.fresh_ssa(&mut self.namespace.next_ssa_id, Type::BoxedLispVal);
+            let dest_id = dest.id;
+            let bb = self.current_block()?;
+            bb.emit(Instruction::LoadCapture { dest, index: i as u32 });
+            self.env.insert(var_name.clone(), dest_id);
+        }
         let typed_params: Vec<TypedValue> = params.iter().map(|p| match p {
             SExpr::Symbol(sym) => {
                 let id = self.builder.fresh_ssa(&mut self.namespace.next_ssa_id, Type::Any);
@@ -441,26 +485,17 @@ impl<'n> IrLoweringContext<'n> {
          let mut result = self.lower_block(body)?;
          let result_type = self.get_ssa_type(result)?;
 
-         // Decide the function's return type and box if necessary
-         let return_type = match &result_type {
-             Type::Int | Type::Bool => {
-                 // Scalar types: return unboxed for performance!
-                 result_type.clone()
-             }
-             Type::String | Type::List | Type::Vector => {
-                 // Heap types: already pointers, return as-is
-                 result_type.clone()
-             }
-             Type::Any | Type::Union(_) => {
-                 // Unknown/mixed types: must box
-                 result = self.emit_box(result)?;
-                 Type::BoxedLispVal
-             }
-             _ => {
-                 // Conservative: box everything else
-                 result = self.emit_box(result)?;
-                 Type::BoxedLispVal
-             }
+         // Originals always return BoxedLispVal (ptr ABI) so they can be called
+         // indirectly via function pointers. Specialized clones will have their
+         // return types refined by type inference.
+         let return_type = if result_type.needs_boxing() {
+             // Scalar types (Int, Bool): box to pointer for ptr ABI
+             result = self.emit_box(result)?;
+             Type::BoxedLispVal
+         } else {
+             // Already a pointer type (List, String, Any, BoxedLispVal, etc.)
+             // Normalize to BoxedLispVal for consistent ABI
+             Type::BoxedLispVal
          };
 
          let bb = self.current_block()?;
@@ -474,7 +509,7 @@ impl<'n> IrLoweringContext<'n> {
          // now lambda_builder can be consumed (with it's blocks etc.) to finish function definition
          // Lambda return type is inferred (Int, Bool, BoxedLispVal, etc.)
         self.builder.re_arrange_blocks();
-         let func = lambda_builder.finish(
+        let func = lambda_builder.finish(
              fun_id,
              format!("lambda_{}", fun_id.0),  // Auto-generated name
              typed_params.clone(),
@@ -484,17 +519,8 @@ impl<'n> IrLoweringContext<'n> {
          let func_id = func.id;
          self.namespace.add_function(func);
 
-         let param_names: HashSet<String> = params.iter().filter_map(|p| match p {
-             SExpr::Symbol(sym) => Some(sym.clone()),
-             _ => None
-         })
-         .collect();
-         // recursively traverse body, keeping track of declared params to find free variables
-         // i.e. variables used that are not a parameter
-         let free_variables = self.collect_free_vars(body, &param_names);
-
          // we only want to capture those free_vars that are present in current env
-         let captured_env = free_variables
+         let captured_env = captured_free_variables
              .iter()
              .filter_map(|v| self.env.get(v).copied())
              .collect();
@@ -641,9 +667,31 @@ fn parse_primop(name: &str) -> Option<Operator> {
         "!=" => Some(Operator::Ne),
         "list" => Some(Operator::ListNew),
         "cons" => Some(Operator::ListCons),
-        "head" | "car" => Some(Operator::ListHead),
-        "tail" | "cdr" => Some(Operator::ListTail),
-        "count" => Some(Operator::ListLen),
+        // Polymorphic collection operations
+        "count" => Some(Operator::Count),
+        "first" | "head" | "car" => Some(Operator::First),
+        "rest" | "tail" | "cdr" => Some(Operator::Rest),
+        "seq" => Some(Operator::Seq),
+        "get" => Some(Operator::Get),
+        "nth" => Some(Operator::Nth),
+        "conj" => Some(Operator::Conj),
+        "assoc" => Some(Operator::Assoc),
+        "contains?" => Some(Operator::ContainsQ),
+        "empty?" => Some(Operator::EmptyQ),
+        // Collection constructors (list/cons already matched above)
+        "vec" => Some(Operator::VectorNew),
+        "hash-map" => Some(Operator::MapNew),
+        "hash-set" => Some(Operator::SetNew),
+        // Map-only operations
+        "dissoc" => Some(Operator::MapDissoc),
+        "keys" => Some(Operator::MapKeys),
+        "vals" => Some(Operator::MapVals),
+        "merge" => Some(Operator::MapMerge),
+        // Set-only operations
+        "disj" => Some(Operator::SetRemove),
+        "union" => Some(Operator::SetUnion),
+        "intersection" => Some(Operator::SetIntersection),
+        "difference" => Some(Operator::SetDifference),
         _ => None,
     }
 }

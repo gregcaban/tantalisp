@@ -73,6 +73,25 @@ impl<'a> Tokenizer<'a> {
         }
     }
     
+    fn consume_brace(&mut self) -> Result<Token> {
+        match self.consume() {
+            Some('{') => Ok(Token::LeftBrace),
+            Some('}') => Ok(Token::RightBrace),
+            other => bail!("Expected '{{' or '}}' but found: {:?}", other)
+        }
+    }
+
+    fn consume_hash(&mut self) -> Result<Token> {
+        self.consume(); // consume '#'
+        match self.peek() {
+            Some('{') => {
+                self.consume(); // consume '{'
+                Ok(Token::HashBrace)
+            }
+            _ => bail!("Expected '{{' after '#'")
+        }
+    }
+
     fn consume_quote(&mut self) -> Result<Token> {
         self.consume();
         Ok(Token::Quote)
@@ -80,7 +99,7 @@ impl<'a> Tokenizer<'a> {
     
     fn consume_bool(&mut self) -> Result<Token> {
         self.consume();
-        let str_contents = self.consume_while(|ch| !ch.is_whitespace() && ch != ')' && ch != ']');
+        let str_contents = self.consume_while(|ch| !ch.is_whitespace() && ch != ')' && ch != ']' && ch != '}');
         match str_contents.as_str() {
             "false" => Ok(Token::Bool(false)),
             "true" => Ok(Token::Bool(true)),
@@ -93,13 +112,16 @@ impl<'a> Tokenizer<'a> {
 #[derive(PartialEq, Debug)]
 pub enum Token {
     Bool(bool),
-    Int(i32),
+    Int(i64),
     String(String),
     Symbol(String),
     LeftParen,
     RightParen,
     LeftBracket,
     RightBracket,
+    LeftBrace,
+    RightBrace,
+    HashBrace,  // #{
     Quote
 }
 
@@ -125,6 +147,8 @@ impl<'a> Iterator for Tokenizer<'a> {
             '\'' => self.consume_quote(),
             '(' | ')' => self.consume_paren(),
             '[' | ']' => self.consume_bracket(),
+            '{' | '}' => self.consume_brace(),
+            '#' => self.consume_hash(),
             '"' => self.consume_string(),
             ':' => self.consume_bool(),
             '0'..='9' => self.consume_int(),
@@ -225,8 +249,8 @@ mod lexer_tests {
 
     #[test]
     fn int_overflow() {
-        // i32::MAX is 2147483647, this should overflow
-        let result = tokenize("99999999999");
+        // i64::MAX is 9223372036854775807, this should overflow
+        let result = tokenize("99999999999999999999");
         assert!(result.is_err());
     }
 

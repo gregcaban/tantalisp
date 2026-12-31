@@ -127,6 +127,23 @@ impl RefCountOptimizer {
 
     fn insert_ref_count_instr(&mut self, f: &mut Function) {
         use std::collections::HashMap;
+        use std::collections::HashSet;
+
+        // Function parameters are borrowed from the caller - the caller is
+        // responsible for releasing them. We must NOT insert releases for params.
+        // Similarly, LoadCapture results are borrowed from the closure object -
+        // the closure owns those references and frees them when it's deallocated.
+        // Releasing captures on each call would decrement their refcount every
+        // invocation, causing use-after-free when the closure is called multiple times.
+        let param_ids: HashSet<SsaId> = f.params.iter().map(|p| p.id).collect();
+        let capture_ids: HashSet<SsaId> = f.blocks.iter()
+            .flat_map(|bb| bb.instructions.iter())
+            .filter_map(|i| match i {
+                Instruction::LoadCapture { dest, .. } => Some(dest.id),
+                _ => None,
+            })
+            .collect();
+        let borrowed_ids: HashSet<SsaId> = param_ids.union(&capture_ids).copied().collect();
 
         // Build a lightweight CFG map we can use while mutably iterating
         let cfg: HashMap<BlockId, Vec<BlockId>> = f.blocks.iter()
@@ -138,9 +155,9 @@ impl RefCountOptimizer {
             for (idx, i) in bb.instructions.iter().enumerate() {
                 new_instr.push(i.clone());
                 if matches!(i, Instruction::Phi { .. }) {
-                    // Phi node incoming values shouldn't be released in the merge block 
+                    // Phi node incoming values shouldn't be released in the merge block
                     // as they're only defined in it's source block
-                    // Phi should transfer ownership to Phi result, 
+                    // Phi should transfer ownership to Phi result,
                     // which should be responsible for releasing the underyling value
                     continue;
                 }
@@ -157,6 +174,10 @@ impl RefCountOptimizer {
 
                 for used in i.uses() {
                     if consumed.contains(&used) {
+                        continue;
+                    }
+                    // Never release borrowed values (params + captures)
+                    if borrowed_ids.contains(&used) {
                         continue;
                     }
                     if let Some(ty) = self.type_map.get(&used) {

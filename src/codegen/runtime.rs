@@ -1,4 +1,4 @@
-use std::ptr;
+use std::{alloc::{Layout, alloc, dealloc}, collections::HashMap, mem, ptr, sync::Mutex};
 pub mod garbage_collector;
 
 pub const TAG_INT: u8 = 0;
@@ -7,6 +7,9 @@ pub const TAG_STRING: u8 = 2;
 pub const TAG_LIST: u8 = 3;
 pub const TAG_NIL: u8 = 4;
 pub const TAG_LAMBDA: u8 = 5;
+pub const TAG_VECTOR: u8 = 6;
+pub const TAG_MAP: u8 = 7;
+pub const TAG_SET: u8 = 8;
 
 // ┌─────────────────┐
 // │ LispVal         │
@@ -31,7 +34,50 @@ pub struct LispValLayout {
 #[repr(C)]
 pub struct ConsCellLayout {
     pub(crate) head: *mut LispValLayout,
-    pub(crate) tail: *mut LispValLayout,  // Changed: tail is now a LispVal (list or nil), not raw ConsCell
+    pub(crate) tail: *mut LispValLayout, 
+}
+
+// LispVal { tag: 6, data: ptr → ClosureLayout, refcount: 1 }
+//                               │
+//                               ▼
+//                     ┌──────────────┬───────────────┬─────────┬─────────┐
+//                     │ function_id  │ capture_count │ cap[0]  │ cap[1]  │
+//                     │ (u32)        │ (u32)         │ (*LV)   │ (*LV)   │
+//                     └──────────────┴───────────────┴─────────┴─────────┘
+
+#[repr(C)]
+pub struct ClosureLayout {
+    pub(crate) function_id: u32,
+    captured_count: u32, // number of captured variables 
+    captures: [*mut LispValLayout; 0] // closure env, captured variables 
+}
+
+// index of `captures: [*mut LispValLayout; 0]`` in ClosureLayout, 
+// if you add more fields, make sure to update it or LLVM will generate bad loads
+pub(crate) const CLOSURE_CAPTURES_FIELD_INDEX: u32 = 2;
+
+// Immutable collection wrappers (backed by imbl)
+pub struct TlVector(pub imbl::Vector<*mut LispValLayout>);
+pub struct TlMap(pub imbl::HashMap<MapKey, *mut LispValLayout>);
+pub struct TlSet(pub imbl::HashSet<MapKey>);
+
+// Keys for maps and sets — must be hashable
+#[derive(Clone, Hash, Eq, PartialEq, Debug)]
+pub enum MapKey {
+    Int(i64),
+    Bool(bool),
+    String(String),
+}
+
+// Safety: collection element pointers are managed by refcounting
+unsafe impl Send for TlVector {}
+unsafe impl Send for TlMap {}
+unsafe impl Send for TlSet {}
+
+static RUNTIME_ERROR: Mutex<Option<String>> = Mutex::new(None);
+
+pub fn take_runtime_error() -> Option<String> {
+    RUNTIME_ERROR.lock().unwrap().take()
 }
 
 #[unsafe(no_mangle)]
@@ -44,15 +90,22 @@ pub extern "C" fn runtime_get_var(
       //  eprintln!("runtime_get_var looking up SymbolId: {:?}", symbol_id);
         if let Some(val) = slots.get(symbol_id as usize) {
             let result = *val;
+            if result.is_null() {
+                *RUNTIME_ERROR.lock().unwrap() = Some(
+                    format!("Error: undefined variable, SymbolId: {}!", symbol_id));
+                // return nil (default tag)
+                return alloc_lisp_val();
+            }
             // Increment refcount - caller owns this reference and will decref when done
             lisp_val_incref(result);
           //  eprintln!("  found: {:?}", result);
             result
         } else {
-         //   eprintln!("Not found!");
-            std::ptr::null_mut()
+            *RUNTIME_ERROR.lock().unwrap() = Some(
+                format!("Error: undefined variable, SymbolId: {}!", symbol_id));
+            // return nil (default tag)
+            alloc_lisp_val()
         }
-
     }
 }
 
@@ -77,6 +130,170 @@ pub extern "C" fn runtime_set_var(
             slots.insert(slot_index, value_ptr);
             
             value_ptr
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn runtime_register_fn(table_ptr: *mut std::ffi::c_void, function_id: u32, fn_ptr: *const u8) {
+    unsafe {
+        let function_table = &mut *(table_ptr as *mut Vec<*const u8>);
+        let id = function_id as usize;
+        if id >= function_table.len() {
+            function_table.resize((id+1)*2, ptr::null());
+        }
+        function_table[id] = fn_ptr;
+    }
+}
+
+#[unsafe(no_mangle)] 
+pub extern "C" fn runtime_lookup_fn(table_ptr: *mut std::ffi::c_void, function_id: u32) -> *const u8 {
+    unsafe {
+        let function_table = &mut *(table_ptr as *mut Vec<*const u8>);
+        let id = function_id as usize;
+        if id < function_table.len() {
+            function_table[id]
+        } else {
+            ptr::null()
+        }
+    }
+}
+
+/// Dispatch cache: maps (function_id, arg_type_tags...) → specialized fn_ptr.
+/// Used by runtime_specialize_and_call to cache JIT-compiled specializations.
+pub struct DispatchCache {
+    pub cache: HashMap<(u32, Vec<u8>), *const u8>,
+}
+
+impl DispatchCache {
+    pub fn new() -> Self {
+        Self { cache: HashMap::new() }
+    }
+
+    pub fn lookup(&self, function_id: u32, arg_tags: &[u8]) -> Option<*const u8> {
+        self.cache.get(&(function_id, arg_tags.to_vec())).copied()
+    }
+
+    pub fn insert(&mut self, function_id: u32, arg_tags: Vec<u8>, fn_ptr: *const u8) {
+        self.cache.insert((function_id, arg_tags), fn_ptr);
+    }
+}
+
+/// Opaque handle to the JIT compiler, passed to runtime_specialize_and_call.
+/// Contains raw pointers to compilation infrastructure.
+/// Safety: only valid during JIT execution (set before call, cleared after).
+pub struct JitCompilerHandle {
+    /// Function that performs specialization. Called on dispatch cache miss.
+    /// Args: (handle_ptr, function_id, arg_tags_ptr, arg_count) -> fn_ptr
+    pub specialize_fn: Option<fn(*mut std::ffi::c_void, u32, *const u8, u32) -> *const u8>,
+    /// Opaque pointer to compiler state (CodeGen)
+    pub compiler_ptr: *mut std::ffi::c_void,
+}
+
+/// Runtime function called by JIT'd code for indirect calls.
+/// Reads type tags from boxed args, checks dispatch cache, and either:
+/// - Returns cached specialization (fast path)
+/// - Compiles a new specialization via JitCompilerHandle (slow path)
+/// - Falls back to all-Any function from function table (if no compiler handle)
+///
+/// Returns: result of calling the specialized function
+#[unsafe(no_mangle)]
+pub extern "C" fn runtime_specialize_and_call(
+    dispatch_cache_ptr: *mut std::ffi::c_void,
+    fn_table_ptr: *mut std::ffi::c_void,
+    compiler_handle_ptr: *mut std::ffi::c_void,
+    closure_ptr: *mut std::ffi::c_void, // ClosureLayout ptr (env for callee)
+    function_id: u32,
+    args: *const *mut LispValLayout,
+    arg_count: u32,
+) -> *mut LispValLayout {
+    unsafe {
+        let dispatch_cache = &mut *(dispatch_cache_ptr as *mut DispatchCache);
+        let count = arg_count as usize;
+
+        // Read type tags from boxed args
+        let mut arg_tags = Vec::with_capacity(count);
+        for i in 0..count {
+            let arg = *args.add(i);
+            arg_tags.push((*arg).tag);
+        }
+
+        // Check dispatch cache
+        let fn_ptr = if let Some(cached) = dispatch_cache.lookup(function_id, &arg_tags) {
+            cached
+        } else {
+            // Try to compile via JitCompilerHandle
+            let handle = &*(compiler_handle_ptr as *const JitCompilerHandle);
+            let new_fn_ptr = if let Some(specialize) = handle.specialize_fn {
+                let ptr = specialize(
+                    handle.compiler_ptr,
+                    function_id,
+                    arg_tags.as_ptr(),
+                    arg_count,
+                );
+                if !ptr.is_null() { ptr } else {
+                    runtime_lookup_fn(fn_table_ptr, function_id)
+                }
+            } else {
+                // No compiler handle, fall back to all-Any from function table
+                runtime_lookup_fn(fn_table_ptr, function_id)
+            };
+            // Cache the result for future calls with the same type signature
+            if !new_fn_ptr.is_null() {
+                dispatch_cache.insert(function_id, arg_tags, new_fn_ptr);
+            }
+            new_fn_ptr
+        };
+
+        if fn_ptr.is_null() {
+            *RUNTIME_ERROR.lock().unwrap() = Some(
+                format!("runtime_specialize_and_call: no function found for function_id={}", function_id));
+            return alloc_lisp_val();
+        }
+
+        // Build arg array: [closure_ptr, arg0, arg1, ...]
+        // The function expects (env, args...) with all-ptr ABI
+        let total_args = 1 + count;
+        let mut call_args: Vec<*mut LispValLayout> = Vec::with_capacity(total_args);
+        call_args.push(closure_ptr as *mut LispValLayout); // env
+        for i in 0..count {
+            call_args.push(*args.add(i));
+        }
+
+        // Call the function pointer
+        // The function has signature: fn(ptr, ptr, ...) -> ptr (all-Any ABI with env)
+        // We use a trampoline approach based on arg count
+        match count {
+            0 => {
+                let f: extern "C" fn(*mut LispValLayout) -> *mut LispValLayout =
+                    mem::transmute(fn_ptr);
+                f(call_args[0])
+            }
+            1 => {
+                let f: extern "C" fn(*mut LispValLayout, *mut LispValLayout) -> *mut LispValLayout =
+                    mem::transmute(fn_ptr);
+                f(call_args[0], call_args[1])
+            }
+            2 => {
+                let f: extern "C" fn(*mut LispValLayout, *mut LispValLayout, *mut LispValLayout) -> *mut LispValLayout =
+                    mem::transmute(fn_ptr);
+                f(call_args[0], call_args[1], call_args[2])
+            }
+            3 => {
+                let f: extern "C" fn(*mut LispValLayout, *mut LispValLayout, *mut LispValLayout, *mut LispValLayout) -> *mut LispValLayout =
+                    mem::transmute(fn_ptr);
+                f(call_args[0], call_args[1], call_args[2], call_args[3])
+            }
+            4 => {
+                let f: extern "C" fn(*mut LispValLayout, *mut LispValLayout, *mut LispValLayout, *mut LispValLayout, *mut LispValLayout) -> *mut LispValLayout =
+                    mem::transmute(fn_ptr);
+                f(call_args[0], call_args[1], call_args[2], call_args[3], call_args[4])
+            }
+            _ => {
+                *RUNTIME_ERROR.lock().unwrap() = Some(
+                    format!("runtime_specialize_and_call: unsupported arg_count={}", arg_count));
+                alloc_lisp_val()
+            }
+        }
     }
 }
 
@@ -133,6 +350,1037 @@ pub extern "C" fn alloc_string(len: u64) -> *mut u8 {
     ptr
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn alloc_closure(function_id: u32, captured_count: u32) -> *mut LispValLayout {
+    let count = captured_count as usize;
+    let obj_layout  = closure_layout(count);
+    let obj_ptr = unsafe { alloc(obj_layout) as *mut ClosureLayout };
+
+    unsafe {
+        (*obj_ptr).function_id = function_id;
+        (*obj_ptr).captured_count = captured_count;
+        ptr::write_bytes((*obj_ptr).captures.as_mut_ptr(), 0, count); // zero out the flat the captures array memory
+    }
+
+    let lisp_val = alloc_lisp_val();
+    unsafe {
+        (*lisp_val).tag = TAG_LAMBDA;
+        (*lisp_val).data = obj_ptr as i64;
+    }
+
+    lisp_val
+}
+
+// ============================================================================
+// Vector runtime FFI
+// ============================================================================
+
+#[unsafe(no_mangle)]
+pub extern "C" fn runtime_vector_new(elements: *const *mut LispValLayout, count: u64) -> *mut LispValLayout {
+    let mut vec = imbl::Vector::new();
+    for i in 0..count as usize {
+        let elem = unsafe { *elements.add(i) };
+        lisp_val_incref(elem);
+        vec.push_back(elem);
+    }
+    let tl_vec = Box::new(TlVector(vec));
+    let lisp_val = alloc_lisp_val();
+    unsafe {
+        (*lisp_val).tag = TAG_VECTOR;
+        (*lisp_val).data = Box::into_raw(tl_vec) as i64;
+    }
+    lisp_val
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn runtime_vector_get(vec_ptr: *mut LispValLayout, index: i64) -> *mut LispValLayout {
+    unsafe {
+        let tl_vec = &*((*vec_ptr).data as *const TlVector);
+        match tl_vec.0.get(index as usize) {
+            Some(&elem) => {
+                lisp_val_incref(elem);
+                elem
+            }
+            None => alloc_lisp_val() // nil for out of bounds
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn runtime_vector_set(vec_ptr: *mut LispValLayout, index: i64, val: *mut LispValLayout) -> *mut LispValLayout {
+    unsafe {
+        let tl_vec = &*((*vec_ptr).data as *const TlVector);
+        let mut new_vec = tl_vec.0.clone();
+        let idx = index as usize;
+        if idx < new_vec.len() {
+            // Decref old element, incref new
+            let old = new_vec[idx];
+            lisp_val_decref(old);
+            lisp_val_incref(val);
+            new_vec[idx] = val;
+        }
+        let result = Box::new(TlVector(new_vec));
+        let lisp_val = alloc_lisp_val();
+        (*lisp_val).tag = TAG_VECTOR;
+        (*lisp_val).data = Box::into_raw(result) as i64;
+        lisp_val
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn runtime_vector_len(vec_ptr: *mut LispValLayout) -> i64 {
+    unsafe {
+        let tl_vec = &*((*vec_ptr).data as *const TlVector);
+        tl_vec.0.len() as i64
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn runtime_vector_push(vec_ptr: *mut LispValLayout, val: *mut LispValLayout) -> *mut LispValLayout {
+    unsafe {
+        let tl_vec = &*((*vec_ptr).data as *const TlVector);
+        let mut new_vec = tl_vec.0.clone();
+        lisp_val_incref(val);
+        new_vec.push_back(val);
+        let result = Box::new(TlVector(new_vec));
+        let lisp_val = alloc_lisp_val();
+        (*lisp_val).tag = TAG_VECTOR;
+        (*lisp_val).data = Box::into_raw(result) as i64;
+        lisp_val
+    }
+}
+
+// ============================================================================
+// Map runtime FFI
+// ============================================================================
+
+/// Extract a MapKey from a LispVal. Returns None for unhashable types (lambdas, lists, etc).
+fn lisp_val_to_map_key(val: *mut LispValLayout) -> Option<MapKey> {
+    unsafe {
+        match (*val).tag {
+            TAG_INT => Some(MapKey::Int((*val).data)),
+            TAG_BOOL => Some(MapKey::Bool((*val).data != 0)),
+            TAG_STRING => {
+                let str_ptr = (*val).data as *const i8;
+                if str_ptr.is_null() { return None; }
+                let c_str = std::ffi::CStr::from_ptr(str_ptr);
+                Some(MapKey::String(c_str.to_string_lossy().into_owned()))
+            }
+            _ => None
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn runtime_map_new(keys: *const *mut LispValLayout, vals: *const *mut LispValLayout, count: u64) -> *mut LispValLayout {
+    let mut map = imbl::HashMap::new();
+    for i in 0..count as usize {
+        unsafe {
+            let key_val = *keys.add(i);
+            let val = *vals.add(i);
+            if let Some(key) = lisp_val_to_map_key(key_val) {
+                lisp_val_incref(val);
+                map.insert(key, val);
+            }
+        }
+    }
+    let tl_map = Box::new(TlMap(map));
+    let lisp_val = alloc_lisp_val();
+    unsafe {
+        (*lisp_val).tag = TAG_MAP;
+        (*lisp_val).data = Box::into_raw(tl_map) as i64;
+    }
+    lisp_val
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn runtime_map_get(map_ptr: *mut LispValLayout, key_ptr: *mut LispValLayout) -> *mut LispValLayout {
+    unsafe {
+        let tl_map = &*((*map_ptr).data as *const TlMap);
+        if let Some(key) = lisp_val_to_map_key(key_ptr) {
+            match tl_map.0.get(&key) {
+                Some(&val) => {
+                    lisp_val_incref(val);
+                    val
+                }
+                None => alloc_lisp_val() // nil
+            }
+        } else {
+            alloc_lisp_val() // nil for unhashable keys
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn runtime_map_assoc(map_ptr: *mut LispValLayout, key_ptr: *mut LispValLayout, val: *mut LispValLayout) -> *mut LispValLayout {
+    unsafe {
+        let tl_map = &*((*map_ptr).data as *const TlMap);
+        let mut new_map = tl_map.0.clone();
+        if let Some(key) = lisp_val_to_map_key(key_ptr) {
+            // Decref old value if key existed
+            if let Some(&old_val) = new_map.get(&key) {
+                lisp_val_decref(old_val);
+            }
+            lisp_val_incref(val);
+            new_map.insert(key, val);
+        }
+        let result = Box::new(TlMap(new_map));
+        let lisp_val = alloc_lisp_val();
+        (*lisp_val).tag = TAG_MAP;
+        (*lisp_val).data = Box::into_raw(result) as i64;
+        lisp_val
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn runtime_map_dissoc(map_ptr: *mut LispValLayout, key_ptr: *mut LispValLayout) -> *mut LispValLayout {
+    unsafe {
+        let tl_map = &*((*map_ptr).data as *const TlMap);
+        let mut new_map = tl_map.0.clone();
+        if let Some(key) = lisp_val_to_map_key(key_ptr) {
+            if let Some(&old_val) = new_map.get(&key) {
+                lisp_val_decref(old_val);
+            }
+            new_map.remove(&key);
+        }
+        let result = Box::new(TlMap(new_map));
+        let lisp_val = alloc_lisp_val();
+        (*lisp_val).tag = TAG_MAP;
+        (*lisp_val).data = Box::into_raw(result) as i64;
+        lisp_val
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn runtime_map_contains(map_ptr: *mut LispValLayout, key_ptr: *mut LispValLayout) -> *mut LispValLayout {
+    unsafe {
+        let tl_map = &*((*map_ptr).data as *const TlMap);
+        let contains = if let Some(key) = lisp_val_to_map_key(key_ptr) {
+            tl_map.0.contains_key(&key)
+        } else {
+            false
+        };
+        let lisp_val = alloc_lisp_val();
+        (*lisp_val).tag = TAG_BOOL;
+        (*lisp_val).data = contains as i64;
+        lisp_val
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn runtime_map_len(map_ptr: *mut LispValLayout) -> i64 {
+    unsafe {
+        let tl_map = &*((*map_ptr).data as *const TlMap);
+        tl_map.0.len() as i64
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn runtime_map_keys(map_ptr: *mut LispValLayout) -> *mut LispValLayout {
+    unsafe {
+        let tl_map = &*((*map_ptr).data as *const TlMap);
+        // Build a list of keys
+        let key_vals: Vec<*mut LispValLayout> = tl_map.0.keys().map(|k| map_key_to_lisp_val(k)).collect();
+        build_list_from_elements(&key_vals)
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn runtime_map_vals(map_ptr: *mut LispValLayout) -> *mut LispValLayout {
+    unsafe {
+        let tl_map = &*((*map_ptr).data as *const TlMap);
+        let val_ptrs: Vec<*mut LispValLayout> = tl_map.0.values().map(|&v| { lisp_val_incref(v); v }).collect();
+        build_list_from_elements(&val_ptrs)
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn runtime_map_merge(map1_ptr: *mut LispValLayout, map2_ptr: *mut LispValLayout) -> *mut LispValLayout {
+    unsafe {
+        let tl_map1 = &*((*map1_ptr).data as *const TlMap);
+        let tl_map2 = &*((*map2_ptr).data as *const TlMap);
+        let mut merged = tl_map1.0.clone();
+        for (k, &v) in tl_map2.0.iter() {
+            lisp_val_incref(v);
+            if let Some(&old) = merged.get(k) {
+                lisp_val_decref(old);
+            }
+            merged.insert(k.clone(), v);
+        }
+        let result = Box::new(TlMap(merged));
+        let lisp_val = alloc_lisp_val();
+        (*lisp_val).tag = TAG_MAP;
+        (*lisp_val).data = Box::into_raw(result) as i64;
+        lisp_val
+    }
+}
+
+// ============================================================================
+// Set runtime FFI
+// ============================================================================
+
+#[unsafe(no_mangle)]
+pub extern "C" fn runtime_set_new(elements: *const *mut LispValLayout, count: u64) -> *mut LispValLayout {
+    let mut set = imbl::HashSet::new();
+    for i in 0..count as usize {
+        let elem = unsafe { *elements.add(i) };
+        if let Some(key) = lisp_val_to_map_key(elem) {
+            set.insert(key);
+        }
+    }
+    let tl_set = Box::new(TlSet(set));
+    let lisp_val = alloc_lisp_val();
+    unsafe {
+        (*lisp_val).tag = TAG_SET;
+        (*lisp_val).data = Box::into_raw(tl_set) as i64;
+    }
+    lisp_val
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn runtime_set_contains(set_ptr: *mut LispValLayout, key_ptr: *mut LispValLayout) -> *mut LispValLayout {
+    unsafe {
+        let tl_set = &*((*set_ptr).data as *const TlSet);
+        let contains = if let Some(key) = lisp_val_to_map_key(key_ptr) {
+            tl_set.0.contains(&key)
+        } else {
+            false
+        };
+        let lisp_val = alloc_lisp_val();
+        (*lisp_val).tag = TAG_BOOL;
+        (*lisp_val).data = contains as i64;
+        lisp_val
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn runtime_set_add(set_ptr: *mut LispValLayout, val: *mut LispValLayout) -> *mut LispValLayout {
+    unsafe {
+        let tl_set = &*((*set_ptr).data as *const TlSet);
+        let mut new_set = tl_set.0.clone();
+        if let Some(key) = lisp_val_to_map_key(val) {
+            new_set.insert(key);
+        }
+        let result = Box::new(TlSet(new_set));
+        let lisp_val = alloc_lisp_val();
+        (*lisp_val).tag = TAG_SET;
+        (*lisp_val).data = Box::into_raw(result) as i64;
+        lisp_val
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn runtime_set_remove(set_ptr: *mut LispValLayout, val: *mut LispValLayout) -> *mut LispValLayout {
+    unsafe {
+        let tl_set = &*((*set_ptr).data as *const TlSet);
+        let mut new_set = tl_set.0.clone();
+        if let Some(key) = lisp_val_to_map_key(val) {
+            new_set.remove(&key);
+        }
+        let result = Box::new(TlSet(new_set));
+        let lisp_val = alloc_lisp_val();
+        (*lisp_val).tag = TAG_SET;
+        (*lisp_val).data = Box::into_raw(result) as i64;
+        lisp_val
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn runtime_set_union(set1_ptr: *mut LispValLayout, set2_ptr: *mut LispValLayout) -> *mut LispValLayout {
+    unsafe {
+        let tl_set1 = &*((*set1_ptr).data as *const TlSet);
+        let tl_set2 = &*((*set2_ptr).data as *const TlSet);
+        let result = Box::new(TlSet(tl_set1.0.clone().union(tl_set2.0.clone())));
+        let lisp_val = alloc_lisp_val();
+        (*lisp_val).tag = TAG_SET;
+        (*lisp_val).data = Box::into_raw(result) as i64;
+        lisp_val
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn runtime_set_intersection(set1_ptr: *mut LispValLayout, set2_ptr: *mut LispValLayout) -> *mut LispValLayout {
+    unsafe {
+        let tl_set1 = &*((*set1_ptr).data as *const TlSet);
+        let tl_set2 = &*((*set2_ptr).data as *const TlSet);
+        let result = Box::new(TlSet(tl_set1.0.clone().intersection(tl_set2.0.clone())));
+        let lisp_val = alloc_lisp_val();
+        (*lisp_val).tag = TAG_SET;
+        (*lisp_val).data = Box::into_raw(result) as i64;
+        lisp_val
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn runtime_set_difference(set1_ptr: *mut LispValLayout, set2_ptr: *mut LispValLayout) -> *mut LispValLayout {
+    unsafe {
+        let tl_set1 = &*((*set1_ptr).data as *const TlSet);
+        let tl_set2 = &*((*set2_ptr).data as *const TlSet);
+        let result = Box::new(TlSet(tl_set1.0.clone().relative_complement(tl_set2.0.clone())));
+        let lisp_val = alloc_lisp_val();
+        (*lisp_val).tag = TAG_SET;
+        (*lisp_val).data = Box::into_raw(result) as i64;
+        lisp_val
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn runtime_set_len(set_ptr: *mut LispValLayout) -> i64 {
+    unsafe {
+        let tl_set = &*((*set_ptr).data as *const TlSet);
+        tl_set.0.len() as i64
+    }
+}
+
+// ============================================================================
+// Polymorphic collection operations (runtime tag dispatch)
+// ============================================================================
+
+/// count: returns element count for any collection or string
+#[unsafe(no_mangle)]
+pub extern "C" fn runtime_poly_count(coll: *mut LispValLayout) -> *mut LispValLayout {
+    let len = unsafe {
+        match (*coll).tag {
+            TAG_NIL => 0i64,
+            TAG_LIST => {
+                let mut count = 0i64;
+                let mut cur = coll;
+                while (*cur).tag == TAG_LIST {
+                    count += 1;
+                    let cell = (*cur).data as *mut ConsCellLayout;
+                    cur = (*cell).tail;
+                }
+                count
+            }
+            TAG_VECTOR => {
+                let tl_vec = &*((*coll).data as *const TlVector);
+                tl_vec.0.len() as i64
+            }
+            TAG_MAP => {
+                let tl_map = &*((*coll).data as *const TlMap);
+                tl_map.0.len() as i64
+            }
+            TAG_SET => {
+                let tl_set = &*((*coll).data as *const TlSet);
+                tl_set.0.len() as i64
+            }
+            TAG_STRING => {
+                let cstr = (*coll).data as *const i8;
+                {
+                    let mut len = 0i64;
+                    let mut p = cstr;
+                    while *p != 0 { len += 1; p = p.add(1); }
+                    len
+                }
+            }
+            _ => 0,
+        }
+    };
+    lisp_val_decref(coll);
+    let result = alloc_lisp_val();
+    unsafe {
+        (*result).tag = TAG_INT;
+        (*result).data = len;
+    }
+    result
+}
+
+/// first: returns first element or nil
+#[unsafe(no_mangle)]
+pub extern "C" fn runtime_poly_first(coll: *mut LispValLayout) -> *mut LispValLayout {
+    let result = unsafe {
+        match (*coll).tag {
+            TAG_NIL => alloc_lisp_val(), // nil
+            TAG_LIST => {
+                let cell = (*coll).data as *mut ConsCellLayout;
+                let head = (*cell).head;
+                lisp_val_incref(head);
+                head
+            }
+            TAG_VECTOR => {
+                let tl_vec = &*((*coll).data as *const TlVector);
+                match tl_vec.0.get(0) {
+                    Some(&elem) => { lisp_val_incref(elem); elem }
+                    None => alloc_lisp_val(), // nil
+                }
+            }
+            TAG_MAP => {
+                let tl_map = &*((*coll).data as *const TlMap);
+                match tl_map.0.iter().next() {
+                    Some((k, &v)) => {
+                        // Return [key value] vector
+                        let key_val = map_key_to_lisp_val(k);
+                        let mut vec = imbl::Vector::new();
+                        vec.push_back(key_val);
+                        lisp_val_incref(v);
+                        vec.push_back(v);
+                        let tl_vec = Box::new(TlVector(vec));
+                        let result = alloc_lisp_val();
+                        (*result).tag = TAG_VECTOR;
+                        (*result).data = Box::into_raw(tl_vec) as i64;
+                        result
+                    }
+                    None => alloc_lisp_val(),
+                }
+            }
+            TAG_SET => {
+                let tl_set = &*((*coll).data as *const TlSet);
+                match tl_set.0.iter().next() {
+                    Some(k) => map_key_to_lisp_val(k),
+                    None => alloc_lisp_val(),
+                }
+            }
+            _ => alloc_lisp_val(),
+        }
+    };
+    lisp_val_decref(coll);
+    result
+}
+
+/// rest: returns remaining elements as a list, or nil if empty/single
+#[unsafe(no_mangle)]
+pub extern "C" fn runtime_poly_rest(coll: *mut LispValLayout) -> *mut LispValLayout {
+    let result = unsafe {
+        match (*coll).tag {
+            TAG_NIL => alloc_lisp_val(),
+            TAG_LIST => {
+                let cell = (*coll).data as *mut ConsCellLayout;
+                let tail = (*cell).tail;
+                lisp_val_incref(tail);
+                tail
+            }
+            TAG_VECTOR => {
+                let tl_vec = &*((*coll).data as *const TlVector);
+                if tl_vec.0.len() <= 1 {
+                    alloc_lisp_val() // nil
+                } else {
+                    // Build cons list from elements 1..n
+                    let elems: Vec<*mut LispValLayout> = tl_vec.0.iter()
+                        .skip(1)
+                        .map(|&e| { lisp_val_incref(e); e })
+                        .collect();
+                    build_list_from_elements(&elems)
+                }
+            }
+            TAG_MAP => {
+                let tl_map = &*((*coll).data as *const TlMap);
+                let entries: Vec<*mut LispValLayout> = tl_map.0.iter()
+                    .skip(1)
+                    .map(|(k, &v)| {
+                        let key_val = map_key_to_lisp_val(k);
+                        lisp_val_incref(v);
+                        let mut vec = imbl::Vector::new();
+                        vec.push_back(key_val);
+                        vec.push_back(v);
+                        let tl_vec = Box::new(TlVector(vec));
+                        let entry = alloc_lisp_val();
+                        (*entry).tag = TAG_VECTOR;
+                        (*entry).data = Box::into_raw(tl_vec) as i64;
+                        entry
+                    })
+                    .collect();
+                if entries.is_empty() {
+                    alloc_lisp_val()
+                } else {
+                    build_list_from_elements(&entries)
+                }
+            }
+            TAG_SET => {
+                let tl_set = &*((*coll).data as *const TlSet);
+                let elems: Vec<*mut LispValLayout> = tl_set.0.iter()
+                    .skip(1)
+                    .map(|k| map_key_to_lisp_val(k))
+                    .collect();
+                if elems.is_empty() {
+                    alloc_lisp_val()
+                } else {
+                    build_list_from_elements(&elems)
+                }
+            }
+            _ => alloc_lisp_val(),
+        }
+    };
+    lisp_val_decref(coll);
+    result
+}
+
+/// seq: convert collection to list, or nil if empty
+#[unsafe(no_mangle)]
+pub extern "C" fn runtime_poly_seq(coll: *mut LispValLayout) -> *mut LispValLayout {
+    let result = unsafe {
+        match (*coll).tag {
+            TAG_NIL => alloc_lisp_val(),
+            TAG_LIST => {
+                // List is already a seq; return it (or nil if empty)
+                lisp_val_incref(coll);
+                coll
+            }
+            TAG_VECTOR => {
+                let tl_vec = &*((*coll).data as *const TlVector);
+                if tl_vec.0.is_empty() {
+                    alloc_lisp_val()
+                } else {
+                    let elems: Vec<*mut LispValLayout> = tl_vec.0.iter()
+                        .map(|&e| { lisp_val_incref(e); e })
+                        .collect();
+                    build_list_from_elements(&elems)
+                }
+            }
+            TAG_MAP => {
+                let tl_map = &*((*coll).data as *const TlMap);
+                if tl_map.0.is_empty() {
+                    alloc_lisp_val()
+                } else {
+                    let entries: Vec<*mut LispValLayout> = tl_map.0.iter()
+                        .map(|(k, &v)| {
+                            let key_val = map_key_to_lisp_val(k);
+                            lisp_val_incref(v);
+                            let mut vec = imbl::Vector::new();
+                            vec.push_back(key_val);
+                            vec.push_back(v);
+                            let tl_vec = Box::new(TlVector(vec));
+                            let entry = alloc_lisp_val();
+                            (*entry).tag = TAG_VECTOR;
+                            (*entry).data = Box::into_raw(tl_vec) as i64;
+                            entry
+                        })
+                        .collect();
+                    build_list_from_elements(&entries)
+                }
+            }
+            TAG_SET => {
+                let tl_set = &*((*coll).data as *const TlSet);
+                if tl_set.0.is_empty() {
+                    alloc_lisp_val()
+                } else {
+                    let elems: Vec<*mut LispValLayout> = tl_set.0.iter()
+                        .map(|k| map_key_to_lisp_val(k))
+                        .collect();
+                    build_list_from_elements(&elems)
+                }
+            }
+            _ => alloc_lisp_val(),
+        }
+    };
+    lisp_val_decref(coll);
+    result
+}
+
+/// get: retrieve by key/index, nil if not found
+#[unsafe(no_mangle)]
+pub extern "C" fn runtime_poly_get(coll: *mut LispValLayout, key: *mut LispValLayout) -> *mut LispValLayout {
+    let result = unsafe {
+        match (*coll).tag {
+            TAG_VECTOR => {
+                if (*key).tag == TAG_INT {
+                    let idx = (*key).data;
+                    let tl_vec = &*((*coll).data as *const TlVector);
+                    match tl_vec.0.get(idx as usize) {
+                        Some(&elem) => { lisp_val_incref(elem); elem }
+                        None => alloc_lisp_val(),
+                    }
+                } else {
+                    alloc_lisp_val()
+                }
+            }
+            TAG_MAP => {
+                if let Some(map_key) = lisp_val_to_map_key(key) {
+                    let tl_map = &*((*coll).data as *const TlMap);
+                    match tl_map.0.get(&map_key) {
+                        Some(&val) => { lisp_val_incref(val); val }
+                        None => alloc_lisp_val(),
+                    }
+                } else {
+                    alloc_lisp_val()
+                }
+            }
+            TAG_SET => {
+                if let Some(map_key) = lisp_val_to_map_key(key) {
+                    let tl_set = &*((*coll).data as *const TlSet);
+                    if tl_set.0.contains(&map_key) {
+                        // Return the element itself (like Clojure)
+                        map_key_to_lisp_val(&map_key)
+                    } else {
+                        alloc_lisp_val()
+                    }
+                } else {
+                    alloc_lisp_val()
+                }
+            }
+            _ => alloc_lisp_val(),
+        }
+    };
+    lisp_val_decref(coll);
+    lisp_val_decref(key);
+    result
+}
+
+/// nth: retrieve by numeric index (list + vector)
+#[unsafe(no_mangle)]
+pub extern "C" fn runtime_poly_nth(coll: *mut LispValLayout, index: *mut LispValLayout) -> *mut LispValLayout {
+    let idx = unsafe { (*index).data } as usize;
+    let result = unsafe {
+        match (*coll).tag {
+            TAG_VECTOR => {
+                let tl_vec = &*((*coll).data as *const TlVector);
+                match tl_vec.0.get(idx) {
+                    Some(&elem) => { lisp_val_incref(elem); elem }
+                    None => alloc_lisp_val(),
+                }
+            }
+            TAG_LIST => {
+                let mut cur = coll;
+                for _ in 0..idx {
+                    if (*cur).tag != TAG_LIST { return { lisp_val_decref(coll); lisp_val_decref(index); alloc_lisp_val() }; }
+                    let cell = (*cur).data as *mut ConsCellLayout;
+                    cur = (*cell).tail;
+                }
+                if (*cur).tag == TAG_LIST {
+                    let cell = (*cur).data as *mut ConsCellLayout;
+                    let head = (*cell).head;
+                    lisp_val_incref(head);
+                    head
+                } else {
+                    alloc_lisp_val()
+                }
+            }
+            _ => alloc_lisp_val(),
+        }
+    };
+    lisp_val_decref(coll);
+    lisp_val_decref(index);
+    result
+}
+
+/// conj: type-aware add — prepend for lists, append for vectors, add for sets, assoc pair for maps
+#[unsafe(no_mangle)]
+pub extern "C" fn runtime_poly_conj(coll: *mut LispValLayout, elem: *mut LispValLayout) -> *mut LispValLayout {
+    let result = unsafe {
+        match (*coll).tag {
+            TAG_NIL => {
+                // (conj nil x) → (x) — single element list
+                let cell = alloc_cons_cell();
+                lisp_val_incref(elem);
+                (*cell).head = elem;
+                (*cell).tail = alloc_lisp_val(); // nil
+                let result = alloc_lisp_val();
+                (*result).tag = TAG_LIST;
+                (*result).data = cell as i64;
+                result
+            }
+            TAG_LIST => {
+                // Prepend
+                let cell = alloc_cons_cell();
+                lisp_val_incref(elem);
+                (*cell).head = elem;
+                lisp_val_incref(coll);
+                (*cell).tail = coll;
+                let result = alloc_lisp_val();
+                (*result).tag = TAG_LIST;
+                (*result).data = cell as i64;
+                result
+            }
+            TAG_VECTOR => {
+                // Append
+                let tl_vec = &*((*coll).data as *const TlVector);
+                let mut new_vec = tl_vec.0.clone();
+                lisp_val_incref(elem);
+                new_vec.push_back(elem);
+                let tl = Box::new(TlVector(new_vec));
+                let result = alloc_lisp_val();
+                (*result).tag = TAG_VECTOR;
+                (*result).data = Box::into_raw(tl) as i64;
+                result
+            }
+            TAG_SET => {
+                if let Some(map_key) = lisp_val_to_map_key(elem) {
+                    let tl_set = &*((*coll).data as *const TlSet);
+                    let mut new_set = tl_set.0.clone();
+                    new_set.insert(map_key);
+                    let tl = Box::new(TlSet(new_set));
+                    let result = alloc_lisp_val();
+                    (*result).tag = TAG_SET;
+                    (*result).data = Box::into_raw(tl) as i64;
+                    result
+                } else {
+                    lisp_val_incref(coll);
+                    coll
+                }
+            }
+            TAG_MAP => {
+                // elem should be a [key value] vector
+                if (*elem).tag == TAG_VECTOR {
+                    let pair_vec = &*((*elem).data as *const TlVector);
+                    if pair_vec.0.len() == 2 {
+                        let k = *pair_vec.0.get(0).unwrap();
+                        let v = *pair_vec.0.get(1).unwrap();
+                        if let Some(map_key) = lisp_val_to_map_key(k) {
+                            let tl_map = &*((*coll).data as *const TlMap);
+                            let mut new_map = tl_map.0.clone();
+                            lisp_val_incref(v);
+                            new_map.insert(map_key, v);
+                            let tl = Box::new(TlMap(new_map));
+                            let result = alloc_lisp_val();
+                            (*result).tag = TAG_MAP;
+                            (*result).data = Box::into_raw(tl) as i64;
+                            result
+                        } else {
+                            lisp_val_incref(coll);
+                            coll
+                        }
+                    } else {
+                        lisp_val_incref(coll);
+                        coll
+                    }
+                } else {
+                    lisp_val_incref(coll);
+                    coll
+                }
+            }
+            _ => alloc_lisp_val(),
+        }
+    };
+    lisp_val_decref(coll);
+    lisp_val_decref(elem);
+    result
+}
+
+/// assoc: set by key/index → returns same collection type
+#[unsafe(no_mangle)]
+pub extern "C" fn runtime_poly_assoc(coll: *mut LispValLayout, key: *mut LispValLayout, val: *mut LispValLayout) -> *mut LispValLayout {
+    let result = unsafe {
+        match (*coll).tag {
+            TAG_VECTOR => {
+                if (*key).tag == TAG_INT {
+                    let idx = (*key).data as usize;
+                    let tl_vec = &*((*coll).data as *const TlVector);
+                    if idx < tl_vec.0.len() {
+                        let mut new_vec = tl_vec.0.clone();
+                        let old = new_vec[idx];
+                        lisp_val_incref(val);
+                        new_vec[idx] = val;
+                        lisp_val_decref(old);
+                        let tl = Box::new(TlVector(new_vec));
+                        let result = alloc_lisp_val();
+                        (*result).tag = TAG_VECTOR;
+                        (*result).data = Box::into_raw(tl) as i64;
+                        result
+                    } else {
+                        lisp_val_incref(coll);
+                        coll // index out of bounds, return unchanged
+                    }
+                } else {
+                    lisp_val_incref(coll);
+                    coll
+                }
+            }
+            TAG_MAP => {
+                if let Some(map_key) = lisp_val_to_map_key(key) {
+                    let tl_map = &*((*coll).data as *const TlMap);
+                    let mut new_map = tl_map.0.clone();
+                    lisp_val_incref(val);
+                    new_map.insert(map_key, val);
+                    let tl = Box::new(TlMap(new_map));
+                    let result = alloc_lisp_val();
+                    (*result).tag = TAG_MAP;
+                    (*result).data = Box::into_raw(tl) as i64;
+                    result
+                } else {
+                    lisp_val_incref(coll);
+                    coll
+                }
+            }
+            _ => {
+                lisp_val_incref(coll);
+                coll // unsupported, return unchanged
+            }
+        }
+    };
+    lisp_val_decref(coll);
+    lisp_val_decref(key);
+    lisp_val_decref(val);
+    result
+}
+
+/// contains?: membership/key check → returns boxed bool
+#[unsafe(no_mangle)]
+pub extern "C" fn runtime_poly_contains(coll: *mut LispValLayout, key: *mut LispValLayout) -> *mut LispValLayout {
+    let found = unsafe {
+        match (*coll).tag {
+            TAG_VECTOR => {
+                if (*key).tag == TAG_INT {
+                    let idx = (*key).data as usize;
+                    let tl_vec = &*((*coll).data as *const TlVector);
+                    idx < tl_vec.0.len()
+                } else {
+                    false
+                }
+            }
+            TAG_MAP => {
+                if let Some(map_key) = lisp_val_to_map_key(key) {
+                    let tl_map = &*((*coll).data as *const TlMap);
+                    tl_map.0.contains_key(&map_key)
+                } else {
+                    false
+                }
+            }
+            TAG_SET => {
+                if let Some(map_key) = lisp_val_to_map_key(key) {
+                    let tl_set = &*((*coll).data as *const TlSet);
+                    tl_set.0.contains(&map_key)
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
+    };
+    lisp_val_decref(coll);
+    lisp_val_decref(key);
+    let result = alloc_lisp_val();
+    unsafe {
+        (*result).tag = TAG_BOOL;
+        (*result).data = if found { 1 } else { 0 };
+    }
+    result
+}
+
+/// empty?: is collection empty → returns boxed bool
+#[unsafe(no_mangle)]
+pub extern "C" fn runtime_poly_empty_q(coll: *mut LispValLayout) -> *mut LispValLayout {
+    let empty = unsafe {
+        match (*coll).tag {
+            TAG_NIL => true,
+            TAG_LIST => false, // TAG_LIST always has at least one element
+            TAG_VECTOR => {
+                let tl_vec = &*((*coll).data as *const TlVector);
+                tl_vec.0.is_empty()
+            }
+            TAG_MAP => {
+                let tl_map = &*((*coll).data as *const TlMap);
+                tl_map.0.is_empty()
+            }
+            TAG_SET => {
+                let tl_set = &*((*coll).data as *const TlSet);
+                tl_set.0.is_empty()
+            }
+            TAG_STRING => {
+                let cstr = (*coll).data as *const i8;
+                *cstr == 0
+            }
+            _ => true,
+        }
+    };
+    lisp_val_decref(coll);
+    let result = alloc_lisp_val();
+    unsafe {
+        (*result).tag = TAG_BOOL;
+        (*result).data = if empty { 1 } else { 0 };
+    }
+    result
+}
+
+// ============================================================================
+// Helpers
+// ============================================================================
+
+fn map_key_to_lisp_val(key: &MapKey) -> *mut LispValLayout {
+    let lisp_val = alloc_lisp_val();
+    unsafe {
+        match key {
+            MapKey::Int(i) => {
+                (*lisp_val).tag = TAG_INT;
+                (*lisp_val).data = *i;
+            }
+            MapKey::Bool(b) => {
+                (*lisp_val).tag = TAG_BOOL;
+                (*lisp_val).data = *b as i64;
+            }
+            MapKey::String(s) => {
+                (*lisp_val).tag = TAG_STRING;
+                let c_str = std::ffi::CString::new(s.as_str()).unwrap();
+                (*lisp_val).data = c_str.into_raw() as i64;
+            }
+        }
+    }
+    lisp_val
+}
+
+/// Build a cons-cell list from a slice of LispVal pointers.
+/// Elements are already incref'd by the caller.
+fn build_list_from_elements(elements: &[*mut LispValLayout]) -> *mut LispValLayout {
+    let mut tail = alloc_lisp_val();
+    unsafe { (*tail).tag = TAG_NIL; }
+
+    for elem in elements.iter().rev() {
+        let cons = alloc_cons_cell();
+        unsafe {
+            (*cons).head = *elem;
+            (*cons).tail = tail;
+        }
+        let new_list = alloc_lisp_val();
+        unsafe {
+            (*new_list).tag = TAG_LIST;
+            (*new_list).data = cons as i64;
+        }
+        tail = new_list;
+    }
+    tail
+}
+
+pub fn lisp_val_to_display_string(val: *mut LispValLayout) -> String {
+    if val.is_null() { return "nil".to_string(); }
+    unsafe {
+        match (*val).tag {
+            TAG_INT => format!("{}", (*val).data),
+            TAG_BOOL => if (*val).data != 0 { ":true".to_string() } else { ":false".to_string() },
+            TAG_STRING => {
+                let str_ptr = (*val).data as *const i8;
+                if str_ptr.is_null() { return "\"\"".to_string(); }
+                let c_str = std::ffi::CStr::from_ptr(str_ptr);
+                c_str.to_string_lossy().into_owned()
+            }
+            TAG_NIL => "nil".to_string(),
+            TAG_LAMBDA => "#<lambda>".to_string(),
+            TAG_VECTOR => {
+                let tl_vec = &*((*val).data as *const TlVector);
+                let contents: Vec<String> = tl_vec.0.iter().map(|&e| lisp_val_to_display_string(e)).collect();
+                format!("[{}]", contents.join(" "))
+            }
+            TAG_MAP => {
+                let tl_map = &*((*val).data as *const TlMap);
+                let entries: Vec<String> = tl_map.0.iter().map(|(k, &v)| {
+                    let key_str = match k {
+                        MapKey::Int(i) => format!("{}", i),
+                        MapKey::Bool(b) => if *b { ":true".to_string() } else { ":false".to_string() },
+                        MapKey::String(s) => format!("\"{}\"", s),
+                    };
+                    format!("{} {}", key_str, lisp_val_to_display_string(v))
+                }).collect();
+                format!("{{{}}}", entries.join(", "))
+            }
+            TAG_SET => {
+                let tl_set = &*((*val).data as *const TlSet);
+                let contents: Vec<String> = tl_set.0.iter().map(|k| {
+                    match k {
+                        MapKey::Int(i) => format!("{}", i),
+                        MapKey::Bool(b) => if *b { ":true".to_string() } else { ":false".to_string() },
+                        MapKey::String(s) => format!("\"{}\"", s),
+                    }
+                }).collect();
+                format!("#{{{}}}", contents.join(" "))
+            }
+            _ => format!("<unknown tag={}>", (*val).tag),
+        }
+    }
+}
+
+fn closure_layout(count: usize) -> Layout {
+    let size = mem::size_of::<ClosureLayout>() + count * mem::size_of::<*mut LispValLayout>();
+    Layout::from_size_align(size, mem::align_of::<ClosureLayout>())
+        .expect("runtime::closure_layout: Invalid layout for ClosureLayout")
+}
+
 fn free_lisp_val(val: *mut LispValLayout) {
     if val.is_null() {
         return;
@@ -141,30 +1389,65 @@ fn free_lisp_val(val: *mut LispValLayout) {
     let tag = unsafe { (*val).tag };
     match tag {
         TAG_STRING => {
-            let str_ptr = unsafe { (*val).data as *mut u8 };
-            if !str_ptr.is_null() {
-                let _ = unsafe { std::ffi::CString::from_raw(str_ptr as *mut i8) };
+            unsafe {
+                let str_ptr =  (*val).data as *mut u8 ;
+                if !str_ptr.is_null() {
+                    let _ = std::ffi::CString::from_raw(str_ptr as *mut i8);
+                }
+                // Note: LispVal wrapper is freed by caller (lisp_val_decref)
             }
-            // Note: LispVal wrapper is freed by caller (lisp_val_decref)
         }
         TAG_LIST => {
-            let cons_cell = unsafe { (*val).data as *mut ConsCellLayout };
-            if !cons_cell.is_null() {
-                // Decref head and tail (both are LispVals now)
-                let head = unsafe { (*cons_cell).head };
-                let tail = unsafe { (*cons_cell).tail };
+            unsafe {
+                let cons_cell =  (*val).data as *mut ConsCellLayout ;
+                if !cons_cell.is_null() {
+                    // Decref head and tail (both are LispVals now)
+                    let head = (*cons_cell).head;
+                    let tail = (*cons_cell).tail;
 
-                lisp_val_decref(head);
-                lisp_val_decref(tail);  // Tail is now a LispVal, will recursively free if rc=0
+                    lisp_val_decref(head);
+                    lisp_val_decref(tail);  // Tail is now a LispVal, will recursively free if rc=0
 
-                // Free only this cons cell
-                drop(unsafe { Box::from_raw(cons_cell) });
+                    // Free only this cons cell
+                    drop(Box::from_raw(cons_cell));
+                }
             }
             // Note: LispVal wrapper is freed by caller (lisp_val_decref)
         }
         TAG_LAMBDA => {
-            // TODO - double check we don't allocate anything in lambdas for now (until we implement lexical closures at least!)
-            // Note: LispVal wrapper is freed by caller (lisp_val_decref)
+            unsafe {
+                let closure =  (*val).data as *mut ClosureLayout ;
+                let count =  (*closure).captured_count as usize ;
+                for i in 0..count {
+                    // walking the captures array, captured_ptr = captured_ptr + 1;
+                    let captured_val = (*closure).captures.as_ptr().add(i); 
+                    let captured_val = *captured_val ;
+                    lisp_val_decref(captured_val);
+                }
+                dealloc(closure as *mut u8, closure_layout(count));
+            }
+        }
+        TAG_VECTOR => {
+            unsafe {
+                let tl_vec = Box::from_raw((*val).data as *mut TlVector);
+                for &elem in tl_vec.0.iter() {
+                    lisp_val_decref(elem);
+                }
+            }
+        }
+        TAG_MAP => {
+            unsafe {
+                let tl_map = Box::from_raw((*val).data as *mut TlMap);
+                for (_, &v) in tl_map.0.iter() {
+                    lisp_val_decref(v);
+                }
+            }
+        }
+        TAG_SET => {
+            unsafe {
+                let _tl_set = Box::from_raw((*val).data as *mut TlSet);
+                // MapKey values are owned, no LispVal pointers to decref
+            }
         }
         TAG_INT | TAG_BOOL | TAG_NIL => {
             // No internal data to free
@@ -189,7 +1472,7 @@ pub extern "C" fn lisp_val_print_refcount(val: *const LispValLayout) {
         match v.tag {
             TAG_NIL =>  println!("LispVal(tag={}, refcount={}, data=nil)", v.tag, v.refcount),
             TAG_INT | TAG_BOOL  =>  println!("LispVal(tag={}, refcount={}, data={})", v.tag, v.refcount, v.data),
-            TAG_LAMBDA | TAG_LIST |  TAG_STRING =>  println!("LispVal(tag={}, refcount={}, data={:#x})", v.tag, v.refcount, v.data as usize),
+            TAG_LAMBDA | TAG_LIST | TAG_STRING | TAG_VECTOR | TAG_MAP | TAG_SET =>  println!("LispVal(tag={}, refcount={}, data={:#x})", v.tag, v.refcount, v.data as usize),
             _ => {
                 eprintln!("Warning: Unknown tag {} in lval_print_refcount", v.tag);
             }
@@ -505,7 +1788,17 @@ mod tests {
         let symbol_id = 1771 as u64;
         let result = runtime_get_var(env_ptr, symbol_id);
 
-        assert!(result.is_null(), "nonexistent variable should return null");
+        // Returns nil LispVal (not null) for undefined variables, and sets RUNTIME_ERROR
+        assert!(!result.is_null(), "should return a valid nil LispVal, not null");
+        unsafe {
+            assert_eq!((*result).tag, TAG_NIL, "undefined variable should return nil");
+        }
+        let err = super::take_runtime_error();
+        assert!(err.is_some(), "should set RUNTIME_ERROR for undefined variable");
+        assert!(err.unwrap().contains("undefined variable"), "error message should mention undefined variable");
+
+        // Clean up
+        unsafe { lisp_val_decref(result); }
     }
 
     #[test]
