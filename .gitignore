@@ -2,3 +2,14 @@
 Claude.md
 ToDo.md
 .tantalisp_history
+
+# OS / editor
+.DS_Store
+.vscode/
+.lsp/
+
+# Debug & perf scratch
+gc_debug.log
+perf_test*.tlsp
+test_*.lisp
+test_*.sh

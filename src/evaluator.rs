@@ -1,6 +1,8 @@
 use std::collections::HashMap;
-use crate::parser::SExpr;
-use anyhow::{bail, anyhow, Result};
+use crate::ir::special_forms::{ DEF, DEFMACRO, FN, IF, is_quote};
+use crate::ir::namespaces::{CORE_NAMESPACE_NAME, Namespaces};
+use crate::{MacroEvaluator, ir::{ir_types::SymbolId}, parser::SExpr};
+use anyhow::{anyhow, bail, Result};
 
 // ===== Builtin Functions =====
 
@@ -75,6 +77,42 @@ fn builtin_div(args: &[SExpr]) -> Result<SExpr> {
 
 fn builtin_list(args: &[SExpr]) -> Result<SExpr> {
     Ok(SExpr::List(args.to_vec()))
+}
+
+fn builtin_cons(args: &[SExpr]) -> Result<SExpr> {
+    if args.len() != 2 {
+        bail!("cons requires exactly 2 arguments");
+    }
+    match &args[1] {
+        SExpr::List(tail) => {
+            let mut new_list = vec![args[0].clone()];
+            new_list.extend(tail.iter().cloned());
+            Ok(SExpr::List(new_list))
+        }
+        _ => bail!("cons: second argument must be a list, got: {:?}", args[1]),
+    }
+}
+
+fn builtin_first(args: &[SExpr]) -> Result<SExpr> {
+    if args.len() != 1 {
+        bail!("first requires exactly 1 argument");
+    }
+    match &args[0] {
+        SExpr::List(items) if !items.is_empty() => Ok(items[0].clone()),
+        SExpr::List(_) => bail!("first: empty list"),
+        _ => bail!("first: expected a list, got: {:?}", args[0]),
+    }
+}
+
+fn builtin_rest(args: &[SExpr]) -> Result<SExpr> {
+    if args.len() != 1 {
+        bail!("rest requires exactly 1 argument");
+    }
+    match &args[0] {
+        SExpr::List(items) if !items.is_empty() => Ok(SExpr::List(items[1..].to_vec())),
+        SExpr::List(_) => Ok(SExpr::List(vec![])),
+        _ => bail!("rest: expected a list, got: {:?}", args[0]),
+    }
 }
 
 fn builtin_vec(args: &[SExpr]) -> Result<SExpr> {
@@ -170,106 +208,279 @@ fn builtin_ge(args: &[SExpr]) -> Result<SExpr> {
     }
 }
 
+/// Locals — `let` bindings and `fn` params. Snapshotted at scope entry and
+/// restored on exit (mirroring `IrLoweringContext::env` in codegen).
+pub type Locals = HashMap<String, SExpr>;
 
-pub fn eval(exprs: Vec<SExpr>) -> Result<SExpr> {
-    let mut env = Environment::global();
-    eval_with_env(&mut env, exprs)
+/// Tree-walking interpreter. Mirrors codegen's split:
+///   * `globals` — flat `Vec<Option<SExpr>>` indexed by `SymbolId`,
+///     analog of `runtime_env` in codegen.
+///   * `symbol_names` / `next_symbol_id` — interner that hands out
+///     stable per-(ns,name) `SymbolId`s, analog of `CompilationState::intern_symbol`.
+/// Locals (let / fn params) live in a separate `Locals` HashMap that's
+/// snapshotted per scope and threaded through the eval methods as a
+/// parameter (so we don't need a parent-pointer chain).
+pub struct Interpreter {
+    /// `"ns/name"` → `SymbolId`, qualified key.
+    symbol_names: HashMap<String, SymbolId>,
+    next_symbol_id: u32,
+    /// Flat slot array indexed by `SymbolId`. `None` = interned but unbound.
+    globals: Vec<Option<SExpr>>,
 }
 
-pub fn eval_with_env(env: &mut Environment, exprs: Vec<SExpr>) -> Result<SExpr> {
-    exprs
-        .into_iter()
-        .map(|e| eval_expr(env, e))
-        .last()
-        .unwrap()
-}
-// (def fib (fn [n] (if (< n 2) n (+ (fib (- n 1)) (fib (- n 2))))))
+impl Interpreter {
+    /// Construct an interpreter whose built-ins are registered against the
+    /// caller-provided `Namespaces`. The same `Namespaces` should be passed
+    /// to subsequent `eval` calls so the built-ins (and any user `def`s)
+    /// stay resolvable.
+    pub fn new(ns: &mut Namespaces) -> Self {
+        let mut interp = Self {
+            symbol_names: HashMap::new(),
+            next_symbol_id: 0,
+            globals: Vec::new(),
+        };
+        // Built-ins go in `core` so the auto-refer of core into every other
+        // namespace makes them resolvable as bare names.
+        interp.register_builtins(ns);
+        interp
+    }
 
+    /// Intern a `(ns, name)` pair into a `SymbolId`. Empty `ns` is normalized
+    /// to `current_name` (matching `CompilationState::intern_symbol`).
+    fn intern_symbol(&mut self, ns: &mut Namespaces, sym_ns: &str, name: &str) -> SymbolId {
+        let resolved_ns: &str = if sym_ns.is_empty() { &ns.current_name } else { sym_ns };
+        let fqs = format!("{}/{}", resolved_ns, name);
+        if let Some(&id) = self.symbol_names.get(&fqs) {
+            return id;
+        }
+        let id = SymbolId(self.next_symbol_id);
+        self.next_symbol_id += 1;
+        self.symbol_names.insert(fqs, id);
+        id
+    }
 
-fn eval_expr(env: &mut Environment, expr: SExpr) -> Result<SExpr> {
-    match expr {
-        SExpr::Int(n) => Ok(SExpr::Int(n)),
-        SExpr::Bool(b) => Ok(SExpr::Bool(b)),
-        SExpr::String(s) => Ok(SExpr::String(s)),
-        SExpr::Symbol(sym) => env.get(&sym)
-                                                .map(|e| e.clone()),
-        SExpr::Vector(sexprs) =>  {
-              let vec_of_results: Result<Vec<SExpr>> = sexprs.into_iter().map(|e| eval_expr(env, e)).collect();
-              Ok(SExpr::Vector(vec_of_results?))
-            },
-        SExpr::Map(pairs) => {
-              let evaled: Result<Vec<(SExpr, SExpr)>> = pairs.into_iter()
-                  .map(|(k, v)| Ok((eval_expr(env, k)?, eval_expr(env, v)?)))
-                  .collect();
-              Ok(SExpr::Map(evaled?))
-            },
-        SExpr::Set(elems) => {
-              let evaled: Result<Vec<SExpr>> = elems.into_iter().map(|e| eval_expr(env, e)).collect();
-              Ok(SExpr::Set(evaled?))
-            },
-        SExpr::IfExpr(pred, truthy_exprs, falsy_exprs) => {
-                let pred_value = eval_expr(env, *pred)?;
-                if is_expr_true(pred_value) {
-                    truthy_exprs.into_iter().map(|e| eval_expr(env, e)).last().ok_or(anyhow!("empty truthy exprs"))?
-                } else {
-                    falsy_exprs.into_iter().map(|e| eval_expr(env, e)).last().ok_or(anyhow!("empty falsy exprs"))?
-                }
-            },
-        SExpr::LambdaExpr(params, body) => Ok(SExpr::LambdaExpr(params, body)),
-        SExpr::BuiltinFn(name, func) => Ok(SExpr::BuiltinFn(name, func)),
-        SExpr::DefExpr(var_name, var_value) => {
-                let val = eval_expr(env, *var_value)?;
-                let res = val.clone();
-                env.define(var_name, val);
-                Ok(res)
-            },
-        SExpr::Quoted(sexpr) =>  Ok(*sexpr),
-        SExpr::List(sexprs) => {
+    /// Look up a global by SymbolId. Returns `None` if interned but unbound,
+    /// or if the SymbolId is past the slot array (e.g., a sentinel from core).
+    fn lookup_global(&self, sym_id: SymbolId) -> Option<&SExpr> {
+        self.globals.get(sym_id.0 as usize).and_then(|s| s.as_ref())
+    }
+
+    /// Define a new global: intern + grow slots + assign + register in target ns.
+    fn define_global(&mut self, ns: &mut Namespaces, sym_ns: &str, name: &str, value: SExpr) -> SymbolId {
+        let sym_id = self.intern_symbol(ns, sym_ns, name);
+        let idx = sym_id.0 as usize;
+        if self.globals.len() <= idx {
+            self.globals.resize(idx + 1, None);
+        }
+        self.globals[idx] = Some(value);
+        if sym_ns.is_empty() || ns.is_current(sym_ns) {
+            ns.define_symbol(name, sym_id);
+        } else {
+            ns.define_qualified_symbol(sym_ns, name, sym_id);
+        }
+        sym_id
+    }
+
+    fn register_builtins(&mut self, ns: &mut Namespaces) {
+        // Built-ins live in `core` so that any namespace's auto-refer of core
+        // makes them visible as bare names.
+        let core = CORE_NAMESPACE_NAME;
+        for (name, func) in [
+            ("+", builtin_add as fn(&[SExpr]) -> Result<SExpr>),
+            ("-", builtin_sub),
+            ("*", builtin_mul),
+            ("/", builtin_div),
+            ("=", builtin_eq),
+            ("!=", builtin_ne),
+            ("<", builtin_lt),
+            (">", builtin_gt),
+            ("<=", builtin_le),
+            (">=", builtin_ge),
+            ("list", builtin_list),
+            ("vec", builtin_vec),
+            ("cons", builtin_cons),
+            ("first", builtin_first),
+            ("rest", builtin_rest),
+            ("car", builtin_first),
+            ("cdr", builtin_rest),
+            ("print", builtin_print),
+        ] {
+            self.define_global(ns, core, name, SExpr::BuiltinFn(name.to_string(), func));
+        }
+    }
+
+    /// Public entry point — evaluate a sequence of forms, returning the last.
+    pub fn eval(&mut self, ns: &mut Namespaces, exprs: Vec<SExpr>) -> Result<SExpr> {
+        let mut locals = Locals::new();
+        let mut last = Ok(SExpr::List(vec![]));
+        for e in exprs {
+            last = self.eval_expr(ns, &mut locals, e);
+        }
+        last
+    }
+
+    /// Evaluate a single expression. `locals` is the current lexical scope —
+    /// caller saves/restores around scope-entry constructs (let, fn).
+    pub fn eval_expr(&mut self, ns: &mut Namespaces, locals: &mut Locals, expr: SExpr) -> Result<SExpr> {
+        match expr {
+            SExpr::Int(n) => Ok(SExpr::Int(n)),
+            SExpr::Bool(b) => Ok(SExpr::Bool(b)),
+            SExpr::String(s) => Ok(SExpr::String(s)),
+            SExpr::Symbol(sym_ns, sym) => self.lookup_symbol(ns, locals, &sym_ns, &sym),
+            SExpr::Vector(sexprs) => {
+                let vs: Result<Vec<SExpr>> = sexprs.into_iter().map(|e| self.eval_expr(ns, locals, e)).collect();
+                Ok(SExpr::Vector(vs?))
+            }
+            SExpr::Map(pairs) => {
+                let evaled: Result<Vec<(SExpr, SExpr)>> = pairs.into_iter()
+                    .map(|(k, v)| Ok((self.eval_expr(ns, locals, k)?, self.eval_expr(ns, locals, v)?)))
+                    .collect();
+                Ok(SExpr::Map(evaled?))
+            }
+            SExpr::Set(elems) => {
+                let evaled: Result<Vec<SExpr>> = elems.into_iter().map(|e| self.eval_expr(ns, locals, e)).collect();
+                Ok(SExpr::Set(evaled?))
+            }
+            SExpr::BuiltinFn(name, func) => Ok(SExpr::BuiltinFn(name, func)),
+            SExpr::List(sexprs) => {
                 if sexprs.is_empty() {
                     bail!("Cannot evaluate empty list ()");
                 }
+                self.eval_list(ns, locals, sexprs)
+            }
+        }
+    }
 
-                let fn_value = eval_expr(env, sexprs[0].clone())?;
+    /// Symbol lookup: locals first (only when ns is empty/current — qualified
+    /// refs to other namespaces never shadow locally), then via Namespaces →
+    /// SymbolId → globals slot.
+    fn lookup_symbol(&mut self, ns: &mut Namespaces, locals: &Locals, sym_ns: &str, name: &str) -> Result<SExpr> {
+        if ns.is_current(sym_ns) {
+            if let Some(v) = locals.get(name) {
+                return Ok(v.clone());
+            }
+        }
 
-                // Evaluate arguments
+        let resolved_ns = ns.resolve_alias(sym_ns).map(|s| s.to_string());
+        let sym_ns =  resolved_ns.as_deref().unwrap_or(sym_ns); 
+        let sym_id = if ns.is_current(sym_ns) {
+            ns.resolve(name)
+        } else {
+            ns.resolve_fqs(sym_ns, name)
+        };
+        let sym_id = sym_id.ok_or_else(|| {
+            if sym_ns.is_empty() {
+                anyhow!("Undefined variable: {}", name)
+            } else {
+                anyhow!("Undefined variable: {}/{}", sym_ns, name)
+            }
+        })?;
+        self.lookup_global(sym_id)
+            .cloned()
+            .ok_or_else(|| anyhow!("Symbol {}/{} resolves but has no value", sym_ns, name))
+    }
+
+    fn eval_list(&mut self, ns: &mut Namespaces, locals: &mut Locals, items: Vec<SExpr>) -> Result<SExpr> {
+        match &items[..] {
+            [e, inner] if is_quote(e) => Ok(inner.clone()),
+            [SExpr::Symbol(_, if_sym), pred, then_, else_] if if_sym == IF => {
+                self.eval_if(ns, locals, pred.clone(), then_.clone(), else_.clone())
+            }
+            [SExpr::Symbol(_, fn_sym), SExpr::Vector(params), body] if fn_sym == FN => {
+                Ok(SExpr::List(vec![SExpr::Vector(params.clone()), body.clone()]))
+            }
+            [SExpr::Symbol(_, fn_sym), SExpr::Symbol(_, macro_name), SExpr::Vector(params), body]
+                if fn_sym == DEFMACRO =>
+            {
+                let macro_val = SExpr::List(vec![
+                    SExpr::Vector(params.clone()),
+                    body.clone(),
+                    SExpr::Bool(true),
+                ]);
+                self.define_global(ns, "", macro_name, macro_val.clone());
+                Ok(macro_val)
+            }
+            [SExpr::Symbol(_, def_sym), SExpr::Symbol(_, var_sym), val] if def_sym == DEF => {
+                self.eval_def(ns, locals, var_sym, val.clone())
+            }
+            _ => self.eval_apply(ns, locals, items),
+        }
+    }
+
+    fn eval_if(&mut self, ns: &mut Namespaces, locals: &mut Locals, pred: SExpr, then_: SExpr, else_: SExpr) -> Result<SExpr> {
+        let pred_value = self.eval_expr(ns, locals, pred)?;
+        if is_expr_true(pred_value) {
+            self.eval_expr(ns, locals, then_)
+        } else {
+            self.eval_expr(ns, locals, else_)
+        }
+    }
+
+    fn eval_def(&mut self, ns: &mut Namespaces, locals: &mut Locals, name: &str, val: SExpr) -> Result<SExpr> {
+        let val = self.eval_expr(ns, locals, val)?;
+        self.define_global(ns, "", name, val.clone());
+        Ok(val)
+    }
+
+    fn eval_apply(&mut self, ns: &mut Namespaces, locals: &mut Locals, sexprs: Vec<SExpr>) -> Result<SExpr> {
+        let fn_value = self.eval_expr(ns, locals, sexprs[0].clone())?;
+        match fn_value {
+            SExpr::BuiltinFn(_, func) => {
                 let args: Result<Vec<SExpr>> = sexprs[1..]
                     .iter()
-                    .map(|e| eval_expr(env, e.clone()))
+                    .map(|e| self.eval_expr(ns, locals, e.clone()))
                     .collect();
-                let args = args?;
-
-                match fn_value {
-                    SExpr::BuiltinFn(_, func) => func(&args),
-                    SExpr::LambdaExpr(params, body) => {
-                        if params.len() != args.len() {
-                            bail!(
-                                "Arity mismatch: expected {} args, got {}",
-                                params.len(),
-                                args.len()
-                            );
+                func(&args?)
+            }
+            SExpr::List(exprs) => match &exprs[..] {
+                [SExpr::Vector(params), body, SExpr::Bool(true)] => {
+                    // Macro: don't evaluate args; bind raw SExprs.
+                    // Inherit caller's locals so the body can see lexical surroundings.
+                    let mut new_locals = locals.clone();
+                    for (i, p) in params.iter().enumerate() {
+                        if let SExpr::Symbol(_, param_sym) = p {
+                            new_locals.insert(param_sym.to_string(), sexprs[i + 1].clone());
+                        } else {
+                            bail!("Function parameter must be a symbol, got: {:?}", p);
                         }
-
-                        let mut new_env = Environment::with_parent(env);
-
-                        for (i, p) in params.iter().enumerate() {
-                            if let SExpr::Symbol(param_sym) = p {
-                                new_env.define(param_sym.to_string(), args[i].clone());
-                            } else {
-                                bail!("Function parameter must be a symbol, got: {:?}", p);
-                            }
-                        }
-
-                        body.iter()
-                            .map(|e| eval_expr(&mut new_env, e.clone()))
-                            .last()
-                            .ok_or(anyhow!("Empty function body"))?
                     }
-                    _ => bail!("Not a function: {:?}", fn_value),
+                    let expanded = self.eval_expr(ns, &mut new_locals, body.clone())?;
+                    self.eval_expr(ns, locals, expanded)
                 }
+                [SExpr::Vector(params), body] => {
+                    let args: Result<Vec<SExpr>> = sexprs[1..]
+                        .iter()
+                        .map(|e| self.eval_expr(ns, locals, e.clone()))
+                        .collect();
+                    let args = args?;
+                    if params.len() != args.len() {
+                        bail!("Arity mismatch: expected {} args, got {}", params.len(), args.len());
+                    }
+                    // Inherit caller's locals (matches existing dynamic-ish semantics).
+                    let mut new_locals = locals.clone();
+                    for (i, p) in params.iter().enumerate() {
+                        if let SExpr::Symbol(_, param_sym) = p {
+                            new_locals.insert(param_sym.to_string(), args[i].clone());
+                        } else {
+                            bail!("Function parameter must be a symbol, got: {:?}", p);
+                        }
+                    }
+                    self.eval_expr(ns, &mut new_locals, body.clone())
+                }
+                fn_val => bail!("Not a function: {:?}", fn_val),
             },
-
+            _ => bail!("Not a function: {:?}", fn_value),
+        }
     }
 }
+
+impl MacroEvaluator for Interpreter {
+    fn eval(&mut self, ns: &mut Namespaces, expr: &SExpr) -> Result<SExpr> {
+        let mut locals = Locals::new();
+        self.eval_expr(ns, &mut locals, expr.clone())
+    }
+}
+
 
 //TODO - this needs some actual design and thinking
 fn is_expr_true(pred_value: SExpr) -> bool {
@@ -277,83 +488,7 @@ fn is_expr_true(pred_value: SExpr) -> bool {
         SExpr::Bool(b) => b,
         SExpr::List(vs) if vs.len() == 0 => false,
         SExpr::Int(0) => false,
-        _ => true
-    }
-}
-
-
-// Make Environment public so REPL can maintain state
-#[derive(Debug, Clone)]
-pub struct Environment<'a> {
-    bindings: HashMap<String, SExpr>,
-    parent: Option<&'a Environment<'a>>
-}
-
-impl<'a> Environment<'a> {
-    pub fn new() -> Self {
-        Environment {
-            bindings: HashMap::new(),
-            parent: None,
-        }
-    }
-
-    pub fn with_parent(parent: &'a Environment<'a>) -> Self {
-        Environment {
-            bindings: HashMap::new(),
-            parent: Some(parent),
-        }
-    }
-
-    // Create global environment with built-ins
-    pub fn global() -> Self {
-        let mut env = Environment::new();
-
-        // Arithmetic operations
-        env.define("+".to_string(), SExpr::BuiltinFn("+".to_string(), builtin_add));
-        env.define("-".to_string(), SExpr::BuiltinFn("-".to_string(), builtin_sub));
-        env.define("*".to_string(), SExpr::BuiltinFn("*".to_string(), builtin_mul));
-        env.define("/".to_string(), SExpr::BuiltinFn("/".to_string(), builtin_div));
-
-        // Comparison operations
-        env.define("=".to_string(), SExpr::BuiltinFn("=".to_string(), builtin_eq));
-        env.define("!=".to_string(), SExpr::BuiltinFn("!=".to_string(), builtin_ne));
-        env.define("<".to_string(), SExpr::BuiltinFn("<".to_string(), builtin_lt));
-        env.define(">".to_string(), SExpr::BuiltinFn(">".to_string(), builtin_gt));
-        env.define("<=".to_string(), SExpr::BuiltinFn("<=".to_string(), builtin_le));
-        env.define(">=".to_string(), SExpr::BuiltinFn(">=".to_string(), builtin_ge));
-
-        // Data structure constructors
-        env.define("list".to_string(), SExpr::BuiltinFn("list".to_string(), builtin_list));
-        env.define("vec".to_string(), SExpr::BuiltinFn("vec".to_string(), builtin_vec));
-
-        // I/O
-        env.define("print".to_string(), SExpr::BuiltinFn("print".to_string(), builtin_print));
-
-        env
-    }
-
-    // Define a new variable in the current scope
-    pub fn define(&mut self, name: String, value: SExpr) {
-        self.bindings.insert(name, value);
-    }
-
-    // Look up a variable (searches parent scopes)
-    pub fn get(&self, name: &str) -> Result<&SExpr> {
-        self.bindings.get(name)
-            .or_else(|| self.parent.as_ref().and_then(|p| p.get(name).ok()))
-            .ok_or_else(|| anyhow::anyhow!("Undefined variable: {}", name))
-    }
-
-    // Update an existing variable
-    pub fn set(&mut self, name: &str, value: SExpr) -> Result<()> {
-        if self.bindings.contains_key(name) {
-            self.bindings.insert(name.to_string(), value);
-            Ok(())
-        } else if let Some(_parent) = &mut self.parent {
-             bail!("Cannot mutate parent through shared ref")
-        } else {
-            bail!("Undefined variable: {}", name)
-        }
+        _ => true,
     }
 }
 
@@ -366,8 +501,10 @@ mod evaluator_tests {
     // Helper to tokenize, parse, and eval in one go
     fn eval_str(input: &str) -> Result<SExpr> {
         let tokens = tokenize(input)?;
-        let ast = parse(&tokens)?;
-        eval(ast)
+        let mut ns = Namespaces::new_default();
+        let ast = parse(&tokens, &ns)?;
+        let mut i = Interpreter::new(&mut ns);
+        i.eval(&mut ns, ast)
     }
 
     // Helper to get Display string
@@ -523,8 +660,12 @@ mod evaluator_tests {
 
     #[test]
     fn display_builtin_function() {
-        let env = Environment::global();
-        let plus = env.get("+").unwrap();
+        // Pull `+` straight out of a freshly-made interpreter's globals via the
+        // standard symbol resolution chain (bare → core).
+        let mut ns = Namespaces::new_default();
+        let mut interp = Interpreter::new(&mut ns);
+        let locals = Locals::new();
+        let plus = interp.lookup_symbol(&mut ns, &locals, "", "+").unwrap();
         assert_eq!(plus.to_string(), "#<builtin:+>");
     }
 

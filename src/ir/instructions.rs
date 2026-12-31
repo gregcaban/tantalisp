@@ -1,6 +1,4 @@
 use std::collections::{HashMap, HashSet};
-
-
 use super::ir_types::{BlockId, Constant, FunctionId, Operator, SsaId, SymbolId, Type, TypedValue};
 
 
@@ -562,9 +560,8 @@ pub struct SsaInfo {
     pub function_id: Option<FunctionId>
 }
 
-
 /// Namespace (module) containing all functions in current compilation unit
-pub struct Namespace {
+pub struct CompilationState {
     pub functions: HashMap<FunctionId, Function>,
     // Ssa -> Type (and other metadata)
     pub ssa_types: HashMap<SsaId, SsaInfo>,
@@ -586,14 +583,19 @@ pub struct Namespace {
     /// Type specialization cache: (original_fn_id, refined_param_types, param_fn_ids) → clone_id
     pub specialization_cache: HashMap<(FunctionId, Vec<Type>, Vec<Option<FunctionId>>), FunctionId>,
 
-    pub next_function_id: u32,  
+    /// Eta-expansion cache for primops referenced in value position:
+    /// `Operator::Add` → a `(fn [a b] (+ a b))` wrapper's FunctionId.
+    /// Lazily populated by the IR builder the first time a primop flows as a value.
+    pub primop_wrappers: HashMap<Operator, FunctionId>,
+
+    pub next_function_id: u32,
     pub next_ssa_id: u32,  // Global SSA ID counter (unique across all functions)
     next_symbol_id: u32,
 
     pub entry_fn_id: Option<FunctionId>,
 }
 
-impl Namespace {
+impl CompilationState {
 
     pub(crate) fn new() -> Self {
         Self {
@@ -605,6 +607,7 @@ impl Namespace {
             closure_targets: HashSet::new(),
             clone_origins: HashMap::new(),
             specialization_cache: HashMap::new(),
+            primop_wrappers: HashMap::new(),
             next_function_id: 0,
             next_ssa_id: 0,
             next_symbol_id: 0,
@@ -618,20 +621,17 @@ impl Namespace {
         id
     }
 
-    pub(crate) fn intern_symbol(&mut self, var_id: &str) -> SymbolId {
-        if let Some(&id) = self.symbol_names.get(var_id) {
+    pub(crate) fn intern_symbol(&mut self, ns: &str, var_id: &str) -> SymbolId {
+        let fqs = format!("{}/{}", ns, var_id); // fully qualified symbol
+        if let Some(&id) = self.symbol_names.get(&fqs) {
             return id;
         }
         let id = SymbolId(self.next_symbol_id);
         self.next_symbol_id += 1;
-        self.symbol_names.insert(var_id.to_string(), id);
+        self.symbol_names.insert(fqs, id);
         id
     }
 
-    /// Look up an existing symbol ID (doesn't intern)
-    pub(crate) fn lookup_symbol_id(&self, name: &str) -> Option<SymbolId> {
-        self.symbol_names.get(name).copied()
-    }
     
     pub(crate) fn lookup_function(&self, f_id: FunctionId) -> Option<&Function> {
         self.functions.get(&f_id)
@@ -667,10 +667,6 @@ impl Namespace {
         self.lambda_creator_lookup.insert(lambda_id, creator_id);
     }
 
-    pub(crate) fn lookup_lambda_creator(&self, id: &FunctionId) -> Option<&FunctionId> {
-        self.lambda_creator_lookup.get(id)
-    }
-
     /// Look up a global variable's type info
     pub(crate) fn lookup_global(&self, sym_id: &SymbolId) -> Option<&Type> {
         self.globals.get(sym_id).map(|b| &b.ty)
@@ -680,10 +676,6 @@ impl Namespace {
         self.globals.get(sym_id)
     }
 
-    /// Look up a global variable's type info
-    pub(crate) fn lookup_global_fn(&self, sym_id: SymbolId) -> Option<FunctionId> {
-        self.globals.get(&sym_id).and_then(|b| b.function_id)
-    }
 
     pub(crate) fn lookup_global_fn_id(&self, f_id: FunctionId) -> Option<&GlobalBinding> {
         self.globals.iter().find_map(|(_, b)| if let Some(fun_id) = b.function_id {
@@ -693,40 +685,6 @@ impl Namespace {
                 None
             }
         } else { None})
-    }
-
-    pub(crate) fn lookup_global_binding_by_fn_id(&self, f_id: FunctionId) -> Option<(&SymbolId, &GlobalBinding)> {
-        self.globals.iter().find_map(|(sym_id, b)| if let Some(fun_id) = b.function_id {
-            if fun_id == f_id {
-                Some((sym_id, b))
-            } else {
-                None
-            }
-        } else { None})
-    }
-
-    pub(crate) fn lookup_global_binding_by_fn_id_mut(&mut self, f_id: FunctionId) -> Option<(&SymbolId, &mut GlobalBinding)> {
-        self.globals.iter_mut().find_map(|(sym_id, b)| if let Some(fun_id) = b.function_id {
-            if fun_id == f_id {
-                Some((sym_id, b))
-            } else {
-                None
-            }
-        } else { None})
-    }
-
-    pub(crate) fn update_global_fn_type(&mut self, f_id: FunctionId, new_type: Type) {
-        self.globals.iter_mut().find_map(|(sym_id, b)| 
-            if let Some(fun_id) = b.function_id {
-            if fun_id == f_id {
-                b.ty = new_type.clone();
-                Some((sym_id, b))
-            } else {
-                None
-            }
-        } else {
-            None
-        });
     }
 
     pub(crate) fn lookup_ssa_info(&self, id: &SsaId) -> Option<&SsaInfo> {
@@ -752,26 +710,6 @@ impl Namespace {
         self.entry_fn_id.map(|id| self.functions.get(&id)).flatten()
     }
     
-    pub(crate) fn update_ssa_info(&mut self, f_id: FunctionId, new_type: Type)  {
-        // Update all SSA entries that reference this function to have the new type
-        self.ssa_types.iter_mut()
-            .filter(|(_, info)| info.function_id == Some(f_id))
-            .for_each(|(_, info)| {
-                info.ty = new_type.clone()
-            });
-    }
-
-    pub(crate) fn update_function_type(&mut self, f_id: FunctionId, new_type: &Type) {
-        if let Some(fn_def) = self.functions.get_mut(&f_id) {
-            if let Type::Function { params, .. } = new_type {
-                for (i, param_ty) in params.iter().enumerate() {
-                    if i < fn_def.params.len() {
-                        fn_def.params[i].ty = param_ty.clone();
-                    }
-                }
-            }
-        } 
-    }
     
     /// Clone a function with fresh SSA IDs but same Block IDs.
     /// Returns the clone (not yet inserted into self.functions)
@@ -841,22 +779,6 @@ impl Namespace {
         Some((cloned, ssa_remap))
     }
 
-    pub(crate) fn all_fns_using_symbol(&self, sym_id: &SymbolId) -> impl Iterator<Item = FunctionId> {
-        self.functions
-            .iter()
-            .filter(|(_, f)| {
-                f.blocks
-                .iter()
-                .any(|bb| {
-                    bb.instructions
-                    .iter()
-                    .any(|instr| matches!(instr, Instruction::LoadGlobal { sym_id:s,  .. } if *sym_id == *s ))
-                })
-            })
-            .map(|(id, _)| *id)
-
-    }
-
 }
 
 // ============================================================================
@@ -898,6 +820,7 @@ impl fmt::Display for Instruction {
                     Constant::String(s) => write!(f, "\"{}\"", s.escape_debug()),
                     Constant::Unit => write!(f, "unit"),
                     Constant::Nil => write!(f, "nil"),
+                    Constant::Symbol(s) => write!(f, "{}", s.escape_debug()),
                 }
             }
             Instruction::PrimOp { dest, op, args } => {
@@ -1048,7 +971,7 @@ impl fmt::Display for Function {
     }
 }
 
-impl fmt::Display for Namespace {
+impl fmt::Display for CompilationState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(f, "; Namespace IR")?;
         writeln!(f, "; {} functions, {} symbols, {} globals\n",
@@ -1109,7 +1032,9 @@ impl fmt::Display for Namespace {
 
 #[cfg(test)]
 mod instructions_tests {
-    use super::*;
+    use crate::ir::namespaces::Namespaces;
+
+use super::*;
     use Instruction::*;
 
 
@@ -1199,9 +1124,120 @@ mod instructions_tests {
         assert_eq!(vec![entry_block_id], falsy_bb.predecessors);
 
         let merge_bb = f1.find_bloc(merge_block_id).unwrap();
-        assert!(merge_bb.terminator.successors().is_empty()); // function returns here 
+        assert!(merge_bb.terminator.successors().is_empty()); // function returns here
         assert_eq!(vec![truthy_block_id, falsy_block_id], merge_bb.predecessors);
 
 
+    }
+
+    // --- Namespace resolution tests (lazy refer) ---------------------------
+
+    fn make_macro(name: &str, ns: &str) -> crate::macro_expander::MacroDef {
+        crate::macro_expander::MacroDef {
+            name: name.to_string(),
+            params: vec![],
+            rest_param: None,
+            ns: ns.to_string(),
+            body: crate::parser::SExpr::Int(0),
+        }
+    }
+
+    #[test]
+    fn late_bound_def_via_core_resolves_from_user() {
+        // Headline test: this is the whole point of lazy refer.
+        // Create user (which inherits core), THEN add `inc` to core,
+        // THEN resolve `inc` from user — should succeed.
+        let mut nss = Namespaces::new("user");
+        nss.define_qualified_symbol("core", "inc", SymbolId(42));
+        assert_eq!(nss.resolve_fqs("user", "inc"), Some(SymbolId(42)));
+    }
+
+    #[test]
+    fn local_def_wins_over_core_refer() {
+        let mut nss = Namespaces::new("user");
+        nss.define_qualified_symbol("core", "+", SymbolId(1));
+        nss.define_qualified_symbol("user", "+", SymbolId(99));
+        assert_eq!(nss.resolve_fqs("user", "+"), Some(SymbolId(99)));
+    }
+
+    #[test]
+    fn selective_refer_beats_inherits() {
+        // user has referred_syms["map"] = "lib_a" AND inherits "lib_b".
+        // Both lib_a and lib_b define `map`. The explicit :refer wins.
+        let mut nss = Namespaces::new("user");
+        nss.create_namespace("lib_a");
+        nss.create_namespace("lib_b");
+        nss.define_qualified_symbol("lib_a", "map", SymbolId(10));
+        nss.define_qualified_symbol("lib_b", "map", SymbolId(20));
+
+        nss.refer_into("user", "lib_b");
+        nss.namespaces.get_mut("user").unwrap()
+            .referred_syms.insert("map".to_string(), "lib_a".to_string());
+
+        assert_eq!(nss.resolve_fqs("user", "map"), Some(SymbolId(10)));
+    }
+
+    #[test]
+    fn last_refer_wins_among_inherits() {
+        let mut nss = Namespaces::new("user");
+        nss.create_namespace("lib_a");
+        nss.create_namespace("lib_b");
+        nss.define_qualified_symbol("lib_a", "foo", SymbolId(1));
+        nss.define_qualified_symbol("lib_b", "foo", SymbolId(2));
+
+        nss.refer_into("user", "lib_a");
+        nss.refer_into("user", "lib_b"); // pushed last → wins
+
+        assert_eq!(nss.resolve_fqs("user", "foo"), Some(SymbolId(2)));
+    }
+
+    #[test]
+    fn no_collision_resolves_through_chain() {
+        let mut nss = Namespaces::new("user");
+        nss.create_namespace("lib_a");
+        nss.create_namespace("lib_b");
+        nss.define_qualified_symbol("lib_a", "foo", SymbolId(1));
+        nss.define_qualified_symbol("lib_b", "bar", SymbolId(2));
+
+        nss.refer_into("user", "lib_a");
+        nss.refer_into("user", "lib_b");
+
+        assert_eq!(nss.resolve_fqs("user", "foo"), Some(SymbolId(1)));
+        assert_eq!(nss.resolve_fqs("user", "bar"), Some(SymbolId(2)));
+        assert_eq!(nss.resolve_fqs("user", "baz"), None);
+    }
+
+    #[test]
+    fn refer_into_dedups() {
+        let mut nss = Namespaces::new("user");
+        nss.create_namespace("lib_a");
+        nss.refer_into("user", "lib_a");
+        nss.refer_into("user", "lib_a"); // second call should be a no-op
+
+        let count = nss.namespaces.get("user").unwrap()
+            .referred_nss.iter().filter(|n| *n == "lib_a").count();
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn late_bound_macro_via_core_resolves_from_user() {
+        let mut nss = Namespaces::new("user");
+        nss.define_qualified_macro("core", "when", make_macro("when", "core"));
+        assert!(nss.resolve_macro_fqs("user", "when").is_some());
+    }
+
+    #[test]
+    fn last_refer_wins_for_macros() {
+        let mut nss = Namespaces::new("user");
+        nss.create_namespace("lib_a");
+        nss.create_namespace("lib_b");
+        nss.define_qualified_macro("lib_a", "m", make_macro("m", "lib_a"));
+        nss.define_qualified_macro("lib_b", "m", make_macro("m", "lib_b"));
+
+        nss.refer_into("user", "lib_a");
+        nss.refer_into("user", "lib_b");
+
+        let m = nss.resolve_macro_fqs("user", "m").unwrap();
+        assert_eq!(m.ns, "lib_b");
     }
 }

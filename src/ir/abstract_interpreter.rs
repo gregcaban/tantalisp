@@ -1,18 +1,18 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use anyhow::{anyhow, bail, Result};
-use super::instructions::{BasicBlock, Function, Instruction, Namespace, SsaInfo, Terminator};
+use super::instructions::{BasicBlock, Function, Instruction, CompilationState, SsaInfo, Terminator};
 use super::ir_types::{BlockId, FunctionId, SsaId, SpecKey, Type};
 
 const MAX_ITERATIONS: usize = 1000;
 
 pub(crate) struct AbstractInterpreter<'n> {
-    pub(crate) namespace: &'n mut Namespace,
+    pub(crate) namespace: &'n mut CompilationState,
     pub(crate) spec_cache: HashMap<SpecKey, (FunctionId, Type)>,
     in_progress: HashSet<SpecKey>,
 }
 
 impl<'n> AbstractInterpreter<'n> {
-    pub fn new(namespace: &'n mut Namespace) -> Self {
+    pub fn new(namespace: &'n mut CompilationState) -> Self {
         Self {
             namespace,
             spec_cache: HashMap::new(),

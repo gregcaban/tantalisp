@@ -1,0 +1,2 @@
+(in-ns tests.fixtures.once)
+(def x 1)

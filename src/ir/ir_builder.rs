@@ -1,10 +1,11 @@
 use std::collections::{HashMap, HashSet};
 
 use anyhow::{anyhow, bail, Result};
-use crate::{ir::{instructions::Terminator, ir_types::{Constant, SsaId}}, parser::SExpr};
-
+use crate::ir::special_forms::{is_def, is_defmacro, is_do, is_fn, is_if, is_in_ns, is_let, is_nil, is_prim_op, is_quote, is_special_form};
+use crate::{ir::{instructions::Terminator, ir_types::{Constant, SsaId, SymbolId}}, parser::SExpr};
+use crate::ir::namespaces::Namespaces;
 use super::{
-    instructions::{BasicBlock, Function, Instruction, Namespace},
+    instructions::{BasicBlock, Function, Instruction, CompilationState},
     ir_types::{BlockId, FunctionId, Operator, Type, TypedValue},
 };
 
@@ -128,8 +129,9 @@ pub struct IrLoweringContext<'n> {
     builder: FunctionIrBuilder,
     env: HashMap<String, SsaId>,
     current_function_id: FunctionId,
-    pub namespace: &'n mut Namespace,
-    current_params: Vec<TypedValue>
+    pub compilation_state: &'n mut CompilationState,
+    current_params: Vec<TypedValue>,
+    pub namespaces: &'n mut Namespaces
 }
 
 macro_rules! emit_collection {
@@ -138,7 +140,7 @@ macro_rules! emit_collection {
                 .iter()
                 .map(|e| $self.lower_expr(e))
                 .collect::<Result<Vec<_>>>()?;
-            let dest = $self.builder.fresh_ssa(&mut $self.namespace.next_ssa_id, $collection_type);
+            let dest = $self.builder.fresh_ssa(&mut $self.compilation_state.next_ssa_id, $collection_type);
             let dest_id = dest.id;
             let bb = $self.current_block()?;
             bb.emit(Instruction::$instruction_type { dest: dest, elements: elements });
@@ -149,12 +151,14 @@ macro_rules! emit_collection {
 
 
 impl<'n> IrLoweringContext<'n> {
-    pub fn new(namespace: &'n mut Namespace) -> Self {
+    pub fn new(compilation_state: &'n mut CompilationState, 
+                namespaces: &'n mut Namespaces) -> Self {
         Self {
             builder: FunctionIrBuilder::new(),
             env: HashMap::new(),
-            current_function_id: FunctionId(namespace.next_function_id),
-            namespace,
+            current_function_id: FunctionId(compilation_state.next_function_id),
+            compilation_state: compilation_state,
+            namespaces,
             current_params: Vec::new()
         }
     }
@@ -162,9 +166,9 @@ impl<'n> IrLoweringContext<'n> {
     pub fn lower_program(mut self, exprs: &[SExpr]) -> Result<()> {
         // Create a <toplevel> entry point function
         let toplevel_id = FunctionId(0); // entry point fn is always FunctionId(0)
-        if self.namespace.next_function_id == 0 {
+        if self.compilation_state.next_function_id == 0 {
             // if it's the first time this Namespace is used, we need to bump next_function_id
-            self.namespace.next_function_id += 1;
+            self.compilation_state.next_function_id += 1;
         }
 
         self.current_function_id = toplevel_id;
@@ -209,8 +213,8 @@ impl<'n> IrLoweringContext<'n> {
             Type::BoxedLispVal,  
             true,  
         );
-        self.namespace.add_function(func);
-        self.namespace.set_entry_fn(toplevel_id);
+        self.compilation_state.add_function(func);
+        self.compilation_state.set_entry_fn(toplevel_id);
         
       Ok(())
 
@@ -218,21 +222,93 @@ impl<'n> IrLoweringContext<'n> {
 
 
 
+    fn lower_list(&mut self, items:&[SExpr]) -> Result<SsaId> {
+        match items {
+            [] => self.emit_nil(),
+            [e, SExpr::Symbol(_, ns_name)] if is_in_ns(e) => self.emit_in_ns(ns_name),
+            [e, sexpr] if is_quote(e)=> self.emit_quoted(sexpr),
+            [e, pred, truthy_exprs, falsy_exprs] if is_if(e) => self.emit_if(pred, truthy_exprs, falsy_exprs),
+            [e, SExpr::Vector(params), body @ ..] if is_fn(e) => self.emit_lambda(params, body),
+            [e, SExpr::Symbol(_, var_sym), val] if is_def(e) => self.lower_def(var_sym, val), 
+            [e, SExpr::Vector(bindings), body@..]
+                if is_let(e) => self.emit_let(bindings, body),
+            [e, exprs @ ..] if is_do(e) => self.lower_block(exprs),
+            _ => self.emit_call(items)
+         }
+    }
+
+    fn emit_in_ns(&mut self, name: &str) -> Result<SsaId> {
+        self.namespaces.create_namespace(name);
+        self.namespaces.set_current(name);
+        self.emit_nil()
+    }
+    
+    fn emit_let(&mut self, bindings: &[SExpr], body: &[SExpr]) -> Result<SsaId> {
+        if bindings.len() % 2 != 0 {
+            bail!("let form requires even number of binding forms, got: {}", bindings.len())
+        }
+        let current_env = self.env.clone();
+
+        // expand local env with provided bindings
+        for pair in bindings.chunks(2) {
+            match pair {
+                [SExpr::Symbol(ns, name), val] => {
+                    if !ns.is_empty() {
+                        bail!("let binding name must be unqualified, got: {}/{}", ns, name);
+                    }
+                    let val_id = self.lower_expr(val)?;
+                    self.env.insert(name.clone(), val_id);
+                }
+                _ => bail!("let binding must be [symbol expr], got: {:?}", pair),
+            }
+        }
+        // lower body using expanded local env
+        let result = self.lower_block(body)?;
+
+        self.env = current_env;
+        Ok(result)
+    }
+
+    fn emit_quoted(&mut self, e: &SExpr) -> Result<SsaId> {
+         match e {
+                SExpr::List(xs) if xs.is_empty() => self.emit_nil(),
+                SExpr::List(xs) => {
+                    let quoted_xs: Vec<SExpr> = xs.iter()
+                        .map(|x| SExpr::quoted(x.clone()))
+                        .collect();
+                    emit_collection!(self, Type::List, MakeList, &quoted_xs)
+                },
+                SExpr::Vector(xs) => {
+                    let quoted_xs: Vec<SExpr> = xs.iter()
+                        .map(|x| SExpr::quoted(x.clone()))
+                        .collect();
+                    emit_collection!(self, Type::Vector, MakeVector, &quoted_xs)
+                },
+                SExpr::Symbol(ns, s) => self.emit_constant(Type::BoxedLispVal, 
+                        Constant::Symbol(self.symbol_fqn(ns, s))),
+                _ => self.lower_expr(e)
+            }
+    }
+
+    /// Format a symbol value for storage as a runtime string.
+    /// Preserves the user's intent: bare symbols (empty ns) stay bare, qualified
+    /// symbols stay qualified. Special forms and primops always stay bare.
+    /// `lisp_val_to_sexpr` round-trips this format by splitting on "/".
+    fn symbol_fqn(&self, ns: &str, name: &str) -> String {
+        if ns.is_empty() || is_special_form(name) || is_prim_op(ns, name) {
+            return name.to_string();
+        }
+        format!("{}/{}", ns, name)
+    }
+
     pub fn lower_expr(&mut self, expr: &SExpr) -> Result<SsaId> {
         match expr {
             SExpr::Int(i)  =>  self.emit_constant(Type::Int, Constant::Int(*i)),
             SExpr::Bool(b) => self.emit_constant( Type::Bool, Constant::Bool(*b)),
             SExpr::String(s) =>  self.emit_constant( Type::String, Constant::String(s.clone())),
-            SExpr::Symbol(sym   ) => self.lower_get_var(sym),
-            SExpr::IfExpr(pred, truthy_exprs, falsy_exprs) => self.emit_if(pred, truthy_exprs, falsy_exprs),
-            SExpr::LambdaExpr(params, body) => self.emit_lambda(params, body),
-            SExpr::DefExpr(sym, sexpr) => self.lower_def(sym, sexpr.as_ref()),
-            SExpr::List(args) => self.emit_call(args),
-            SExpr::Quoted(sexpr) => match sexpr.as_ref() {
-                SExpr::List(xs) if xs.is_empty() => self.emit_nil(), 
-                SExpr::List(xs) =>  emit_collection!(self, Type::List, MakeList, xs),
-                _ => bail!("Quoted expressions Not Implemented YET")            
-            },
+            e if is_nil(e) => self.emit_nil(),
+            SExpr::Symbol(ns, sym) => self.lower_get_var(ns,  sym),
+            SExpr::List(args) => self.lower_list(args),
             SExpr::Vector(sexprs) => emit_collection!(self, Type::Vector, MakeVector, &sexprs),
             SExpr::Map(pairs) => {
                 // Flatten pairs into [k1, v1, k2, v2, ...]
@@ -240,7 +316,7 @@ impl<'n> IrLoweringContext<'n> {
                     .flat_map(|(k, v)| [k.clone(), v.clone()])
                     .collect();
                 let elements = self.lower_sequence(&flat)?;
-                let dest = self.builder.fresh_ssa(&mut self.namespace.next_ssa_id, Type::Map);
+                let dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, Type::Map);
                 let dest_id = dest.id;
                 let bb = self.current_block()?;
                 bb.emit(Instruction::MakeMap { dest, elements });
@@ -251,20 +327,35 @@ impl<'n> IrLoweringContext<'n> {
         }
     }
 
-    fn lower_get_var(&mut self, sym: &String) -> Result<SsaId> {
-        if let Some(local_val) =  self.env.get(sym) {
-            return Ok(*local_val);
+    fn lower_get_var(&mut self, ns: &str, sym: &str) -> Result<SsaId> {
+        // first check local env (fn params, let bindings)
+        if self.namespaces.is_current(ns) {
+            if let Some(local_val) =  self.env.get(sym) {
+                return Ok(*local_val);
+            }
         }
-        // Not local - it's a global
-        let sym_id = self.namespace.intern_symbol(sym);
+
+        // Eta-expand binary primops referenced as values: `(reduce + 0 xs)` is
+        // conceptually `(reduce (fn [a b] (+ a b)) 0 xs)`. The wrapper gets a real
+        // FunctionId so monomorphization threads it through HOF params and DirectCalls
+        // it; type inference specializes it to unboxed arithmetic at call sites.
+        // Local shadowing was already handled above (line 321), so by here we know
+        // `sym` isn't bound as a local — safe to dispatch the primop.
+        if let Some(op) = Operator::parse_primop(ns, sym) {
+            if is_binary_primop(op) {
+                return self.emit_primop_wrapper_closure(op);
+            }
+        }
+        
+        let sym_id = self.resolve_symbol(ns, sym)?;
 
         // try to to find type of this global in the global_env
-        let dest_type = self.namespace
+        let dest_type = self.compilation_state
             .lookup_global(&sym_id)
             .map(|ty| ty.clone())
             .unwrap_or(Type::Any);
 
-        let dest = self.builder.fresh_ssa(&mut self.namespace.next_ssa_id, dest_type.clone());
+        let dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, dest_type.clone());
         let dest_id = dest.id;
 
         let bb = self.current_block()?;
@@ -280,8 +371,56 @@ impl<'n> IrLoweringContext<'n> {
         Ok(dest_id)
     }
 
-    fn lower_def(&mut self, sym: &str,  val_expr: &SExpr) -> Result<SsaId> {
-        let sym_id = self.namespace.intern_symbol(sym);
+    fn resolve_symbol(&mut self, ns: &str, sym: &str) -> Result<SymbolId> {
+        if is_special_form(sym){
+            bail!("Special form: '{}' cannot be used as value",  sym);
+        }
+        let resolved_ns = self.namespaces.resolve_alias(ns).map(|s|s.to_string());
+        let ns =  resolved_ns.as_deref().unwrap_or(ns);
+
+        let sym_id = 
+        if self.namespaces.is_current(ns) {
+            self.namespaces
+                .resolve(sym)
+                .unwrap_or_else(|| {
+                    // intern new symbol, assume it's forward reference
+                    let ns = if ns.is_empty() { &self.namespaces.current_name.clone() } else { ns };
+                    let sym_id = self.compilation_state
+                                            .intern_symbol(ns, sym);
+                    self.namespaces.define_qualified_symbol(&ns, sym, sym_id);
+                    sym_id
+                })
+        } else {
+            // 
+            self.namespaces
+                .resolve_fqs(ns, sym)
+                .ok_or_else(|| anyhow!("Undefined symbol: {}/{}", ns, sym))?
+        };
+        Ok(sym_id)
+    }
+    
+    /// Emit a MakeClosure that wraps a binary primop. Lazily constructs (and
+    /// caches) the wrapper function. Result SSA carries a proper Function type
+    /// plus fn_id, so monomorphization can thread it through HOF params.
+    fn emit_primop_wrapper_closure(&mut self, op: Operator) -> Result<SsaId> {
+        let fn_id = get_or_create_primop_wrapper(&mut self.compilation_state, op);
+        let func_ty = Type::Function {
+            params: vec![Type::Any, Type::Any],
+            return_type: Box::new(Type::BoxedLispVal),
+        };
+        let dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, func_ty.clone());
+        let dest_id = dest.id;
+        let bb = self.current_block()?;
+        bb.emit(Instruction::MakeClosure { dest, func: fn_id, captures: vec![] });
+        self.compilation_state.add_ssa_info(dest_id, func_ty, Some(fn_id));
+        Ok(dest_id)
+    }
+
+    fn lower_def(&mut self,  sym: &str,  val_expr: &SExpr) -> Result<SsaId> {
+        // intern symbol
+        let sym_id = self.compilation_state.intern_symbol(&self.namespaces.current_name, sym);
+        // register symbol in current namespace
+        self.namespaces.define_symbol(sym, sym_id);
 
         let val_id = self.lower_expr(val_expr)?;
 
@@ -290,27 +429,27 @@ impl<'n> IrLoweringContext<'n> {
 
         // Track function_id if this is a function definition
         let fn_id = if let Type::Function { .. } = val_type {
-            self.namespace.lookup_ssa_info(&val_id)
+            self.compilation_state.lookup_ssa_info(&val_id)
                 .and_then(|info| info.function_id)
         } else {
             None
         };
 
         let val_id = if val_type.needs_boxing() {
-              let unboxed_val_id = self.emit_box(val_id)?;
-              unboxed_val_id
+              let boxed_val_id = self.emit_box(val_id)?;
+              boxed_val_id
         } else {
             val_id
         };
 
-        let dest = self.builder.fresh_ssa(&mut self.namespace.next_ssa_id, Type::BoxedLispVal);
+        let dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, Type::BoxedLispVal);
         let dest_id = dest.id;
 
         // Register the global binding with function_id if available
         if let Some(fn_id) = fn_id {
-            self.namespace.add_fn_def(sym_id, sym, &val_type, fn_id);
+            self.compilation_state.add_fn_def(sym_id, sym, &val_type, fn_id);
         } else {
-            self.namespace.add_def(sym_id, sym, dest.id, val_type.clone());
+            self.compilation_state.add_def(sym_id, sym, dest.id, val_type.clone());
         }
 
         let bb = self.current_block()?;
@@ -324,7 +463,7 @@ impl<'n> IrLoweringContext<'n> {
     }
 
     fn emit_constant(&mut self, ty: Type, v: Constant) -> Result<SsaId> {
-        let dest = self.builder.fresh_ssa(&mut self.namespace.next_ssa_id, ty);
+        let dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, ty);
         let dest_id = dest.id;
         let bb = self.current_block()?;
         bb.emit(Instruction::Const { dest: dest, value: v });
@@ -352,7 +491,7 @@ impl<'n> IrLoweringContext<'n> {
             .collect()
     }
     
-    fn emit_if(&mut self, pred: &SExpr, truthy_exprs: &[SExpr], falsy_exprs: &[SExpr]) -> Result<SsaId> {
+    fn emit_if(&mut self, pred: &SExpr, truthy_exprs: &SExpr, falsy_exprs: &SExpr) -> Result<SsaId> {
         let cond_val = self.lower_expr(pred)?;
         
         //define Basic Blocks for the branch
@@ -365,14 +504,14 @@ impl<'n> IrLoweringContext<'n> {
 
         // truthy (then) block 
         self.builder.switch_block(truthy_bb);
-        let t_val = self.lower_block(truthy_exprs)?;
+        let t_val = self.lower_expr(truthy_exprs)?;
         let t_end_block = self.current_block()?;
         t_end_block.terminate(Terminator::Jump { target: merge_bb });
         let t_end_block = self.builder.current_block;
 
         // falsy (else) block
         self.builder.switch_block(falsy_bb);
-        let f_val = self.lower_block(falsy_exprs)?;
+        let f_val = self.lower_expr(falsy_exprs)?;
         let f_end_block = self.current_block()?;
         f_end_block.terminate(Terminator::Jump { target: merge_bb });
         let f_end_block = self.builder.current_block;
@@ -382,7 +521,7 @@ impl<'n> IrLoweringContext<'n> {
         let t_type = self.get_ssa_type(t_val)?;
         let f_type = self.get_ssa_type(f_val)?;
         let phi_type = t_type.join(&f_type);
-        let result = self.builder.fresh_ssa(&mut self.namespace.next_ssa_id, phi_type);
+        let result = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, phi_type);
         let result_id = result.id;
         let merge_block = self.current_block()?;
         merge_block.emit(Instruction::Phi { dest: result, incoming: vec![
@@ -393,46 +532,83 @@ impl<'n> IrLoweringContext<'n> {
         Ok(result_id)
     }
 
+    fn free_var_collector(&self, expr: &SExpr, bound: &HashSet<String>, free: &mut HashSet<String>) {
+        match expr {
+            SExpr::Symbol(ns, name) if self.namespaces.is_current(ns)
+                    &&  !bound.contains(name) => {
+                // it's a free variable if either the namespace is current (or empty)
+                // and the symbol name is not already bound 
+                free.insert(name.to_string());               
+            }
+            SExpr::List(exprs)  => {
+                match &exprs[..] {
+                    [head, SExpr::Vector(params), body @ ..] if is_fn(head) => {
+                        let mut new_bound = bound.clone();
+                        for param in params {
+                            if let SExpr::Symbol(_, p) = param {
+                                new_bound.insert(p.clone());
+                            }
+                        }
+                        for body_expr in body {
+                            self.free_var_collector(body_expr, &new_bound, free);
+                        }
+                    },
+                    [head, SExpr::Vector(bindings), body @ ..] if is_let(head) => {
+                        let mut new_bound = bound.clone();
+                        for pair in bindings.chunks(2) {
+                            if let [SExpr::Symbol(_, name), val_expr] = pair {
+                                self.free_var_collector(val_expr, &new_bound, free); // value expr sees outer bound + bindings defined before itself
+                                new_bound.insert(name.clone()); // `name` is visible for further val_expr in further bindings
+                            }
+                        }
+                        for body_expr in body {
+                            self.free_var_collector(body_expr, &new_bound, free);
+                        }
+                    },
+                    [head, SExpr::Symbol(_, _name), val] if is_def(head) => {
+                        // skip the binding name; only walk the value
+                        self.free_var_collector(val, bound, free);
+                    }
+                    [head, SExpr::Vector(_), _] if is_defmacro(head) => {
+                        // macro body is data at this stage — skip entirely (or walk if needed)
+                    }
+                    [head, pred, then_, else_] if is_if(head) => {
+                        self.free_var_collector(pred, bound, free);
+                        self.free_var_collector(then_, bound, free);
+                        self.free_var_collector(else_, bound, free);
+                    }
+
+                    [head, exprs @ ..] if is_do(head) => {
+                        for e in exprs { self.free_var_collector(e, bound, free); }
+                    }
+                    _ => {
+                        for e in exprs {
+                            self.free_var_collector(e, bound, free);
+                        }
+                    }
+                }
+            },
+            SExpr::Vector(exprs) | SExpr::Set(exprs) => {
+                for e in exprs {
+                    self.free_var_collector(e, bound, free);
+                }
+            }
+            SExpr::Map(pairs) => {
+                for (k, v) in pairs {
+                    self.free_var_collector(k, bound, free);
+                    self.free_var_collector(v, bound, free);
+                }
+            }
+            _ => {}
+        }
+    }
+  
+
     fn collect_free_vars(&self, body: &[SExpr], bound_params: &HashSet<String>) -> HashSet<String> {
         let mut free_vars = HashSet::new();
   
-        fn visit(expr: &SExpr, bound: &HashSet<String>, free: &mut HashSet<String>) {
-            match expr {
-                SExpr::Symbol(name) if !bound.contains(name) => {
-                    free.insert(name.clone());
-                }
-                SExpr::LambdaExpr(params, body) => {
-                    let mut new_bound = bound.clone();
-                    for param in params {
-                        if let SExpr::Symbol(p) = param {
-                            new_bound.insert(p.clone());
-                        }
-                    }
-                    for e in body {
-                        visit(e, &new_bound, free);
-                    }
-                }
-                SExpr::List(exprs) | SExpr::Vector(exprs) => {
-                    for e in exprs {
-                        visit(e, bound, free);
-                    }
-                }
-                SExpr::IfExpr(pred, t_exprs, f_exprs) => {
-                    visit(pred, bound, free);
-                    for e in t_exprs { visit(e, bound, free); }
-                    for e in f_exprs { visit(e, bound, free); }
-                }
-                SExpr::DefExpr(_, val) => {
-                    visit(val, bound, free);
-                    // 'def' binds in the current scope, so don't mark as free
-                }
-                SExpr::Quoted(e) => visit(e, bound, free),
-                _ => {}
-            }
-        }
-  
-        for expr in body {
-            visit(expr, bound_params, &mut free_vars);
+        for body_expr in body {
+            self.free_var_collector(body_expr, bound_params, &mut free_vars);
         }
   
         free_vars
@@ -444,12 +620,12 @@ impl<'n> IrLoweringContext<'n> {
         let old_env = std::mem::replace(&mut self.env, HashMap::new());
         let old_params = std::mem::replace(&mut self.current_params, vec![]);
 
-        let fun_id = FunctionId(self.namespace.next_function_id);
-        self.namespace.next_function_id += 1;
+        let fun_id = FunctionId(self.compilation_state.next_function_id);
+        self.compilation_state.next_function_id += 1;
         self.current_function_id = fun_id;
 
         let param_names: HashSet<String> = params.iter().filter_map(|p| match p {
-             SExpr::Symbol(sym) => Some(sym.clone()),
+             SExpr::Symbol(_, sym) => Some(sym.clone()),
              _ => None
          })
          .collect();
@@ -466,15 +642,16 @@ impl<'n> IrLoweringContext<'n> {
 
         // Populate env with LoadCapture SSAs for captured vars
         for (i, var_name) in captured_free_variables.iter().enumerate() {
-            let dest = self.builder.fresh_ssa(&mut self.namespace.next_ssa_id, Type::BoxedLispVal);
+            let dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, Type::BoxedLispVal);
             let dest_id = dest.id;
             let bb = self.current_block()?;
             bb.emit(Instruction::LoadCapture { dest, index: i as u32 });
             self.env.insert(var_name.clone(), dest_id);
         }
         let typed_params: Vec<TypedValue> = params.iter().map(|p| match p {
-            SExpr::Symbol(sym) => {
-                let id = self.builder.fresh_ssa(&mut self.namespace.next_ssa_id, Type::Any);
+            SExpr::Symbol(ns, sym) if !ns.is_empty() => bail!("Parameter expressions cannot be qualified symbols, got: {}/{}", ns, sym),
+            SExpr::Symbol(_, sym) => {
+                let id = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, Type::Any);
                 self.env.insert(sym.clone(), id.id);
                 Ok(id)
             },
@@ -517,7 +694,7 @@ impl<'n> IrLoweringContext<'n> {
              false,  
          );
          let func_id = func.id;
-         self.namespace.add_function(func);
+         self.compilation_state.add_function(func);
 
          // we only want to capture those free_vars that are present in current env
          let captured_env = captured_free_variables
@@ -531,12 +708,12 @@ impl<'n> IrLoweringContext<'n> {
              return_type: Box::new(return_type)
          };
 
-         let dest = self.builder.fresh_ssa(&mut self.namespace.next_ssa_id, func_type.clone());
+         let dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, func_type.clone());
          let dest_id = dest.id;
          let bb = self.current_block()?;
          bb.emit(Instruction::MakeClosure { dest, func: fun_id, captures: captured_env });
 
-         self.namespace.add_ssa_info(dest_id, func_type, Some(func_id));
+         self.compilation_state.add_ssa_info(dest_id, func_type, Some(func_id));
          Ok(dest_id)
 
     }
@@ -549,9 +726,11 @@ impl<'n> IrLoweringContext<'n> {
         let fun = &args[0];
         let args = &args[1..];
 
-        if let SExpr::Symbol(sym) = fun {
-            if let Some(prim_op) = parse_primop(sym) {
-                return self.lower_primop(prim_op, args);
+        if let SExpr::Symbol(ns, sym) = fun {
+            if !self.env.contains_key(sym) {
+                if let Some(prim_op) = Operator::parse_primop(ns, sym) {
+                    return self.lower_primop(prim_op, args);
+                }
             }
         }
 
@@ -559,14 +738,6 @@ impl<'n> IrLoweringContext<'n> {
         let func_val = self.lower_expr(fun)?;
         let func_type = self.get_ssa_type(func_val)?;
 
-        // println!("func_val SsaId: {}", func_val);
-        // println!("instr:\n {}", self.builder
-        //     .blocks.iter()
-        //     .flat_map(|bb| &bb.instructions)
-        //     .map(ToString::to_string)
-        //     .collect::<Vec<_>>()
-        //     .join("\n")
-        // );
         // Extract return type from function signature
         let return_type = match &func_type {
             Type::Function { return_type, .. } => return_type.as_ref().clone(),
@@ -578,7 +749,7 @@ impl<'n> IrLoweringContext<'n> {
                 .map(|a| self.lower_expr(a))
                 .collect();
         let arg_vals = arg_vals?;
-        let dest = self.builder.fresh_ssa(&mut self.namespace.next_ssa_id, return_type);
+        let dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, return_type);
         let dest_id = dest.id;
         let bb = self.current_block()?;
         bb.emit(Instruction::Call { dest, func: func_val, args: arg_vals });
@@ -599,7 +770,7 @@ impl<'n> IrLoweringContext<'n> {
             .collect();
 
         let result_type = prim_op.result_type(&arg_types);
-        let dest = self.builder.fresh_ssa(&mut self.namespace.next_ssa_id, result_type);
+        let dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, result_type);
         let dest_id = dest.id;
         let bb = self.current_block()?;
         bb.emit(Instruction::PrimOp { dest: dest, op: prim_op, args: arg_vals });
@@ -632,7 +803,7 @@ impl<'n> IrLoweringContext<'n> {
     }
     
     fn emit_box(&mut self, value: SsaId) -> Result<SsaId> {
-        let dest = self.builder.fresh_ssa(&mut self.namespace.next_ssa_id, Type::BoxedLispVal);
+        let dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, Type::BoxedLispVal);
         let dest_id = dest.id;
         let bb = self.current_block()?;
         bb.emit(Instruction::Box{dest, value});
@@ -641,7 +812,7 @@ impl<'n> IrLoweringContext<'n> {
     
 
     fn emit_unbox(&mut self, value: SsaId, expected_type: Type) -> Result<SsaId> {
-        let dest = self.builder.fresh_ssa(&mut self.namespace.next_ssa_id, expected_type.clone());
+        let dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, expected_type.clone());
         let dest_id = dest.id;
         let bb = self.current_block()?;
         bb.emit(Instruction::Unbox {dest, value, expected_type});
@@ -652,46 +823,79 @@ impl<'n> IrLoweringContext<'n> {
 
 
   
-fn parse_primop(name: &str) -> Option<Operator> {
-    match name {
-        "+" => Some(Operator::Add),
-        "-" => Some(Operator::Sub),
-        "*" => Some(Operator::Mul),
-        "/" => Some(Operator::Div),
-        "mod" => Some(Operator::Mod),
-        "<" => Some(Operator::Lt),
-        ">" => Some(Operator::Gt),
-        "=" => Some(Operator::Eq),
-        "<=" => Some(Operator::Le),
-        ">=" => Some(Operator::Ge),
-        "!=" => Some(Operator::Ne),
-        "list" => Some(Operator::ListNew),
-        "cons" => Some(Operator::ListCons),
-        // Polymorphic collection operations
-        "count" => Some(Operator::Count),
-        "first" | "head" | "car" => Some(Operator::First),
-        "rest" | "tail" | "cdr" => Some(Operator::Rest),
-        "seq" => Some(Operator::Seq),
-        "get" => Some(Operator::Get),
-        "nth" => Some(Operator::Nth),
-        "conj" => Some(Operator::Conj),
-        "assoc" => Some(Operator::Assoc),
-        "contains?" => Some(Operator::ContainsQ),
-        "empty?" => Some(Operator::EmptyQ),
-        // Collection constructors (list/cons already matched above)
-        "vec" => Some(Operator::VectorNew),
-        "hash-map" => Some(Operator::MapNew),
-        "hash-set" => Some(Operator::SetNew),
-        // Map-only operations
-        "dissoc" => Some(Operator::MapDissoc),
-        "keys" => Some(Operator::MapKeys),
-        "vals" => Some(Operator::MapVals),
-        "merge" => Some(Operator::MapMerge),
-        // Set-only operations
-        "disj" => Some(Operator::SetRemove),
-        "union" => Some(Operator::SetUnion),
-        "intersection" => Some(Operator::SetIntersection),
-        "difference" => Some(Operator::SetDifference),
-        _ => None,
+
+/// Which primops get eta-expanded when referenced as first-class values.
+/// Binary arithmetic and comparison only — unary (`not`, `count`, `println`) and
+/// variadic/collection primops (`list`, `concat`, `vec`, map/set ops) are excluded
+/// because their "canonical arity" isn't obvious; extend this list as needed.
+fn is_binary_primop(op: Operator) -> bool {
+    use Operator::*;
+    matches!(op,
+        Add | Sub | Mul | Div | Mod
+      | Lt  | Gt  | Eq  | Le  | Ge | Ne
+    )
+}
+
+/// Lazily build a binary wrapper function for `op` and cache it on the namespace.
+/// Wrapper shape:
+///   fn primop_<op>(x: Any, y: Any) -> BoxedLispVal {
+///     bb0:
+///       %r = PrimOp(op, [%x, %y])
+///       %b = box %r                   ; only if %r's type needs boxing
+///       return %b
+///   }
+/// Stays as an ORIGINAL (generic). When a monomorphizing caller resolves
+/// `param_fn_ids` to this wrapper, the specialization machinery clones it
+/// with concrete param types, and the PrimOp lowers to an inlinable instruction.
+fn get_or_create_primop_wrapper(namespace: &mut CompilationState, op: Operator) -> FunctionId {
+    if let Some(&id) = namespace.primop_wrappers.get(&op) {
+        return id;
     }
+
+    let fn_id = FunctionId(namespace.next_function_id);
+    namespace.next_function_id += 1;
+
+    let p0_id = SsaId(namespace.next_ssa_id); namespace.next_ssa_id += 1;
+    let p1_id = SsaId(namespace.next_ssa_id); namespace.next_ssa_id += 1;
+    let p0 = TypedValue { id: p0_id, ty: Type::Any };
+    let p1 = TypedValue { id: p1_id, ty: Type::Any };
+
+    let primop_result_ty = op.result_type(&[Type::Any, Type::Any]);
+    let primop_dest_id = SsaId(namespace.next_ssa_id); namespace.next_ssa_id += 1;
+    let primop_dest = TypedValue { id: primop_dest_id, ty: primop_result_ty.clone() };
+
+    let mut instructions = vec![
+        Instruction::PrimOp { dest: primop_dest, op, args: vec![p0_id, p1_id] },
+    ];
+
+    // Originals return BoxedLispVal (uniform ptr ABI) — box scalar results before return.
+    let return_val = if primop_result_ty.needs_boxing() {
+        let box_id = SsaId(namespace.next_ssa_id); namespace.next_ssa_id += 1;
+        let box_dest = TypedValue { id: box_id, ty: Type::BoxedLispVal };
+        instructions.push(Instruction::Box { dest: box_dest, value: primop_dest_id });
+        box_id
+    } else {
+        primop_dest_id
+    };
+
+    let bb = BasicBlock {
+        id: BlockId(0),
+        instructions,
+        terminator: Terminator::Return { value: return_val },
+        predecessors: Vec::new(),
+    };
+
+    let func = Function {
+        id: fn_id,
+        name: format!("primop_{:?}", op).to_lowercase(),
+        params: vec![p0, p1],
+        return_type: Type::BoxedLispVal,
+        blocks: vec![bb],
+        entry_block: BlockId(0),
+        entry_point: false,
+        lowered_ir: None,
+    };
+    namespace.add_function(func);
+    namespace.primop_wrappers.insert(op, fn_id);
+    fn_id
 }

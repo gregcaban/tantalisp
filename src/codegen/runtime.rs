@@ -1,4 +1,6 @@
-use std::{alloc::{Layout, alloc, dealloc}, collections::HashMap, mem, ptr, sync::Mutex};
+use std::{alloc::{Layout, alloc, dealloc}, cell::RefCell, collections::HashMap, mem, ptr};
+
+use crate::{Tantalisp, codegen::codegen::lisp_val_to_sexpr};
 pub mod garbage_collector;
 
 pub const TAG_INT: u8 = 0;
@@ -10,6 +12,7 @@ pub const TAG_LAMBDA: u8 = 5;
 pub const TAG_VECTOR: u8 = 6;
 pub const TAG_MAP: u8 = 7;
 pub const TAG_SET: u8 = 8;
+pub const TAG_SYMBOL: u8 =  9;
 
 // ┌─────────────────┐
 // │ LispVal         │
@@ -74,10 +77,19 @@ unsafe impl Send for TlVector {}
 unsafe impl Send for TlMap {}
 unsafe impl Send for TlSet {}
 
-static RUNTIME_ERROR: Mutex<Option<String>> = Mutex::new(None);
+// Per-thread runtime error slot. Static-global was a race in parallel tests:
+// errors from one JIT instance leaked into another thread's `take_runtime_error`.
+// Production REPL is single-threaded so behavior is unchanged.
+thread_local! {
+    static RUNTIME_ERROR: RefCell<Option<String>> = const { RefCell::new(None) };
+}
 
 pub fn take_runtime_error() -> Option<String> {
-    RUNTIME_ERROR.lock().unwrap().take()
+    RUNTIME_ERROR.with(|slot| slot.borrow_mut().take())
+}
+
+fn set_runtime_error(msg: String) {
+    RUNTIME_ERROR.with(|slot| *slot.borrow_mut() = Some(msg));
 }
 
 #[unsafe(no_mangle)]
@@ -91,7 +103,7 @@ pub extern "C" fn runtime_get_var(
         if let Some(val) = slots.get(symbol_id as usize) {
             let result = *val;
             if result.is_null() {
-                *RUNTIME_ERROR.lock().unwrap() = Some(
+                set_runtime_error(
                     format!("Error: undefined variable, SymbolId: {}!", symbol_id));
                 // return nil (default tag)
                 return alloc_lisp_val();
@@ -101,7 +113,7 @@ pub extern "C" fn runtime_get_var(
           //  eprintln!("  found: {:?}", result);
             result
         } else {
-            *RUNTIME_ERROR.lock().unwrap() = Some(
+            set_runtime_error(
                 format!("Error: undefined variable, SymbolId: {}!", symbol_id));
             // return nil (default tag)
             alloc_lisp_val()
@@ -127,7 +139,7 @@ pub extern "C" fn runtime_set_var(
                 lisp_val_decref(*old_val);
             } 
             lisp_val_incref(value_ptr);
-            slots.insert(slot_index, value_ptr);
+            slots[slot_index] = value_ptr;
             
             value_ptr
     }
@@ -187,6 +199,8 @@ pub struct JitCompilerHandle {
     pub specialize_fn: Option<fn(*mut std::ffi::c_void, u32, *const u8, u32) -> *const u8>,
     /// Opaque pointer to compiler state (CodeGen)
     pub compiler_ptr: *mut std::ffi::c_void,
+    /// Opaque pointer to Tantalisp, used by runtime_require to access Namespaces
+    pub tantalisp_ptr: *mut std::ffi::c_void,
 }
 
 /// Runtime function called by JIT'd code for indirect calls.
@@ -245,7 +259,7 @@ pub extern "C" fn runtime_specialize_and_call(
         };
 
         if fn_ptr.is_null() {
-            *RUNTIME_ERROR.lock().unwrap() = Some(
+            set_runtime_error(
                 format!("runtime_specialize_and_call: no function found for function_id={}", function_id));
             return alloc_lisp_val();
         }
@@ -289,7 +303,7 @@ pub extern "C" fn runtime_specialize_and_call(
                 f(call_args[0], call_args[1], call_args[2], call_args[3], call_args[4])
             }
             _ => {
-                *RUNTIME_ERROR.lock().unwrap() = Some(
+                set_runtime_error(
                     format!("runtime_specialize_and_call: unsupported arg_count={}", arg_count));
                 alloc_lisp_val()
             }
@@ -393,6 +407,46 @@ pub extern "C" fn runtime_vector_new(elements: *const *mut LispValLayout, count:
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn runtime_list_concat(lists: *const *mut LispValLayout, count: u64) -> *mut LispValLayout {
+    // Collect all elements from all lists into a flat vec, then build a single list
+    let mut elements: Vec<*mut LispValLayout> = Vec::new();
+    for i in 0..count as usize {
+        let mut current = unsafe { *lists.add(i) };
+        loop {
+            let tag = unsafe { (*current).tag };
+            if tag == TAG_NIL {
+                break;
+            }
+            if tag != TAG_LIST {
+                break;
+            }
+            let cons = unsafe { (*current).data as *mut ConsCellLayout };
+            let head = unsafe { (*cons).head };
+            lisp_val_incref(head);
+            elements.push(head);
+            current = unsafe { (*cons).tail };
+        }
+    }
+    // Build list right-to-left
+    let mut tail = alloc_lisp_val();
+    unsafe { (*tail).tag = TAG_NIL; }
+    for elem in elements.into_iter().rev() {
+        let cons = alloc_cons_cell();
+        unsafe {
+            (*cons).head = elem;
+            (*cons).tail = tail;
+        }
+        let node = alloc_lisp_val();
+        unsafe {
+            (*node).tag = TAG_LIST;
+            (*node).data = cons as i64;
+        }
+        tail = node;
+    }
+    tail
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn runtime_vector_get(vec_ptr: *mut LispValLayout, index: i64) -> *mut LispValLayout {
     unsafe {
         let tl_vec = &*((*vec_ptr).data as *const TlVector);
@@ -460,7 +514,7 @@ fn lisp_val_to_map_key(val: *mut LispValLayout) -> Option<MapKey> {
         match (*val).tag {
             TAG_INT => Some(MapKey::Int((*val).data)),
             TAG_BOOL => Some(MapKey::Bool((*val).data != 0)),
-            TAG_STRING => {
+            TAG_STRING | TAG_SYMBOL => {
                 let str_ptr = (*val).data as *const i8;
                 if str_ptr.is_null() { return None; }
                 let c_str = std::ffi::CStr::from_ptr(str_ptr);
@@ -1328,6 +1382,46 @@ fn build_list_from_elements(elements: &[*mut LispValLayout]) -> *mut LispValLayo
     tail
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn runtime_println(val: *mut LispValLayout) -> *mut LispValLayout {
+    let s = lisp_val_to_display_string(val);
+    println!("{}", s);
+    let nil = alloc_lisp_val();
+    unsafe { (*nil).tag = TAG_NIL; }
+    nil
+}
+
+
+pub extern "C" fn runtime_require(handle: *mut JitCompilerHandle, spec: *mut LispValLayout) -> *mut LispValLayout {
+    let tantalisp_ptr = unsafe { (*handle).tantalisp_ptr };
+    if tantalisp_ptr.is_null() {
+        set_runtime_error("require called without Tantalisp context".into());
+        return alloc_nil();
+    }
+    let tantalisp = unsafe { &mut *(tantalisp_ptr as *mut Tantalisp<'_>) };
+
+
+    if let Ok(spec)= lisp_val_to_sexpr(spec) {
+        let req_res =  tantalisp.process_require(spec);
+        if req_res.is_err() {
+            set_runtime_error(
+                format!("require failed {}", req_res.unwrap_err())); //TODO print the spec
+        }
+
+    } else {
+        set_runtime_error(
+                format!("invalid require spec expr")); //TODO print the spec
+    }
+   
+    alloc_nil()
+}
+
+fn alloc_nil() -> *mut LispValLayout {
+    let nil = alloc_lisp_val();
+    unsafe { (*nil).tag = TAG_NIL; }
+    nil
+}
+
 pub fn lisp_val_to_display_string(val: *mut LispValLayout) -> String {
     if val.is_null() { return "nil".to_string(); }
     unsafe {
@@ -1388,7 +1482,7 @@ fn free_lisp_val(val: *mut LispValLayout) {
 
     let tag = unsafe { (*val).tag };
     match tag {
-        TAG_STRING => {
+        TAG_STRING | TAG_SYMBOL => {
             unsafe {
                 let str_ptr =  (*val).data as *mut u8 ;
                 if !str_ptr.is_null() {
@@ -1472,7 +1566,7 @@ pub extern "C" fn lisp_val_print_refcount(val: *const LispValLayout) {
         match v.tag {
             TAG_NIL =>  println!("LispVal(tag={}, refcount={}, data=nil)", v.tag, v.refcount),
             TAG_INT | TAG_BOOL  =>  println!("LispVal(tag={}, refcount={}, data={})", v.tag, v.refcount, v.data),
-            TAG_LAMBDA | TAG_LIST | TAG_STRING | TAG_VECTOR | TAG_MAP | TAG_SET =>  println!("LispVal(tag={}, refcount={}, data={:#x})", v.tag, v.refcount, v.data as usize),
+            TAG_LAMBDA | TAG_LIST | TAG_STRING | TAG_SYMBOL | TAG_VECTOR | TAG_MAP | TAG_SET =>  println!("LispVal(tag={}, refcount={}, data={:#x})", v.tag, v.refcount, v.data as usize),
             _ => {
                 eprintln!("Warning: Unknown tag {} in lval_print_refcount", v.tag);
             }
@@ -1798,7 +1892,7 @@ mod tests {
         assert!(err.unwrap().contains("undefined variable"), "error message should mention undefined variable");
 
         // Clean up
-        unsafe { lisp_val_decref(result); }
+        lisp_val_decref(result);
     }
 
     #[test]

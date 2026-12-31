@@ -1,13 +1,16 @@
 
-use instructions::Namespace;
+use instructions::CompilationState;
 use ir_builder::IrLoweringContext;
 use ref_count_optimizer::RefCountOptimizer;
 
+use crate::ir::namespaces::Namespaces;
 use crate::parser::SExpr;
 use anyhow::Result;
 
 pub mod ir_types;
 pub mod instructions;
+pub mod special_forms;
+pub mod namespaces;
 pub mod ir_builder;
 pub mod abstract_interpreter;
 mod constraint_solver;
@@ -18,23 +21,23 @@ mod ref_count_optimizer;
 #[cfg(test)]
 mod ir_builder_tests;
 
-pub fn lower_to_ir(ns: &mut Namespace, ast: &[SExpr], debug_mode: bool) -> Result<()> {
-    let ctx = IrLoweringContext::new(ns);
+pub fn lower_to_ir(cs: &mut CompilationState, ns: &mut Namespaces, ast: &[SExpr], debug_mode: bool) -> Result<()> {
+    let ctx = IrLoweringContext::new(cs, ns);
 
     if debug_mode {
         println!("AST:\n{}", ast.iter().map(|e| format!("{:?}", e)).collect::<Vec<_>>().join("\n"));
     }
     ctx.lower_program(&ast)?;
     if debug_mode {
-        println!("IR:\n{}", ns);
+        println!("IR:\n{}", cs);
     }
 
     // Three-pass type inference: forward analysis → backward constraints → apply to IR
-    type_inference::infer_namespace(ns)?;
+    type_inference::infer_namespace(cs)?;
 
     // Then run ref count optimizer with accurate type information
     let mut ref_count_opto = RefCountOptimizer::new();
-    ref_count_opto.process(ns)?;
+    ref_count_opto.process(cs)?;
 
 
     Ok(())

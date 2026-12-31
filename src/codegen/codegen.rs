@@ -4,19 +4,13 @@ use std::{
 };
 
 use crate::{
-    codegen::runtime::{
-        self, TAG_LIST, alloc_closure, alloc_cons_cell, alloc_lisp_val, alloc_string, lisp_val_decref, lisp_val_incref, lisp_val_print_refcount, runtime_get_var, runtime_lookup_fn, runtime_register_fn, runtime_set_var, runtime_specialize_and_call, DispatchCache, JitCompilerHandle,
-        runtime_vector_new, runtime_vector_get, runtime_vector_set, runtime_vector_len, runtime_vector_push,
-        runtime_map_new, runtime_map_get, runtime_map_assoc, runtime_map_dissoc, runtime_map_contains, runtime_map_len, runtime_map_keys, runtime_map_vals, runtime_map_merge,
-        runtime_set_new, runtime_set_contains, runtime_set_add, runtime_set_remove, runtime_set_union, runtime_set_intersection, runtime_set_difference, runtime_set_len,
-        runtime_poly_count, runtime_poly_first, runtime_poly_rest, runtime_poly_seq, runtime_poly_get, runtime_poly_nth, runtime_poly_conj, runtime_poly_assoc, runtime_poly_contains, runtime_poly_empty_q,
+    MacroEvaluator, codegen::runtime::{
+        self, DispatchCache, JitCompilerHandle, TAG_LIST, TAG_SYMBOL, alloc_closure, alloc_cons_cell, alloc_lisp_val, alloc_string, lisp_val_decref, lisp_val_incref, lisp_val_print_refcount, runtime_get_var, runtime_list_concat, runtime_lookup_fn, runtime_map_assoc, runtime_map_contains, runtime_map_dissoc, runtime_map_get, runtime_map_keys, runtime_map_len, runtime_map_merge, runtime_map_new, runtime_map_vals, runtime_poly_assoc, runtime_poly_conj, runtime_poly_contains, runtime_poly_count, runtime_poly_empty_q, runtime_poly_first, runtime_poly_get, runtime_poly_nth, runtime_poly_rest, runtime_poly_seq, runtime_println, runtime_register_fn, runtime_require, runtime_set_add, runtime_set_contains, runtime_set_difference, runtime_set_intersection, runtime_set_len, runtime_set_new, runtime_set_remove, runtime_set_union, runtime_set_var, runtime_specialize_and_call, runtime_vector_get, runtime_vector_len, runtime_vector_new, runtime_vector_push, runtime_vector_set
     }, ir::{
-        abstract_interpreter::AbstractInterpreter,
-        instructions::{self, Function, Instruction, Namespace, Terminator},
-        ir_types::{BlockId, Constant, FunctionId, FunctionSpecializationInterner, Operator, SpecializationKey, SsaId, SymbolId, Type, TypedValue},
-        type_applicator::TypeApplicator,
-    }
+        abstract_interpreter::AbstractInterpreter, instructions::{self, CompilationState, Function, Instruction, Terminator}, ir_types::{BlockId, Constant, FunctionId, FunctionSpecializationInterner, Operator, SpecializationKey, SsaId, SymbolId, Type, TypedValue}, lower_to_ir, type_applicator::TypeApplicator
+    }, parser::SExpr
 };
+use crate::ir::namespaces::Namespaces;
 use anyhow::{Result, anyhow, bail};
 use inkwell::{
     AddressSpace, IntPredicate, basic_block::BasicBlock, builder::Builder, context::Context, execution_engine::{ExecutionEngine, JitFunction}, module::Module, types::{BasicMetadataTypeEnum, BasicTypeEnum, FunctionType, PointerType, StructType}, values::{BasicMetadataValueEnum, BasicValue, BasicValueEnum, FunctionValue, InstructionValue, IntValue, PhiValue, PointerValue}
@@ -72,7 +66,13 @@ pub struct CodeGen<'ctx> {
     runtime_lookup_function_fn: FunctionValue<'ctx>,
     runtime_specialize_and_call_fn: FunctionValue<'ctx>,
 
+    // I/O runtime FFI
+    runtime_println_fn: FunctionValue<'ctx>,
+
+    // runtime require 
+    runtime_require_fn: FunctionValue<'ctx>,
     // Collection runtime FFI
+    runtime_list_concat_fn: FunctionValue<'ctx>,
     runtime_vector_new_fn: FunctionValue<'ctx>,
     runtime_vector_get_fn: FunctionValue<'ctx>,
     runtime_vector_set_fn: FunctionValue<'ctx>,
@@ -113,7 +113,7 @@ pub struct CodeGen<'ctx> {
     // print debug info like LLVM IR
     debug: bool,
 
-    pub(crate) namespace: Option<Namespace>,
+    pub(crate) compilation_state: Option<CompilationState>,
     // Runtime symbol table - use raw pointer for stable address
     runtime_env: *mut Vec<*mut LispValLayout>,
     // Runtime Function table (FunctionId -> FunctionPointer) lookup
@@ -136,7 +136,7 @@ pub struct CodeGen<'ctx> {
     // Keep execution engines alive so JIT-compiled code remains valid
     // Function pointers stored in runtime_env point to code in these engines
     execution_engines: Vec<ExecutionEngine<'ctx>>,
-
+    pub(crate) tantalisp_ptr: *mut std::ffi::c_void,  // transient, null when not in eval_form
 }
 
 macro_rules! emit_int_binop {
@@ -157,11 +157,17 @@ macro_rules! emit_int_cmp_binop {
     }};
 }
 
+impl<'ctx> MacroEvaluator for CodeGen<'ctx> {
+    fn eval(&mut self, ns: &mut Namespaces,  expr: &SExpr) -> Result<SExpr> {
+        self.eval_to_sexpr(ns, expr, self.tantalisp_ptr)
+    }
+}
+
 impl<'ctx> CodeGen<'ctx> {
-    pub fn repl_compile(&mut self) -> Result<String> {
+    pub fn repl_compile(&mut self, tantalisp_ptr: *mut std::ffi::c_void) -> Result<String> {
 
         // Delete old entry function from LLVM module and our tracking maps
-        if let Some(ns) = self.namespace.as_ref() {
+        if let Some(ns) = self.compilation_state.as_ref() {
             if let Some(entry_fn) = ns.get_entry_fn() {
                 if let Some(llvm_fn) = self.module.get_function(&entry_fn.name) {
                     unsafe { llvm_fn.delete(); }
@@ -172,7 +178,7 @@ impl<'ctx> CodeGen<'ctx> {
 
         if self.debug {
             println!("-------- SSA IR ----------");
-            println!("{}", self.namespace.as_ref()
+            println!("{}", self.compilation_state.as_ref()
                 .map(|ns| ns.to_string())
                 .unwrap_or("repl_compile got EMPTY Namespace".to_string()));
             println!("--------------------------\n");
@@ -187,8 +193,7 @@ impl<'ctx> CodeGen<'ctx> {
             println!("--------------------------");
         }
 
-        // Set up compiler handle BEFORE creating engine (avoids borrow conflict)
-        self.setup_compiler_handle();
+        self.setup_compiler_handle(tantalisp_ptr);
 
         let engine = self.create_execution_engine_for_repl()?;
 
@@ -214,6 +219,67 @@ impl<'ctx> CodeGen<'ctx> {
         }
     }
 
+    pub fn eval_to_sexpr(&mut self, ns: &mut Namespaces, expr: &SExpr, tantalisp_ptr: *mut std::ffi::c_void) -> Result<SExpr> {
+
+        let mut cs = std::mem::take(&mut self.compilation_state).ok_or(anyhow!("codegen with empty namespace!"))?;
+        lower_to_ir(
+            &mut cs,
+               ns,
+            &[expr.clone()],
+            self.debug
+        )?;      
+        self.compilation_state = Some(cs);
+
+        // Delete old entry function from LLVM module and our tracking maps
+        if let Some(ns) = self.compilation_state.as_ref() {
+            if let Some(entry_fn) = ns.get_entry_fn() {
+                if let Some(llvm_fn) = self.module.get_function(&entry_fn.name) {
+                    unsafe { llvm_fn.delete(); }
+                }
+                self.emitted_functions.remove(&entry_fn.id);
+            }
+        }
+
+        if self.debug {
+            println!("-------- SSA IR ----------");
+            println!("{}", self.compilation_state.as_ref()
+                .map(|ns| ns.to_string())
+                .unwrap_or("repl_compile got EMPTY Namespace".to_string()));
+            println!("--------------------------\n");
+        }
+
+        let entry_fn_name = self.emit_ns()?;
+
+
+        if self.debug {
+            println!("-------- LLVM IR ---------");
+            self.module.print_to_stderr();
+            println!("--------------------------");
+        }
+
+        // Set up compiler handle BEFORE creating engine (avoids borrow conflict)
+        self.setup_compiler_handle(tantalisp_ptr);
+
+        let engine = self.create_execution_engine_for_repl()?;
+
+        unsafe {
+            type MainFunc = unsafe extern "C" fn() -> *mut LispValLayout;
+            let jit_function: JitFunction<MainFunc> = engine.get_function(&entry_fn_name)?;
+
+            let lisp_val_ptr = jit_function.call();
+
+            // Clear compiler handle after execution
+            self.clear_compiler_handle();
+            if let Some(err) = runtime::take_runtime_error() {
+                bail!(err);
+            }
+            if lisp_val_ptr.is_null() {
+                bail!("JIT returned null pointer");
+            }
+            lisp_val_to_sexpr(lisp_val_ptr)
+        }
+    }
+
     /// Runtime specialization: compile a new version of a function for specific arg types.
     /// Called from the JitCompilerHandle callback during JIT execution.
     /// Returns the function pointer for the new specialization, or null on failure.
@@ -229,7 +295,7 @@ impl<'ctx> CodeGen<'ctx> {
         let no_fn_ids: Vec<Option<FunctionId>> = vec![None; param_count];
 
         // Take namespace for mutable access (same pattern as emit_ns)
-        let mut ns = match std::mem::take(&mut self.namespace) {
+        let mut ns = match std::mem::take(&mut self.compilation_state) {
             Some(ns) => ns,
             None => return std::ptr::null(),
         };
@@ -238,7 +304,7 @@ impl<'ctx> CodeGen<'ctx> {
         let mut ai = AbstractInterpreter::new(&mut ns);
         let _ret_type = match ai.analyze_function(func_id, &param_types, &no_fn_ids) {
             Ok(t) => t,
-            Err(_) => { self.namespace = Some(ns); return std::ptr::null(); }
+            Err(_) => { self.compilation_state = Some(ns); return std::ptr::null(); }
         };
         let spec_cache = ai.take_spec_cache();
 
@@ -246,14 +312,14 @@ impl<'ctx> CodeGen<'ctx> {
         let cache_key = (func_id, param_types.clone(), no_fn_ids);
         let clone_id = match spec_cache.get(&cache_key) {
             Some(&(cid, _)) => cid,
-            None => { self.namespace = Some(ns); return std::ptr::null(); }
+            None => { self.compilation_state = Some(ns); return std::ptr::null(); }
         };
 
         // Apply types to the clone
         {
             let mut clone_fn = match ns.functions.get(&clone_id) {
                 Some(f) => f.clone(),
-                None => { self.namespace = Some(ns); return std::ptr::null(); }
+                None => { self.compilation_state = Some(ns); return std::ptr::null(); }
             };
             TypeApplicator::rewrite_calls(&mut ns, &mut clone_fn, &spec_cache);
             TypeApplicator::apply_types(&mut ns, &mut clone_fn);
@@ -281,7 +347,7 @@ impl<'ctx> CodeGen<'ctx> {
 
             let fn_type = match self.compute_fn_signature(&llvm_param_types, &f.return_type) {
                 Ok(t) => t,
-                Err(_) => { self.namespace = Some(ns); return std::ptr::null(); }
+                Err(_) => { self.compilation_state = Some(ns); return std::ptr::null(); }
             };
             let fn_val = self.module.add_function(&f.name, fn_type, None);
             self.add_function(clone_id, &clone_param_types, fn_val);
@@ -292,13 +358,13 @@ impl<'ctx> CodeGen<'ctx> {
         {
             let f = &ns.functions[&clone_id];
             if let Err(_) = self.emit_fn_body(f, &ns) {
-                self.namespace = Some(ns);
+                self.compilation_state = Some(ns);
                 return std::ptr::null();
             }
         }
 
         // Put namespace back
-        self.namespace = Some(ns);
+        self.compilation_state = Some(ns);
 
         // Create a new execution engine from the updated module
         match self.create_execution_engine_for_repl() {
@@ -314,10 +380,11 @@ impl<'ctx> CodeGen<'ctx> {
 
     /// Set up the compiler handle for runtime specialization.
     /// Must be called before JIT execution and cleared after.
-    fn setup_compiler_handle(&mut self) {
+    fn setup_compiler_handle(&mut self, tantalisp_ptr: *mut std::ffi::c_void) {
         unsafe {
             (*self.compiler_handle).specialize_fn = Some(specialize_callback);
             (*self.compiler_handle).compiler_ptr = self as *mut CodeGen<'ctx> as *mut std::ffi::c_void;
+            (*self.compiler_handle).tantalisp_ptr = tantalisp_ptr;
         }
     }
 
@@ -325,6 +392,7 @@ impl<'ctx> CodeGen<'ctx> {
         unsafe {
             (*self.compiler_handle).specialize_fn = None;
             (*self.compiler_handle).compiler_ptr = std::ptr::null_mut();
+            (*self.compiler_handle).tantalisp_ptr = std::ptr::null_mut();
         }
     }
 
@@ -432,7 +500,19 @@ impl<'ctx> CodeGen<'ctx> {
         let runtime_specialize_and_call_fn = module.add_function(
             "runtime_specialize_and_call", runtime_specialize_and_call_type, None);
 
+        // I/O FFI declarations
+        let runtime_println_fn = module.add_function("runtime_println",
+            ptr_type.fn_type(&[ptr_type.into()], false), None);
+
+        // require function declaration
+        let runtime_require_fn = module.add_function("runtime_require",
+            ptr_type.fn_type(&[ptr_type.into(), ptr_type.into()], false), None);
+
+
         // Collection FFI declarations
+        // List: runtime_list_concat(lists_ptr, count) -> ptr
+        let runtime_list_concat_fn = module.add_function("runtime_list_concat",
+            ptr_type.fn_type(&[ptr_type.into(), ctx.i64_type().into()], false), None);
         // Vector: runtime_vector_new(elements_ptr, count) -> ptr
         let runtime_vector_new_fn = module.add_function("runtime_vector_new",
             ptr_type.fn_type(&[ptr_type.into(), ctx.i64_type().into()], false), None);
@@ -521,6 +601,9 @@ impl<'ctx> CodeGen<'ctx> {
             runtime_register_function_fn,
             runtime_lookup_function_fn,
             runtime_specialize_and_call_fn,
+            runtime_println_fn,
+            runtime_require_fn,
+            runtime_list_concat_fn,
             runtime_vector_new_fn,
             runtime_vector_get_fn,
             runtime_vector_set_fn,
@@ -560,8 +643,9 @@ impl<'ctx> CodeGen<'ctx> {
             compiler_handle: Box::into_raw(Box::new(JitCompilerHandle {
                 specialize_fn: None,
                 compiler_ptr: std::ptr::null_mut(),
+                tantalisp_ptr: std::ptr::null_mut(),
             })),
-            namespace: Some(Namespace::new()),
+            compilation_state: Some(CompilationState::new()),
             debug: debug_mode,
             ssa_values: HashMap::new(),
             basic_blocks: HashMap::new(),
@@ -570,6 +654,7 @@ impl<'ctx> CodeGen<'ctx> {
             execution_engines: Vec::new(),
             function_interner: FunctionSpecializationInterner::new(),
             pending_phis: Vec::new(),
+            tantalisp_ptr: std::ptr::null_mut()
         }
     }
 
@@ -587,64 +672,70 @@ impl<'ctx> CodeGen<'ctx> {
         // This tells the JIT where to find these symbols at runtime
 
         // Map them to the actual Rust function addresses
-        engine.add_global_mapping(&self.runtime_get_var_fn, runtime_get_var as usize);
+        engine.add_global_mapping(&self.runtime_get_var_fn, runtime_get_var as *const () as usize);
 
-        engine.add_global_mapping(&self.runtime_set_var_fn, runtime_set_var as usize);
+        engine.add_global_mapping(&self.runtime_set_var_fn, runtime_set_var as *const () as usize);
 
-        engine.add_global_mapping(&self.retain_fn, lisp_val_incref as usize);
+        engine.add_global_mapping(&self.retain_fn, lisp_val_incref as *const () as usize);
 
-        engine.add_global_mapping(&self.release_fn, lisp_val_decref as usize);
+        engine.add_global_mapping(&self.release_fn, lisp_val_decref as *const () as usize);
 
         // Map allocation functions
-        engine.add_global_mapping(&self.alloc_lisp_val_fn, alloc_lisp_val as usize);
+        engine.add_global_mapping(&self.alloc_lisp_val_fn, alloc_lisp_val as *const () as usize);
 
-        engine.add_global_mapping(&self.alloc_cons_cell_fn, alloc_cons_cell as usize);
+        engine.add_global_mapping(&self.alloc_cons_cell_fn, alloc_cons_cell as *const () as usize);
 
-        engine.add_global_mapping(&self.alloc_string_fn, alloc_string as usize);
+        engine.add_global_mapping(&self.alloc_string_fn, alloc_string as *const () as usize);
 
-        engine.add_global_mapping(&self.alloc_closure_val_fn, alloc_closure as usize);
+        engine.add_global_mapping(&self.alloc_closure_val_fn, alloc_closure as *const () as usize);
 
-        engine.add_global_mapping(&self.print_refcount_fn, lisp_val_print_refcount as usize);
+        engine.add_global_mapping(&self.print_refcount_fn, lisp_val_print_refcount as *const () as usize);
 
-        engine.add_global_mapping(&self.runtime_lookup_function_fn, runtime_lookup_fn as usize);
+        engine.add_global_mapping(&self.runtime_lookup_function_fn, runtime_lookup_fn as *const () as usize);
 
-        engine.add_global_mapping(&self.runtime_register_function_fn, runtime_register_fn as usize);
+        engine.add_global_mapping(&self.runtime_register_function_fn, runtime_register_fn as *const () as usize);
 
-        engine.add_global_mapping(&self.runtime_specialize_and_call_fn, runtime_specialize_and_call as usize);
+        engine.add_global_mapping(&self.runtime_specialize_and_call_fn, runtime_specialize_and_call as *const () as usize);
 
+        // I/O FFI
+        engine.add_global_mapping(&self.runtime_println_fn, runtime_println as *const () as usize);
+
+        // runtime require FFI
+        engine.add_global_mapping(&self.runtime_require_fn, runtime_require as *const () as usize);
         // Collection FFI
-        engine.add_global_mapping(&self.runtime_vector_new_fn, runtime_vector_new as usize);
-        engine.add_global_mapping(&self.runtime_vector_get_fn, runtime_vector_get as usize);
-        engine.add_global_mapping(&self.runtime_vector_set_fn, runtime_vector_set as usize);
-        engine.add_global_mapping(&self.runtime_vector_len_fn, runtime_vector_len as usize);
-        engine.add_global_mapping(&self.runtime_vector_push_fn, runtime_vector_push as usize);
-        engine.add_global_mapping(&self.runtime_map_new_fn, runtime_map_new as usize);
-        engine.add_global_mapping(&self.runtime_map_get_fn, runtime_map_get as usize);
-        engine.add_global_mapping(&self.runtime_map_assoc_fn, runtime_map_assoc as usize);
-        engine.add_global_mapping(&self.runtime_map_dissoc_fn, runtime_map_dissoc as usize);
-        engine.add_global_mapping(&self.runtime_map_contains_fn, runtime_map_contains as usize);
-        engine.add_global_mapping(&self.runtime_map_len_fn, runtime_map_len as usize);
-        engine.add_global_mapping(&self.runtime_map_keys_fn, runtime_map_keys as usize);
-        engine.add_global_mapping(&self.runtime_map_vals_fn, runtime_map_vals as usize);
-        engine.add_global_mapping(&self.runtime_map_merge_fn, runtime_map_merge as usize);
-        engine.add_global_mapping(&self.runtime_set_new_fn, runtime_set_new as usize);
-        engine.add_global_mapping(&self.runtime_set_contains_fn, runtime_set_contains as usize);
-        engine.add_global_mapping(&self.runtime_set_add_fn, runtime_set_add as usize);
-        engine.add_global_mapping(&self.runtime_set_remove_fn, runtime_set_remove as usize);
-        engine.add_global_mapping(&self.runtime_set_union_fn, runtime_set_union as usize);
-        engine.add_global_mapping(&self.runtime_set_intersection_fn, runtime_set_intersection as usize);
-        engine.add_global_mapping(&self.runtime_set_difference_fn, runtime_set_difference as usize);
-        engine.add_global_mapping(&self.runtime_set_len_fn, runtime_set_len as usize);
-        engine.add_global_mapping(&self.runtime_poly_count_fn, runtime_poly_count as usize);
-        engine.add_global_mapping(&self.runtime_poly_first_fn, runtime_poly_first as usize);
-        engine.add_global_mapping(&self.runtime_poly_rest_fn, runtime_poly_rest as usize);
-        engine.add_global_mapping(&self.runtime_poly_seq_fn, runtime_poly_seq as usize);
-        engine.add_global_mapping(&self.runtime_poly_get_fn, runtime_poly_get as usize);
-        engine.add_global_mapping(&self.runtime_poly_nth_fn, runtime_poly_nth as usize);
-        engine.add_global_mapping(&self.runtime_poly_conj_fn, runtime_poly_conj as usize);
-        engine.add_global_mapping(&self.runtime_poly_assoc_fn, runtime_poly_assoc as usize);
-        engine.add_global_mapping(&self.runtime_poly_contains_fn, runtime_poly_contains as usize);
-        engine.add_global_mapping(&self.runtime_poly_empty_q_fn, runtime_poly_empty_q as usize);
+        engine.add_global_mapping(&self.runtime_list_concat_fn, runtime_list_concat as *const () as usize);
+        engine.add_global_mapping(&self.runtime_vector_new_fn, runtime_vector_new as *const () as usize);
+        engine.add_global_mapping(&self.runtime_vector_get_fn, runtime_vector_get as *const () as usize);
+        engine.add_global_mapping(&self.runtime_vector_set_fn, runtime_vector_set as *const () as usize);
+        engine.add_global_mapping(&self.runtime_vector_len_fn, runtime_vector_len as *const () as usize);
+        engine.add_global_mapping(&self.runtime_vector_push_fn, runtime_vector_push as *const () as usize);
+        engine.add_global_mapping(&self.runtime_map_new_fn, runtime_map_new as *const () as usize);
+        engine.add_global_mapping(&self.runtime_map_get_fn, runtime_map_get as *const () as usize);
+        engine.add_global_mapping(&self.runtime_map_assoc_fn, runtime_map_assoc as *const () as usize);
+        engine.add_global_mapping(&self.runtime_map_dissoc_fn, runtime_map_dissoc as *const () as usize);
+        engine.add_global_mapping(&self.runtime_map_contains_fn, runtime_map_contains as *const () as usize);
+        engine.add_global_mapping(&self.runtime_map_len_fn, runtime_map_len as *const () as usize);
+        engine.add_global_mapping(&self.runtime_map_keys_fn, runtime_map_keys as *const () as usize);
+        engine.add_global_mapping(&self.runtime_map_vals_fn, runtime_map_vals as *const () as usize);
+        engine.add_global_mapping(&self.runtime_map_merge_fn, runtime_map_merge as *const () as usize);
+        engine.add_global_mapping(&self.runtime_set_new_fn, runtime_set_new as *const () as usize);
+        engine.add_global_mapping(&self.runtime_set_contains_fn, runtime_set_contains as *const () as usize);
+        engine.add_global_mapping(&self.runtime_set_add_fn, runtime_set_add as *const () as usize);
+        engine.add_global_mapping(&self.runtime_set_remove_fn, runtime_set_remove as *const () as usize);
+        engine.add_global_mapping(&self.runtime_set_union_fn, runtime_set_union as *const () as usize);
+        engine.add_global_mapping(&self.runtime_set_intersection_fn, runtime_set_intersection as *const () as usize);
+        engine.add_global_mapping(&self.runtime_set_difference_fn, runtime_set_difference as *const () as usize);
+        engine.add_global_mapping(&self.runtime_set_len_fn, runtime_set_len as *const () as usize);
+        engine.add_global_mapping(&self.runtime_poly_count_fn, runtime_poly_count as *const () as usize);
+        engine.add_global_mapping(&self.runtime_poly_first_fn, runtime_poly_first as *const () as usize);
+        engine.add_global_mapping(&self.runtime_poly_rest_fn, runtime_poly_rest as *const () as usize);
+        engine.add_global_mapping(&self.runtime_poly_seq_fn, runtime_poly_seq as *const () as usize);
+        engine.add_global_mapping(&self.runtime_poly_get_fn, runtime_poly_get as *const () as usize);
+        engine.add_global_mapping(&self.runtime_poly_nth_fn, runtime_poly_nth as *const () as usize);
+        engine.add_global_mapping(&self.runtime_poly_conj_fn, runtime_poly_conj as *const () as usize);
+        engine.add_global_mapping(&self.runtime_poly_assoc_fn, runtime_poly_assoc as *const () as usize);
+        engine.add_global_mapping(&self.runtime_poly_contains_fn, runtime_poly_contains as *const () as usize);
+        engine.add_global_mapping(&self.runtime_poly_empty_q_fn, runtime_poly_empty_q as *const () as usize);
 
         // Store the engine to keep JIT-compiled code alive
         // Function pointers stored in runtime_env point to code in these engines
@@ -656,7 +747,7 @@ impl<'ctx> CodeGen<'ctx> {
 
 
     fn emit_ns(&mut self) -> Result<String> {
-        let ns = std::mem::take(&mut self.namespace)
+        let ns = std::mem::take(&mut self.compilation_state)
             .ok_or(anyhow!("emit_ns called with namespace: None"))?;
 
         // Incremental compilation: only compile functions not already emitted
@@ -717,11 +808,11 @@ impl<'ctx> CodeGen<'ctx> {
             .ok_or(anyhow!("Ns without entry_fn set"))?;
 
         let entry_fn_name = entry_fn.name.clone();
-        self.namespace = Some(ns);
+        self.compilation_state = Some(ns);
         Ok(entry_fn_name)
     }
 
-    fn emit_fn_body(&mut self, f: &Function, ns: &Namespace) -> Result<()> {
+    fn emit_fn_body(&mut self, f: &Function, ns: &CompilationState) -> Result<()> {
         // Function already declared and registered in pass 1, just get it
         let arg_types: Vec<Type> = f.params.iter().map(|p| p.ty.clone()).collect();
         let fn_val = self.lookup_function(f.id, &arg_types)?;
@@ -790,7 +881,7 @@ impl<'ctx> CodeGen<'ctx> {
         })
     }
 
-    fn emit_basic_block(&mut self, f: &Function, bb: &instructions::BasicBlock, ns: &Namespace) -> Result<()> {
+    fn emit_basic_block(&mut self, f: &Function, bb: &instructions::BasicBlock, ns: &CompilationState) -> Result<()> {
         let llvm_bb = self.lookup_block_id(&bb.id)?;
 
         self.builder.position_at_end(*llvm_bb);
@@ -803,7 +894,7 @@ impl<'ctx> CodeGen<'ctx> {
         Ok(())
     }
       
-    fn emit_instruction(&mut self, _bb: &instructions::BasicBlock, i: &instructions::Instruction, ns: &Namespace) -> Result<()> {
+    fn emit_instruction(&mut self, _bb: &instructions::BasicBlock, i: &instructions::Instruction, ns: &CompilationState) -> Result<()> {
         match i {
             Instruction::Const { dest, value } => {
                         let val = self.emit_constant(value)?;
@@ -897,7 +988,11 @@ impl<'ctx> CodeGen<'ctx> {
                 self.ssa_values.insert(dest.id, (dest.ty.clone(), result));
                 Ok(())
             },
-            Instruction::MakeList { .. } => todo!(),
+            Instruction::MakeList { dest, elements } => {
+                let list_val = self.emit_prim_op(&Operator::ListNew, &elements, dest)?;
+                self.ssa_values.insert(dest.id, (dest.ty.clone(), list_val));
+                Ok(())
+            },
             Instruction::Retain { value } => self.emit_retain(value),
             Instruction::Release { value } => self.emit_release(value),
             Instruction::Phi { dest, incoming } => self.emit_phi(dest, incoming),
@@ -1013,7 +1108,7 @@ impl<'ctx> CodeGen<'ctx> {
         )?)
     }
 
-    fn emit_call(&mut self, ns: &Namespace, dest: &TypedValue, func: &SsaId, args: &Vec<SsaId>) -> Result<()> {
+    fn emit_call(&mut self, ns: &CompilationState, dest: &TypedValue, func: &SsaId, args: &Vec<SsaId>) -> Result<()> {
         let (lambda_type, _) = self.lookup_ssa_id_with_type(func)?;
         let lambda_type = lambda_type.clone();
 
@@ -1122,7 +1217,7 @@ impl<'ctx> CodeGen<'ctx> {
         }
     }
     
-    fn emit_direct_call(&mut self, ns: &Namespace, dest: &TypedValue, func: FunctionId, args: &Vec<SsaId>) -> Result<()> {
+    fn emit_direct_call(&mut self, ns: &CompilationState, dest: &TypedValue, func: FunctionId, args: &Vec<SsaId>) -> Result<()> {
         let f = ns.lookup_function(func).ok_or(anyhow!("emit_direct_call: FunctionId {:?} not in namespace", func))?;
         let param_types: Vec<Type> = f.params.iter().map(|p| p.ty.clone()).collect();
 
@@ -1175,7 +1270,7 @@ impl<'ctx> CodeGen<'ctx> {
         Ok(capture_val_ptr)
     }
     
-    fn emit_lambda(&mut self, _ns: &Namespace, dest: &TypedValue, f_id: FunctionId, captures: &Vec<SsaId>) -> Result<()> {
+    fn emit_lambda(&mut self, _ns: &CompilationState, dest: &TypedValue, f_id: FunctionId, captures: &Vec<SsaId>) -> Result<()> {
         // need to box it so it can be returned as value
         let boxed_lambda = self.box_lambda(f_id.0, captures.len())?;
         let closure_obj = self.lisp_val_data_as_ptr(boxed_lambda)?;
@@ -1385,6 +1480,70 @@ impl<'ctx> CodeGen<'ctx> {
                 let ptr_vals = ptr_vals?;
                 let list_ptr =   self.box_list(&ptr_vals)?;
                 Ok(list_ptr.as_basic_value_enum())
+            },
+            Operator::ListConcat => {
+                let count = args.len();
+                let count_val = self.ctx.i64_type().const_int(count as u64, false);
+                let arr_alloca = if count == 0 {
+                    self.ptr_type.const_null()
+                } else {
+                    let arr_type = self.ptr_type.array_type(count as u32);
+                    let alloca = self.builder.build_alloca(arr_type, "concat_lists")?;
+                    for (i, elem_ssa) in args.iter().enumerate() {
+                        let (_, elem_val) = self.lookup_ssa_id_with_type(elem_ssa)?;
+                        let elem_ptr = elem_val.into_pointer_value();
+                        let gep = unsafe {
+                            self.builder.build_gep(arr_type, alloca, &[
+                                self.ctx.i64_type().const_zero(),
+                                self.ctx.i64_type().const_int(i as u64, false),
+                            ], &format!("concat_elem_{}", i))?
+                        };
+                        self.builder.build_store(gep, elem_ptr)?;
+                    }
+                    alloca
+                };
+                let result = self.builder.build_call(self.runtime_list_concat_fn, &[arr_alloca.into(), count_val.into()], "list_concat")?
+                    .try_as_basic_value().left().ok_or(anyhow!("runtime_list_concat returned void"))?;
+                Ok(result)
+            },
+            Operator::Println => {
+                match args {
+                    [val_ssa] => {
+                        let (_, val) = self.lookup_ssa_id_with_type(val_ssa)?;
+                        let val_ptr = if val.is_pointer_value() {
+                            val.into_pointer_value()
+                        } else {
+                            self.box_int(val.into_int_value())?
+                        };
+                        let result = self.builder.build_call(self.runtime_println_fn, &[val_ptr.into()], "println")?
+                            .try_as_basic_value().left().ok_or(anyhow!("runtime_println returned void"))?;
+                        Ok(result)
+                    }
+                    _ => bail!("println expects 1 argument"),
+                }
+            },
+            Operator::Require => {
+                match args {
+                    [val_ssa] => {
+                        let val = self.lookup_ssa_id(val_ssa)?.clone();
+                        if val.is_pointer_value() {
+                            let tantalisp_handle = self.compiler_handle_as_ptr()?;
+                            let val_ptr =    val.into_pointer_value();
+                            let result = self.builder
+                                .build_call(self.runtime_require_fn, 
+                                    &[ tantalisp_handle.into(),  val_ptr.into()], 
+                                    "require")?
+                            .try_as_basic_value()
+                            .left()
+                            .ok_or(anyhow!("runtime_require returned void"))?;
+
+                            Ok(result)
+                        } else {
+                            bail!("Require on primitive value, ssa_id: {}", val_ssa)
+                        }
+                    }
+                    _ => bail!("require expects 1 argument"),
+                }
             },
             Operator::ListHead => {
                 match args {
@@ -1750,6 +1909,7 @@ impl<'ctx> CodeGen<'ctx> {
                 Ok(self.builder.build_call(self.runtime_poly_assoc_fn, &[coll.into(), key.into(), val.into()], "assoc")?
                     .try_as_basic_value().left().ok_or(anyhow!("assoc returned void"))?)
             }
+
         }
     }
 
@@ -1760,6 +1920,7 @@ impl<'ctx> CodeGen<'ctx> {
             Constant::String(str) =>  self.box_string(str).map(|r| r.into()),
             Constant::Unit => self.box_nil().map(|p| p.into()), // Could use a null pointer, but really hate the idea and unsure we really have unit types
             Constant::Nil => self.box_nil().map(|p| p.into()),
+            Constant::Symbol(str) => self.box_symbol(str).map(|r| r.into()),
         }
     }
 
@@ -1876,6 +2037,40 @@ impl<'ctx> CodeGen<'ctx> {
 
         // write STRING_TAG 
         self.lisp_val_set_tag(new_lisp_val_ptr, TAG_STRING)?;
+
+
+        //allocate space for the string itself (null-terminated )
+        let str_len = value.len() + 1; //+1 for null
+        let str_size = self.ctx.i64_type().const_int(str_len as u64, false);
+
+        let str_ptr = self.alloc_string(str_size)?;
+
+        // Create a global constant for the source string, as it will come from literal values in source code (list "a" )
+        // This creates a read-only string in the data section
+        let src_str = self.builder.build_global_string_ptr(value, "str_literal")?;
+
+        //Copy the string data using memcpy
+        //memcpy(dest, src, size)
+        self.builder.build_call(self.memcpy_fn, 
+            &[
+            str_ptr.into(),
+            src_str.as_pointer_value().into(),
+            str_size.into() 
+        ], "memcpy_call")?;
+        
+
+        // set actual data
+        self.lisp_val_set_ptr_data(new_lisp_val_ptr, str_ptr)?;
+
+        Ok(new_lisp_val_ptr)
+
+    }
+
+    fn box_symbol(&mut self, value: &str) -> Result<PointerValue<'ctx>> {
+        let new_lisp_val_ptr = self.alloc_lisp_val()?;
+
+        // write STRING_TAG 
+        self.lisp_val_set_tag(new_lisp_val_ptr, TAG_SYMBOL)?;
 
 
         //allocate space for the string itself (null-terminated )
@@ -2119,9 +2314,6 @@ impl<'ctx> CodeGen<'ctx> {
         self.ssa_values.get(ssa_id).ok_or(anyhow!("Expected SsaId: {} not found!", ssa_id))
     }
 
-    fn lookup_ssa_id_with_type_mut(&mut self, ssa_id: &SsaId) -> Result<&mut(Type, BasicValueEnum<'ctx>)> {
-        self.ssa_values.get_mut(ssa_id).ok_or(anyhow!("Expected SsaId: {} not found!", ssa_id))
-    }
 
     fn lookup_block_id(&self, block_id: &BlockId) -> Result<&BasicBlock<'ctx>> {
         self.basic_blocks.get(block_id).ok_or(anyhow!("Expected BlockId: {} not found!", block_id))
@@ -2337,8 +2529,8 @@ fn list_val_data_to_str<'a>(addr: i64) -> Option<&'a str> {
 fn lisp_val_to_string(lisp_val_ptr: *mut LispValLayout) -> Result<String> {
     let lisp_val = unsafe { &*lisp_val_ptr };
     match lisp_val.tag {
-        0 => Ok(format!("{}", lisp_val.data)), // Int (i64)
-        1 => {
+        TAG_INT => Ok(format!("{}", lisp_val.data)), // Int (i64)
+        TAG_BOOL => {
             // Bool - display as :true or :false
             if lisp_val.data != 0 {
                 Ok(":true".to_string())
@@ -2346,12 +2538,12 @@ fn lisp_val_to_string(lisp_val_ptr: *mut LispValLayout) -> Result<String> {
                 Ok(":false".to_string())
             }
         }
-        2 => {
+        TAG_STRING | TAG_SYMBOL => {
             let str_ptr = list_val_data_to_str(lisp_val.data)
                 .ok_or(anyhow!("Failed to read String out of lisp_val"))?;
             Ok(str_ptr.to_string())
         }
-        3 => {
+        TAG_LIST => {
             // TODO write a Rust Iterator impl for this !!
             let cons_cell = cons_cell_ptr_from_data_ptr(lisp_val.data);
             let mut cons_cell_maybe = unsafe { cons_cell.as_ref() };
@@ -2378,8 +2570,8 @@ fn lisp_val_to_string(lisp_val_ptr: *mut LispValLayout) -> Result<String> {
 
             Ok(format!("({})", list_contents.join(" ")))
         }
-        4 => Ok("nil".to_string()),
-        5 => Ok("#<lambda>".to_string()), // Lambda
+        TAG_NIL => Ok("nil".to_string()),
+        TAG_LAMBDA => Ok("#<lambda>".to_string()), // Lambda
         TAG_VECTOR => {
             let vec = unsafe { &*(lisp_val.data as *const runtime::TlVector) };
             let elems: Result<Vec<String>> = vec.0.iter().map(|&e| lisp_val_to_string(e)).collect();
@@ -2411,6 +2603,61 @@ fn lisp_val_to_string(lisp_val_ptr: *mut LispValLayout) -> Result<String> {
             "Returning other LispVal types not implemented yet, found: {}",
             lisp_val.tag
         ),
+    }
+}
+
+/// Convert a runtime LispValLayout back to an SExpr.
+/// Used by macro expansion to get the expansion result as an AST node.
+pub fn lisp_val_to_sexpr(lisp_val_ptr: *mut LispValLayout) -> Result<SExpr> {
+    let lisp_val = unsafe { &*lisp_val_ptr };
+    match lisp_val.tag {
+        TAG_INT => Ok(SExpr::Int(lisp_val.data)),
+        TAG_BOOL => Ok(SExpr::Bool(lisp_val.data != 0)),
+        TAG_STRING => {
+            let str_val = list_val_data_to_str(lisp_val.data)
+                .ok_or(anyhow!("Failed to read String out of lisp_val"))?;
+            Ok(SExpr::String(str_val.to_string()))
+        }
+        TAG_SYMBOL => {
+            let str_val = list_val_data_to_str(lisp_val.data)
+                .ok_or(anyhow!("Failed to read String out of lisp_val"))?;
+            if let Some((ns, sym)) = str_val.split_once('/') {
+                Ok(SExpr::qualified_symbol(ns, sym))
+            } else {
+                Ok(SExpr::symbol(str_val))
+            }
+        }
+        TAG_LIST => {
+            let cons_cell = cons_cell_ptr_from_data_ptr(lisp_val.data);
+            let mut cons_cell_maybe = unsafe { cons_cell.as_ref() };
+            let mut items = vec![];
+            while let Some(cons_cell_ref) = cons_cell_maybe {
+                items.push(lisp_val_to_sexpr(cons_cell_ref.head)?);
+                let tail_lisp_val = unsafe { cons_cell_ref.tail.as_ref() };
+                if let Some(tail_val) = tail_lisp_val {
+                    if tail_val.tag == TAG_LIST {
+                        let next_cons_cell = cons_cell_ptr_from_data_ptr(tail_val.data);
+                        cons_cell_maybe = unsafe { next_cons_cell.as_ref() };
+                    } else {
+                        cons_cell_maybe = None;
+                    }
+                } else {
+                    cons_cell_maybe = None;
+                }
+            }
+            Ok(SExpr::List(items))
+        }
+        TAG_NIL => Ok(SExpr::List(vec![])),
+        TAG_LAMBDA => Ok(SExpr::symbol("#<lambda>")),
+        TAG_VECTOR => {
+            let tl_vec = unsafe { &*(lisp_val.data as *const runtime::TlVector) };
+            let mut items = vec![];
+            for elem in tl_vec.0.iter() {
+                items.push(lisp_val_to_sexpr(*elem)?);
+            }
+            Ok(SExpr::Vector(items))
+        }
+        _ => bail!("lisp_val_to_sexpr: unsupported tag {}", lisp_val.tag),
     }
 }
 
