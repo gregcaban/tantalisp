@@ -2,7 +2,9 @@ use std::collections::{HashMap, HashSet};
 
 use anyhow::{anyhow, bail, Result};
 use crate::ir::special_forms::{is_at_op, is_def, is_defmacro, is_do, is_fn, is_if, is_in_ns, is_let, is_nil, is_prim_op, is_quote, is_special_form};
+use crate::ir::type_applicator::{coerce, CoerceAction};
 use crate::ir::type_reader::read_type;
+use crate::ir::ir_types::Rep;
 use crate::{ir::{instructions::Terminator, ir_types::{Constant, SsaId, SymbolId}}, parser::SExpr};
 use crate::ir::namespaces::Namespaces;
 use super::{
@@ -32,7 +34,7 @@ impl FunctionIrBuilder {
         let id = SsaId(*global_ssa_counter);
         *global_ssa_counter += 1;
 
-        TypedValue { id, ty }
+        TypedValue::new(id, ty)
     }
 
     pub fn fresh_bloc(&mut self) -> BlockId {
@@ -192,7 +194,7 @@ impl<'n> IrLoweringContext<'n> {
         // Entry point must always return BoxedLispVal for REPL
         // Box everything except values that are already boxed
         match return_type {
-            Type::BoxedLispVal => {
+            Type::Any => {
                 // Already boxed, no need to box again
             }
             _ => {
@@ -211,7 +213,7 @@ impl<'n> IrLoweringContext<'n> {
             toplevel_id,
             "<toplevel>".to_string(),
             vec![],
-            Type::BoxedLispVal,  
+            Type::Any,  
             true,  
         );
         self.compilation_state.add_function(func);
@@ -343,8 +345,8 @@ impl<'n> IrLoweringContext<'n> {
                     bb.emit(Instruction::MakeMap { dest, elements });
                     Ok(dest_id)
                 },
-                SExpr::Keyword(ns, k) => self.emit_constant(Type::BoxedLispVal, Constant::Keyword(self.keyword_fqn(ns, k))),
-                SExpr::Symbol(ns, s) => self.emit_constant(Type::BoxedLispVal,
+                SExpr::Keyword(ns, k) => self.emit_constant(Type::Any, Constant::Keyword(self.keyword_fqn(ns, k))),
+                SExpr::Symbol(ns, s) => self.emit_constant(Type::Any,
                         Constant::Symbol(self.symbol_fqn(ns, s))),
                 _ => self.lower_expr(e)
             }
@@ -374,7 +376,7 @@ impl<'n> IrLoweringContext<'n> {
             SExpr::Float(f) => self.emit_constant(Type::Float, Constant::Float(*f)),
             SExpr::Bool(b) => self.emit_constant( Type::Bool, Constant::Bool(*b)),
             SExpr::String(s) =>  self.emit_constant( Type::String, Constant::String(s.clone())),
-            SExpr::Keyword(ns, k) => self.emit_constant(Type::BoxedLispVal, Constant::Keyword(self.keyword_fqn(ns, k))),
+            SExpr::Keyword(ns, k) => self.emit_constant(Type::Any, Constant::Keyword(self.keyword_fqn(ns, k))),
             e if is_nil(e) => self.emit_nil(),
             SExpr::Symbol(ns, sym) => self.lower_get_var(ns,  sym),
             SExpr::List(args) => self.lower_list(args),
@@ -430,10 +432,11 @@ impl<'n> IrLoweringContext<'n> {
         let bb = self.current_block()?;
         bb.emit(Instruction::LoadGlobal { dest, sym_id, expected_type:  Some(dest_type.clone())});
 
-        let dest_id = if dest_type.needs_boxing() {
-            self.emit_unbox(dest_id, dest_type)?
-        } else {
-            dest_id
+        // Global slots always hold boxed LispVals; unbox scalars into their
+        // canonical (native) local rep.
+        let dest_id = match coerce((&dest_type, Rep::Boxed), (&dest_type, Rep::canonical(&dest_type)))? {
+            CoerceAction::UnboxChecked => self.emit_unbox(dest_id, dest_type)?,
+            _ => dest_id,
         };
 
 
@@ -471,7 +474,7 @@ impl<'n> IrLoweringContext<'n> {
         let fn_id = get_or_create_primop_wrapper(&mut self.compilation_state, op);
         let func_ty = Type::Function {
             params: vec![Type::Any, Type::Any],
-            return_type: Box::new(Type::BoxedLispVal),
+            return_type: Box::new(Type::Any),
         };
         let dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, func_ty.clone());
         let dest_id = dest.id;
@@ -499,11 +502,10 @@ impl<'n> IrLoweringContext<'n> {
             None
         };
 
-        let val_id = if val_type.needs_boxing() {
-              let boxed_val_id = self.emit_box(val_id)?;
-              boxed_val_id
-        } else {
-            val_id
+        // The global slot is boxed — box native scalars before StoreGlobal.
+        let val_id = match coerce((&val_type, Rep::canonical(&val_type)), (&Type::Any, Rep::Boxed))? {
+            CoerceAction::Box => self.emit_box(val_id)?,
+            _ => val_id,
         };
 
         // Numeric is an inference-side constraint; the stored value is boxed
@@ -511,7 +513,7 @@ impl<'n> IrLoweringContext<'n> {
         // Registering Numeric would make a later LoadGlobal try to unbox it.
         let val_type = if val_type == Type::Numeric { Type::Any } else { val_type };
 
-        let dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, Type::BoxedLispVal);
+        let dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, Type::Any);
         let dest_id = dest.id;
 
         // Register the global binding with function_id if available
@@ -718,9 +720,10 @@ impl<'n> IrLoweringContext<'n> {
              .cloned()
              .collect();
 
-        // Populate env with LoadCapture SSAs for captured vars
+        // Populate env with LoadCapture SSAs for captured vars.
+        // A capture is (Any, Boxed): unknown type, boxed representation.
         for (i, var_name) in captured_free_variables.iter().enumerate() {
-            let dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, Type::BoxedLispVal);
+            let dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, Type::Any);
             let dest_id = dest.id;
             let bb = self.current_block()?;
             bb.emit(Instruction::LoadCapture { dest, index: i as u32 });
@@ -740,16 +743,13 @@ impl<'n> IrLoweringContext<'n> {
 
          // Originals always return BoxedLispVal (ptr ABI) so they can be called
          // indirectly via function pointers. Specialized clones will have their
-         // return types refined by type inference.
-         let return_type = if result_type.needs_boxing() {
-             // Scalar types (Int, Bool): box to pointer for ptr ABI
+         // return types refined by type inference. Native scalars get boxed here.
+         if let CoerceAction::Box = coerce(
+             (&result_type, Rep::canonical(&result_type)), (&Type::Any, Rep::Boxed))?
+         {
              result = self.emit_box(result)?;
-             Type::BoxedLispVal
-         } else {
-             // Already a pointer type (List, String, Any, BoxedLispVal, etc.)
-             // Normalize to BoxedLispVal for consistent ABI
-             Type::BoxedLispVal
-         };
+         }
+         let return_type = Type::Any;
 
          let bb = self.current_block()?;
          bb.terminate(Terminator::Return { value: result });
@@ -817,7 +817,8 @@ impl<'n> IrLoweringContext<'n> {
         // Extract return type from function signature
         let return_type = match &func_type {
             Type::Function { return_type, .. } => return_type.as_ref().clone(),
-            Type::Any | Type::BoxedLispVal => Type::Any,  // Unknown return function, assume boxed
+            // Unknown/mixed callee (runtime tag dispatch), unknown boxed return
+            Type::Any | Type::Union(_) => Type::Any,
             _ => bail!("Cannot call non-function type: {}", func_type)
         };
 
@@ -879,7 +880,7 @@ impl<'n> IrLoweringContext<'n> {
     }
     
     fn emit_box(&mut self, value: SsaId) -> Result<SsaId> {
-        let dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, Type::BoxedLispVal);
+        let dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, Type::Any);
         let dest_id = dest.id;
         let bb = self.current_block()?;
         bb.emit(Instruction::Box{dest, value});
@@ -933,21 +934,21 @@ fn get_or_create_primop_wrapper(namespace: &mut CompilationState, op: Operator) 
 
     let p0_id = SsaId(namespace.next_ssa_id); namespace.next_ssa_id += 1;
     let p1_id = SsaId(namespace.next_ssa_id); namespace.next_ssa_id += 1;
-    let p0 = TypedValue { id: p0_id, ty: Type::Any };
-    let p1 = TypedValue { id: p1_id, ty: Type::Any };
+    let p0 = TypedValue::new(p0_id, Type::Any);
+    let p1 = TypedValue::new(p1_id, Type::Any);
 
     let primop_result_ty = op.result_type(&[Type::Any, Type::Any]);
     let primop_dest_id = SsaId(namespace.next_ssa_id); namespace.next_ssa_id += 1;
-    let primop_dest = TypedValue { id: primop_dest_id, ty: primop_result_ty.clone() };
+    let primop_dest = TypedValue::new(primop_dest_id, primop_result_ty.clone());
 
     let mut instructions = vec![
         Instruction::PrimOp { dest: primop_dest, op, args: vec![p0_id, p1_id] },
     ];
 
     // Originals return BoxedLispVal (uniform ptr ABI) — box scalar results before return.
-    let return_val = if primop_result_ty.needs_boxing() {
+    let return_val = if Rep::canonical(&primop_result_ty) == Rep::Native {
         let box_id = SsaId(namespace.next_ssa_id); namespace.next_ssa_id += 1;
-        let box_dest = TypedValue { id: box_id, ty: Type::BoxedLispVal };
+        let box_dest = TypedValue::new(box_id, Type::Any);
         instructions.push(Instruction::Box { dest: box_dest, value: primop_dest_id });
         box_id
     } else {
@@ -965,7 +966,7 @@ fn get_or_create_primop_wrapper(namespace: &mut CompilationState, op: Operator) 
         id: fn_id,
         name: format!("primop_{:?}", op).to_lowercase(),
         params: vec![p0, p1],
-        return_type: Type::BoxedLispVal,
+        return_type: Type::Any,
         blocks: vec![bb],
         entry_block: BlockId(0),
         entry_point: false,

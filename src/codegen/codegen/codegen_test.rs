@@ -678,16 +678,11 @@ mod codegen_test {
     }
 
     #[test]
-    fn test_float_reduce_mixed_int_elements_traps_gracefully() {
-        // Documented F1 degradation (§5e of numeric-tower-implementation): the
-        // Float acc promotes the op to float flavor, and boxed *Int* elements
-        // hit the unbox_float tag trap — a graceful type error, never garbage
-        // bits or a crash. The designed exits are typed collections (compile
-        // time) and tag-typed runtime specialization (runtime); when either
-        // lands, this becomes 6.0 and the test should be inverted.
-        let err = new_lisp().eval("(reduce + 0.0 (list 1 2 3))").unwrap_err();
-        assert!(err.to_string().contains("type assertion failed"),
-            "expected graceful tag-trap error, got: {err}");
+    fn test_float_reduce_mixed_int_elements_specializes() {
+        // Float acc + boxed Int elements: the indirect call inside reduce
+        // dispatches on runtime tags [FLOAT, INT] and Int elements are
+        // promoted to Float.
+        assert_eq!(new_lisp().eval("(reduce + 0.0 (list 1 2 3))").unwrap(), "6.0");
     }
 
     #[test]
@@ -1399,14 +1394,73 @@ mod codegen_test {
     }
 
     #[test]
-    fn test_annot_contradiction_boxed_union_result() {
+    fn test_annot_union_result_narrows_with_checked_unbox() {
         // The init is a call whose static type is a boxed union (if returns Int
-        // OR String) → `meet(BoxedLispVal, Int) = Bottom` rejects the @Int binding
-        // at compile time. Exercises the `meet` on a NON-literal, boxed value.
+        // OR String). Since the type-vs-rep split, @Int on an (Int | String)
+        // value NARROWS (meet's union-member intersection) and lowers to a
+        // checked unbox — it is no longer a compile-time contradiction. The
+        // Int branch runs; the String branch traps gracefully at runtime.
         let mut lisp = new_bare();
         lisp.eval(r#"(def gimme (fn [b] (if b 7 "nope")))"#).unwrap();
+        assert_eq!(lisp.eval("(let [x@Int (gimme true)] (+ x 1))").unwrap(), "8");
         let err = lisp.eval("(let [x@Int (gimme false)] (+ x 1))").unwrap_err().to_string();
-        assert!(err.contains("Type assertion conflict"), "unexpected error: {err}");
+        assert!(err.contains("type assertion failed"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn test_annot_boxed_unknown_narrows_with_checked_unbox() {
+        // TODO #11's general case: @Int on a boxed unknown (a list element)
+        // is (Int, Boxed) — a representable state with an obvious coercion —
+        // not a lattice contradiction. Wrong runtime tag traps gracefully.
+        assert_result("(let [x@Int (car (list 5))] (+ x 1))", "6");
+        let err = new_bare().eval(r#"(let [x@Int (car (list "s"))] (+ x 1))"#)
+            .unwrap_err().to_string();
+        assert!(err.contains("type assertion failed"), "unexpected error: {err}");
+    }
+
+    // ============================================================================
+    // Tag-typed runtime specialization — indirect calls where function identity
+    // is lost (phi-selected) dispatch through runtime_specialize with real arg
+    // tags, producing AllBoxed clones: (T, Boxed) params, boxed return.
+    // ============================================================================
+
+    #[test]
+    fn test_indirect_dispatch_tag_typed_int() {
+        // Unannotated defs: the Int param type comes from the runtime tag alone.
+        let mut lisp = new_bare();
+        lisp.eval("(def inc (fn [x] (+ x 1)))").unwrap();
+        lisp.eval("(def dec (fn [x] (- x 1)))").unwrap();
+        assert_eq!(lisp.eval("((if true inc dec) 5)").unwrap(), "6");
+        assert_eq!(lisp.eval("((if false inc dec) 5)").unwrap(), "4");
+    }
+
+    #[test]
+    fn test_indirect_dispatch_tag_typed_float() {
+        // A (Float, Boxed) param must select the float flavor end-to-end.
+        let mut lisp = new_bare();
+        lisp.eval("(def finc (fn [x] (+ x 1.0)))").unwrap();
+        assert_eq!(lisp.eval("((if true finc finc) 1.5)").unwrap(), "2.5");
+    }
+
+    #[test]
+    fn test_indirect_dispatch_nested_callee_clone_emitted() {
+        // Specializing wrap also creates a clone of inc (its body callee) —
+        // every clone the analysis creates must reach LLVM, and wrap's return
+        // must be re-boxed after the body call is rewritten to a native
+        // DirectCall.
+        let mut lisp = new_bare();
+        lisp.eval("(def inc (fn [x] (+ x 1)))").unwrap();
+        lisp.eval("(def wrap (fn [x] (inc x)))").unwrap();
+        assert_eq!(lisp.eval("((if true wrap wrap) 5)").unwrap(), "6");
+    }
+
+    #[test]
+    fn test_indirect_dispatch_identity_boxed_scalar_return() {
+        // The clone returns its own (Int, Boxed) param — boxed value, scalar
+        // type — and the signature must still return ptr.
+        let mut lisp = new_bare();
+        lisp.eval("(def id (fn [x] x))").unwrap();
+        assert_eq!(lisp.eval("((if true id id) 7)").unwrap(), "7");
     }
 
     // ============================================================================

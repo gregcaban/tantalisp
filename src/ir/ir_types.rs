@@ -2,8 +2,16 @@ use std::{cmp::Ordering, collections::HashMap, fmt::{self, Display}};
 
 use crate::ir::namespaces::CORE_NAMESPACE_NAME;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SpecAbi {
+    // Parameters use their types canonical representations (compile-time DirectCall clones)
+    Canonical,
+    // Every param is (T, Boxed) representation and a Boxed return - universal indirect Call ABI
+    AllBoxed
+}
+
 /// Key for specialization cache: (original FunctionId, param types, param fn_ids)
-pub type SpecKey = (FunctionId, Vec<Type>, Vec<Option<FunctionId>>);
+pub type SpecKey = (FunctionId, Vec<Type>, Vec<Option<FunctionId>>, SpecAbi);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SsaId(pub u32);
@@ -99,8 +107,6 @@ pub enum Type {
     Map,
     // Set (heap-allocated persistent hash set)
     Set,
-    // LispVal struct wrapping dynamic type (heap-allocated)
-    BoxedLispVal, 
     Function {
         params: Vec<Type>,
         return_type: Box<Type>
@@ -113,6 +119,49 @@ pub enum Type {
     Union(Vec<Type>),
     // Bottom type ( never returns - infinite loop, panic)
     Bottom,
+}
+
+/// How a value is materialized in an SSA register, orthogonal to its semantic
+/// `Type` (see `proposals/type-vs-representation.md`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Rep {
+    /// An unboxed scalar in a register: i64 for Int, f64 for Float, i1 for
+    /// Bool. (Future: payload ptr for String/collections, closure ptr for
+    /// Function — today those all live as boxed LispVal pointers.)
+    Native,
+    /// *mut LispValLayout — tag + data. Valid for any type; required when the
+    /// static type is Any/Union (unknown type has no native form).
+    Boxed,
+}
+
+impl Rep {
+    /// The default rep for a type — the exact box boundary the runtime uses
+    /// today: only scalars live unboxed in registers; every heap type
+    /// (String, collections, Function) is a LispVal pointer.
+    ///
+    /// `Numeric` maps to Native as a *transitional wart* (inherited from
+    /// `needs_boxing`): builder-time boxing decisions must treat an abstract
+    /// numeric as "unboxed scalar of unknown flavor" or a raw i64/f64 leaks
+    /// through the ptr ABI. It dissolves once the `apply_types` §5e sweep
+    /// guarantees no `Numeric` survives to rep assignment.
+    pub fn canonical(ty: &Type) -> Rep {
+        match ty {
+            Type::Int | Type::Float | Type::Bool | Type::Numeric => Rep::Native,
+            Type::String | Type::List | Type::Vector | Type::Map | Type::Set
+            | Type::Function { .. }
+            | Type::Any | Type::Union(_)
+            | Type::Bottom => Rep::Boxed,
+        }
+    }
+}
+
+impl fmt::Display for Rep {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Rep::Native => Ok(()),          // Native is unmarked in IR dumps
+            Rep::Boxed => write!(f, "^boxed"),
+        }
+    }
 }
 
 /// Ground types pre-registered in every `core` namespace at creation. Stored
@@ -136,15 +185,6 @@ impl Type {
         !matches!(self, Type::Any | Type::Bottom | Type::Numeric | Type::Union(..))
     } 
 
-    /// Is this value an unboxed scalar in a register (needs a Box to cross a
-    /// ptr-ABI boundary)? `Numeric` is included: it is abstract, but every
-    /// concrete instance (Int, Float) is an unboxed scalar, so build-time
-    /// boxing decisions (return values, StoreGlobal) must treat it as one —
-    /// omitting the Box would leak a raw i64/f64 through the ptr ABI.
-    pub fn needs_boxing(&self) -> bool {
-        matches!(self, Type::Int | Type::Float | Type::Bool | Type::Numeric)
-    }
-
     /// Is there an implicit *widening* coercion from `self` to `other`?
     /// The single source of truth for the numeric promotion lattice — every
     /// pass that inserts a `Coerce` asks this instead of hardcoding type pairs.
@@ -158,13 +198,20 @@ impl Type {
         matches!((self, other), (Type::Int, Type::Float))
     }
 
-    pub fn needs_rc(&self) -> bool {
-        match self {
-            Type::String | Type::List | Type::Vector | Type::Function { .. } 
-                | Type::BoxedLispVal
-                | Type::Any => true,
-            Type::Union(types) => types.iter().all(|t| !t.needs_boxing()),
-            _ => false
+    /// Is a value of this `(Type, Rep)` refcount-managed? Native scalars live
+    /// in registers — never RC'd. Boxed values are heap LispVals — RC'd, with
+    /// two carried-over exclusions (Map/Set never got RC treatment; Bottom is
+    /// uninhabited).
+    pub fn needs_rc(&self, rep: Rep) -> bool {
+        match rep {
+            Rep::Native => false,
+            Rep::Boxed => match self {
+                Type::String | Type::List | Type::Vector | Type::Function { .. }
+                    | Type::Union(_)
+                    | Type::Int | Type::Float | Type::Bool // boxed scalars are heap values
+                    | Type::Any => true,
+                Type::Map | Type::Set | Type::Bottom | Type::Numeric => false,
+            }
         }
     }
 
@@ -179,7 +226,6 @@ impl Type {
             (_, Any) => true, // everything is a subtype of Any, it's the Top type like Object in Java
             (Bottom, _) => true, // Bottom is a subtype of every type
             (Int | Float, Numeric) => true, // Numeric is super type of numeric types
-            (Int | Float | Bool | String | List | Vector, BoxedLispVal) => true, // concrete types are subtypes of Box
             //function subtyping (contravariant in params, covariant in return_type) 
             (Function { params: p1, return_type: r1},
                 Function {params: p2, return_type: r2}) => {
@@ -269,18 +315,21 @@ impl Type {
         }
     }
 
-    /// If a union contains types with incompatible LLVM representations
-    /// (some need boxing like Int/Bool, some are already pointers like List/String/BoxedLispVal),
-    /// collapse to BoxedLispVal since everything can be represented as a boxed pointer.
-    /// Even Int + Bool collapses because they have different LLVM bit widths (i32 vs i1).
+    /// Normalize a deduped, sorted member list into a union type. A
+    /// single-member "union" is just that member. Multi-member unions KEEP
+    /// their member types (they used to collapse to `Any`, burning
+    /// the type information) — the *representation* question ("a phi over
+    /// mixed members must be a pointer") is answered by `Rep::Boxed` at the
+    /// phi/return site, not by the lattice. Members containing `Any` still
+    /// absorb to the unknown (a union with "anything" is "anything").
     fn collapse_union(types: Vec<Type>) -> Type {
         if types.len() == 1 {
             return types.into_iter().next().unwrap();
         }
-
-        // All unions collapse to BoxedLispVal — they all share ptr representation
-        // and codegen doesn't handle Union types in most places
-        Type::BoxedLispVal
+        if types.iter().any(|t| matches!(t, Type::Any)) {
+            return Type::Any;
+        }
+        Type::Union(types)
     }
 
 
@@ -299,7 +348,9 @@ impl Type {
             (Any, ty) | (ty, Any) => ty.clone(),  // Intersection not Union of types like for .join
             (Numeric, ty @ (Int | Float | Numeric)) => ty.clone(),
             (ty @ (Int | Float), Numeric) => ty.clone(),
-            (Numeric, _) |  (_, Numeric) => Bottom, // Numeric and something non-numeric is inconsistent
+            // Numeric vs a union falls through to the union arms below
+            // (keeps the numeric members); vs anything else it's inconsistent.
+            (Numeric, ty) | (ty, Numeric) if !matches!(ty, Union(_)) => Bottom,
             // Same concrete type - consistent
             (ty1, ty2) if ty1 == ty2 => ty1.clone(),
 
@@ -340,6 +391,25 @@ impl Type {
                 }
             }
 
+            // Union vs a single type: keep the members compatible with it.
+            // This is the honest-union payoff — an @Int annotation on an
+            // (Int | String) value narrows to Int (checked unbox at runtime)
+            // instead of reading as a contradiction.
+            (Union(types), ty) | (ty, Union(types)) => {
+                let compatible: Vec<_> = types.iter()
+                    .map(|t| t.meet(ty))
+                    .filter(|t| !matches!(t, Bottom))
+                    .collect();
+
+                if compatible.is_empty() {
+                    Bottom
+                } else if compatible.len() == 1 {
+                    compatible[0].clone()
+                } else {
+                    Union(compatible)
+                }
+            }
+
             // Different concrete types - inconsistent!
             _ => Bottom,
         }
@@ -357,7 +427,6 @@ impl fmt::Display for Type {
             Type::Vector => write!(f, "Vector"),
             Type::Map => write!(f, "Map"),
             Type::Set => write!(f, "Set"),
-            Type::BoxedLispVal => write!(f, "BoxedLispVal"),
             Type::Function { params, return_type } => {
                 write!(f, "(")?;
                 for (i, param) in params.iter().enumerate() {
@@ -397,7 +466,6 @@ impl Ord for Type {
             (Vector, Vector) => Ordering::Equal,
             (Map, Map) => Ordering::Equal,
             (Set, Set) => Ordering::Equal,
-            (BoxedLispVal, BoxedLispVal) => Ordering::Equal,
             (Any, Any) => Ordering::Equal,
             (Bottom, Bottom) => Ordering::Equal,
             
@@ -436,9 +504,6 @@ impl Ord for Type {
             (Set, _) => Ordering::Less,
             (_, Set) => Ordering::Greater,
 
-            (BoxedLispVal, _) => Ordering::Less,
-            (_, BoxedLispVal) => Ordering::Greater,
-            
             (Function { .. }, _) => Ordering::Less,
             (_, Function { .. }) => Ordering::Greater,
             
@@ -556,12 +621,12 @@ impl Operator {
             StringConcat => vec![Type::String, Type::String],
             StringLen => vec![Type::String],
             // Polymorphic ops: first arg is any collection, no backward narrowing
-            Count | EmptyQ | Seq | First | Rest => vec![Type::BoxedLispVal],
-            Conj => vec![Type::BoxedLispVal, Type::BoxedLispVal],
-            Get | ContainsQ | Nth => vec![Type::BoxedLispVal, Type::BoxedLispVal],
-            Assoc => vec![Type::BoxedLispVal, Type::BoxedLispVal, Type::BoxedLispVal],
-            Println => vec![Type::BoxedLispVal],
-            Require => vec![Type::BoxedLispVal],
+            Count | EmptyQ | Seq | First | Rest => vec![Type::Any],
+            Conj => vec![Type::Any, Type::Any],
+            Get | ContainsQ | Nth => vec![Type::Any, Type::Any],
+            Assoc => vec![Type::Any, Type::Any, Type::Any],
+            Println => vec![Type::Any],
+            Require => vec![Type::Any],
         }
     }
 
@@ -651,10 +716,10 @@ impl Operator {
                     Type::Any
                 }
             },
-            ListHead => Type::BoxedLispVal,
-            ListTail => Type::BoxedLispVal,
-            ListNew | ListConcat => Type::BoxedLispVal,
-            ListCons => Type::BoxedLispVal,
+            ListHead => Type::Any,
+            ListTail => Type::Any,
+            ListNew | ListConcat => Type::Any,
+            ListCons => Type::Any,
             ListLen => Type::Int,
             VectorLen => Type::Int,
             VectorGet => Type::Any,
@@ -662,49 +727,75 @@ impl Operator {
             VectorNew => Type::Vector,
             VectorPush => Type::Vector,
             MapNew | MapAssoc | MapDissoc | MapMerge => Type::Map,
-            MapGet => Type::BoxedLispVal,
-            MapContains => Type::BoxedLispVal,
+            MapGet => Type::Any,
+            MapContains => Type::Any,
             MapKeys | MapVals => Type::List,
             MapLen => Type::Int,
             SetNew | SetAdd | SetRemove | SetUnion | SetIntersection | SetDifference => Type::Set,
-            SetContains => Type::BoxedLispVal,
+            SetContains => Type::Any,
             SetLen => Type::Int,
             StringConcat => Type::String,
             StringLen => Type::Int,
             // Polymorphic ops: refine result type when collection type is known
-            Count => Type::BoxedLispVal, // runtime returns boxed int (ptr)
-            EmptyQ | ContainsQ => Type::BoxedLispVal, // runtime returns boxed bool (ptr)
-            First | Get | Nth => Type::BoxedLispVal, // element type unknown without generics
+            Count => Type::Any, // runtime returns boxed int (ptr)
+            EmptyQ | ContainsQ => Type::Any, // runtime returns boxed bool (ptr)
+            First | Get | Nth => Type::Any, // element type unknown without generics
             Rest => match arg_types.first() {
                 Some(Type::Vector) => Type::Vector,
                 Some(Type::List) => Type::List,
-                _ => Type::BoxedLispVal,
+                _ => Type::Any,
             },
-            Seq => Type::BoxedLispVal, // always returns list or nil
+            Seq => Type::Any, // always returns list or nil
             Conj => match arg_types.first() {
                 Some(Type::Vector) => Type::Vector,
                 Some(Type::List) => Type::List,
                 Some(Type::Set) => Type::Set,
                 Some(Type::Map) => Type::Map,
-                _ => Type::BoxedLispVal,
+                _ => Type::Any,
             },
             Assoc => match arg_types.first() {
                 Some(Type::Vector) => Type::Vector,
                 Some(Type::Map) => Type::Map,
-                _ => Type::BoxedLispVal,
+                _ => Type::Any,
             },
-            Println => Type::BoxedLispVal, // returns nil
-            Require => Type::BoxedLispVal, // returns nil
+            Println => Type::Any, // returns nil
+            Require => Type::Any, // returns nil
         }
     }
 }
 
 
-/// A value with type annotation
+/// A value with type annotation and representation.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TypedValue {
     pub id: SsaId,
     pub ty: Type,
+    pub rep: Rep,
+}
+
+impl TypedValue {
+    /// A value in its type's canonical representation.
+    pub fn new(id: SsaId, ty: Type) -> TypedValue {
+        let rep = Rep::canonical(&ty);
+        TypedValue { id, ty, rep }
+    }
+
+    /// A value of the given type in the boxed representation
+    /// (*mut LispValLayout), regardless of the type's canonical rep.
+    pub fn boxed(id: SsaId, ty: Type) -> TypedValue {
+        TypedValue { id, ty, rep: Rep::Boxed }
+    }
+}
+
+impl fmt::Display for TypedValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Only the non-canonical states are interesting: `%3: Int^boxed`.
+        if self.rep == Rep::canonical(&self.ty) {
+            write!(f, "{}: {}", self.id, self.ty)
+        } else {
+            write!(f, "{}: {}{}", self.id, self.ty, self.rep)
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -727,8 +818,8 @@ impl Constant {
             Constant::String(_) => Type::String,
             Constant::Unit => Type::Any, 
             Constant::Nil => Type::List, // technically '() is a list? but also acts as bool 
-            Constant::Symbol(_) => Type::BoxedLispVal,
-            Constant::Keyword(_) => Type::BoxedLispVal,
+            Constant::Symbol(_) => Type::Any,
+            Constant::Keyword(_) => Type::Any,
             Constant::Float(_) => Type::Float,
         }
     }
@@ -753,24 +844,22 @@ mod ir_types_tests {
         // Any always dominates
         assert_eq!(Any, Any.join(&Vector));
 
-        // All unions collapse to BoxedLispVal (same ptr representation)
-        assert_eq!(BoxedLispVal, List.join(&String));
-        assert_eq!(BoxedLispVal, String.join(&List));
-        assert_eq!(BoxedLispVal, BoxedLispVal.join(&Vector));
+        // Joins of distinct concrete types keep their members as a Union
+        // (sorted by the Ord order); the REP of such a value is Boxed —
+        // decided at the phi/return site, not by the lattice.
+        assert_eq!(Union(vec![String, List]), List.join(&String));
+        assert_eq!(Union(vec![String, List]), String.join(&List));
+        assert_eq!(Union(vec![Bool, String]), Bool.join(&String));
+        assert_eq!(Union(vec![Int, List]), Int.join(&List));
+        assert_eq!(Union(vec![Int, Bool]), Int.join(&Bool));
+        assert_eq!(Union(vec![Int, Bool]), Bool.join(&Int));
+        assert_eq!(Union(vec![Int, String, List]), Union(vec![String, List]).join(&Int));
+        assert_eq!(Union(vec![Int, String, List]), Int.join(&Union(vec![String, List])));
 
-        // Mixed boxed/unboxed collapses to BoxedLispVal
-        assert_eq!(BoxedLispVal, Bool.join(&String));
-        assert_eq!(BoxedLispVal, Int.join(&List));
-        assert_eq!(BoxedLispVal, Bool.join(&BoxedLispVal));
-        assert_eq!(BoxedLispVal, Int.join(&BoxedLispVal));
-
-        // Even Int + Bool collapses (different LLVM bit widths: i32 vs i1)
-        assert_eq!(BoxedLispVal, Int.join(&Bool));
-        assert_eq!(BoxedLispVal, Bool.join(&Int));
-
-        // Union + incompatible type collapses
-        assert_eq!(BoxedLispVal, Union(vec![String, List]).join(&Int));
-        assert_eq!(BoxedLispVal, Int.join(&Union(vec![String, List])));
+        // A union member that is the boxed-unknown absorbs the whole union.
+        assert_eq!(Any, Any.join(&Vector));
+        assert_eq!(Any, Bool.join(&Any));
+        assert_eq!(Any, Int.join(&Any));
 
         // Any dominates union
         assert_eq!(Any, Union(vec![String, List]).join(&Any));
@@ -805,12 +894,12 @@ mod ir_types_tests {
             .is_subtype_of(&Union(vec![Int, String, Union(vec![Bool, Vector])])));
         
         // concrete types are subtypes of Box
-        assert!(Int.is_subtype_of(&BoxedLispVal));
-        assert!(String.is_subtype_of(&BoxedLispVal));
-        assert!(Bool.is_subtype_of(&BoxedLispVal));
-        assert!(List.is_subtype_of(&BoxedLispVal));
-        assert!(Vector.is_subtype_of(&BoxedLispVal));
-        assert!(Int.is_subtype_of(&BoxedLispVal));
+        assert!(Int.is_subtype_of(&Any));
+        assert!(String.is_subtype_of(&Any));
+        assert!(Bool.is_subtype_of(&Any));
+        assert!(List.is_subtype_of(&Any));
+        assert!(Vector.is_subtype_of(&Any));
+        assert!(Int.is_subtype_of(&Any));
 
 
         // Functions are contravariant in arguments covariant in return types 
@@ -819,32 +908,32 @@ mod ir_types_tests {
         //  - all params of f1 (left) are super types of f2 (right) - contravariant
         //  - return_type of f1 (left) is a subtype of f2 return_type - covariant
         // This makes sense because you can use f1 everywhere you could use f2, since
-        //  - it's input params are "more general" (super type) than f2 (here BoxedLispVal vs say Int) 
-        //  meaning each f2 call site must type check ( you can pass Int where BoxedLispVal is required )
+        //  - it's input params are "more general" (super type) than f2 (here Any vs say Int) 
+        //  meaning each f2 call site must type check ( you can pass Int where Any is required )
         //  - the f1 return_type is more concrete (subtype) than f2, meaning it can be used as a result in f2 callsite
-        //  you can assing result_type: Int where BoxedLispVal was required 
+        //  you can assing result_type: Int where Any was required 
         assert!(Function { 
-            params: vec![BoxedLispVal, BoxedLispVal, BoxedLispVal], 
+            params: vec![Any, Any, Any], 
             return_type: Box::new(Int) 
         }.is_subtype_of(&Function { 
             params: vec![Int, String, List], 
-            return_type: Box::new(BoxedLispVal) 
+            return_type: Box::new(Any) 
         }));
 
         // The opposite relation ship is not true
-        assert!(!Function { params: vec![Int, String, List], return_type: Box::new(BoxedLispVal) }
+        assert!(!Function { params: vec![Int, String, List], return_type: Box::new(Any) }
         .is_subtype_of(&Function { 
-            params: vec![BoxedLispVal, BoxedLispVal, BoxedLispVal], 
+            params: vec![Any, Any, Any], 
             return_type: Box::new(Int) 
         }));
 
         // same if some (all) of the types match exactly
         assert!(Function { 
-            params: vec![BoxedLispVal, String, List], 
+            params: vec![Any, String, List], 
             return_type: Box::new(Int) 
         }.is_subtype_of(&Function { 
             params: vec![Int, String, List], 
-            return_type: Box::new(BoxedLispVal) 
+            return_type: Box::new(Any) 
         }));
 
         // exact match is a subtype
@@ -857,14 +946,14 @@ mod ir_types_tests {
         }));
 
         // And of course it's false if  param count mismatch
-        assert!(!Function { params: vec![Int, String, List], return_type: Box::new(BoxedLispVal) }
+        assert!(!Function { params: vec![Int, String, List], return_type: Box::new(Any) }
         .is_subtype_of(&Function { 
             params: vec![Int], 
             return_type: Box::new(Int) 
         }));
 
         // or if param types don't match
-        assert!(!Function { params: vec![Int, List, List], return_type: Box::new(BoxedLispVal) }
+        assert!(!Function { params: vec![Int, List, List], return_type: Box::new(Any) }
         .is_subtype_of(&Function { 
             params: vec![Int, String, List], 
             return_type: Box::new(Int) 
@@ -1010,6 +1099,35 @@ mod ir_types_tests {
     // ===== Float / Numeric =====
 
     #[test]
+    fn test_union_meet_narrows_to_members() {
+        use Type::*;
+        // @Int on an (Int | String) value narrows to Int — the honest-union
+        // payoff; previously this was unrepresentable (union collapsed to the
+        // boxed unknown, whose meet with Int was Bottom).
+        assert_eq!(Int, Union(vec![Int, String]).meet(&Int));
+        assert_eq!(Int, Int.meet(&Union(vec![Int, String])));
+        // Incompatible narrowing is still a real contradiction.
+        assert_eq!(Bottom, Union(vec![Int, String]).meet(&List));
+        // Numeric constraint against a union keeps the numeric members.
+        assert_eq!(Union(vec![Int, Float]), Union(vec![Int, Float, String]).meet(&Numeric));
+    }
+
+    #[test]
+    fn test_canonical_rep_invariant() {
+        use Type::*;
+        // Unknown/abstract types have no native form (§2.1 invariant) —
+        // canonical maps them Boxed. (Numeric is the documented transitional
+        // exception: resolved to a concrete type by the apply_types sweep
+        // before rep assignment, treated as an unboxed scalar until then.)
+        for ty in [Any, Union(vec![Int, String]), Bottom, String, List, Vector, Map, Set] {
+            assert_eq!(Rep::canonical(&ty), Rep::Boxed, "{ty} must be Boxed-canonical");
+        }
+        for ty in [Int, Float, Bool, Numeric] {
+            assert_eq!(Rep::canonical(&ty), Rep::Native, "{ty} must be Native-canonical");
+        }
+    }
+
+    #[test]
     fn test_numeric_meet() {
         use Type::*;
         // Numeric ⊓ {Int, Float} narrows to the concrete side (both orders).
@@ -1039,9 +1157,10 @@ mod ir_types_tests {
         // Same-type join is identity.
         assert_eq!(Float, Float.join(&Float));
         // Int ⊔ Float does NOT become Numeric: a phi merging unboxed i64 and f64
-        // has no shared native rep, so it collapses to the boxed representation.
-        assert_eq!(BoxedLispVal, Int.join(&Float));
-        assert_eq!(BoxedLispVal, Float.join(&Int));
+        // has no shared native rep. The union keeps both member types; the
+        // shared representation (Boxed) is a rep decision at the phi site.
+        assert_eq!(Union(vec![Int, Float]), Int.join(&Float));
+        assert_eq!(Union(vec![Int, Float]), Float.join(&Int));
     }
 
     #[test]
@@ -1068,7 +1187,7 @@ mod ir_types_tests {
         use Type::*;
         let types = [
             Int, Float, Bool, String, List, Vector, Map, Set,
-            BoxedLispVal, Numeric, Any, Bottom,
+            Any, Numeric, Any, Bottom,
         ];
         let edges: Vec<(&Type, &Type)> = types.iter()
             .flat_map(|a| types.iter().map(move |b| (a, b)))
@@ -1084,9 +1203,9 @@ mod ir_types_tests {
         // Int and Float are subtypes of Numeric...
         assert!(Int.is_subtype_of(&Numeric));
         assert!(Float.is_subtype_of(&Numeric));
-        // ...and of Any / BoxedLispVal.
+        // ...and of Any / Any.
         assert!(Numeric.is_subtype_of(&Any));
-        assert!(Float.is_subtype_of(&BoxedLispVal));
+        assert!(Float.is_subtype_of(&Any));
         assert!(Float.is_subtype_of(&Float));
         // But Numeric is NOT a subtype of a concrete numeric type, and
         // non-numeric types are not subtypes of Numeric.
@@ -1104,7 +1223,7 @@ mod ir_types_tests {
         // if Numeric/Float are declared in a different position than the manual
         // Ord cascade places them.
         let types = [
-            Int, Float, Bool, String, List, Vector, Map, Set, BoxedLispVal,
+            Int, Float, Bool, String, List, Vector, Map, Set, Any,
             Function { params: vec![Int], return_type: Box::new(Int) },
             Numeric, Any, Union(vec![Int, String]), Bottom,
         ];

@@ -1,4 +1,6 @@
 use anyhow::{anyhow, Result};
+use crate::ir::ir_types::SpecAbi;
+
 use super::abstract_interpreter::AbstractInterpreter;
 use super::constraint_solver::ConstraintSolver;
 use super::instructions::{Instruction, CompilationState};
@@ -23,7 +25,7 @@ pub fn infer_namespace(namespace: &mut CompilationState) -> Result<()> {
             let entry = ai.cs.functions.get(&entry_fn_id).unwrap();
             let param_types: Vec<Type> = entry.params.iter().map(|p| p.ty.clone()).collect();
             let param_fn_ids: Vec<Option<FunctionId>> = vec![None; param_types.len()];
-            ai.analyze_function(entry_fn_id, &param_types, &param_fn_ids)?;
+            ai.analyze_function(entry_fn_id, &param_types, &param_fn_ids, SpecAbi::Canonical)?;
         }
 
         // Pass 2: Backward constraint solving
@@ -90,7 +92,7 @@ fn backward_refine(ai: &mut AbstractInterpreter) -> Result<()> {
         })
         .filter(|(id, _)| {
             // Skip functions that were already forward-analyzed via a call site
-            !ai.cs.specialization_cache.keys().any(|(orig, _, _)| orig == *id)
+            !ai.cs.specialization_cache.keys().any(|(orig, _, _, _)| orig == *id)
         })
         .filter_map(|(id, f)| {
             ConstraintSolver::solve_function(f).map(|params| (*id, params))
@@ -102,7 +104,7 @@ fn backward_refine(ai: &mut AbstractInterpreter) -> Result<()> {
 
     for (orig_id, refined_params) in refinements {
         let param_fn_ids = vec![None; refined_params.len()];
-        ai.analyze_function(orig_id, &refined_params, &param_fn_ids)?;
+        ai.analyze_function(orig_id, &refined_params, &param_fn_ids, SpecAbi::Canonical)?;
     }
 
     Ok(())
@@ -250,7 +252,7 @@ mod type_inference_tests {
         let orig = ir.functions.values()
             .find(|f| f.params.is_empty() && !f.is_entry_point() && !ir.clone_origins.contains_key(&f.id))
             .expect("Couldn't find original compute");
-        assert_eq!(orig.return_type, Type::BoxedLispVal,
+        assert_eq!(orig.return_type, Type::Any,
             "Originals return BoxedLispVal for ptr ABI");
     }
 
@@ -337,7 +339,7 @@ mod type_inference_tests {
             "Original params stay Any");
         assert_eq!(original.params[1].ty, Type::Any,
             "Original params stay Any");
-        assert_eq!(original.return_type, Type::BoxedLispVal,
+        assert_eq!(original.return_type, Type::Any,
             "Originals return BoxedLispVal for ptr ABI");
 
         // No speculative concrete clone: params solve to Numeric (abstract).
@@ -373,7 +375,7 @@ mod type_inference_tests {
         assert_eq!(apply_fn.params[1].ty, Type::Any,
             "Argument type unknown without usage");
 
-        assert_eq!(apply_fn.return_type, Type::BoxedLispVal,
+        assert_eq!(apply_fn.return_type, Type::Any,
             "Return type is BoxedLispVal due to conservative boxing");
     }
 

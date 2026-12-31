@@ -1,6 +1,8 @@
 use std::collections::{HashMap, HashSet};
 
-use super::ir_types::{BlockId, Constant, FunctionId, Operator, SsaId, SymbolId, Type, TypedValue};
+use crate::ir::ir_types::SpecKey;
+
+use super::ir_types::{BlockId, Constant, FunctionId, Operator, Rep, SsaId, SymbolId, Type, TypedValue};
 
 
 #[derive(Debug, Clone)]
@@ -249,7 +251,7 @@ impl Instruction {
     ) -> Instruction {
         let remap_ssa = |id: &SsaId| -> SsaId { ssa.get(id).copied().unwrap_or(*id) };
         let remap_tv = |tv: &TypedValue| -> TypedValue {
-            TypedValue { id: remap_ssa(&tv.id), ty: tv.ty.clone() }
+            TypedValue { id: remap_ssa(&tv.id), ty: tv.ty.clone(), rep: tv.rep }
         };
 
         match self {
@@ -581,6 +583,7 @@ pub struct GlobalBinding {
 #[derive(Clone, Debug)]
 pub struct SsaInfo {
     pub ty: Type,
+    pub rep: Rep,
     pub function_id: Option<FunctionId>
 }
 
@@ -602,8 +605,8 @@ pub struct CompilationState {
     /// Maps cloned FunctionIds to their original FunctionId (persists across REPL lines)
     pub clone_origins: HashMap<FunctionId, FunctionId>,
 
-    /// Type specialization cache: (original_fn_id, refined_param_types, param_fn_ids) → clone_id
-    pub specialization_cache: HashMap<(FunctionId, Vec<Type>, Vec<Option<FunctionId>>), FunctionId>,
+    /// Type specialization cache: SpecKey → clone_id
+    pub specialization_cache: HashMap<SpecKey, FunctionId>,
 
     /// Eta-expansion cache for primops referenced in value position:
     /// `Operator::Add` → a `(fn [a b] (+ a b))` wrapper's FunctionId.
@@ -646,7 +649,7 @@ impl CompilationState {
 
     /// Add a global variable definition
     pub(crate) fn add_def(&mut self, sym_id: SymbolId, name: &str, ssa_id: SsaId, val_type: Type) {
-        self.ssa_types.insert(ssa_id, SsaInfo { ty: val_type.clone(), function_id: None });
+        self.ssa_types.insert(ssa_id, SsaInfo { rep: Rep::canonical(&val_type), ty: val_type.clone(), function_id: None });
         self.globals.insert(sym_id, GlobalBinding { 
                 name: name.to_string(), 
                 ty: val_type, 
@@ -660,14 +663,36 @@ impl CompilationState {
     }
 
     pub(crate) fn add_ssa_info(&mut self, id: SsaId, ty: Type, function_id: Option<FunctionId>) {
-        self.ssa_types.insert(id, SsaInfo { ty , function_id });
+        self.ssa_types.insert(id, SsaInfo { rep: Rep::canonical(&ty), ty, function_id });
+    }
+
+    /// Like `add_ssa_info`, but with an explicit (possibly non-canonical) rep —
+    /// e.g. an AllBoxed clone's `(Int, Boxed)` param.
+    pub(crate) fn add_ssa_info_with_rep(&mut self, id: SsaId, ty: Type, rep: Rep, function_id: Option<FunctionId>) {
+        self.ssa_types.insert(id, SsaInfo { rep, ty, function_id });
+    }
+
+    /// Like `set_ssa_type`, but with an explicit rep instead of the type's
+    /// canonical one. Preserves any existing `function_id` (same contract as
+    /// `set_ssa_type`).
+    pub(crate) fn set_ssa_type_and_rep(&mut self, id: SsaId, ty: Type, rep: Rep) {
+        self.ssa_types
+            .entry(id)
+            .and_modify(|e| {
+                e.rep = rep;
+                e.ty = ty.clone();
+            })
+            .or_insert_with(|| SsaInfo { rep, ty, function_id: None });
     }
 
     pub(crate) fn set_ssa_type(&mut self, id: SsaId, ty: Type) {
         self.ssa_types
             .entry(id)
-            .and_modify(|e| e.ty = ty.clone())
-            .or_insert(SsaInfo { ty , function_id: None });
+            .and_modify(|e| {
+                e.rep = Rep::canonical(&ty);
+                e.ty = ty.clone();
+            })
+            .or_insert_with(|| SsaInfo { rep: Rep::canonical(&ty), ty, function_id: None });
     }
 
     pub(crate) fn add_lambda_creator(&mut self, lambda_id: FunctionId, creator_id: FunctionId) {
@@ -751,7 +776,7 @@ impl CompilationState {
 
         // Build cloned function with remapped SSA IDs, same Block IDs
         let new_params: Vec<TypedValue> = original.params.iter().map(|p| {
-            TypedValue { id: ssa_remap[&p.id], ty: p.ty.clone() }
+            TypedValue { id: ssa_remap[&p.id], ty: p.ty.clone(), rep: p.rep }
         }).collect();
 
         let new_blocks: Vec<BasicBlock> = source_blocks.iter().map(|bb| {
@@ -813,7 +838,7 @@ impl fmt::Display for Instruction {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Instruction::Const { dest, value } => {
-                write!(f, "  {}: {} = const ", dest.id, dest.ty)?;
+                write!(f, "  {} = const ", dest)?;
                 match value {
                     Constant::Int(i) => write!(f, "{}", i),
                     Constant::Float(v) => write!(f, "{}", v),
@@ -826,7 +851,7 @@ impl fmt::Display for Instruction {
                 }
             }
             Instruction::PrimOp { dest, op, args } => {
-                write!(f, "  {}: {} = {:?}(", dest.id, dest.ty, op)?;
+                write!(f, "  {} = {:?}(", dest, op)?;
                 for (i, arg) in args.iter().enumerate() {
                     if i > 0 { write!(f, ", ")?; }
                     write!(f, "{}", arg)?;
@@ -834,7 +859,7 @@ impl fmt::Display for Instruction {
                 write!(f, ")")
             }
             Instruction::DirectCall { dest, func, args } => {
-                write!(f, "  {}: {} = directcall @f{}(", dest.id, dest.ty, func.0)?;
+                write!(f, "  {} = directcall @f{}(", dest, func.0)?;
                 for (i, arg) in args.iter().enumerate() {
                     if i > 0 { write!(f, ", ")?; }
                     write!(f, "{}", arg)?;
@@ -842,7 +867,7 @@ impl fmt::Display for Instruction {
                 write!(f, ")")
             }
             Instruction::Call { dest, func, args } => {
-                write!(f, "  {}: {} = call {}(", dest.id, dest.ty, func)?;
+                write!(f, "  {} = call {}(", dest, func)?;
                 for (i, arg) in args.iter().enumerate() {
                     if i > 0 { write!(f, ", ")?; }
                     write!(f, "{}", arg)?;
@@ -850,7 +875,7 @@ impl fmt::Display for Instruction {
                 write!(f, ")")
             }
             Instruction::MakeClosure { dest, func, captures } => {
-                write!(f, "  {}: {} = makeclosure @f{}[", dest.id, dest.ty, func.0)?;
+                write!(f, "  {} = makeclosure @f{}[", dest, func.0)?;
                 for (i, cap) in captures.iter().enumerate() {
                     if i > 0 { write!(f, ", ")?; }
                     write!(f, "{}", cap)?;
@@ -858,7 +883,7 @@ impl fmt::Display for Instruction {
                 write!(f, "]")
             }
             Instruction::MakeVector { dest, elements } => {
-                write!(f, "  {}: {} = makevector [", dest.id, dest.ty)?;
+                write!(f, "  {} = makevector [", dest)?;
                 for (i, elem) in elements.iter().enumerate() {
                     if i > 0 { write!(f, ", ")?; }
                     write!(f, "{}", elem)?;
@@ -866,7 +891,7 @@ impl fmt::Display for Instruction {
                 write!(f, "]")
             }
             Instruction::MakeMap { dest, elements } => {
-                write!(f, "  {}: {} = makemap {{", dest.id, dest.ty)?;
+                write!(f, "  {} = makemap {{", dest)?;
                 for (i, elem) in elements.iter().enumerate() {
                     if i > 0 { write!(f, ", ")?; }
                     write!(f, "{}", elem)?;
@@ -874,7 +899,7 @@ impl fmt::Display for Instruction {
                 write!(f, "}}")
             }
             Instruction::MakeSet { dest, elements } => {
-                write!(f, "  {}: {} = makeset #{{", dest.id, dest.ty)?;
+                write!(f, "  {} = makeset #{{", dest)?;
                 for (i, elem) in elements.iter().enumerate() {
                     if i > 0 { write!(f, ", ")?; }
                     write!(f, "{}", elem)?;
@@ -882,7 +907,7 @@ impl fmt::Display for Instruction {
                 write!(f, "}}")
             }
             Instruction::MakeList { dest, elements } => {
-                write!(f, "  {}: {} = makelist (", dest.id, dest.ty)?;
+                write!(f, "  {} = makelist (", dest)?;
                 for (i, elem) in elements.iter().enumerate() {
                     if i > 0 { write!(f, ", ")?; }
                     write!(f, "{}", elem)?;
@@ -896,7 +921,7 @@ impl fmt::Display for Instruction {
                 write!(f, "  release {}", value)
             }
             Instruction::Phi { dest, incoming } => {
-                write!(f, "  {}: {} = phi [", dest.id, dest.ty)?;
+                write!(f, "  {} = phi [", dest)?;
                 for (i, (val, block)) in incoming.iter().enumerate() {
                     if i > 0 { write!(f, ", ")?; }
                     write!(f, "({}, {})", val, block)?;
@@ -904,23 +929,23 @@ impl fmt::Display for Instruction {
                 write!(f, "]")
             }
             Instruction::Box { dest, value } => {
-                write!(f, "  {}: {} = box {}", dest.id, dest.ty, value)
+                write!(f, "  {} = box {}", dest, value)
             }
             Instruction::Unbox { dest, value, expected_type } => {
-                write!(f, "  {}: {} = unbox {} as {}", dest.id, dest.ty, value, expected_type)
+                write!(f, "  {} = unbox {} as {}", dest, value, expected_type)
             }
             Instruction::LoadGlobal { dest, sym_id: id, expected_type } =>
-                 write!(f, "  {}: {} = load_global {}{}", dest.id, dest.ty, *id, 
+                 write!(f, "  {} = load_global {}{}", dest, *id, 
                     if let Some(ty) = expected_type { format!(" as {}", ty)} else {"".to_string()}),
             Instruction::StoreGlobal { dest, sym_id: id, val_id: val, expected_type } =>
-                write!(f, "  {}: {} = store_global {}, {} {}", dest.id, dest.ty, *id, val,
+                write!(f, "  {} = store_global {}, {} {}", dest, *id, val,
                     if let Some(ty) = expected_type { format!(" as {}", ty)} else {"".to_string()}),
             Instruction::LoadCapture { dest, index } =>
-                write!(f, "  {}: {} = load_capture {}", dest.id, dest.ty, index),
+                write!(f, "  {} = load_capture {}", dest, index),
             Instruction::TypeAssert { dest, value, expected_type } =>
-                 write!(f, "{}: {} =  type_assert {}: {}", dest.id, dest.ty, value, expected_type),
+                 write!(f, "{} =  type_assert {}: {}", dest, value, expected_type),
             Instruction::Coerce { dest, value, from, to } =>
-                 write!(f, "  {}: {} = coerce {} ({} -> {})", dest.id, dest.ty, value, from, to),
+                 write!(f, "  {} = coerce {} ({} -> {})", dest, value, from, to),
         }
     }
 }
@@ -960,7 +985,7 @@ impl fmt::Display for Function {
         write!(f, "function @f{}(", self.id.0)?;
         for (i, param) in self.params.iter().enumerate() {
             if i > 0 { write!(f, ", ")?; }
-            write!(f, "{}: {}", param.id, param.ty)?;
+            write!(f, "{}", param)?;
         }
         writeln!(f, ") -> {} {{", self.return_type)?;
 
@@ -1032,7 +1057,7 @@ use super::*;
 
 
     fn int_val(id: SsaId) -> TypedValue {
-        TypedValue { id, ty: Type::Int }
+        TypedValue::new(id, Type::Int)
     }
 
     #[test]
