@@ -42,11 +42,44 @@ pub struct MethodEntry {
     /// AND protocol entries alike, which is why impls live on the shared
     /// struct rather than one variant of a kind enum.
     pub impls: Vec<MethodImpl>,
-    /// The callable value form of this method: the lazily-built eta wrapper
-    /// for operators referenced as values (`(reduce + 0 xs)`), the all-`Any`
-    /// dynamic-dispatch stub for protocol methods (Phase P). Same concept from
-    /// two directions; `None` until first needed.
+    /// The Top-type impl (`extend-type Any …`) — the last resort, hit only
+    /// when no row matched. A USER fact: its presence means this entry is no
+    /// longer purely the builtin core.
     pub fallback: Option<FunctionId>,
+    /// The eta wrapper for a builtin operator referenced as a VALUE
+    /// (`(reduce + 0 xs)`), built lazily and cached. Purely a compilation
+    /// cache — it implements nothing, which is why it is NOT `fallback`.
+    ///
+    /// The two shared one slot until Phase O, because no name could own both:
+    /// the eta wrapper only exists for `is_binary_primop` operators, and the
+    /// only adopted names were collection ops. Grouping `+` under `Arith`
+    /// makes `(reduce + 0 xs)` and `(extend-type Any Arith (+ …))` land on the
+    /// same entry, where a single slot let the second silently clobber the
+    /// first (and warn about "overriding" an impl that was never one).
+    pub eta: Option<FunctionId>,
+    /// The operator whose OWN behavior is still authoritative here — see
+    /// `intrinsic_only`, which is the accessor callers want. Set at seeding,
+    /// preserved by an adoption that KEEPS the seeded rows, cleared by one
+    /// that replaces them (`builtin_dispatch_rows`, where staying dynamic for
+    /// unmatched receivers is the whole design).
+    pub intrinsic_core: Option<Operator>,
+    /// The last resort: what this method does when NO row matched, for as long
+    /// as it lives — unlike `intrinsic_core`, which stops applying the moment
+    /// anything registers.
+    ///
+    /// Only TOTAL operators get one. `=` is defined for every pair of values
+    /// including cross-type ones, so a miss is not an error and never becomes
+    /// one; `+` is not, so `(+ c "x")` must stay a miss. This is the slot that
+    /// lets equality be adopted at all: its builtin row is the catch-all
+    /// `[Any, Any]`, which `resolve` matches even on abstract arguments, so
+    /// leaving it in `impls` would statically resolve every `=` to the builtin
+    /// and a user impl would never be reached from generic code. Moved here it
+    /// is invisible to dispatch, so abstract args stay `Unresolved` and go
+    /// dynamic, while a concrete pair with no user row falls through to it.
+    ///
+    /// Outranked by `fallback`: an explicit `(extend-type Any Eq …)` is a
+    /// user's decision and beats the builtin default.
+    pub default_intrinsic: Option<Operator>,
 }
 
 /// The outcome of impl selection. `Unresolved` is a NORMAL answer, not an
@@ -62,6 +95,14 @@ pub enum Resolution<'a> {
 }
 
 impl MethodEntry {
+    /// A freshly DECLARED protocol method: nothing registered, nothing
+    /// cached, and no operator authority. When the name adopts a builtin,
+    /// `define_or_adopt_method` carries the rest over from the existing entry.
+    pub fn declared(kind: MethodKind, sig: MethodSignature) -> Self {
+        MethodEntry { kind, sig, impls: vec![], fallback: None, eta: None,
+                      intrinsic_core: None, default_intrinsic: None }
+    }
+
     pub fn operator(&self) -> Option<Operator> {
         match self.kind {
             MethodKind::Operator(op) => Some(op),
@@ -102,6 +143,46 @@ impl MethodEntry {
         }
     }
 
+    /// The operator this entry still delegates to WHOLESALE, or `None` once
+    /// anything has been registered that the operator cannot serve.
+    ///
+    /// This is what makes §10's headline claim — "a table entry the user never
+    /// touches changes nothing" — true by CONSTRUCTION rather than by hope.
+    /// Adopting `+` under `Arith` reroutes every `(+ a b)` from `PrimOp` to
+    /// `MethodCall`, and each consumer would then have to re-derive the
+    /// operator's behavior from `resolve` alone. It cannot: the seeded rows
+    /// are deliberately INCOMPLETE next to the PrimOp they stand for.
+    /// `[Int,Int]`/`[Float,Float]` do not cover mixed `(+ 1 2.5)` — that is
+    /// `coercion_target`'s job, and the coercion pass only walks PrimOps — nor
+    /// unrefined `(+ x y)`, whose PrimOp codegen already handles boxed
+    /// operands. So while this answers `Some`, callers emit exactly the IR
+    /// they emitted before the adoption, and the first real `extend-type`
+    /// flips it to `None` and hands over to full dispatch.
+    ///
+    /// The adopted COLLECTION ops answer `None` even with no user impl: their
+    /// rows were rebuilt per receiver type precisely so an unmatched receiver
+    /// stays dynamic (`builtin_dispatch_rows`), which a shortcut would starve.
+    pub fn intrinsic_only(&self) -> Option<Operator> {
+        let op = self.intrinsic_core?;
+        let untouched = self.fallback.is_none()
+            && self.impls.iter().all(|m| matches!(m.body, MethodBody::Intrinsic(_)));
+        untouched.then_some(op)
+    }
+
+    /// Whether this entry's declared `sig` is a SUMMARY of what is registered
+    /// rather than a promise to callers.
+    ///
+    /// The operator core's is a summary: `+`'s `Numeric` params mean "the join
+    /// of registered arithmetic dispatch types" (`numeric-tower.md`'s own
+    /// words), which is why `extend-type` must widen it — backward inference
+    /// narrows unrefined params against `sig.params`, so registering `+` for a
+    /// record has to stop `(fn [x] (+ x 1))` assuming `x` is numeric.
+    /// A protocol's declared sig is the opposite: `(first [s] (? T))` is the
+    /// contract every impl owes, and an impl arriving cannot move it.
+    pub fn sig_is_a_summary(&self) -> bool {
+        self.intrinsic_core.is_some()
+    }
+
     /// `resolve` collapsed to the one useful arm. A `None` is a normal
     /// outcome, not an error — see `resolve`.
     pub fn find_impl(&self, arg_types: &[Type]) -> Option<&MethodImpl> {
@@ -109,6 +190,58 @@ impl MethodEntry {
             Resolution::One(m) => Some(m),
             _ => None,
         }
+    }
+
+    /// `intrinsic_only` asked at a CALL, where the argument types narrow it:
+    /// the operator to emit a PrimOp for, or `None` to leave a `MethodCall`
+    /// and let dispatch answer.
+    ///
+    /// The difference is the arguments the operator provably cannot serve.
+    /// `(- c1 c2)` on a record whose `Arith` impl covers only `+` and `*`
+    /// resolves `NoMethod` and no coercion rescues it; shortcutting anyway
+    /// emits `Sub` on two pointers and the user reads "cannot produce an i64
+    /// from #<record:11>" instead of "no method '-' for (Complex, Complex)".
+    /// Every other outcome still shortcuts — `One` is the intrinsic by
+    /// definition, and `Unresolved` is the unrefined operands whose PrimOp
+    /// codegen already handles boxing.
+    pub fn shortcut_for(&self, arg_types: &[Type]) -> Option<Operator> {
+        let op = self.intrinsic_only()?;
+        match self.resolve(arg_types) {
+            Resolution::NoMethod => self.intrinsic_fallback(arg_types),
+            _ => Some(op),
+        }
+    }
+
+    /// The intrinsic this call reaches once the numeric widening the coercion
+    /// pass would insert is accounted for.
+    ///
+    /// `(+ 1 2.5)` matches no row — mixed arithmetic is `coercion_target`'s
+    /// job, not dispatch's — yet it is still one `fadd` by the time codegen
+    /// runs. `resolve` alone therefore has to answer `NoMethod` for a call
+    /// that works fine, which is invisible while `intrinsic_only` short-cuts
+    /// the whole entry and becomes "no method '+' for (Int, Float)" the moment
+    /// a user registers anything. Consumers that can rewrite to a PrimOp ask
+    /// this after `resolve` misses; `insert_numeric_coercions` runs later and
+    /// supplies the actual `Coerce`. Deliberately intrinsic-only: a widened
+    /// call into a user `Function` impl would need the coercion emitted at the
+    /// call boundary instead, which no pass does today.
+    pub fn widened_intrinsic(&self, arg_types: &[Type]) -> Option<Operator> {
+        let target = self.coercion_target(arg_types)?;
+        match self.resolve(target) {
+            Resolution::One(mi) => match mi.body {
+                MethodBody::Intrinsic(op) => Some(op),
+                MethodBody::Function(_) => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// The intrinsic to fall back on when dispatch found no row: the widened
+    /// reading first (mixed numerics reach the PrimOp through coercion), then
+    /// a total operator's standing default. What every consumer wants on a
+    /// miss, after an explicit `fallback` has had its turn.
+    pub fn intrinsic_fallback(&self, arg_types: &[Type]) -> Option<Operator> {
+        self.widened_intrinsic(arg_types).or(self.default_intrinsic)
     }
 
     /// Site 3's question: which dispatch tuple should the call's arguments be
@@ -215,8 +348,18 @@ pub enum MethodBody {
 /// With per-type rows: concrete builtin args resolve to the intrinsic (the
 /// PrimOp, today's code), concrete record args hit user impls or NoMethod,
 /// abstract args stay Unresolved → runtime dispatch by (tag, type_id).
-pub fn builtin_dispatch_rows(op: &Operator, arity: usize) -> Vec<MethodImpl> {
+/// `None` when the operator has no receiver to enumerate — see below.
+pub fn builtin_dispatch_rows(op: &Operator, arity: usize) -> Option<Vec<MethodImpl>> {
     debug_assert!(arity >= 1, "a protocol method dispatches on a receiver");
+    // Equality is TOTAL, not receiver-dispatched. It is defined for every pair
+    // of values, answers `false` across types, and has no privileged first
+    // argument — so there is no receiver set to list, and per-type rows would
+    // be O(types²) with a miss that has to mean `false` rather than "no
+    // method". Its catch-all belongs in `default_intrinsic` instead, where it
+    // is invisible to dispatch. Everything else here dispatches on argument 0.
+    if matches!(op, Operator::Eq | Operator::Ne) {
+        return None;
+    }
     let mut receivers = vec![
         Type::list_of_any(),
         Type::vector_of_any(),
@@ -237,12 +380,12 @@ pub fn builtin_dispatch_rows(op: &Operator, arity: usize) -> Vec<MethodImpl> {
             receivers.push(Type::Array(Box::new(elem)));
         }
     }
-    receivers.into_iter().map(|recv| {
+    Some(receivers.into_iter().map(|recv| {
         let mut dispatch = vec![recv];
         dispatch.extend(std::iter::repeat(Type::Any).take(arity - 1));
         let return_type = op.result_type_rep(&dispatch);
         MethodImpl { dispatch, return_type, body: MethodBody::Intrinsic(*op) }
-    }).collect()
+    }).collect())
 }
 
 impl From<&Operator> for MethodEntry {
@@ -261,6 +404,12 @@ impl From<&Operator> for MethodEntry {
             sig: MethodSignature { params, return_type },
             impls,
             fallback: None,
+            eta: None,
+            intrinsic_core: Some(*op),
+            // Seeded entries dispatch through their rows; a total operator only
+            // acquires a default when a protocol adopts it and the catch-all
+            // row has to leave `impls` (see `define_or_adopt_method`).
+            default_intrinsic: None,
         }
     }
 }
@@ -284,10 +433,10 @@ mod method_table_tests {
 
     fn protocol_entry(impls: Vec<MethodImpl>) -> MethodEntry {
         MethodEntry {
-            kind: MethodKind::Protocol(TypeId(0)),
-            sig: MethodSignature { params: vec![Type::Any], return_type: Type::Any },
             impls,
-            fallback: None,
+            ..MethodEntry::declared(
+                MethodKind::Protocol(TypeId(0)),
+                MethodSignature { params: vec![Type::Any], return_type: Type::Any })
         }
     }
 
@@ -532,5 +681,90 @@ mod method_table_tests {
     #[test]
     fn operator_entry_starts_without_a_fallback() {
         assert_eq!(entry(Operator::Add).fallback, None);
+        assert_eq!(entry(Operator::Add).eta, None);
+    }
+
+    // --- intrinsic_only: the "user never touched it" shortcut (Phase O) ----
+
+    #[test]
+    fn a_seeded_operator_entry_is_still_the_operator() {
+        // The property every consumer leans on: until something registers,
+        // an entry answers with the operator it was seeded from.
+        for (name, op) in Operator::primop_names() {
+            assert_eq!(MethodEntry::from(op).intrinsic_only(), Some(*op),
+                "seeded entry for {name} must still be its own operator");
+        }
+    }
+
+    #[test]
+    fn a_declared_protocol_method_is_never_intrinsic_only() {
+        // `show` names no builtin — there is no operator to fall back on, and
+        // claiming one would emit a PrimOp for a call that has no primop.
+        let me = MethodEntry::declared(
+            MethodKind::Protocol(TypeId(0)),
+            MethodSignature { params: vec![Type::Any], return_type: Type::String });
+        assert_eq!(me.intrinsic_only(), None);
+    }
+
+    #[test]
+    fn a_user_function_row_ends_the_shortcut() {
+        // `(extend-type Complex Arith (+ [a b] …))` — from here the operator
+        // is no longer the whole story, so every consumer must dispatch.
+        let mut me = entry(Operator::Add);
+        assert!(me.intrinsic_only().is_some(), "precondition: untouched");
+        me.impls.push(MethodImpl {
+            dispatch: vec![Type::String, Type::String],
+            return_type: TypeRep::of(Type::String),
+            body: MethodBody::Function(FunctionId(7)),
+        });
+        assert_eq!(me.intrinsic_only(), None, "a registered impl ends the shortcut");
+    }
+
+    #[test]
+    fn a_top_type_impl_ends_the_shortcut_without_touching_the_rows() {
+        // `(extend-type Any Arith …)` registers no row at all — it fills the
+        // fallback slot. Reading only `impls` would miss it and keep emitting
+        // the intrinsic, silently ignoring the user's generic `+`.
+        let mut me = entry(Operator::Add);
+        me.fallback = Some(FunctionId(9));
+        assert_eq!(me.intrinsic_only(), None);
+    }
+
+    #[test]
+    fn a_total_operators_default_survives_registration() {
+        // `default_intrinsic` and `intrinsic_core` answer different questions,
+        // and Eq is where the difference shows. The core stops applying once
+        // anything registers; the default never does, because equality is
+        // defined for every pair and a miss can only mean `false`.
+        let mut me = entry(Operator::Eq);
+        me.impls.clear();
+        me.default_intrinsic = Some(Operator::Eq);
+
+        assert_eq!(me.intrinsic_fallback(&[Type::Int, Type::String]), Some(Operator::Eq));
+        me.impls.push(MethodImpl {
+            dispatch: vec![Type::String, Type::String],
+            return_type: TypeRep::of(Type::Bool),
+            body: MethodBody::Function(FunctionId(4)),
+        });
+        assert_eq!(me.intrinsic_only(), None, "a registered impl still ends the core");
+        assert_eq!(me.intrinsic_fallback(&[Type::Int, Type::Int]), Some(Operator::Eq),
+            "…but a pair no row claims must still reach the builtin");
+    }
+
+    #[test]
+    fn a_partial_operator_gets_no_default() {
+        // The contrast: `(+ c "x")` has no answer, so a miss must stay a miss.
+        assert_eq!(entry(Operator::Add).default_intrinsic, None);
+        assert_eq!(entry(Operator::Add).intrinsic_fallback(&[Type::Record { tid: TypeId(3), sum: None }, Type::String]), None);
+    }
+
+    #[test]
+    fn a_cached_eta_wrapper_does_not_end_the_shortcut() {
+        // The other half of splitting the slot: `(reduce + 0 xs)` caches a
+        // wrapper, which implements nothing. Sharing one slot would have made
+        // merely MENTIONING `+` as a value turn every later `(+ a b)` dynamic.
+        let mut me = entry(Operator::Add);
+        me.eta = Some(FunctionId(3));
+        assert_eq!(me.intrinsic_only(), Some(Operator::Add));
     }
 }

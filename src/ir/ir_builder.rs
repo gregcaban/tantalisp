@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use anyhow::{anyhow, bail, Result};
 use crate::ir::compilation_state::CompilationState;
-use crate::ir::special_forms::{is_aget, is_alength, is_array, is_aset, is_at_op, is_def, is_defmacro, is_defprotocol, is_deftype, is_do, is_extend_type, is_fn, is_if, is_in_ns, is_let, is_make_array, is_new, is_nil, is_prim_op, is_quote, is_special_form};
+use crate::ir::special_forms::{is_aget, is_alength, is_array, is_aset, is_at_op, is_def, is_defmacro, is_defprotocol, is_defsum, is_deftype, is_do, is_extend_type, is_fn, is_if, is_in_ns, is_let, is_make_array, is_match, is_new, is_nil, is_prim_op, is_quote, is_satisfies, is_special_form};
 use crate::ir::type_applicator::{coerce, CoerceAction};
 use crate::ir::type_reader::read_type_in_scope;
 use crate::ir::ir_types::{Rep, TypeId, TypeRep};
@@ -265,6 +265,23 @@ impl<'n> IrLoweringContext<'n> {
             [e, SExpr::Symbol(_, var_sym), val] if is_def(e) => self.lower_def(var_sym, val),
             [e, SExpr::Symbol(_, ty_name), SExpr::Vector(fields)] if is_deftype(e) =>
                 self.lower_deftype(ty_name, fields),
+            [e, SExpr::Symbol(_, sum_name), variant_forms @ ..] if is_defsum(e) => {
+                let sum_name = sum_name.clone();
+                self.lower_defsum(&sum_name, variant_forms)
+            }
+            [e, ..] if is_defsum(e) =>
+                bail!("defsum: expected (defsum Name (Variant [field@Type …]) …), found {}",
+                    SExpr::List(items.to_vec())),
+            // (match s (Circle [r] e1) (Rect [w h] e2) (_ e3)) — §11.2.
+            // Guarded: unlike the other special forms, `match` collides with
+            // a classic Lisp identifier (Gabriel's browse defines its own
+            // matcher), so a local binding or a `(def match …)` shadows the
+            // form — the same rule Phase M gave `(def + …)`.
+            [e, scrutinee, arm_forms @ ..] if is_match(e) && !self.match_is_shadowed(e) =>
+                self.lower_match(scrutinee, arm_forms),
+            [e, ..] if is_match(e) && !self.match_is_shadowed(e) =>
+                bail!("match: expected (match scrutinee (Variant [binds…] body) … (_ body)), found {}",
+                    SExpr::List(items.to_vec())),
             [e, SExpr::Symbol(_, proto_name), method_decls @ ..] if is_defprotocol(e) =>
                 self.lower_defprotocol(proto_name, &[], method_decls),
             // Parametric form: (defprotocol (Seq T) (first [s] (? T)) …)
@@ -313,6 +330,11 @@ impl<'n> IrLoweringContext<'n> {
             }
             [e, ..] if is_new(e) =>
                 bail!("new: expected (new TypeName args…), found {}", SExpr::List(items.to_vec())),
+            // (satisfies? Proto x) — §9.4 consumer 1.
+            [e, proto_form, val_e] if is_satisfies(e) =>
+                self.lower_satisfies(proto_form, val_e),
+            [e, ..] if is_satisfies(e) =>
+                bail!("satisfies?: expected (satisfies? Protocol value), found {}", SExpr::List(items.to_vec())),
             // ---- Native arrays (native-arrays.md Phase A) ----
             [e, ty_form, len_e] if is_make_array(e) => {
                 let elem = self.extract_array_elem_type(ty_form)?;
@@ -595,23 +617,36 @@ impl<'n> IrLoweringContext<'n> {
         // it; type inference specializes it to unboxed arithmetic at call sites.
         // Local shadowing was already handled above, so by here we know `sym` isn't
         // bound as a local — safe to dispatch the method entry. The wrapper caches
-        // on the entry's `fallback` slot — the flat table is the single owner, so
+        // on the entry's `eta` slot — the flat table is the single owner, so
         // writing through the id resolved from ANY referring namespace lands on
         // the same entry.
+        //
+        // Order matters, and it is the reverse of the slots' history. A
+        // Top-type impl OUTRANKS the wrapper: once the user has written
+        // `(extend-type Any Arith (+ …))`, their `+` is what `(reduce + 0 xs)`
+        // must reduce with, and handing back the cached intrinsic wrapper
+        // would silently ignore it. `intrinsic_only` already excludes that
+        // case, so the arms cannot both fire — the ordering just says which
+        // question is asked first.
         let method_hit = self.namespaces.resolve_method(ns, sym)
-            .map(|(id, me)| (id, me.fallback, me.operator()));
+            .map(|(id, me)| (id, me.eta, me.fallback, me.intrinsic_only()));
         match method_hit {
-            Some((_, Some(fn_id), _)) => {
+            Some((_, Some(fn_id), _, Some(_))) => {
                 return self.emit_primop_wrapper_closure(&fn_id);
             }
-            Some((id, None, Some(op))) if is_binary_primop(op) => {
+            Some((id, None, _, Some(op))) if is_binary_primop(op) => {
                 let fn_id = intrinsic_wrapper(&mut self.compilation_state, &op, 2);
                 if let Some(entry) = self.namespaces.method_entry_mut(id) {
-                    entry.fallback = Some(fn_id);
+                    entry.eta = Some(fn_id);
                 }
                 return self.emit_primop_wrapper_closure(&fn_id);
             }
-            // Non-binary primops have no wrapper yet; fall through to the global load.
+            Some((_, _, Some(fn_id), _)) => {
+                return self.emit_primop_wrapper_closure(&fn_id);
+            }
+            // Non-binary primops have no wrapper yet; fall through to the
+            // global load — for a declared protocol method that is the
+            // dynamic-dispatch stub, which is the right value form anyway.
             _ => {}
         }
 
@@ -640,7 +675,12 @@ impl<'n> IrLoweringContext<'n> {
     }
 
     fn resolve_symbol(&mut self, ns: &str, sym: &str) -> Result<SymbolId> {
-        if is_special_form(sym){
+        // `match` alone among the special forms is shadowable (see
+        // `match_is_shadowed`): once user code claims the name, it resolves
+        // like any symbol — browse's `(match p d b)` matcher, held as a
+        // value or called, must keep working.
+        if is_special_form(sym)
+            && !(sym == crate::ir::special_forms::MATCH && self.match_name_claimed()) {
             bail!("Special form: '{}' cannot be used as value",  sym);
         }
         let resolved_ns = self.namespaces.resolve_alias(ns).map(|s|s.to_string());
@@ -740,12 +780,10 @@ impl<'n> IrLoweringContext<'n> {
                     // define-or-ADOPT: declaring over a builtin operator name
                     // (core.tlsp's whole point) converts that entry in place —
                     // which is what reroutes its call sites to MethodCall.
-                    self.namespaces.define_or_adopt_method(mid, MethodEntry {
-                        kind: MethodKind::Protocol(tid),
-                        sig: MethodSignature { params: param_types.clone(), return_type: return_type.clone() },
-                        impls: vec![],
-                        fallback: None,
-                    }).map_err(|e| anyhow!("defprotocol {name}: {e}"))?;
+                    self.namespaces.define_or_adopt_method(mid, MethodEntry::declared(
+                        MethodKind::Protocol(tid),
+                        MethodSignature { params: param_types.clone(), return_type: return_type.clone() },
+                    )).map_err(|e| anyhow!("defprotocol {name}: {e}"))?;
                     methods.push((mname.clone(), mid));
 
                     // The generic fallback STUB (§9.1): an all-Any function
@@ -909,7 +947,7 @@ impl<'n> IrLoweringContext<'n> {
                 .map(|f| self.extract_type(f))
                 .collect::<Result<_>>()?;
             let bindings: HashMap<String, Type> =
-                proto_params.iter().cloned().zip(type_args).collect();
+                proto_params.iter().cloned().zip(type_args.clone()).collect();
             i += 1;
 
             let mut any_impl = false;
@@ -935,21 +973,40 @@ impl<'n> IrLoweringContext<'n> {
                     .map(|t| t.substitute(&bindings)).collect();
                 let declared_ret = declared_sig.return_type.substitute(&bindings);
 
-                // Annotate the dispatched-on first param with the impl type so
-                // the body lowers fully typed. An explicit annotation is left
-                // alone (it will be validated like any annotation).
+                // What this impl dispatches on, position by position — which is
+                // also what the body must see, so the two are decided together
+                // and the bare params get annotated with the answer.
+                //
+                // Receiver-first is the protocol convention: `(first [s] …)`
+                // dispatches on `s` alone and the declared sig types the rest.
+                // The OPERATOR core is different. `(+ [a b] …)` on Complex
+                // means Complex + Complex, not Complex + Numeric, because its
+                // declared sig summarizes what is registered rather than
+                // stating a contract this impl is filling in — so every bare
+                // position defaults to the impl type. A mixed row is then an
+                // explicit, separate registration: `(+ [a b@Int] …)`.
+                let homogeneous = self.namespaces.method_entry(mid)
+                    .map(|e| e.sig_is_a_summary()).unwrap_or(false);
                 let mut impl_params = params.clone();
-                if let SExpr::Symbol(_, _) = &impl_params[0] {
-                    impl_params[0] = SExpr::List(vec![
-                        SExpr::symbol("@"), impl_params[0].clone(), ty_form.clone()]);
+                let mut dispatch = Vec::with_capacity(params.len());
+                for (k, p) in params.iter().enumerate() {
+                    match self.extract_type_annotation(p)?.1 {
+                        // An explicit annotation is left alone — it will be
+                        // validated like any other.
+                        Some(annotated) => dispatch.push(annotated),
+                        None if k == 0 || homogeneous => {
+                            impl_params[k] = SExpr::List(vec![
+                                SExpr::symbol("@"), p.clone(), ty_form.clone()]);
+                            dispatch.push(impl_ty.clone());
+                        }
+                        None => dispatch.push(declared_params[k].clone()),
+                    }
                 }
+
                 let closure_ssa = self.emit_lambda(&impl_params, mbody)?;
                 let fn_id = self.compilation_state.lookup_ssa_info(&closure_ssa)
                     .and_then(|info| info.function_id)
                     .ok_or_else(|| anyhow!("extend-type: impl lambda produced no function id"))?;
-
-                let mut dispatch = vec![impl_ty.clone()];
-                dispatch.extend(declared_params.iter().skip(1).cloned());
 
                 let method_display = format!("{proto_name}/{mname}");
                 let entry = self.namespaces.method_entry_mut(mid)
@@ -972,6 +1029,19 @@ impl<'n> IrLoweringContext<'n> {
                         }
                         entry.impls.remove(pos);
                     }
+                    // Phase O's sig-widening rule. For the operator core the
+                    // declared sig is a SUMMARY of the registered dispatch
+                    // types, and backward inference narrows unrefined params
+                    // against it: leaving `+` declared `(Numeric, Numeric)`
+                    // after a record registers would keep specializing
+                    // `(fn [x] (+ x 1))` to `(Int) -> Int` for an operator
+                    // that is no longer numeric-only. A protocol's sig is a
+                    // contract instead, and an arriving impl cannot move it.
+                    if entry.sig_is_a_summary() {
+                        for (slot, arg) in entry.sig.params.iter_mut().zip(&dispatch) {
+                            *slot = slot.join(arg);
+                        }
+                    }
                     entry.impls.push(crate::ir::method_table::MethodImpl {
                         dispatch,
                         return_type: TypeRep::boxed(declared_ret.clone()),
@@ -984,12 +1054,41 @@ impl<'n> IrLoweringContext<'n> {
             if !any_impl {
                 bail!("extend-type {ty_name}: protocol {proto_name} listed with no method impls");
             }
+            // The membership fact (§9.4), recorded once per (type, protocol)
+            // group rather than per method — a partial impl still counts as
+            // implementing, exactly as in Clojure. The Top-type registration
+            // is excluded on purpose: it is the fallback slot, and
+            // `satisfies?` answers "has a SPECIFIC impl".
+            if !is_universal {
+                self.namespaces.register_implements(ptid, impl_ty.clone(), type_args);
+            }
         }
         // The registrations above can change what an existing specialization's
         // MethodCall resolves to — evict those from the compile-time cache
         // (the static sibling of the per-line MethodDispatchCache clear).
         self.compilation_state.purge_method_call_specializations();
         self.emit_nil()
+    }
+
+    /// `(satisfies? Seq x)` / `(satisfies? (Seq Int) x)` — does `x`'s runtime
+    /// type have a SPECIFIC impl of the protocol (§9.4 consumer 1)? The
+    /// protocol name resolves at build time, like `extend-type`'s group heads;
+    /// explicit type arguments are accepted and ignored — membership is per
+    /// protocol, and the bound arguments a registration carries are inference
+    /// information, not part of the runtime question.
+    fn lower_satisfies(&mut self, proto_form: &SExpr, val_e: &SExpr) -> Result<SsaId> {
+        let proto_ty = self.extract_type(proto_form)
+            .map_err(|e| anyhow!("satisfies?: unknown protocol '{proto_form}' ({e})"))?;
+        let Type::Protocol(ptid, _) = proto_ty else {
+            bail!("satisfies?: '{proto_form}' is not a protocol");
+        };
+        let value = self.lower_expr(val_e)?;
+        let dest = self.builder.fresh_ssa_with_rep(
+            &mut self.compilation_state.next_ssa_id, TypeRep::boxed(Type::Bool));
+        let dest_id = dest.id;
+        let bb = self.current_block()?;
+        bb.emit(Instruction::Satisfies { dest, protocol: ptid, value });
+        Ok(dest_id)
     }
 
     /// `(deftype Point [x@Int y@Int])` — register the nominal type and
@@ -1000,9 +1099,17 @@ impl<'n> IrLoweringContext<'n> {
     /// binding, `defs` (value position). A later `(def Point …)` shadows the
     /// value; the type-position meaning is unaffected.
     fn lower_deftype(&mut self, name: &str, fields: &[SExpr]) -> Result<SsaId> {
+        self.lower_record_def(name, fields, None).map(|(_, store_id)| store_id)
+    }
+
+    /// The shared registration/constructor machinery behind `deftype` and each
+    /// `defsum` variant — the only difference is the owning sum recorded on
+    /// the `TypeDef` (from which `record_type` derives `Type::Record.sum`).
+    fn lower_record_def(&mut self, name: &str, fields: &[SExpr], sum: Option<TypeId>)
+        -> Result<(TypeId, SsaId)> {
         // Register-then-patch so a field type can name the type being defined
         // (`(deftype Tree [value@Int kids@(list Tree)])`).
-        let tid = self.namespaces.add_type_def(TypeDef::Record { name: name.to_string(), fields: vec![] });
+        let tid = self.namespaces.add_type_def(TypeDef::Record { name: name.to_string(), fields: vec![], sum });
         let record_ty = self.namespaces.record_type(tid);
         self.namespaces.define_type(name, record_ty.clone());
 
@@ -1030,7 +1137,7 @@ impl<'n> IrLoweringContext<'n> {
             let count_hit = self.namespaces
                 .resolve_method(CORE_NAMESPACE_NAME, "count")
                 .map(|(id, me)| (id, me.kind));
-            if let Some((count_id, MethodKind::Protocol(_))) = count_hit {
+            if let Some((count_id, MethodKind::Protocol(ptid))) = count_hit {
                 let dispatch = vec![record_ty.clone()];
                 let return_type = Operator::Count.result_type_rep(&dispatch);
                 if let Some(entry) = self.namespaces.method_entry_mut(count_id) {
@@ -1040,6 +1147,9 @@ impl<'n> IrLoweringContext<'n> {
                         body: MethodBody::Intrinsic(Operator::Count),
                     });
                 }
+                // …and the row's membership fact (§9.4): every record is
+                // Counted, so `(satisfies? Counted p)` must say so.
+                self.namespaces.register_implements_unbound(ptid, record_ty.clone());
             }
         }
 
@@ -1101,7 +1211,294 @@ impl<'n> IrLoweringContext<'n> {
         let store_id = store_dest.id;
         let bb = self.current_block()?;
         bb.emit(Instruction::StoreGlobal { dest: store_dest, sym_id, val_id: closure_id, expected_type: Some(func_type) });
-        Ok(store_id)
+        Ok((tid, store_id))
+    }
+
+    /// `(defsum Shape (Circle [r@Float]) (Rect [w@Float h@Float]))` — a
+    /// closed nominal union (§11.1). Each variant is a full record (own
+    /// `TypeId`, own constructor) born with `sum: Some(sum_tid)`; the sum
+    /// itself is `Type::SumT` in type position and exists only in the type
+    /// system — there is no runtime "Shape" value and no `Shape` constructor.
+    ///
+    /// The sum name registers BEFORE the variants so a recursive sum
+    /// (`(defsum Tree (Leaf [v@Int]) (Node [l@Tree r@Tree]))`) can name
+    /// itself in variant fields — same two-step as recursive `deftype`.
+    fn lower_defsum(&mut self, name: &str, variant_forms: &[SExpr]) -> Result<SsaId> {
+        if variant_forms.is_empty() {
+            bail!("defsum {name}: at least one variant required");
+        }
+        let sum_tid = self.namespaces.add_type_def(
+            TypeDef::Sum { name: name.to_string(), variants: vec![] });
+        self.namespaces.define_type(name, Type::SumT(sum_tid));
+
+        let mut variant_tids = Vec::with_capacity(variant_forms.len());
+        let mut seen = HashSet::new();
+        let mut last_store = None;
+        for form in variant_forms {
+            let (vname, vfields) = match form {
+                SExpr::List(items) => match items.as_slice() {
+                    [SExpr::Symbol(_, vname), SExpr::Vector(vfields)] => (vname, vfields.as_slice()),
+                    [SExpr::Symbol(_, vname)] => (vname, [].as_slice()),
+                    _ => bail!("defsum {name}: malformed variant '{form}' — expected (Name [field@Type …])"),
+                },
+                _ => bail!("defsum {name}: malformed variant '{form}' — expected (Name [field@Type …])"),
+            };
+            if !seen.insert(vname.clone()) {
+                bail!("defsum {name}: duplicate variant '{vname}'");
+            }
+            let (vtid, store_id) = self.lower_record_def(vname, vfields, Some(sum_tid))?;
+            variant_tids.push(vtid);
+            last_store = Some(store_id);
+        }
+
+        match self.namespaces.type_def_mut(sum_tid) {
+            Some(TypeDef::Sum { variants, .. }) => *variants = variant_tids,
+            _ => bail!("defsum {name}: sum def vanished during registration"),
+        }
+        Ok(last_store.expect("at least one variant lowered"))
+    }
+
+    /// Is the `match` NAME claimed by user code at this point? True when a
+    /// local binds it, when the current namespace has a `(def match …)`, when
+    /// it's referred in from elsewhere, or when the head symbol is qualified
+    /// to some other namespace — in every one of those cases `(match …)` is
+    /// an ordinary call, not the special form.
+    fn match_is_shadowed(&self, head: &SExpr) -> bool {
+        if let SExpr::Symbol(ns, _) = head {
+            if !ns.is_empty() && !self.namespaces.is_current(ns) {
+                return true;
+            }
+        }
+        self.match_name_claimed()
+    }
+
+    /// The scope half of `match_is_shadowed`: a local binding, a
+    /// `(def match …)` in the current namespace, or a referred `match`.
+    fn match_name_claimed(&self) -> bool {
+        self.env.contains_key(crate::ir::special_forms::MATCH)
+            || self.namespaces.current().is_some_and(|n|
+                n.defs.contains_key(crate::ir::special_forms::MATCH)
+                || n.referred_syms.contains_key(crate::ir::special_forms::MATCH))
+    }
+
+    /// `(match s (Circle [r] e1) (Rect [w h] e2) (_ e3))` — §11.2.
+    /// Deliberately minimal: variant patterns with positional field binds,
+    /// plus an optional trailing `_`. Lowered as a chain of nominal-id tests
+    /// (`RecordTypeId` + Eq + Branch), `RecordGet` binds per arm, and one
+    /// N-ary Phi at the merge. Exhaustiveness is compile-time when the
+    /// scrutinee is statically `SumT`; otherwise a runtime miss reaches
+    /// `MatchFail` (the standard graceful-error channel).
+    fn lower_match(&mut self, scrutinee_e: &SExpr, arm_forms: &[SExpr]) -> Result<SsaId> {
+        struct VariantArm<'a> {
+            name: String,
+            tid: TypeId,
+            sum: Option<TypeId>,
+            fields: Vec<(String, Type)>,
+            binds: Vec<String>,
+            body: &'a SExpr,
+        }
+        if arm_forms.is_empty() {
+            bail!("match: at least one arm required");
+        }
+
+        // Scrutinee first — evaluation order, and its static type drives the
+        // exhaustiveness analysis below.
+        let scrut_id = self.lower_expr(scrutinee_e)?;
+        let scrut_ty = self.get_ssa_type(scrut_id)?.ty;
+
+        // ---- parse arms -------------------------------------------------
+        let mut variant_arms: Vec<VariantArm> = Vec::new();
+        let mut catch_all: Option<&SExpr> = None;
+        for (i, form) in arm_forms.iter().enumerate() {
+            let SExpr::List(items) = form else {
+                bail!("match: malformed arm '{form}' — expected (Variant [binds…] body) or (_ body)");
+            };
+            match items.as_slice() {
+                [SExpr::Symbol(_, u), body] if u == "_" => {
+                    if i != arm_forms.len() - 1 {
+                        bail!("match: the catch-all _ must be the last arm");
+                    }
+                    catch_all = Some(body);
+                }
+                [vsym @ SExpr::Symbol(_, vname), SExpr::Vector(bind_forms), body] => {
+                    let vty = self.extract_type(vsym)
+                        .map_err(|e| anyhow!("match: unknown variant '{vname}' ({e})"))?;
+                    let Type::Record { tid, sum } = vty else {
+                        bail!("match: '{vname}' is not a record/variant type (found {vty})");
+                    };
+                    let fields = match self.namespaces.type_def(tid) {
+                        Some(TypeDef::Record { fields, .. }) => fields.clone(),
+                        _ => bail!("match: unregistered record type '{vname}'"),
+                    };
+                    if bind_forms.len() != fields.len() {
+                        bail!("match: variant {vname} has {} field(s), pattern binds {}",
+                            fields.len(), bind_forms.len());
+                    }
+                    let binds: Vec<String> = bind_forms.iter().map(|b| match b {
+                        SExpr::Symbol(_, n) => Ok(n.clone()),
+                        other => bail!("match: field bind must be a bare symbol, found {other}"),
+                    }).collect::<Result<_>>()?;
+                    if variant_arms.iter().any(|a| a.tid == tid) {
+                        bail!("match: duplicate arm for variant {vname}");
+                    }
+                    variant_arms.push(VariantArm {
+                        name: vname.clone(), tid, sum, fields, binds, body });
+                }
+                _ => bail!("match: malformed arm '{form}' — expected (Variant [binds…] body) or (_ body)"),
+            }
+        }
+
+        // ---- static analysis --------------------------------------------
+        if let Type::SumT(stid) = &scrut_ty {
+            for arm in &variant_arms {
+                if arm.sum != Some(*stid) {
+                    bail!("match: variant {} is not a member of sum {}",
+                        arm.name, self.namespaces.display_type(&scrut_ty));
+                }
+            }
+            if catch_all.is_none() {
+                let all = match self.namespaces.type_def(*stid) {
+                    Some(TypeDef::Sum { variants, .. }) => variants.clone(),
+                    _ => bail!("match: unregistered sum type"),
+                };
+                let missing: Vec<String> = all.iter()
+                    .filter(|v| !variant_arms.iter().any(|a| a.tid == **v))
+                    .map(|v| self.namespaces.type_def(*v)
+                        .map(|d| d.name().to_string())
+                        .unwrap_or_else(|| format!("#<record:{}>", v.0)))
+                    .collect();
+                if !missing.is_empty() {
+                    bail!("match on {} is not exhaustive: missing {}",
+                        self.namespaces.display_type(&scrut_ty), missing.join(", "));
+                }
+            }
+        } else if scrut_ty.is_concrete()
+            && !matches!(scrut_ty, Type::Record { .. } | Type::Union(_)) {
+            // A scrutinee statically known to be a non-record (Int, String,
+            // a list…) can match no variant pattern — the same
+            // no-runtime-trap-for-a-static-mistake stance as field access.
+            if !variant_arms.is_empty() {
+                bail!("match: scrutinee has type {} — no variant pattern can match it",
+                    self.namespaces.display_type(&scrut_ty));
+            }
+            let body = catch_all.expect("arms nonempty, all non-variant → catch-all present");
+            return self.lower_expr(body);
+        }
+        if variant_arms.is_empty() {
+            // Just a catch-all: no tests to emit.
+            let body = catch_all.expect("arms nonempty and no variants → catch-all");
+            return self.lower_expr(body);
+        }
+
+        // ---- the test chain ---------------------------------------------
+        let tid_dest = self.builder.fresh_ssa(
+            &mut self.compilation_state.next_ssa_id, Type::Int);
+        let tid_val = tid_dest.id;
+        let bb = self.current_block()?;
+        bb.emit(Instruction::RecordTypeId { dest: tid_dest, value: scrut_id });
+
+        let merge_bb = self.builder.fresh_bloc();
+        let mut incoming: Vec<(SsaId, BlockId)> = Vec::new();
+
+        // Statically exhaustive (SumT scrutinee, every variant covered, no
+        // `_` — the bail above proved coverage): the last arm needs no test,
+        // and skipping it keeps the phi type the join of the ARMS — no
+        // phantom Nil from an unreachable MatchFail. The arm's own RecordGet
+        // nominal check remains as the corrupted-value backstop.
+        let statically_exhaustive =
+            matches!(scrut_ty, Type::SumT(_)) && catch_all.is_none();
+
+        for (idx, arm) in variant_arms.iter().enumerate() {
+            let unconditional =
+                statically_exhaustive && idx == variant_arms.len() - 1;
+            if !unconditional {
+                let const_id = self.emit_constant(
+                    Type::Int, Constant::Int(arm.tid.0 as i64))?;
+                let ret = Operator::Eq.result_type_rep(&[Type::Int, Type::Int]);
+                let cond = self.lower_primop(Operator::Eq, vec![tid_val, const_id], &ret)?;
+
+                let arm_bb = self.builder.fresh_bloc();
+                let next_bb = self.builder.fresh_bloc();
+                let bb = self.current_block()?;
+                bb.terminate(Terminator::Branch {
+                    condition: cond, truthy_block: arm_bb, falsy_block: next_bb });
+
+                self.builder.switch_block(arm_bb);
+                let saved_env = self.env.clone();
+                for (i, bind) in arm.binds.iter().enumerate() {
+                    if bind == "_" { continue; }
+                    // Field binds are typed by the matched variant — the meet
+                    // SumT ∧ variant = variant, realized as a typed RecordGet.
+                    let dest = self.builder.fresh_ssa_with_rep(
+                        &mut self.compilation_state.next_ssa_id,
+                        TypeRep { ty: arm.fields[i].1.clone(), rep: Rep::Boxed });
+                    let dest_id = dest.id;
+                    let bb = self.current_block()?;
+                    bb.emit(Instruction::RecordGet {
+                        dest, value: scrut_id, type_id: arm.tid, field_index: i as u32 });
+                    self.env.insert(bind.clone(), dest_id);
+                }
+                let val = self.lower_expr(arm.body)?;
+                self.env = saved_env;
+                let bb = self.current_block()?;
+                bb.terminate(Terminator::Jump { target: merge_bb });
+                incoming.push((val, self.builder.current_block));
+
+                self.builder.switch_block(next_bb);
+                continue;
+            }
+            // Unconditional last arm: stay in the current (fallthrough) block.
+            let saved_env = self.env.clone();
+            for (i, bind) in arm.binds.iter().enumerate() {
+                if bind == "_" { continue; }
+                let dest = self.builder.fresh_ssa_with_rep(
+                    &mut self.compilation_state.next_ssa_id,
+                    TypeRep { ty: arm.fields[i].1.clone(), rep: Rep::Boxed });
+                let dest_id = dest.id;
+                let bb = self.current_block()?;
+                bb.emit(Instruction::RecordGet {
+                    dest, value: scrut_id, type_id: arm.tid, field_index: i as u32 });
+                self.env.insert(bind.clone(), dest_id);
+            }
+            let val = self.lower_expr(arm.body)?;
+            self.env = saved_env;
+            let bb = self.current_block()?;
+            bb.terminate(Terminator::Jump { target: merge_bb });
+            incoming.push((val, self.builder.current_block));
+        }
+
+        // ---- fallthrough: catch-all or the runtime no-match error --------
+        // (Skipped entirely when the last arm was made unconditional above.)
+        if !statically_exhaustive {
+            let fall_val = match catch_all {
+                Some(body) => self.lower_expr(body)?,
+                None => {
+                    let dest = self.builder.fresh_ssa_with_rep(
+                        &mut self.compilation_state.next_ssa_id,
+                        TypeRep { ty: Type::Nil, rep: Rep::Boxed });
+                    let dest_id = dest.id;
+                    let bb = self.current_block()?;
+                    bb.emit(Instruction::MatchFail { dest, value: scrut_id });
+                    dest_id
+                }
+            };
+            let bb = self.current_block()?;
+            bb.terminate(Terminator::Jump { target: merge_bb });
+            incoming.push((fall_val, self.builder.current_block));
+        }
+
+        // ---- merge -------------------------------------------------------
+        self.builder.switch_block(merge_bb);
+        let mut phi_ty = Type::Bottom;
+        for (val, _) in &incoming {
+            phi_ty = phi_ty.join(&self.get_ssa_type(*val)?.ty);
+        }
+        let result = self.builder.fresh_ssa(
+            &mut self.compilation_state.next_ssa_id, phi_ty);
+        let result_id = result.id;
+        let bb = self.current_block()?;
+        bb.emit(Instruction::Phi { dest: result, incoming });
+        Ok(result_id)
     }
 
     /// `(.field receiver)` — user-defined-types §7.3. A receiver statically
@@ -1118,7 +1515,7 @@ impl<'n> IrLoweringContext<'n> {
         match recv_ty {
             Type::Record { tid, .. } => {
                 let (index, field_ty) = match self.namespaces.type_def(tid) {
-                    Some(TypeDef::Record { name, fields }) => {
+                    Some(TypeDef::Record { name, fields, .. }) => {
                         match fields.iter().position(|(n, _)| n == field) {
                             Some(i) => (i as u32, fields[i].1.clone()),
                             None => bail!("no field :{field} on {name}"),
@@ -1368,6 +1765,40 @@ impl<'n> IrLoweringContext<'n> {
                     [head, exprs @ ..] if is_do(head) => {
                         for e in exprs { self.free_var_collector(e, bound, free); }
                     }
+                    // match introduces per-arm bindings: each variant arm's
+                    // field binds are bound within THAT arm's body only. The
+                    // pattern head (a type name) is not an expression.
+                    // Same shadow rule as lowering: a claimed `match` name
+                    // means this is an ordinary call (default walk below).
+                    [head, scrut, arm_forms @ ..] if is_match(head)
+                        && !bound.contains(crate::ir::special_forms::MATCH)
+                        && !self.namespaces.current().is_some_and(|n|
+                            n.defs.contains_key(crate::ir::special_forms::MATCH)
+                            || n.referred_syms.contains_key(crate::ir::special_forms::MATCH)) => {
+                        self.free_var_collector(scrut, bound, free);
+                        for arm in arm_forms {
+                            if let SExpr::List(items) = arm {
+                                match items.as_slice() {
+                                    [SExpr::Symbol(_, u), body] if u == "_" =>
+                                        self.free_var_collector(body, bound, free),
+                                    [SExpr::Symbol(_, _), SExpr::Vector(binds), body] => {
+                                        let mut new_bound = bound.clone();
+                                        for b in binds {
+                                            if let SExpr::Symbol(_, n) = b {
+                                                new_bound.insert(n.clone());
+                                            }
+                                        }
+                                        self.free_var_collector(body, &new_bound, free);
+                                    }
+                                    _ => {
+                                        for e in items {
+                                            self.free_var_collector(e, bound, free);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     _ => {
                         for e in exprs {
                             self.free_var_collector(e, bound, free);
@@ -1552,44 +1983,39 @@ impl<'n> IrLoweringContext<'n> {
         // own typing rule seeds the result TypeRep and inference refines it —
         // which is why an unrefined `(fn [x] (+ x 1))`, a variadic `(list ...)`
         // or mixed numerics must all still lower to a PrimOp here.
+        //
+        // `intrinsic_only` is the second half of that same sentence (Phase O):
+        // an entry a protocol has adopted but nobody has extended is still
+        // just the operator, so `(+ 1 2)` keeps lowering to `PrimOp(Add)` and
+        // `(+ 1 2.5)` keeps reaching the numeric-coercion pass, which only
+        // walks PrimOps. A `MethodCall` here would strand both.
         if let SExpr::Symbol(ns, sym) = fun {
             if !self.env.contains_key(sym) {
-                let method_op = self.namespaces.resolve_method(ns, sym)
-                    .map(|(_, me)| me.operator());
-                match method_op {
-                    Some(Some(op)) => {
-                        let ret = op.result_type_rep(&arg_types);
-                        return self.lower_primop(op, arg_vals, &ret);
-                    }
-                    // A protocol method call: emit MethodCall. The dest SEED
-                    // uses build-time resolution when it lands on a single
-                    // impl — an Intrinsic row seeds the operator's own result
-                    // on the build-time arg types, exactly what the PrimOp
-                    // lowering used to seed (a def'd `(first (list "s"))`
-                    // must register String, not the declared `(? T)`).
-                    // Real resolution still happens in inference (§8.4).
-                    Some(None) => {
-                        let (mid, seed) = self.namespaces.resolve_method(ns, sym)
-                            .map(|(mid, me)| {
-                                let seed = match me.resolve(&arg_types) {
-                                    crate::ir::method_table::Resolution::One(mi) => {
-                                        let tr = mi.result_type_rep(&arg_types);
-                                        TypeRep { ty: tr.ty.sanitize_abstract(), rep: tr.rep }
-                                    }
-                                    _ => TypeRep::of(me.sig.return_type.sanitize_abstract()),
-                                };
-                                (mid, seed)
-                            })
+                // Clojure's n-ary arithmetic folds LEFT into the binary form
+                // the whole pipeline speaks: (+ a b c) ≡ (+ (+ a b) c).
+                // Folded here, BEFORE each table consult, so every binary
+                // step dispatches on its own pair — records with a binary
+                // Arith impl chain exactly like Ints do. Keyed on
+                // intrinsic_core (the operator identity survives extension).
+                let nary_arith = arg_vals.len() > 2 && self.namespaces
+                    .resolve_method(ns, sym)
+                    .and_then(|(_, me)| me.intrinsic_core)
+                    .is_some_and(|op| matches!(op,
+                        Operator::Add | Operator::Sub | Operator::Mul | Operator::Div));
+                if nary_arith {
+                    let mut acc = arg_vals[0];
+                    for next in &arg_vals[1..] {
+                        let pair_types = vec![
+                            self.get_ssa_type(acc)?.ty,
+                            self.get_ssa_type(*next)?.ty,
+                        ];
+                        acc = self.lower_via_method_table(ns, sym, vec![acc, *next], &pair_types)?
                             .expect("entry existed a moment ago");
-                        let dest = self.builder.fresh_ssa_with_rep(
-                            &mut self.compilation_state.next_ssa_id,
-                            seed);
-                        let dest_id = dest.id;
-                        let bb = self.current_block()?;
-                        bb.emit(Instruction::MethodCall { dest, method: mid, args: arg_vals });
-                        return Ok(dest_id);
                     }
-                    None => {}
+                    return Ok(acc);
+                }
+                if let Some(id) = self.lower_via_method_table(ns, sym, arg_vals.clone(), &arg_types)? {
+                    return Ok(id);
                 }
             }
         }
@@ -1659,6 +2085,52 @@ impl<'n> IrLoweringContext<'n> {
         Ok(dest_id)
     }
     
+    /// One call through the method-table funnel: PrimOp when the entry (or
+    /// the shortcut for these arg types) is still the operator, MethodCall
+    /// otherwise, `None` when the name has no entry at all. This is the body
+    /// the `emit_call` funnel and the n-ary arithmetic fold both use — the
+    /// long comment above `emit_call`'s consult explains the PrimOp bias.
+    fn lower_via_method_table(&mut self, ns: &str, sym: &str, arg_vals: Vec<SsaId>, arg_types: &[Type])
+        -> Result<Option<SsaId>> {
+        let method_op = self.namespaces.resolve_method(ns, sym)
+            .map(|(_, me)| me.operator().or_else(|| me.shortcut_for(arg_types)));
+        match method_op {
+            Some(Some(op)) => {
+                let ret = op.result_type_rep(arg_types);
+                self.lower_primop(op, arg_vals, &ret).map(Some)
+            }
+            // A protocol method call: emit MethodCall. The dest SEED uses
+            // build-time resolution when it lands on a single impl — an
+            // Intrinsic row seeds the operator's own result on the
+            // build-time arg types, exactly what the PrimOp lowering used
+            // to seed (a def'd `(first (list "s"))` must register String,
+            // not the declared `(? T)`). Real resolution still happens in
+            // inference (§8.4).
+            Some(None) => {
+                let (mid, seed) = self.namespaces.resolve_method(ns, sym)
+                    .map(|(mid, me)| {
+                        let seed = match me.resolve(arg_types) {
+                            crate::ir::method_table::Resolution::One(mi) => {
+                                let tr = mi.result_type_rep(arg_types);
+                                TypeRep { ty: tr.ty.sanitize_abstract(), rep: tr.rep }
+                            }
+                            _ => TypeRep::of(me.sig.return_type.sanitize_abstract()),
+                        };
+                        (mid, seed)
+                    })
+                    .expect("entry existed a moment ago");
+                let dest = self.builder.fresh_ssa_with_rep(
+                    &mut self.compilation_state.next_ssa_id,
+                    seed);
+                let dest_id = dest.id;
+                let bb = self.current_block()?;
+                bb.emit(Instruction::MethodCall { dest, method: mid, args: arg_vals });
+                Ok(Some(dest_id))
+            }
+            None => Ok(None),
+        }
+    }
+
     fn lower_primop(&mut self, prim_op: Operator, arg_vals: Vec<SsaId>, result_type: &TypeRep) -> Result<SsaId> {
 
         let dest = self.builder.fresh_ssa_with_rep(&mut self.compilation_state.next_ssa_id, result_type.clone());

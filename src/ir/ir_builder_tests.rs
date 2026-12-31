@@ -1183,13 +1183,14 @@ mod method_table_funnel_tests {
     }
 
     #[test]
-    fn nary_arithmetic_still_lowers_to_a_primop() {
-        // (+ 1 2 3) — three Int args, but the Int impl is binary.
+    fn nary_arithmetic_folds_left_into_binary_primops() {
+        // (+ 1 2 3) ≡ (+ (+ 1 2) 3) — everything downstream (emit_prim_op,
+        // the coercion pass, backward inference) speaks binary.
         let expr = SExpr::list_of(&[SExpr::symbol("+"), SExpr::Int(1), SExpr::Int(2), SExpr::Int(3)]);
         let cs = lower_expr_to_namespace(&expr).expect("failed to lower");
         let top = get_toplevel_function(&cs).expect("no toplevel");
 
-        assert_eq!(primops(top), vec![Operator::Add]);
+        assert_eq!(primops(top), vec![Operator::Add, Operator::Add]);
         assert!(!has_indirect_call(top));
     }
 
@@ -1269,9 +1270,12 @@ mod method_table_funnel_tests {
         assert_eq!(closures.len(), 2, "both references must produce a closure");
         assert_eq!(closures[0], closures[1], "the wrapper must be created once and cached");
 
-        // The cache lives on the method entry's fallback slot, in the flat table.
+        // The cache lives on the method entry's `eta` slot, in the flat table —
+        // NOT `fallback`, which is reserved for a Top-type `extend-type Any`
+        // impl. An eta wrapper implements nothing.
         let (_, me) = nss.resolve_method("", "+").expect("+ must resolve");
-        assert_eq!(me.fallback, Some(closures[0]), "entry must record the wrapper it handed out");
+        assert_eq!(me.eta, Some(closures[0]), "entry must record the wrapper it handed out");
+        assert_eq!(me.fallback, None, "an eta wrapper is not a Top-type impl");
 
         // And the wrapper is a real binary function containing the PrimOp.
         let wrapper = cs.functions.get(&closures[0]).expect("wrapper function must exist");
@@ -1392,6 +1396,164 @@ mod record_lowering_tests {
         assert!(matches!(ctor.return_type, Type::Record { .. }));
         // And the type name resolves in type position.
         assert!(matches!(nss.resolve_type("Point"), Some(Type::Record { .. })));
+    }
+}
+
+/// Phase S commit 2: defsum registration.
+#[cfg(test)]
+mod defsum_tests {
+    use super::*;
+    use crate::ir::namespaces::TypeDef;
+
+    fn lower_source(src: &str) -> (CompilationState, crate::ir::namespaces::Namespaces) {
+        let tokens = crate::lexer::tokenize(src).expect("tokenize");
+        let mut cs = CompilationState::new();
+        let mut nss = crate::ir::namespaces::Namespaces::new_default();
+        let ast = crate::parser::parse(&tokens[..], &nss).expect("parse");
+        crate::ir::ir_builder::IrLoweringContext::new(&mut cs, &mut nss)
+            .lower_program(&ast).expect("lowering failed");
+        (cs, nss)
+    }
+
+    fn lower_err(src: &str) -> String {
+        let tokens = crate::lexer::tokenize(src).expect("tokenize");
+        let mut cs = CompilationState::new();
+        let mut nss = crate::ir::namespaces::Namespaces::new_default();
+        let ast = crate::parser::parse(&tokens[..], &nss).expect("parse");
+        crate::ir::ir_builder::IrLoweringContext::new(&mut cs, &mut nss)
+            .lower_program(&ast).expect_err("expected a lowering error").to_string()
+    }
+
+    const SHAPE: &str = "(defsum Shape (Circle [r@Int]) (Rect [w@Int h@Int]))";
+
+    #[test]
+    fn defsum_registers_the_sum_and_its_variants() {
+        let (_, nss) = lower_source(SHAPE);
+        // The sum name is SumT in type position…
+        let Some(Type::SumT(sum_tid)) = nss.resolve_type("Shape") else {
+            panic!("Shape must resolve to SumT");
+        };
+        // …its def lists both variants, in declaration order…
+        let Some(TypeDef::Sum { variants, .. }) = nss.type_def(sum_tid) else {
+            panic!("sum def missing");
+        };
+        assert_eq!(variants.len(), 2);
+        assert_eq!(nss.type_def(variants[0]).unwrap().name(), "Circle");
+        assert_eq!(nss.type_def(variants[1]).unwrap().name(), "Rect");
+        // …and each variant is a Record born with sum membership.
+        let circle = nss.resolve_type("Circle").expect("Circle resolves");
+        assert_eq!(circle, Type::Record { tid: variants[0], sum: Some(sum_tid) });
+        assert!(circle.is_subtype_of(&Type::SumT(sum_tid)));
+        assert_eq!(nss.display_type(&Type::SumT(sum_tid)), "Shape");
+    }
+
+    #[test]
+    fn each_variant_gets_a_constructor_function() {
+        let (cs, _) = lower_source(SHAPE);
+        let circle = cs.functions.values().find(|f| f.name == "Circle")
+            .expect("Circle constructor");
+        assert_eq!(circle.params.len(), 1);
+        let rect = cs.functions.values().find(|f| f.name == "Rect")
+            .expect("Rect constructor");
+        assert_eq!(rect.params.len(), 2);
+        // The constructor returns the VARIANT type (sum membership included),
+        // not the sum — construction is always concrete.
+        assert!(matches!(&circle.return_type, Type::Record { sum: Some(_), .. }));
+        // There is no constructor for the sum itself.
+        assert!(cs.functions.values().all(|f| f.name != "Shape"));
+    }
+
+    #[test]
+    fn recursive_sum_variant_fields_can_name_the_sum() {
+        let (_, nss) = lower_source(
+            "(defsum Tree (Leaf [v@Int]) (Node [l@Tree r@Tree]))");
+        let Some(Type::SumT(sum_tid)) = nss.resolve_type("Tree") else {
+            panic!("Tree must resolve to SumT");
+        };
+        let Some(TypeDef::Sum { variants, .. }) = nss.type_def(sum_tid) else {
+            panic!("sum def missing");
+        };
+        let Some(TypeDef::Record { fields, .. }) = nss.type_def(variants[1]) else {
+            panic!("Node def missing");
+        };
+        assert_eq!(fields[0].1, Type::SumT(sum_tid), "a Node's child is a Tree");
+    }
+
+    #[test]
+    fn defsum_error_paths() {
+        assert!(lower_err("(defsum Shape)").contains("at least one variant"));
+        assert!(lower_err("(defsum Shape (Circle [r]) (Circle [x]))")
+            .contains("duplicate variant"));
+        assert!(lower_err("(defsum Shape [r@Int])").contains("malformed variant"));
+        assert!(lower_err("(defsum Shape (Circle [r@Int] extra))")
+            .contains("malformed variant"));
+    }
+}
+
+/// Phase S commit 3: match lowering shape.
+#[cfg(test)]
+mod match_lowering_tests {
+    use super::*;
+    use crate::ir::instructions::Function;
+
+    const SHAPE: &str = "(defsum Shape (Circle [r@Int]) (Rect [w@Int h@Int]))";
+
+    fn lower_source(src: &str) -> (CompilationState, crate::ir::namespaces::Namespaces) {
+        let tokens = crate::lexer::tokenize(src).expect("tokenize");
+        let mut cs = CompilationState::new();
+        let mut nss = crate::ir::namespaces::Namespaces::new_default();
+        let ast = crate::parser::parse(&tokens[..], &nss).expect("parse");
+        crate::ir::ir_builder::IrLoweringContext::new(&mut cs, &mut nss)
+            .lower_program(&ast).expect("lowering failed");
+        (cs, nss)
+    }
+
+    fn instrs_of<'a>(f: &'a Function) -> impl Iterator<Item = &'a Instruction> {
+        f.blocks.iter().flat_map(|bb| bb.instructions.iter())
+    }
+
+    fn count_in_fns(cs: &CompilationState, pred: impl Fn(&Instruction) -> bool) -> usize {
+        cs.functions.values().flat_map(instrs_of).filter(|i| pred(i)).count()
+    }
+
+    #[test]
+    fn match_lowers_to_a_type_id_test_chain_with_typed_binds() {
+        let (cs, _) = lower_source(&format!("{SHAPE}\n\
+            (def area (fn [s@Shape] (match s (Circle [r] r) (Rect [w h] w))))"));
+        assert_eq!(count_in_fns(&cs, |i| matches!(i, Instruction::RecordTypeId { .. })), 1,
+            "one nominal-id read per match");
+        // Binds are TYPED RecordGets, not the dynamic accessor.
+        assert!(count_in_fns(&cs, |i| matches!(i, Instruction::RecordGet { .. })) >= 2);
+        assert_eq!(count_in_fns(&cs, |i| matches!(i,
+            Instruction::PrimOp { op: Operator::RecordGetDyn, .. })), 0);
+        // N-ary phi at the merge (both arms).
+        assert!(cs.functions.values().flat_map(instrs_of).any(|i| matches!(i,
+            Instruction::Phi { incoming, .. } if incoming.len() == 2)));
+    }
+
+    #[test]
+    fn statically_exhaustive_match_emits_no_matchfail() {
+        let (cs, _) = lower_source(&format!("{SHAPE}\n\
+            (def area (fn [s@Shape] (match s (Circle [r] r) (Rect [w h] w))))"));
+        assert_eq!(count_in_fns(&cs, |i| matches!(i, Instruction::MatchFail { .. })), 0,
+            "coverage was proven at compile time — no runtime fallthrough");
+        // And only ONE Eq test: the last arm is unconditional.
+        assert_eq!(count_in_fns(&cs, |i| matches!(i,
+            Instruction::PrimOp { op: Operator::Eq, .. })), 1);
+    }
+
+    #[test]
+    fn untyped_scrutinee_match_emits_the_runtime_fallthrough() {
+        let (cs, _) = lower_source(&format!("{SHAPE}\n\
+            (def f (fn [s] (match s (Circle [r] r))))"));
+        assert_eq!(count_in_fns(&cs, |i| matches!(i, Instruction::MatchFail { .. })), 1);
+    }
+
+    #[test]
+    fn catch_all_suppresses_the_fallthrough_error() {
+        let (cs, _) = lower_source(&format!("{SHAPE}\n\
+            (def f (fn [s] (match s (Circle [r] r) (_ 0))))"));
+        assert_eq!(count_in_fns(&cs, |i| matches!(i, Instruction::MatchFail { .. })), 0);
     }
 }
 

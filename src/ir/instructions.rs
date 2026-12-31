@@ -191,6 +191,31 @@ pub enum Instruction {
     ArrayLen {
         dest: TypedValue,
         arr: SsaId
+    },
+    // (satisfies? P x) — the open-world protocol-membership probe (§9.4
+    // consumer 1). Deliberately ALWAYS a runtime check, never constant-folded
+    // from the static type: the registry grows with every `extend-type`, and
+    // a folded answer baked into a cached specialization would go stale.
+    Satisfies {
+        dest: TypedValue,
+        protocol: TypeId,
+        value: SsaId
+    },
+    // The scrutinee's nominal type id as a native Int — `match`'s test key
+    // (§11.2). Codegen calls `runtime_record_type_id`, which answers u32::MAX
+    // for a non-record, so a non-record scrutinee falls through every variant
+    // test to the catch-all / no-match arm. BORROWS its value.
+    RecordTypeId {
+        dest: TypedValue,
+        value: SsaId
+    },
+    // `match`'s no-matching-variant fallthrough: report through the standard
+    // runtime-error channel (the `*_error_handler` family) and yield nil.
+    // The handler receives the scrutinee so the message can name what
+    // actually arrived. BORROWS its value.
+    MatchFail {
+        dest: TypedValue,
+        value: SsaId
     }
 }
 
@@ -221,6 +246,9 @@ impl Instruction {
                     | Instruction::MakeArrayFrom { dest, .. }
                     | Instruction::ArrayGet { dest, .. }
                     | Instruction::ArrayLen { dest, .. }
+                    | Instruction::Satisfies { dest, .. }
+                    | Instruction::RecordTypeId { dest, .. }
+                    | Instruction::MatchFail { dest, .. }
                     | Instruction::Coerce { dest, ..  } => Some(dest),
             Instruction::Retain { .. } | Instruction::Release { .. }
                     | Instruction::ArraySet { .. } => None
@@ -253,6 +281,9 @@ impl Instruction {
             | Instruction::MakeArrayFrom { dest, .. }
             | Instruction::ArrayGet { dest, .. }
             | Instruction::ArrayLen { dest, .. }
+            | Instruction::Satisfies { dest, .. }
+            | Instruction::RecordTypeId { dest, .. }
+            | Instruction::MatchFail { dest, .. }
             | Instruction::Coerce { dest, ..  } => Some(dest),
             Instruction::Retain { .. } | Instruction::Release { .. }
             | Instruction::ArraySet { .. } => None,
@@ -267,6 +298,9 @@ impl Instruction {
             // A field load is a boxed LispVal even when the declared field
             // type is a native scalar (Int^boxed) — Phase X changes this.
             Instruction::RecordGet { .. } => Rep::Boxed,
+            // The probe crosses a runtime-helper boundary like every other
+            // `runtime_*` call: a boxed Bool comes back.
+            Instruction::Satisfies { .. } => Rep::Boxed,
             // MethodCall falls through to canonical, like DirectCall: a
             // statically-resolved impl clone returns the type's native form.
             // The DYNAMIC path returns a boxed ptr, and its codegen (§9.3)
@@ -538,6 +572,22 @@ impl Instruction {
                     dest: remap_tv(dest),
                     arr: remap_ssa(arr),
                 },
+            Instruction::Satisfies { dest, protocol, value } =>
+                Instruction::Satisfies {
+                    dest: remap_tv(dest),
+                    protocol: *protocol,
+                    value: remap_ssa(value),
+                },
+            Instruction::RecordTypeId { dest, value } =>
+                Instruction::RecordTypeId {
+                    dest: remap_tv(dest),
+                    value: remap_ssa(value),
+                },
+            Instruction::MatchFail { dest, value } =>
+                Instruction::MatchFail {
+                    dest: remap_tv(dest),
+                    value: remap_ssa(value),
+                },
         }
     }
 
@@ -580,6 +630,9 @@ impl Instruction {
             Instruction::ArrayGet { arr, idx, .. } => vec![*arr, *idx],
             Instruction::ArraySet { arr, idx, value } => vec![*arr, *idx, *value],
             Instruction::ArrayLen { arr, .. } => vec![*arr],
+            Instruction::Satisfies { value, .. } => vec![*value],
+            Instruction::RecordTypeId { value, .. } => vec![*value],
+            Instruction::MatchFail { value, .. } => vec![*value],
         }
     }
 }
@@ -951,6 +1004,12 @@ impl fmt::Display for Instruction {
                 write!(f, "  arrayset {}[{}] = {}", arr, idx, value),
             Instruction::ArrayLen { dest, arr } =>
                 write!(f, "  {} = arraylen {}", dest, arr),
+            Instruction::Satisfies { dest, protocol, value } =>
+                write!(f, "  {} = satisfies? #{} {}", dest, protocol.0, value),
+            Instruction::RecordTypeId { dest, value } =>
+                write!(f, "  {} = recordtypeid {}", dest, value),
+            Instruction::MatchFail { dest, value } =>
+                write!(f, "  {} = matchfail {}", dest, value),
             Instruction::MethodCall { dest, method, args } => {
                 write!(f, "  {} = methodcall {}(", dest, method)?;
                 for (i, arg) in args.iter().enumerate() {

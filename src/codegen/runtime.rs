@@ -211,7 +211,7 @@ fn record_def_info(type_id: u32) -> Option<(String, Vec<String>)> {
     }
     let tantalisp = unsafe { &*(ptr as *const Tantalisp<'_>) };
     match tantalisp.namespaces.type_def(crate::ir::ir_types::TypeId(type_id))? {
-        crate::ir::namespaces::TypeDef::Record { name, fields } => Some((
+        crate::ir::namespaces::TypeDef::Record { name, fields, .. } => Some((
             name.clone(),
             fields.iter().map(|(n, _)| n.clone()).collect(),
         )),
@@ -318,6 +318,30 @@ fn record_show_string(val: *mut LispValLayout) -> Option<String> {
     shown
 }
 
+/// `(satisfies? P x)` — §9.4's open-world membership probe. Answers from the
+/// `implements` registry, which records SPECIFIC impls only: a Top-type
+/// `(extend-type Any …)` fallback does not make every value satisfy the
+/// protocol (Clojure's extend-Object wart, deliberately not reproduced).
+/// Nil DOES satisfy the collection protocols — nil-punning gives it real
+/// dispatch rows, so the probe agrees with what a call would do.
+///
+/// Reached through `ACTIVE_TANTALISP` like the record-display hook: no handle
+/// parameter, and outside an execution window it degrades to `:false`.
+#[unsafe(no_mangle)]
+pub extern "C" fn runtime_satisfies(protocol_id: u32, value: *mut LispValLayout) -> *mut LispValLayout {
+    let ptr = ACTIVE_TANTALISP.with(|slot| slot.get());
+    if ptr.is_null() || value.is_null() {
+        return alloc_bool_lisp_val(false);
+    }
+    let tantalisp = unsafe { &*(ptr as *const Tantalisp<'_>) };
+    let nss = &tantalisp.namespaces;
+    let answer = match crate::codegen::CodeGen::type_from_method_key(nss, method_type_key(value)) {
+        Ok(ty) => nss.implements(&ty, crate::ir::ir_types::TypeId(protocol_id)).is_some(),
+        Err(_) => false,
+    };
+    alloc_bool_lisp_val(answer)
+}
+
 pub(crate) fn set_runtime_error(msg: String) {
     RUNTIME_ERROR.with(|slot| *slot.borrow_mut() = Some(msg));
 }
@@ -358,6 +382,31 @@ pub extern "C" fn record_type_error_handler(actual_id: u32, expected_id: u32) {
     set_runtime_error_if_unset(format!(
         "Runtime type error: expected record {}, found {}",
         name(expected_id), name(actual_id)));
+}
+
+/// `match`'s fallthrough when no variant arm (and no `_`) matched the
+/// scrutinee at runtime. Same graceful contract as the other handlers:
+/// record the error — naming what actually arrived when we can — and return
+/// a nil box for the match's value slot.
+#[unsafe(no_mangle)]
+pub extern "C" fn match_no_variant_error_handler(val: *mut LispValLayout) -> *mut LispValLayout {
+    let what = if val.is_null() {
+        "a non-record value".to_string()
+    } else {
+        let tag = unsafe { (*val).tag };
+        if tag == TAG_RECORD {
+            let id = runtime_record_type_id(val);
+            record_def_info(id)
+                .map(|(n, _)| format!("a {n}"))
+                .unwrap_or_else(|| format!("#<record:{id}>"))
+        } else {
+            format!("a non-record value (tag {tag})")
+        }
+    };
+    set_runtime_error_if_unset(format!("match: no matching variant for {what}"));
+    let nil = alloc_lisp_val();
+    unsafe { (*nil).tag = TAG_NIL; }
+    nil
 }
 
 #[unsafe(no_mangle)]

@@ -270,6 +270,15 @@ impl<'n> AbstractInterpreter<'n> {
                 if declared_ty.contradicts(param_ty) {
                     bail!("TypeError: FunctionId: {original_id} declares parameter {i} as {declared_ty}, cannot be called with {param_ty}");
                 }
+                // …and a PROTOCOL annotation is a bound, which `contradicts`
+                // cannot see: `meet` narrows a protocol to whatever it meets,
+                // optimistically, because the membership question needs the
+                // registry (§9.4 consumer 2). Answering it here means the
+                // error names the offending argument at the boundary instead
+                // of surfacing as a method-miss deep in the callee's body —
+                // and it fires BEFORE the clone is cached, so a rejected call
+                // leaves no half-analyzed specialization behind.
+                self.check_protocol_bound(&declared_ty, param_ty, original_id, i)?;
                 let clone_ty = declared_ty.meet(param_ty);
                 let param_rep = match abi {
                     SpecAbi::Canonical => Rep::canonical(&clone_ty),
@@ -320,6 +329,70 @@ impl<'n> AbstractInterpreter<'n> {
         self.cs.functions.insert(clone_id, cloned);
 
         Ok(clone_id)
+    }
+
+    /// The declared return of a dynamically-dispatched method call, read
+    /// through the receiver (§9.4 consumer 3). A `Protocol(p, args)`-typed
+    /// receiver binds `p`'s type variables for the call, so a method DECLARED
+    /// by `p` returns its signature with those bindings substituted; anything
+    /// else keeps today's answer.
+    ///
+    /// The result still sanitizes: a protocol-valued return (`rest` promises
+    /// `(? (Seq T))`) is an abstract type at a dynamic boundary, so it lands
+    /// as `Any` exactly as before — substitution buys the ELEMENT-typed
+    /// returns (`first`, `nth`), which is where the payoff is.
+    fn declared_return_for(&self, entry: &crate::ir::method_table::MethodEntry, receiver: Option<&Type>) -> Type {
+        use crate::ir::method_table::MethodKind;
+        let declared = &entry.sig.return_type;
+        let (Some(Type::Protocol(rtid, rargs)), MethodKind::Protocol(ptid)) = (receiver, entry.kind)
+            else { return declared.sanitize_abstract() };
+        if *rtid != ptid {
+            // A method of a DIFFERENT protocol on this receiver: nothing here
+            // binds that protocol's variables (a `(Seq T)` says nothing about
+            // `Counted`'s parameter), so the declared sig stays abstract.
+            return declared.sanitize_abstract();
+        }
+        let Some(crate::ir::namespaces::TypeDef::Protocol { params, .. }) = self.nss.type_def(ptid) else {
+            return declared.sanitize_abstract();
+        };
+        if params.len() != rargs.len() {
+            return declared.sanitize_abstract();
+        }
+        let bindings: HashMap<String, Type> =
+            params.iter().cloned().zip(rargs.iter().cloned()).collect();
+        declared.substitute(&bindings).sanitize_abstract()
+    }
+
+    /// Does `actual` satisfy every protocol bound `declared` states (§9.4
+    /// consumer 2)? Only CONCRETE arguments are judged: an abstract one has
+    /// no membership fact to check yet, and the dynamic tier's method-miss is
+    /// already the right runtime answer for it. Recurses into containers, so
+    /// `xs@[(Seq Int)]` binds the elements too.
+    ///
+    /// Note the asymmetry with `satisfies?`, which reads the same registry:
+    /// there a Top-type fallback deliberately does not count, and here it
+    /// cannot either — the bound promises the protocol's methods resolve for
+    /// this type, and a fallback is not that promise. A type that only
+    /// reduces through `(extend-type Any Reducible …)` is rejected by a
+    /// `(Reducible T)` bound, which is the honest reading of the annotation.
+    fn check_protocol_bound(&self, declared: &Type, actual: &Type, fid: FunctionId, idx: usize) -> Result<()> {
+        match (declared, actual) {
+            (Type::Protocol(ptid, _), a) if a.is_concrete() => {
+                if self.nss.implements(a, *ptid).is_none() {
+                    bail!("TypeError: {} does not implement {} — FunctionId: {fid} declares parameter {idx} with that bound",
+                        self.nss.display_type(a), self.nss.display_type(declared));
+                }
+                Ok(())
+            }
+            (Type::List(d), Type::List(a))
+            | (Type::Vector(d), Type::Vector(a))
+            | (Type::Set(d), Type::Set(a)) => self.check_protocol_bound(d, a, fid, idx),
+            (Type::Map(dk, dv), Type::Map(ak, av)) => {
+                self.check_protocol_bound(dk, ak, fid, idx)?;
+                self.check_protocol_bound(dv, av, fid, idx)
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Run worklist-based type inference on a single function (analysis only).
@@ -566,10 +639,24 @@ impl<'n> AbstractInterpreter<'n> {
                             .collect();
                         self.analyze_function(fid, &arg_types, &arg_fn_ids, SpecAbi::Canonical)
                     }
+                    // Mixed numerics reach the PrimOp through the coercion
+                    // pass, so they must TYPE as it does — `(+ 1 2.5)` is
+                    // Float, not the declared summary sanitized to Any.
+                    Resolution::NoMethod => match entry.intrinsic_fallback(&arg_types) {
+                        Some(op) => Ok(self.method_result_type(&op, &arg_types)),
+                        None => Ok(self.declared_return_for(entry, arg_types.first())),
+                    },
                     // sanitize: a parametric protocol's declared return may
                     // mention type vars / protocol types — at a dynamic
-                    // boundary those are Any.
-                    _ => Ok(entry.sig.return_type.sanitize_abstract()),
+                    // boundary those are Any. Unless the RECEIVER is typed by
+                    // the very protocol that declares this method (§9.4
+                    // consumer 3, the typeclass payoff): then its type
+                    // arguments bind the protocol's variables and the
+                    // declared sig is a real type fact — `(first s@(Seq Int))`
+                    // is `(? Int)`, so `(+ (first s) 1)` types in the GENERIC
+                    // function without waiting for a specialized clone.
+                    // Dispatch is unaffected and stays dynamic.
+                    _ => Ok(self.declared_return_for(entry, arg_types.first())),
                 }
             }
             // Field access is typed with no inference work at all (§7.2): the
@@ -706,6 +793,16 @@ impl<'n> AbstractInterpreter<'n> {
                 }
             }
             Instruction::ArrayLen { .. } => Ok(Type::Int),
+            // A membership probe is a Bool whatever the receiver turns out to
+            // be — no transfer work, and deliberately no constant folding
+            // (see the instruction's comment).
+            Instruction::Satisfies { .. } => Ok(Type::Bool),
+            // The nominal id is a native Int whatever the scrutinee is —
+            // non-records read as the never-matching sentinel at runtime.
+            Instruction::RecordTypeId { .. } => Ok(Type::Int),
+            // The no-match arm reports through the runtime-error channel and
+            // yields nil.
+            Instruction::MatchFail { .. } => Ok(Type::Nil),
             // No dest; check the write is storable. Only a PROVEN
             // contradiction bails (meet = Bottom and not the Int→Float
             // widening) — abstract values mid-fixpoint must pass through.
