@@ -200,16 +200,16 @@
 (extend-type StrSeq (Counted Any)
   (count [ss] (strseq-count (.s ss) (.idx ss) 0)))
 
-;; Shows as the remaining chars in reader form, (\b \c) — "\" is a literal
-;; backslash (the lexer does no escapes). Whitespace chars show as `\ `
-;; rather than Clojure's `\space`; revisit if it ever matters.
+;; Shows as the remaining chars in reader form, (\b \c) — "\\" is a literal
+;; backslash. Whitespace chars show as `\ ` rather than Clojure's `\space`;
+;; revisit if it ever matters.
 (def strseq-elems (fn [s i]
   (let [c (char-at s i)]
     (if c
       (let [j (+ i (char-width c))]
         (if (char-at s j)
-          (str "\" c " " (strseq-elems s j))
-          (str "\" c)))
+          (str "\\" c " " (strseq-elems s j))
+          (str "\\" c)))
       ""))))
 
 (extend-type StrSeq Show

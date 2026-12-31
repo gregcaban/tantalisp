@@ -1417,8 +1417,33 @@ impl Operator {
             // PROJECT — `first` ITERATES, so a Map yields an entry, not a value.
             First => arg(0).and_then(Type::seq_elem).unwrap_or(Type::Any),
 
-            // PROJECT — `get`/`nth` INDEX
-            Get | Nth => match arg(0) {
+            // PROJECT — `get`/`nth` INDEX.
+            //
+            // `get` is PARTIAL: a missing key yields nil (runtime_poly_get
+            // returns a fresh nil rather than trapping), so its result is
+            // `(? V)`, exactly as CharAt below is `(? Char)`. Without the Nil
+            // join a miss lands in a dest typed `Int` and the checked unbox
+            // fires — `(get-in {:a 1} [:x])` failed with "type assertion
+            // failed — value has tag 4, expected tag 0".
+            Get => {
+                let v = match arg(0) {
+                    Some(Type::Map(_, v_ty)) => (**v_ty).clone(),
+                    Some(coll) => coll.elem().cloned().unwrap_or(Type::Any),
+                    None => Type::Any,
+                };
+                Type::Nil.join(&v)
+            }
+            // `nth` is partial in exactly the same way, and DELIBERATELY does
+            // not say so. Giving it `(? T)` measured as a hard regression:
+            // the union defeats `tailcallelim` on an index loop
+            //   (fn [i n acc] (if (< i n) (recur (+ i 1) n (+ acc (nth v i))) acc))
+            // which went from 127 ms/1M iterations to a STACK OVERFLOW, and
+            // `nth` is the indexing primitive on the hot path (core.tlsp's
+            // vec-reduce-loop, VecSeq stepping). The narrow typing is a known,
+            // measured trade: an out-of-range `nth` whose dest was inferred
+            // concrete can still trip the checked unbox. Revisit once a
+            // union-typed value can stay in a native tail position.
+            Nth => match arg(0) {
                 Some(Type::Map(_, v_ty)) => (**v_ty).clone(),
                 Some(coll) => coll.elem().cloned().unwrap_or(Type::Any),
                 None => Type::Any,
@@ -2490,11 +2515,20 @@ use super::*;
         // The two questions that a single `elem()` would have conflated.
         assert_eq!(Type::vector(Union(vec![Int, String])),
             First.result_type(&[Type::map(String, Int)]));   // entry
-        assert_eq!(Int, Get.result_type(&[Type::map(String, Int), String]));   // value
+        // ...and `get` is PARTIAL, so the value comes back as `(? Int)`: a
+        // missing key yields nil. Without the Nil the miss lands in a dest
+        // typed Int and the checked unbox fires — `(get-in {:a 1} [:x])`
+        // used to fail with "value has tag 4, expected tag 0".
+        assert_eq!(Union(vec![Int, Nil]),
+            Get.result_type(&[Type::map(String, Int), String]));   // value
+        // `nth` is partial too but deliberately keeps the NARROW type: the
+        // union defeats tailcallelim on index loops (measured: 127ms/1M ->
+        // stack overflow). See the comment on the Nth arm.
+        assert_eq!(Int, Nth.result_type(&[Type::vector(Int), Int]));
         // On the trio they coincide, which is why the conflation stays
         // invisible until a Map shows up.
         assert_eq!(Int, First.result_type(&[Type::list(Int)]));
-        assert_eq!(Int, Get.result_type(&[Type::vector(Int), Int]));
+        assert_eq!(Union(vec![Int, Nil]), Get.result_type(&[Type::vector(Int), Int]));
     }
 
     #[test]
