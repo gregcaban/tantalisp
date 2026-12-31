@@ -4,7 +4,7 @@ use anyhow::{anyhow, bail, Result};
 use crate::ir::special_forms::{is_at_op, is_def, is_defmacro, is_do, is_fn, is_if, is_in_ns, is_let, is_nil, is_prim_op, is_quote, is_special_form};
 use crate::ir::type_applicator::{coerce, CoerceAction};
 use crate::ir::type_reader::read_type;
-use crate::ir::ir_types::Rep;
+use crate::ir::ir_types::{Rep, TypeRep};
 use crate::{ir::{instructions::Terminator, ir_types::{Constant, SsaId, SymbolId}}, parser::SExpr};
 use crate::ir::namespaces::Namespaces;
 use super::{
@@ -35,6 +35,13 @@ impl FunctionIrBuilder {
         *global_ssa_counter += 1;
 
         TypedValue::new(id, ty)
+    }
+
+    pub fn fresh_ssa_with_rep(&mut self, global_ssa_counter: &mut u32, ty: TypeRep) -> TypedValue {
+        let id = SsaId(*global_ssa_counter);
+        *global_ssa_counter += 1;
+
+        TypedValue::with_rep(id, ty)
     }
 
     pub fn fresh_bloc(&mut self) -> BlockId {
@@ -138,12 +145,20 @@ pub struct IrLoweringContext<'n> {
 }
 
 macro_rules! emit_collection {
-    ($self:expr, $collection_type:path, $instruction_type:ident, $elements_exprs:expr) => {{
+    ($self:expr, $coll_type_ctor:ident, $instruction_type:ident, $elements_exprs:expr) => {{
             let elements: Vec<SsaId> = $elements_exprs
                 .iter()
                 .map(|e| $self.lower_expr(e))
                 .collect::<Result<Vec<_>>>()?;
-            let dest = $self.builder.fresh_ssa(&mut $self.compilation_state.next_ssa_id, $collection_type);
+            let element_types = elements
+                .iter()
+                .map(|id| $self.get_ssa_type(*id).map(|tr| tr.ty))
+                .collect::<Result<Vec<Type>>>()?;
+            let collection_type = Type::$coll_type_ctor(Type::join_all(element_types.iter()));
+            let dest = $self.builder.fresh_ssa(
+                &mut $self.compilation_state.next_ssa_id, 
+                collection_type);
+
             let dest_id = dest.id;
             let bb = $self.current_block()?;
             bb.emit(Instruction::$instruction_type { dest: dest, elements: elements });
@@ -187,14 +202,14 @@ impl<'n> IrLoweringContext<'n> {
 
         // return last value or Nil
         let mut return_val = last_val.unwrap_or_else(|| {
-            self.emit_constant(Type::List, Constant::Nil).unwrap()
+            self.emit_constant(Type::list_of_any(), Constant::Nil).unwrap()
         });
         let return_type = self.get_ssa_type(return_val)?;
 
         // Entry point must always return BoxedLispVal for REPL
         // Box everything except values that are already boxed
-        match return_type {
-            Type::Any => {
+        match return_type.rep {
+            Rep::Boxed => {
                 // Already boxed, no need to box again
             }
             _ => {
@@ -318,19 +333,19 @@ impl<'n> IrLoweringContext<'n> {
                     let quoted_xs: Vec<SExpr> = xs.iter()
                         .map(|x| SExpr::quoted(x.clone()))
                         .collect();
-                    emit_collection!(self, Type::List, MakeList, &quoted_xs)
+                    emit_collection!(self, list, MakeList, &quoted_xs)
                 },
                 SExpr::Vector(xs) => {
                     let quoted_xs: Vec<SExpr> = xs.iter()
                         .map(|x| SExpr::quoted(x.clone()))
                         .collect();
-                    emit_collection!(self, Type::Vector, MakeVector, &quoted_xs)
+                    emit_collection!(self, vector, MakeVector, &quoted_xs)
                 },
                 SExpr::Set(xs) => {
                     let quoted_xs: Vec<SExpr> = xs.iter()
                         .map(|x| SExpr::quoted(x.clone()))
                         .collect();
-                    emit_collection!(self, Type::Set, MakeSet, &quoted_xs)
+                    emit_collection!(self, set, MakeSet, &quoted_xs)
                 },
                 SExpr::Map(pairs) => {
                     // Quote keys and values so map literals stay literal under
@@ -339,7 +354,11 @@ impl<'n> IrLoweringContext<'n> {
                         .flat_map(|(k, v)| [SExpr::quoted(k.clone()), SExpr::quoted(v.clone())])
                         .collect();
                     let elements = self.lower_sequence(&flat)?;
-                    let dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, Type::Map);
+                    let element_types = elements.iter()
+                            .map(|id| self.get_ssa_type(*id).map(|tr| tr.ty))
+                            .collect::<Result<Vec<Type>>>()?;
+                    let dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, 
+                        Type::map_type_from_elems(&element_types));
                     let dest_id = dest.id;
                     let bb = self.current_block()?;
                     bb.emit(Instruction::MakeMap { dest, elements });
@@ -380,20 +399,26 @@ impl<'n> IrLoweringContext<'n> {
             e if is_nil(e) => self.emit_nil(),
             SExpr::Symbol(ns, sym) => self.lower_get_var(ns,  sym),
             SExpr::List(args) => self.lower_list(args),
-            SExpr::Vector(sexprs) => emit_collection!(self, Type::Vector, MakeVector, &sexprs),
+            SExpr::Vector(sexprs) => emit_collection!(self, vector, MakeVector, &sexprs),
             SExpr::Map(pairs) => {
                 // Flatten pairs into [k1, v1, k2, v2, ...]
                 let flat: Vec<SExpr> = pairs.iter()
                     .flat_map(|(k, v)| [k.clone(), v.clone()])
                     .collect();
                 let elements = self.lower_sequence(&flat)?;
-                let dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, Type::Map);
+                let element_type = elements
+                    .iter().map(|&id| self.get_ssa_type(id).map(|tr| tr.ty))
+                    .collect::<Result<Vec<Type>>>()?;
+                let map_ty = Type::map(Type::join_all(
+                        element_type.iter().step_by(2)), 
+                        Type::join_all(element_type.iter().skip(1).step_by(2)));
+                let dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, map_ty);
                 let dest_id = dest.id;
                 let bb = self.current_block()?;
                 bb.emit(Instruction::MakeMap { dest, elements });
                 Ok(dest_id)
             },
-            SExpr::Set(elems) => emit_collection!(self, Type::Set, MakeSet, &elems),
+            SExpr::Set(elems) => emit_collection!(self, set, MakeSet, &elems),
             SExpr::BuiltinFn(_, _) => bail!("BuiltinFn is only used in Interpreted mode!"),
         }
     }
@@ -434,7 +459,7 @@ impl<'n> IrLoweringContext<'n> {
 
         // Global slots always hold boxed LispVals; unbox scalars into their
         // canonical (native) local rep.
-        let dest_id = match coerce((&dest_type, Rep::Boxed), (&dest_type, Rep::canonical(&dest_type)))? {
+        let dest_id = match coerce(&TypeRep::boxed(dest_type.clone()), &TypeRep::of(dest_type.clone()))? {
             CoerceAction::UnboxChecked => self.emit_unbox(dest_id, dest_type)?,
             _ => dest_id,
         };
@@ -495,7 +520,7 @@ impl<'n> IrLoweringContext<'n> {
         let val_type = self.get_ssa_type(val_id)?;
 
         // Track function_id if this is a function definition
-        let fn_id = if let Type::Function { .. } = val_type {
+        let fn_id = if let Type::Function { .. } = val_type.ty {
             self.compilation_state.lookup_ssa_info(&val_id)
                 .and_then(|info| info.function_id)
         } else {
@@ -503,7 +528,9 @@ impl<'n> IrLoweringContext<'n> {
         };
 
         // The global slot is boxed — box native scalars before StoreGlobal.
-        let val_id = match coerce((&val_type, Rep::canonical(&val_type)), (&Type::Any, Rep::Boxed))? {
+        // Keyed on the value's actual rep: an `Int^boxed` PrimOp result is
+        // already a ptr and must not be boxed a second time.
+        let val_id = match coerce(&val_type, &TypeRep::boxed(Type::Any))? {
             CoerceAction::Box => self.emit_box(val_id)?,
             _ => val_id,
         };
@@ -511,7 +538,8 @@ impl<'n> IrLoweringContext<'n> {
         // Numeric is an inference-side constraint; the stored value is boxed
         // with an unknown concrete flavor, so the binding is honestly Any.
         // Registering Numeric would make a later LoadGlobal try to unbox it.
-        let val_type = if val_type == Type::Numeric { Type::Any } else { val_type };
+        // (The binding records a `Type` only — the slot's rep is always Boxed.)
+        let val_type = if val_type.ty == Type::Numeric { Type::Any } else { val_type.ty };
 
         let dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, Type::Any);
         let dest_id = dest.id;
@@ -547,9 +575,7 @@ impl<'n> IrLoweringContext<'n> {
     }
 
     fn emit_nil(&mut self) -> Result<SsaId> {
-        // TODO - might be that that '() is not Type::Any.. But what instead? List? Bool? 
-        // That's a consequential decision, you might want to think about more, but now is not the best time
-        self.emit_constant(Type::List, Constant::Nil)
+        self.emit_constant(Type::list(Type::Bottom), Constant::Nil)
     }
 
     fn emit_type_assert(&mut self, value: SsaId, ty: &Type) -> Result<SsaId> {
@@ -600,7 +626,12 @@ impl<'n> IrLoweringContext<'n> {
         self.builder.switch_block(merge_bb);
         let t_type = self.get_ssa_type(t_val)?;
         let f_type = self.get_ssa_type(f_val)?;
-        let phi_type = t_type.join(&f_type);
+        // Types join; the rep stays canonical. A phi over two `Int^boxed` arms
+        // is therefore built as native Int and re-boxed by
+        // `normalize_phi_inputs` — redundant but correct, and inference
+        // overwrites this dest's rep anyway (`Instruction::dest_rep` has no
+        // Phi arm). Revisit if phi-of-boxed shows up in a profile.
+        let phi_type = t_type.ty.join(&f_type.ty);
         let result = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, phi_type);
         let result_id = result.id;
         let merge_block = self.current_block()?;
@@ -744,8 +775,7 @@ impl<'n> IrLoweringContext<'n> {
          // Originals always return BoxedLispVal (ptr ABI) so they can be called
          // indirectly via function pointers. Specialized clones will have their
          // return types refined by type inference. Native scalars get boxed here.
-         if let CoerceAction::Box = coerce(
-             (&result_type, Rep::canonical(&result_type)), (&Type::Any, Rep::Boxed))?
+         if let CoerceAction::Box = coerce(&result_type, &TypeRep::boxed(Type::Any))?
          {
              result = self.emit_box(result)?;
          }
@@ -785,7 +815,7 @@ impl<'n> IrLoweringContext<'n> {
 
          // Build proper function type for the closure
          let func_type = Type::Function {
-             params: typed_params.iter().map(|p| p.ty.clone()).collect(),
+             params: typed_params.iter().map(|p| p.ty.ty.clone()).collect(),
              return_type: Box::new(return_type)
          };
 
@@ -820,7 +850,7 @@ impl<'n> IrLoweringContext<'n> {
         let func_type = self.get_ssa_type(func_val)?;
 
         // Extract return type from function signature
-        let return_type = match &func_type {
+        let return_type = match &func_type.ty {
             Type::Function { return_type, .. } => return_type.as_ref().clone(),
             // Unknown/mixed callee (runtime tag dispatch), unknown boxed return
             Type::Any | Type::Union(_) => Type::Any,
@@ -848,11 +878,11 @@ impl<'n> IrLoweringContext<'n> {
 
         // Infer result type from operator and argument types
         let arg_types: Vec<Type> = arg_vals.iter()
-            .map(|id| self.get_ssa_type(*id).unwrap_or(Type::Any))
+            .map(|id| self.get_ssa_type(*id).map(|tr| tr.ty).unwrap_or(Type::Any))
             .collect();
 
-        let result_type = prim_op.result_type(&arg_types);
-        let dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, result_type);
+        let result_type = prim_op.result_type_rep(&arg_types);
+        let dest = self.builder.fresh_ssa_with_rep(&mut self.compilation_state.next_ssa_id, result_type);
         let dest_id = dest.id;
         let bb = self.current_block()?;
         bb.emit(Instruction::PrimOp { dest: dest, op: prim_op, args: arg_vals });
@@ -860,7 +890,7 @@ impl<'n> IrLoweringContext<'n> {
         Ok(dest_id)
     }
     
-    fn get_ssa_type(&self, val_id: SsaId) -> Result<Type> {
+    fn get_ssa_type(&self, val_id: SsaId) -> Result<TypeRep> {
         // first check current function's params 
         for param in &self.current_params {
             if param.id == val_id {
@@ -881,7 +911,7 @@ impl<'n> IrLoweringContext<'n> {
 
         // If not found, it might be a forward reference or parameter
         // For now, return Any (type inference will fix it later)
-        Ok(Type::Any)
+        Ok(TypeRep::boxed(Type::Any))
     }
     
     fn emit_box(&mut self, value: SsaId) -> Result<SsaId> {
@@ -942,16 +972,16 @@ fn get_or_create_primop_wrapper(namespace: &mut CompilationState, op: Operator) 
     let p0 = TypedValue::new(p0_id, Type::Any);
     let p1 = TypedValue::new(p1_id, Type::Any);
 
-    let primop_result_ty = op.result_type(&[Type::Any, Type::Any]);
+    let primop_result_ty = op.result_type_rep(&[Type::Any, Type::Any]);
     let primop_dest_id = SsaId(namespace.next_ssa_id); namespace.next_ssa_id += 1;
-    let primop_dest = TypedValue::new(primop_dest_id, primop_result_ty.clone());
+    let primop_dest = TypedValue::with_rep(primop_dest_id, primop_result_ty.clone());
 
     let mut instructions = vec![
         Instruction::PrimOp { dest: primop_dest, op, args: vec![p0_id, p1_id] },
     ];
 
     // Originals return BoxedLispVal (uniform ptr ABI) — box scalar results before return.
-    let return_val = if Rep::canonical(&primop_result_ty) == Rep::Native {
+    let return_val = if primop_result_ty.rep == Rep::Native {
         let box_id = SsaId(namespace.next_ssa_id); namespace.next_ssa_id += 1;
         let box_dest = TypedValue::new(box_id, Type::Any);
         instructions.push(Instruction::Box { dest: box_dest, value: primop_dest_id });

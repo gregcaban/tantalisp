@@ -24,7 +24,7 @@ impl ConstraintSolver {
             return None;
         }
 
-        let mut param_types: Vec<Type> = f.params.iter().map(|p| p.ty.clone()).collect();
+        let mut param_types: Vec<Type> = f.params.iter().map(|p| p.ty().clone()).collect();
         let mut changed = false;
 
         let narrow = |pidx: usize, req:&Type, param_types: &mut Vec<Type>, changed:&mut bool| {

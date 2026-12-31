@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod codegen_test {
-    use crate::Tantalisp;
+    use crate::{Backend, Tantalisp};
+    use crate::ir::ir_types::{Rep, Type};
 
     const DEBUG_MODE: bool = false;
 
@@ -623,6 +624,63 @@ mod codegen_test {
         assert_eq!(new_lisp().eval("(length (filter (fn [x] (> x 2)) (list 1 2 3 4 5)))").unwrap(), "3");
     }
 
+    // The prelude HOFs take `(seq coll)` at the boundary because `(if coll ...)`
+    // is a valid emptiness test for LISTS only — the empty list *is* nil, which
+    // is falsy, whereas `[]`/`{}`/`#{}` are ordinary TRUTHY objects. With the old
+    // guard the loop body ran on an empty vector and called `(first [])` => nil:
+    // `(map f [])` returned `(nil)` and `(sum [])` trapped in the unbox. `seq`
+    // maps every empty container to nil, so one guard is correct for all of them.
+    #[test]
+    fn test_prelude_hofs_on_empty_vector() {
+        let mut l = new_lisp();
+        assert_eq!(l.eval("(count (map (fn [x] x) []))").unwrap(), "0");
+        assert_eq!(l.eval("(count (filter (fn [x] true) []))").unwrap(), "0");
+        assert_eq!(l.eval("(reduce + 0 [])").unwrap(), "0");
+        assert_eq!(l.eval("(sum [])").unwrap(), "0");
+        assert_eq!(l.eval("(count (reverse []))").unwrap(), "0");
+        assert_eq!(l.eval("(count (take 2 []))").unwrap(), "0");
+        assert_eq!(l.eval("(count (drop 1 []))").unwrap(), "0");
+        // `any` on an empty collection is false, and neither predicate is ever
+        // called — the old guard invoked `pred` on nil.
+        assert_eq!(l.eval("(any (fn [x] true) [])").unwrap(), "false");
+        assert_eq!(l.eval("(all (fn [x] true) [])").unwrap(), "true");
+    }
+
+    #[test]
+    fn test_prelude_hofs_on_empty_map_and_set() {
+        let mut l = new_lisp();
+        assert_eq!(l.eval("(count (map (fn [x] x) {}))").unwrap(), "0");
+        assert_eq!(l.eval("(count (map (fn [x] x) #{}))").unwrap(), "0");
+        assert_eq!(l.eval("(sum #{})").unwrap(), "0");
+        assert_eq!(l.eval("(count (filter (fn [x] true) {}))").unwrap(), "0");
+    }
+
+    #[test]
+    fn test_prelude_hofs_accept_any_collection() {
+        // The point of seq'ing at the boundary: one implementation, every
+        // container. Results are seqs (lists) — `map` conses its output.
+        let mut l = new_lisp();
+        assert_eq!(l.eval("(sum [1 2 3])").unwrap(), "6");
+        assert_eq!(l.eval("(sum (list 1 2 3))").unwrap(), "6");
+        assert_eq!(l.eval("(sum #{1 2 3})").unwrap(), "6");
+        assert_eq!(l.eval("(map (fn [x] (* x 2)) [1 2 3])").unwrap(), "(2 4 6)");
+        assert_eq!(l.eval("(reverse [1 2 3])").unwrap(), "(3 2 1)");
+        assert_eq!(l.eval("(count (take 2 [1 2 3]))").unwrap(), "2");
+        assert_eq!(l.eval("(any (fn [x] (> x 2)) [1 2 3])").unwrap(), "true");
+        assert_eq!(l.eval("(all (fn [x] (> x 0)) [1 2 3])").unwrap(), "true");
+    }
+
+    #[test]
+    fn test_prelude_append_seqs_both_arguments() {
+        // `cons` requires a List tail, so returning a raw `ys` vector would make
+        // the caller's `(cons x ys)` fail with "ListCons expects type List".
+        let mut l = new_lisp();
+        assert_eq!(l.eval("(append [1] [2])").unwrap(), "(1 2)");
+        assert_eq!(l.eval("(append [] [1])").unwrap(), "(1)");
+        assert_eq!(l.eval("(append [1] [])").unwrap(), "(1)");
+        assert_eq!(l.eval("(append (list 1) [2])").unwrap(), "(1 2)");
+    }
+
     #[test]
     fn test_prelude_reduce_sum() {
         // `sum` passes `+` as a first-class value to `reduce`. Works via primop
@@ -726,13 +784,16 @@ mod codegen_test {
         assert_eq!(new_lisp().eval("(reverse (list 1))").unwrap(), "(1)");
     }
 
+    // `concat` is Operator::ListConcat, an n-ARY PrimOp — not a prelude
+    // function. The prelude used to define a single-arg `(concat colls)` too,
+    // which `parse_primop` silently shadowed; it was dead code and is gone.
     #[test]
-    fn test_prelude_concat() {
+    fn test_primop_concat() {
         assert_eq!(new_lisp().eval("(concat (list 1 2) (list 3 4) (list 5))").unwrap(), "(1 2 3 4 5)");
     }
 
     #[test]
-    fn test_prelude_concat_empty() {
+    fn test_primop_concat_empty() {
         assert_eq!(new_lisp().eval("(concat '())").unwrap(), "nil");
     }
 
@@ -988,7 +1049,28 @@ mod codegen_test {
 
     #[test]
     fn test_poly_rest_vector() {
-        assert_result("(rest [10 20 30])", "(20 30)");
+        // rest PRESERVES the container (the poly_* contract) — `imbl::Vector`
+        // is an RRB tree, so skip(1) is O(log n) with structural sharing and
+        // costs strictly less than materializing n-1 cons cells.
+        assert_result("(rest [10 20 30])", "[20 30]");
+        // ...down to the last element, where it returns nil rather than an
+        // empty vector: `(if coll ...)` is the loop guard in reduce/map/filter
+        // and only nil/:false are falsy, so `[]` here would never terminate.
+        assert_result("(rest [10])", "nil");
+        assert_result("(rest [])", "nil");
+        // `seq` remains the explicit conversion to a list.
+        assert_result("(seq [10 20 30])", "(10 20 30)");
+    }
+
+    #[test]
+    fn test_poly_rest_preserves_map_and_set() {
+        // Same contract for the unordered containers: `rest` drops whatever
+        // `first` would have returned (both use iter().next()) via an O(log n)
+        // hash-trie remove, and the container type survives.
+        assert_result("(count (rest {1 2 3 4}))", "1");
+        assert_result("(map? (rest {1 2 3 4}))", "true");
+        assert_result("(count (rest #{1 2 3}))", "2");
+        assert_result("(set? (rest #{1 2 3}))", "true");
     }
 
     #[test]
@@ -1177,6 +1259,145 @@ mod codegen_test {
     #[test]
     fn test_difference() {
         assert_result("(difference #{1 2 3} #{2 3})", "#{1}");
+    }
+
+    // =====================================================================
+    // `Int^boxed` — PrimOp dests whose runtime helper returns a LispVal ptr
+    // while the compiler knows the payload's type (Stage 3, TODO §17).
+    // `runtime_poly_count` returns `*mut LispValLayout`, so `Count`'s dest is
+    // `(Int, Boxed)`. These pin the two boundaries that reconcile that rep;
+    // both were silently wrong when `Count` was typed `Any`, and both are
+    // invisible to a bare `(count …)` assertion.
+    // =====================================================================
+
+    // ========================================================================
+    // Typed collections (M4) — behavior. The IR-level production is pinned in
+    // type_inference.rs; these assert the same things still RUN, since an
+    // element type that codegen cannot honor is worse than no element type.
+    // ========================================================================
+
+    #[test]
+    fn test_typed_element_flows_into_arithmetic() {
+        // `first` of a `List<Int>` is `Int^boxed`; consuming it as a number is
+        // where the checked unbox has to land.
+        assert_result("(+ 1 (first (list 1 2 3)))", "2");
+        assert_result("(* (first [2 3]) (first (rest [2 3])))", "6");
+        assert_result("(+ 0.5 (first [1.5 2.5]))", "2.0");
+    }
+
+    #[test]
+    fn test_typed_elements_survive_mixed_and_nested_collections() {
+        // A union element stays runnable — nothing may assume a single tag.
+        assert_result(r#"(first (list 1 "s"))"#, "1");
+        assert_result(r#"(first (rest (list 1 "s")))"#, "s");
+        // Matrices: the shape typed collections must keep (Vector<Vector<Float>>).
+        assert_result("(first (first [[1.5 2.5] [3.5 4.5]]))", "1.5");
+        assert_result("(count (first [[1 2 3] [4]]))", "3");
+        // Past the depth cap the element erases, but the value is unchanged.
+        assert_result("(first (first (first [[[7]]])))", "7");
+    }
+
+    #[test]
+    fn test_element_read_of_empty_collection_is_nil_not_a_wrong_int() {
+        // `First : List<T> → T` is PARTIAL — `first` of an empty collection is
+        // nil, so typing it `Int` is a claim the runtime can refuse. As a value
+        // it stays nil (Clojure), and only consuming it as an Int traps, with a
+        // message rather than a misread pointer.
+        assert_result("(first (list))", "nil");
+        assert_result("(first (rest (list 1)))", "nil");
+
+        let err = new_bare().eval("(+ 1 (first (rest (list 1))))")
+            .unwrap_err().to_string();
+        assert!(err.contains("type assertion failed"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn test_collection_ops_preserve_elements_end_to_end() {
+        assert_result("(count (cons 0 (list 1 2)))", "3");
+        assert_result("(first (conj [1 2] 3))", "1");
+        assert_result(r#"(count (concat (list 1) (list "s") (list true)))"#, "3");
+        assert_result("(first (rest (concat (list 1) (list 2))))", "2");
+        assert_result(r#"(count (assoc {"a" 1} "b" 2))"#, "2");
+    }
+
+    #[test]
+    fn test_recursive_builder_runs_with_its_inferred_element() {
+        // The fixpoint's payoff has to survive codegen: a `cons`-shaped
+        // recursion typed `List<Int>` must still produce the right values.
+        let mut lisp = new_bare();
+        lisp.eval("(def build (fn [i n] (if (>= i n) '() (cons i (build (+ i 1) n)))))")
+            .unwrap();
+        assert_eq!(lisp.eval("(build 0 4)").unwrap(), "(0 1 2 3)");
+        assert_eq!(lisp.eval("(count (build 0 10))").unwrap(), "10");
+        assert_eq!(lisp.eval("(+ 1 (first (build 3 9)))").unwrap(), "4");
+    }
+
+    /// The exit criterion of typed collections, as an assertion instead of a
+    /// hand-read IR dump: mapping a NAMED function over a typed collection must
+    /// reach an unboxed `(Int) -> Int` clone. If the element type stops flowing,
+    /// `inc` gets a boxed-param clone from the runtime path instead and this
+    /// goes red while every behavioral test stays green.
+    #[test]
+    fn test_map_over_typed_list_reaches_an_unboxed_callee_clone() {
+        let mut lisp = new_lisp();
+        lisp.eval("(def inc (fn [x] (+ x 1)))").unwrap();
+        assert_eq!(lisp.eval("(map inc (list 1 2 3))").unwrap(), "(2 3 4)");
+
+        let Backend::Jit { cs, .. } = &lisp.backend else {
+            panic!("JIT backend expected");
+        };
+
+        let unboxed_int_clones = cs.functions.values()
+            .filter(|f| cs.clone_origins.contains_key(&f.id))
+            .filter(|f| f.params.iter().any(|p|
+                *p.ty() == Type::Int && p.rep() == Rep::Native))
+            .count();
+
+        assert!(unboxed_int_clones > 0,
+            "no (Int, Native) clone was created — the element type did not reach the callee");
+
+        // And the collection param itself carried its element, which is what
+        // made the arg concrete enough to specialize on.
+        let typed_coll_clones = cs.functions.values()
+            .filter(|f| f.params.iter().any(|p| *p.ty() == Type::list(Type::Int)))
+            .count();
+
+        assert!(typed_coll_clones > 0, "no clone was specialized on List<Int>");
+    }
+
+    /// The prelude's own `range` must fixpoint, not just a recursion written in
+    /// a test. Nothing about the VALUES changes when it stops — `(range 5)`
+    /// still counts 5 — so this is the only place a regression would show.
+    #[test]
+    fn test_prelude_range_fixpoints_to_a_typed_list() {
+        let mut lisp = new_lisp();
+        assert_eq!(lisp.eval("(count (range 5))").unwrap(), "5");
+
+        let Backend::Jit { cs, .. } = &lisp.backend else {
+            panic!("JIT backend expected");
+        };
+
+        assert!(cs.functions.values().any(|f| f.return_type == Type::list(Type::Int)),
+            "range should return List<Int>, got {:?}",
+            cs.functions.values().map(|f| f.return_type.to_string()).collect::<Vec<_>>());
+    }
+
+    /// Consuming position: `coerce((Int, Boxed) → (Int, Native))` must insert
+    /// the checked unbox, or `get_int_operand` panics on a PointerValue.
+    #[test]
+    fn test_count_in_arithmetic_unboxes() {
+        assert_result("(+ 1 (count [1 2 3]))", "4");
+        assert_result("(* (count [1 2]) (count #{7 8 9}))", "6");
+    }
+
+    /// Return position: the clone's return type joins to `Int` (canonical rep
+    /// Native, so an i64 signature) while the terminator hands back the ptr
+    /// from `runtime_poly_count` — "Function return type does not match
+    /// operand type of return inst". Reconciled in `apply_types`.
+    #[test]
+    fn test_count_as_sole_fn_body_returns_boxed_int() {
+        assert_result("(def len (fn [coll] (count coll))) (len (list 1 2 3))", "3");
+        assert_result("(def len (fn [coll] (count coll))) (+ 1 (len [1 2]))", "3");
     }
 
     // =====================================================================
@@ -1415,7 +1636,97 @@ mod codegen_test {
         assert_result("(let [x@Int (car (list 5))] (+ x 1))", "6");
         let err = new_bare().eval(r#"(let [x@Int (car (list "s"))] (+ x 1))"#)
             .unwrap_err().to_string();
-        assert!(err.contains("type assertion failed"), "unexpected error: {err}");
+        assert!(err.contains("Type assertion conflict"), "unexpected error: {err}");
+    }
+
+    // ========================================================================
+    // Annotation ELEMENT types (M4 Phase 2). `read_type` returns parametric
+    // types, so an annotation is a type source for element knowledge the same
+    // way inference is — including where inference is structurally blind.
+    // ========================================================================
+
+    #[test]
+    fn test_annot_element_types_parse_in_every_surface_form() {
+        assert_result("(def f (fn [xs@[Int]] (count xs))) (f [1 2 3])", "3");
+        assert_result("(def g (fn [xs@(list Int)] (first xs))) (+ 1 (g (list 5 6)))", "6");
+        assert_result("(def g2 (fn [xs@'(Int)] (count xs))) (g2 (list 5 6))", "2");
+        assert_result(r#"(def p (fn [m@{String Int}] (count m))) (p {"a" 1})"#, "1");
+        assert_result("(def q (fn [s@#{Int}] (count s))) (q #{1 2})", "2");
+        assert_result("(def t (fn [f@(fn [Int] Int)] (f 2))) (t (fn [x] (* x 3)))", "6");
+        // Nested, at the depth cap.
+        assert_result("(def r (fn [m@[[Int]]] (count (first m)))) (r [[1 2 3]])", "3");
+        // let-bindings, not just params.
+        assert_result("(let [v@[Int] [1 2 3]] (first v))", "1");
+        assert_result("(let [v@[Int] [1 2]] (+ 1 (first v)))", "2");
+    }
+
+    /// The point of Phase 2: an annotation is a type source where inference has
+    /// nothing to go on. Structural assertion, because the VALUES are identical
+    /// either way — this is the only thing that can see the annotation working.
+    #[test]
+    fn test_annot_element_type_reaches_a_specialized_clone() {
+        let mut lisp = new_bare();
+        lisp.eval("(def sum-ints (fn [xs@[Int]] (if (seq xs) (+ (first xs) (sum-ints (rest xs))) 0)))")
+            .unwrap();
+        assert_eq!(lisp.eval("(sum-ints [1 2 3])").unwrap(), "6");
+
+        let Backend::Jit { cs, .. } = &lisp.backend else {
+            panic!("JIT backend expected");
+        };
+
+        assert!(cs.functions.values().any(|f|
+                f.params.iter().any(|p| *p.ty() == Type::vector(Type::Int))),
+            "annotation should specialize the clone on Vector<Int>, got {:?}",
+            cs.functions.values()
+                .map(|f| f.params.iter().map(|p| p.ty().to_string()).collect::<Vec<_>>())
+                .collect::<Vec<_>>());
+    }
+
+    /// A conflicting element annotation must be diagnosed, not left to codegen.
+    /// `Vector<Int> ⊓ Vector<String>` is `Vector<Bottom>`, NOT `Bottom`, so the
+    /// top-level emptiness test these paths used to do never fired and the error
+    /// surfaced as `Unexpected value Bottom^boxed in get_int_operand` (or, worse,
+    /// not at all).
+    #[test]
+    fn test_annot_element_conflict_is_diagnosed() {
+        // let-binding, element never consumed as Int — used to return "a".
+        let err = new_bare().eval(r#"(let [v@[Int] ["a" "b"]] (first v))"#)
+            .unwrap_err().to_string();
+        assert!(err.contains("Type assertion conflict"), "unexpected error: {err}");
+
+        // …and when it IS consumed as Int — used to leak get_int_operand.
+        let err = new_bare().eval(r#"(let [v@[Int] ["a"]] (+ 1 (first v)))"#)
+            .unwrap_err().to_string();
+        assert!(err.contains("Type assertion conflict"), "unexpected error: {err}");
+
+        // Annotated parameter vs a conflicting argument, both directions.
+        let err = new_bare().eval(r#"(def h (fn [xs@[Int]] (first xs))) (h ["a"])"#)
+            .unwrap_err().to_string();
+        assert!(err.contains("declares parameter"), "unexpected error: {err}");
+
+        // …including when the body never touches an element — used to return 2.
+        let err = new_bare().eval(r#"(def m (fn [xs@[String]] (count xs))) (m [1 2])"#)
+            .unwrap_err().to_string();
+        assert!(err.contains("declares parameter"), "unexpected error: {err}");
+    }
+
+    /// The cases that LOOK like conflicts and must not be rejected — this is
+    /// what makes the check element-concreteness-based rather than a plain
+    /// `meet == Bottom`.
+    #[test]
+    fn test_annot_element_narrowing_still_permitted() {
+        // An EMPTY collection satisfies any element annotation. Its element type
+        // is Bottom, which is not concrete, so it is exempt by construction —
+        // no non-emptiness analysis needed.
+        assert_result("(let [v@[Int] []] (count v))", "0");
+        assert_result("(let [v@'(Int) '()] (count v))", "0");
+        // …and the container itself must still match: `'()` is a List, so a
+        // Vector annotation on it is a genuine conflict, not a narrowing.
+        let err = new_bare().eval("(let [v@[Int] '()] (count v))")
+            .unwrap_err().to_string();
+        assert!(err.contains("Type assertion conflict"), "unexpected error: {err}");
+        // Narrowing an unrefined value is the entire purpose of an annotation.
+        assert_result("(def w (fn [xs] (let [ys@[Int] xs] (count ys)))) (w [1 2])", "2");
     }
 
     // ============================================================================
@@ -1642,6 +1953,25 @@ mod codegen_test {
         assert_eq!(lisp.eval("(list 1 2 3)").unwrap(), "(1 2 3)");
         assert_eq!(lisp.eval("(println (list 1 2 3))").unwrap(), "nil");
         assert_eq!(lisp.eval("(println (quote (a b :c)))").unwrap(), "nil");
+    }
+
+    #[test]
+    fn test_println_boxes_native_values_by_representation() {
+        // Found by the benchmark harness (sumf driver, 2026-07-29): the Println
+        // arm boxed every non-pointer operand with box_int, so a Native Float
+        // hit into_int_value() and panicked, and a Native Bool would have been
+        // boxed as an Int. Boxing here must be representation-driven
+        // (box_value), not value-shape-driven. The float literal case
+        // reproduces on its own — `(println 1.5)` — and predates the typed
+        // collections work; what changed is that a Float-returning call now
+        // arrives Native instead of Boxed, which is how the driver hit it.
+        let mut lisp = new_bare();
+        assert_eq!(lisp.eval("(println 1.5)").unwrap(), "nil");
+        assert_eq!(lisp.eval("(println (< 1 2))").unwrap(), "nil");
+        assert_eq!(lisp.eval("(println (+ 0.5 1))").unwrap(), "nil");
+        // The driver's shape: println of a call whose return type is Float.
+        lisp.eval("(def fmain (fn [] (+ 0.0 1)))").unwrap();
+        assert_eq!(lisp.eval("(println (fmain))").unwrap(), "nil");
     }
 
     // ===== type predicates (symbol?, number?, ... — tag checks → Bool) =====

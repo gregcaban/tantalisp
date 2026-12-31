@@ -10,8 +10,66 @@ pub enum SpecAbi {
     AllBoxed
 }
 
-/// Key for specialization cache: (original FunctionId, param types, param fn_ids)
-pub type SpecKey = (FunctionId, Vec<Type>, Vec<Option<FunctionId>>, SpecAbi);
+/// How many parametric wrappers a type may keep before the rest widens to
+/// `Any`. A matrix (`[[Float]]`) needs exactly 2, the deepest shape real code
+/// has called for so far.
+pub const MAX_TYPE_DEPTH: usize = 2;
+
+/// Identity of one specialization: which ORIGINAL function, specialized on
+/// which param types, with which function identities flowing in as args, at
+/// which ABI.
+///
+/// Fields are private on purpose: every key must come from a constructor here,
+/// because they sanitize the param types (`Type::sanitize_abstract`). A key
+/// built from raw types looks up an entry analysis never created — the miss is
+/// silent, and the call just stays indirect instead of becoming a `DirectCall`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct SpecKey {
+    func: FunctionId,
+    param_types: Vec<Type>,
+    param_fn_ids: Vec<Option<FunctionId>>,
+    abi: SpecAbi,
+}
+
+impl SpecKey {
+    pub fn new(
+        func: FunctionId,
+        param_types: &[Type],
+        param_fn_ids: &[Option<FunctionId>],
+        abi: SpecAbi,
+    ) -> Self {
+        Self {
+            func,
+            param_types: param_types.iter().map(Type::sanitize_abstract).collect(),
+            param_fn_ids: param_fn_ids.to_vec(),
+            abi,
+        }
+    }
+
+    /// Compile-time `DirectCall` clone: params in their canonical reps.
+    pub fn canonical(
+        func: FunctionId,
+        param_types: &[Type],
+        param_fn_ids: &[Option<FunctionId>],
+    ) -> Self {
+        Self::new(func, param_types, param_fn_ids, SpecAbi::Canonical)
+    }
+
+    /// Runtime tag-typed clone: every param `(T, Boxed)`, boxed return. Function
+    /// identity is exactly what the indirect call site lost, so fn_ids are all
+    /// `None` by construction.
+    pub fn all_boxed(func: FunctionId, param_types: &[Type]) -> Self {
+        Self::new(func, param_types, &vec![None; param_types.len()], SpecAbi::AllBoxed)
+    }
+
+    pub fn func(&self) -> FunctionId { self.func }
+    pub fn abi(&self) -> SpecAbi { self.abi }
+
+    /// The SANITIZED param types — what a clone's params must be built from.
+    /// Never re-derive them from the caller's raw types.
+    pub fn param_types(&self) -> &[Type] { &self.param_types }
+    pub fn param_fn_ids(&self) -> &[Option<FunctionId>] { &self.param_fn_ids }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SsaId(pub u32);
@@ -100,13 +158,13 @@ pub enum Type {
     // String (heap-allocated)
     String,
     // Lisp classic linked list of Cons cells  (heap-allocated )
-    List,
+    List(Box<Type>),
     // Vector (heap-allocated collection)
-    Vector,
+    Vector(Box<Type>),
     // Map (heap-allocated persistent hash map)
-    Map,
+    Map(Box<Type>, Box<Type>),
     // Set (heap-allocated persistent hash set)
-    Set,
+    Set(Box<Type>),
     Function {
         params: Vec<Type>,
         return_type: Box<Type>
@@ -147,7 +205,7 @@ impl Rep {
     pub fn canonical(ty: &Type) -> Rep {
         match ty {
             Type::Int | Type::Float | Type::Bool | Type::Numeric => Rep::Native,
-            Type::String | Type::List | Type::Vector | Type::Map | Type::Set
+            Type::String | Type::List(..) | Type::Vector(..) | Type::Map(..) | Type::Set(..)
             | Type::Function { .. }
             | Type::Any | Type::Union(_)
             | Type::Bottom => Rep::Boxed,
@@ -164,26 +222,250 @@ impl fmt::Display for Rep {
     }
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct TypeRep {pub ty: Type, pub rep: Rep}
+
+impl TypeRep {
+    pub fn new(ty: Type, rep: Rep) -> TypeRep {
+        TypeRep { ty, rep }
+    }
+
+    /// The type in its canonical rep — the common case.
+    pub fn of(ty: Type) -> TypeRep {
+        let rep = Rep::canonical(&ty);
+        TypeRep { ty, rep  }
+    }
+
+    /// A `*mut LispValLayout` the compiler knows holds a `ty`. `Int^boxed` —
+    /// what the runtime-dispatched helpers (`count`, `first`, …) produce.
+    pub fn boxed(ty: Type) -> TypeRep {
+        TypeRep { ty, rep: Rep::Boxed }
+    }
+
+    /// An unboxed scalar in a register. Only meaningful for types that have a
+    /// native form (Int/Float/Bool); prefer `of` unless you mean to assert it.
+    pub fn native(ty: Type) -> TypeRep {
+        TypeRep { ty, rep: Rep::Native }
+    }
+}
+
+impl Type {
+    /// Pair this type with an explicit rep: `param_ty.with_rep(param_rep)`.
+    pub fn with_rep(self, rep: Rep) -> TypeRep {
+        TypeRep { ty: self, rep }
+    }
+}
+
+
+
+impl fmt::Display for TypeRep {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}{}", self.ty, self.rep)
+    }
+}
+
+impl From<Type> for TypeRep {
+    fn from(value: Type) -> Self {
+        TypeRep::of(value)
+    }
+}
+
 /// Ground types pre-registered in every `core` namespace at creation. Stored
 /// inline in `Namespace::types` (no interning / `TypeId` indirection), so
 /// registration needs nothing but the namespace itself. Reintroduce interning
 /// only when user-defined recursive types (`deftype`) require it.
-pub(crate) const GROUND_TYPES: &[(&str, Type)] = &[
-    ("Int", Type::Int),
-    ("Float", Type::Float),
-    ("Bool", Type::Bool),
-    ("String", Type::String),
-    ("List", Type::List),
-    ("Vector", Type::Vector),
-    ("Map", Type::Map),
-    ("Set", Type::Set),
-    ("Any", Type::Any),
-];
+pub(crate) fn ground_types() -> Vec<(&'static str, Type)>  {
+    vec![
+        ("Int", Type::Int),
+        ("Float", Type::Float),
+        ("Bool", Type::Bool),
+        ("String", Type::String),
+        ("List", Type::List(Box::new(Type::Any))),
+        ("Vector", Type::Vector(Box::new(Type::Any))),
+        ("Map", Type::Map(Box::new(Type::Any), Box::new(Type::Any))),
+        ("Set", Type::Set(Box::new(Type::Any))),
+        ("Any", Type::Any),
+    ]
+}
 
 impl Type {
+    // The container constructors cap nesting on the way in (see `cap_depth`), so
+    // a type deeper than `MAX_TYPE_DEPTH` cannot be built at all — no caller has
+    // to remember to widen. `cap_depth_to` is the one exception: it builds the
+    // raw variants, since going through here would recurse.
+    pub fn list(elem: Type) -> Type { Type::List(Box::new(elem)).cap_depth() }
+    pub fn vector(elem: Type) -> Type { Type::Vector(Box::new(elem)).cap_depth() }
+    pub fn set(elem: Type) -> Type { Type::Set(Box::new(elem)).cap_depth() }
+    pub fn map(key: Type, value: Type) -> Type {
+        Type::Map(Box::new(key), Box::new(value)).cap_depth()
+    }
+
+    /// The element-erased containers — equivalent to the pre-M4 nullary variants.
+    pub fn list_of_any() -> Type { Type::list(Type::Any) }
+    pub fn vector_of_any() -> Type { Type::vector(Type::Any) }
+    pub fn set_of_any() -> Type { Type::set(Type::Any) }
+    pub fn map_of_any() -> Type { Type::map(Type::Any, Type::Any) }
+
+    /// Concreteness is a property of the container, not its element: `List<Any>`
+    /// has a fully determined tag and ABI
     pub fn is_concrete(&self) -> bool {
         !matches!(self, Type::Any | Type::Bottom | Type::Numeric | Type::Union(..))
     } 
+
+    /// Replace the abstract placeholders (`Bottom`, `Numeric`) with `Any` at
+    /// EVERY depth — the normal form for anything that keys a specialization.
+    ///
+    /// Neither may key a clone: no value inhabits `Bottom` (it appears when a
+    /// recursion guard's return flows into a callee's arg), and `Numeric` is a
+    /// transitional abstraction that must not survive to rep assignment.
+    ///
+    /// Depth is what M4 changed. `is_concrete` looks at the container only, so
+    /// `List(Bottom).is_concrete()` is `true` — an empty literal `'()` would
+    /// otherwise key a *different* clone than `(list 1 2)`'s `List(Int)`, a
+    /// spec-cache split that does not exist pre-M4.
+    ///
+    /// `Union` members are left alone: `join` drops `Bottom`, so a union cannot
+    /// carry one, and a `Union` is not concrete anyway.
+    pub fn sanitize_abstract(&self) -> Type {
+        match self {
+            Type::Bottom | Type::Numeric => Type::Any,
+            Type::List(elem) => Type::list(elem.sanitize_abstract()),
+            Type::Vector(elem) => Type::vector(elem.sanitize_abstract()),
+            Type::Set(elem) => Type::set(elem.sanitize_abstract()),
+            Type::Map(k_ty, v_ty) => Type::map(k_ty.sanitize_abstract(), v_ty.sanitize_abstract()),
+            Type::Function { params, return_type } => Type::Function {
+                params: params.iter().map(Type::sanitize_abstract).collect(),
+                return_type: Box::new(return_type.sanitize_abstract()),
+            },
+            ty => ty.clone(),
+        }
+    }
+
+    /// The stored element of a homogeneous collection: `List<T>`/`Vector<T>`/
+    /// `Set<T>` -> `T`. `Map` is deliberately absent — it has two parameters and
+    /// no single element.
+    pub fn elem(&self) -> Option<&Type> {
+        match self {
+            Type::List(ty) | Type::Vector(ty) | Type::Set(ty) => Some(ty),
+            _ => None
+        }
+    }
+
+    /// What *iterating* this collection yields: the element for the homogeneous
+    /// trio, an **entry** for a Map. Consistient with runtime implementation
+    pub fn seq_elem(&self) -> Option<Type> {
+        match self {
+            Type::Map(k_ty, v_ty) => Some(Type::vector(k_ty.join(v_ty))),
+            other => other.elem().cloned(),
+        }
+    }
+
+
+    pub fn map_key(&self) -> Option<&Type> {
+        match self { Type::Map(k_ty, _) => Some(k_ty), _ => None }
+    }
+
+    pub fn map_value(&self) -> Option<&Type> {
+        match self { Type::Map(_, v_ty) => Some(v_ty), _ => None }
+    }
+
+    /// Least upper bound of a sequence of types. `Bottom` is join's identity, so
+    /// an empty sequence yields `Bottom`
+    pub fn join_all<'a>(tys: impl Iterator<Item = &'a Type>) -> Type {
+        tys.fold(Type::Bottom, |acc, t| acc.join(t))
+    }
+
+    pub fn map_type_from_elems(args: &[Type]) -> Type {
+        Type::map(
+            Type::join_all(args.iter().step_by(2)),
+            Type::join_all(args.iter().skip(1).step_by(2)))
+    }
+
+    /// Do these two types describe a value that cannot exist?
+    ///
+    /// Strictly stronger than `meet(..) == Bottom`, which only sees a
+    /// contradiction at the TOP level. `Vector<Int> ⊓ Vector<String>` is
+    /// `Vector<Bottom>`, not `Bottom` — the element collapses but the container
+    /// survives, because an **empty** vector satisfies both claims. That is the
+    /// right lattice answer, and it is also why a conflicting annotation used to
+    /// reach codegen instead of being reported: nothing was ever `Bottom`.
+    ///
+    /// So an element-level contradiction is real only when **both** sides claim
+    /// a concrete element. That guard is what keeps the satisfiable cases out:
+    /// `Vector<Int> ⊓ Vector<Bottom>` is the annotation-meets-`[]` case (element
+    /// `Bottom` is not concrete), and `Vector<Int> ⊓ Vector<Any>` is an
+    /// unrefined value the annotation is entitled to narrow.
+    ///
+    /// No non-emptiness analysis required — the concreteness of the element
+    /// carries the same information for this purpose.
+    pub fn contradicts(&self, other: &Type) -> bool {
+        if self.meet(other) == Type::Bottom {
+            return true;
+        }
+        let elements_contradict = |a: &Type, b: &Type|
+            a.is_concrete() && b.is_concrete() && a.contradicts(b);
+
+        match (self, other) {
+            (Type::List(a), Type::List(b))
+            | (Type::Vector(a), Type::Vector(b))
+            | (Type::Set(a), Type::Set(b)) => elements_contradict(a, b),
+            (Type::Map(k1, v1), Type::Map(k2, v2)) =>
+                elements_contradict(k1, k2) || elements_contradict(v1, v2),
+            _ => false,
+        }
+    }
+
+    /// Widen parametric nesting deeper than `MAX_TYPE_DEPTH` to `Any`:
+    /// `List<List<Int>>` survives, `List<List<List<Int>>>` becomes
+    /// `List<List<Any>>`.
+    ///
+    /// Two jobs. It bounds `SpecKey` variety, so code that keeps wrapping
+    /// containers cannot mint unboundedly many clones. And it gives the
+    /// recursive return-type iteration a finite-height lattice to climb: a
+    /// `(cons (f x) '())` shape gains a wrapper every round and would never
+    /// settle otherwise.
+    pub fn cap_depth(&self) -> Type {
+        self.cap_depth_to(MAX_TYPE_DEPTH)
+    }
+
+    fn cap_depth_to(&self, budget: usize) -> Type {
+        match self {
+            Type::List(..) | Type::Vector(..) | Type::Set(..) | Type::Map(..)
+                if budget == 0 => Type::Any,
+            Type::List(elem) => Type::List(Box::new(elem.cap_depth_to(budget - 1))),
+            Type::Vector(elem) => Type::Vector(Box::new(elem.cap_depth_to(budget - 1))),
+            Type::Set(elem) => Type::Set(Box::new(elem.cap_depth_to(budget - 1))),
+            Type::Map(k_ty, v_ty) => Type::Map(
+                Box::new(k_ty.cap_depth_to(budget - 1)),
+                Box::new(v_ty.cap_depth_to(budget - 1))),
+            // A Function is not itself a level of nesting — a signature does not
+            // grow by wrapping — but containers inside it still spend budget.
+            Type::Function { params, return_type } => Type::Function {
+                params: params.iter().map(|p| p.cap_depth_to(budget)).collect(),
+                return_type: Box::new(return_type.cap_depth_to(budget)),
+            },
+            Type::Union(tys) =>
+                Type::Union(tys.iter().map(|t| t.cap_depth_to(budget)).collect()),
+            ty => ty.clone(),
+        }
+    }
+
+    /// Same container, element **widened** by self.join(other)
+    pub fn with_elem(&self, other: &Type) -> Type {
+        match self {
+            Type::List(ty) => Type::list(ty.join(other)),
+            Type::Vector(ty) => Type::vector(ty.join(other)),
+            Type::Set(ty) => Type::set(ty.join(other)),
+            // "Not known YET" is not "not knowable". A Bottom container is a
+            // recursive call whose return type has not been derived yet (the
+            // recursion guard's answer), so stay Bottom: join's identity keeps
+            // the other phi branch's information intact and the next fixpoint
+            // round can improve on it. Answering `Any` here is what pinned
+            // `range` to `List<Any>` — it poisons the phi permanently.
+            Type::Bottom => Type::Bottom,
+            _ => Type::Any
+        }
+    }
 
     /// Is there an implicit *widening* coercion from `self` to `other`?
     /// The single source of truth for the numeric promotion lattice — every
@@ -206,11 +488,11 @@ impl Type {
         match rep {
             Rep::Native => false,
             Rep::Boxed => match self {
-                Type::String | Type::List | Type::Vector | Type::Function { .. }
+                Type::String | Type::List(..) | Type::Vector(..) | Type::Function { .. }
                     | Type::Union(_)
                     | Type::Int | Type::Float | Type::Bool // boxed scalars are heap values
                     | Type::Any => true,
-                Type::Map | Type::Set | Type::Bottom | Type::Numeric => false,
+                Type::Map(..) | Type::Set(..) | Type::Bottom | Type::Numeric => false,
             }
         }
     }
@@ -226,6 +508,12 @@ impl Type {
             (_, Any) => true, // everything is a subtype of Any, it's the Top type like Object in Java
             (Bottom, _) => true, // Bottom is a subtype of every type
             (Int | Float, Numeric) => true, // Numeric is super type of numeric types
+            // Collections are covariant in their parameters - sound because they
+            // are immutable (nobody can store a String into your List<Int>).
+            (List(a), List(b)) | (Vector(a), Vector(b)) | (Set(a), Set(b)) =>
+                a.is_subtype_of(b),
+            (Map(k1, v1), Map(k2, v2)) =>
+                k1.is_subtype_of(k2) && v1.is_subtype_of(v2),
             //function subtyping (contravariant in params, covariant in return_type) 
             (Function { params: p1, return_type: r1},
                 Function {params: p2, return_type: r2}) => {
@@ -285,6 +573,12 @@ impl Type {
             // Note: why not (Int | Float) => Numeric
             // join feeds phi nodes. A phi merging an unboxed i64 (Int) and an unboxed f64 (Float) 
             // has no single native representation and needs to be boxed, this is handled by collape_union
+            // Typed Collections, return join of element type
+            (List(ty1), List(ty2)) => List(Box::new(ty1.join(ty2))),
+            (Vector(ty1), Vector(ty2)) => Vector(Box::new(ty1.join(ty2))),
+            (Set(ty1), Set(ty2)) => Set(Box::new(ty1.join(ty2))),
+            (Map(k_ty1, v_ty1), Map(k_ty2, v_ty2)) => 
+                Map(Box::new(k_ty1.join(k_ty2)), Box::new(v_ty1.join(v_ty2))),
             // Simplify unions
             (Union(types1), Union(types2)) => {
                 let mut all_types = types1.clone();
@@ -353,7 +647,12 @@ impl Type {
             (Numeric, ty) | (ty, Numeric) if !matches!(ty, Union(_)) => Bottom,
             // Same concrete type - consistent
             (ty1, ty2) if ty1 == ty2 => ty1.clone(),
-
+            // Typed Collections, return join of element type
+            (List(ty1), List(ty2)) => List(Box::new(ty1.meet(ty2))),
+            (Vector(ty1), Vector(ty2)) => Vector(Box::new(ty1.meet(ty2))),
+            (Set(ty1), Set(ty2)) => Set(Box::new(ty1.meet(ty2))),
+            (Map(k_ty1, v_ty1), Map(k_ty2, v_ty2)) => 
+                Map(Box::new(k_ty1.meet(k_ty2)), Box::new(v_ty1.meet(v_ty2))),
             // Function types - contravariant params, covariant return
             (Function { params: p1, return_type: r1 },
              Function { params: p2, return_type: r2 }) => {
@@ -423,10 +722,10 @@ impl fmt::Display for Type {
             Type::Float => write!(f, "Float"),
             Type::Bool => write!(f, "Bool"),
             Type::String => write!(f, "String"),
-            Type::List => write!(f, "List"),
-            Type::Vector => write!(f, "Vector"),
-            Type::Map => write!(f, "Map"),
-            Type::Set => write!(f, "Set"),
+            Type::List(ty) => write!(f, "List<{ty}>"),
+            Type::Vector(ty) => write!(f, "Vector<{ty}>"),
+            Type::Map(k_ty, v_ty) => write!(f, "Map<{k_ty},{v_ty}>"),
+            Type::Set(ty) => write!(f, "Set<{ty}>"),
             Type::Function { params, return_type } => {
                 write!(f, "(")?;
                 for (i, param) in params.iter().enumerate() {
@@ -462,10 +761,8 @@ impl Ord for Type {
             (Numeric, Numeric) => Ordering::Equal,
             (Bool, Bool) => Ordering::Equal,
             (String, String) => Ordering::Equal,
-            (List, List) => Ordering::Equal,
-            (Vector, Vector) => Ordering::Equal,
-            (Map, Map) => Ordering::Equal,
-            (Set, Set) => Ordering::Equal,
+            (List(a), List(b)) | (Vector(a), Vector(b)) | (Set(a), Set(b)) => a.cmp(b),
+            (Map(k1, v1), Map(k2, v2)) => k1.cmp(k2).then_with(|| v1.cmp(v2)),
             (Any, Any) => Ordering::Equal,
             (Bottom, Bottom) => Ordering::Equal,
             
@@ -492,17 +789,17 @@ impl Ord for Type {
             (String, _) => Ordering::Less,
             (_, String) => Ordering::Greater,
             
-            (List, _) => Ordering::Less,
-            (_, List) => Ordering::Greater,
-            
-            (Vector, _) => Ordering::Less,
-            (_, Vector) => Ordering::Greater,
+            (List(..), _) => Ordering::Less,
+            (_, List(..)) => Ordering::Greater,
 
-            (Map, _) => Ordering::Less,
-            (_, Map) => Ordering::Greater,
+            (Vector(..), _) => Ordering::Less,
+            (_, Vector(..)) => Ordering::Greater,
 
-            (Set, _) => Ordering::Less,
-            (_, Set) => Ordering::Greater,
+            (Map(..), _) => Ordering::Less,
+            (_, Map(..)) => Ordering::Greater,
+
+            (Set(..), _) => Ordering::Less,
+            (_, Set(..)) => Ordering::Greater,
 
             (Function { .. }, _) => Ordering::Less,
             (_, Function { .. }) => Ordering::Greater,
@@ -602,7 +899,7 @@ impl Operator {
     /// Returns the types required for each argument by this operator.
     /// Used by backward type inference to refine parameters from Any
     /// when their usage context reveals the required type.
-    pub fn required_arg_types(&self) -> Vec<Type> {
+    pub(crate) fn required_arg_types(&self) -> Vec<Type> {
         use Operator::*;
         match self {
             Add | Sub | Mul | Div | Mod => vec![Type::Numeric, Type::Numeric],
@@ -610,31 +907,31 @@ impl Operator {
             Eq | Ne => vec![Type::Any, Type::Any],
             And | Or => vec![Type::Bool, Type::Bool],
             Not => vec![Type::Bool],
-            ListHead | ListTail | ListLen => vec![Type::List],
-            ListCons => vec![Type::Any, Type::List],
+            ListHead | ListTail | ListLen => vec![Type::list_of_any()],
+            ListCons => vec![Type::Any, Type::list_of_any()],
             ListNew | ListConcat => vec![],
-            VectorGet => vec![Type::Vector, Type::Int],
-            VectorSet => vec![Type::Vector, Type::Int, Type::Any],
-            VectorLen => vec![Type::Vector],
+            VectorGet => vec![Type::vector_of_any(), Type::Int],
+            VectorSet => vec![Type::vector_of_any(), Type::Int, Type::Any],
+            VectorLen => vec![Type::vector_of_any()],
             VectorNew => vec![],
-            VectorPush => vec![Type::Vector, Type::Any],
+            VectorPush => vec![Type::vector_of_any(), Type::Any],
             MapNew => vec![],
-            MapGet => vec![Type::Map, Type::Any],
-            MapAssoc => vec![Type::Map, Type::Any, Type::Any],
-            MapDissoc => vec![Type::Map, Type::Any],
-            MapContains => vec![Type::Map, Type::Any],
-            MapKeys => vec![Type::Map],
-            MapVals => vec![Type::Map],
-            MapLen => vec![Type::Map],
-            MapMerge => vec![Type::Map, Type::Map],
+            MapGet => vec![Type::map_of_any(), Type::Any],
+            MapAssoc => vec![Type::map_of_any(), Type::Any, Type::Any],
+            MapDissoc => vec![Type::map_of_any(), Type::Any],
+            MapContains => vec![Type::map_of_any(), Type::Any],
+            MapKeys => vec![Type::map_of_any()],
+            MapVals => vec![Type::map_of_any()],
+            MapLen => vec![Type::map_of_any()],
+            MapMerge => vec![Type::map_of_any(), Type::map_of_any()],
             SetNew => vec![],
-            SetContains => vec![Type::Set, Type::Any],
-            SetAdd => vec![Type::Set, Type::Any],
-            SetRemove => vec![Type::Set, Type::Any],
-            SetUnion => vec![Type::Set, Type::Set],
-            SetIntersection => vec![Type::Set, Type::Set],
-            SetDifference => vec![Type::Set, Type::Set],
-            SetLen => vec![Type::Set],
+            SetContains => vec![Type::set_of_any(), Type::Any],
+            SetAdd => vec![Type::set_of_any(), Type::Any],
+            SetRemove => vec![Type::set_of_any(), Type::Any],
+            SetUnion => vec![Type::set_of_any(), Type::set_of_any()],
+            SetIntersection => vec![Type::set_of_any(), Type::set_of_any()],
+            SetDifference => vec![Type::set_of_any(), Type::set_of_any()],
+            SetLen => vec![Type::set_of_any()],
             StringConcat => vec![Type::String, Type::String],
             StringLen => vec![Type::String],
             // Polymorphic ops: first arg is any collection, no backward narrowing
@@ -650,7 +947,7 @@ impl Operator {
         }
     }
 
-    pub fn parse_primop(ns: &str, name: &str) -> Option<Operator> {
+    pub(crate) fn parse_primop(ns: &str, name: &str) -> Option<Operator> {
         if !ns.is_empty() && ns != CORE_NAMESPACE_NAME {
             return None;
         }
@@ -718,22 +1015,16 @@ impl Operator {
     }
 
 
-    //compute result type of primitive operation
-    pub fn result_type(&self, arg_types: &[Type]) -> Type {
+    pub(crate) fn result_type(&self, arg_types: &[Type]) -> Type { 
         use Operator::*;
-
+        // arg_type access helpers 
+        let arg = |i: usize| arg_types.get(i);
+        let arg_or_any = |i: usize| arg_types.get(i).unwrap_or(&Type::Any);
         match self {
             Add | Sub | Mul | Div | Mod => {
-                // Bottom carries no type info; type the result from the known
-                // operands so it never leaks out as the abstract Numeric.
                 let known: Vec<&Type> = arg_types.iter()
                     .filter(|t| !matches!(t, Type::Bottom))
                     .collect();
-                // Promotion: one concrete Float operand makes the result Float,
-                // even when the other operand is abstract (boxed) — the float
-                // flavor unboxes the abstract side with a tag check. Only an
-                // all-Int set is Int; abstract operands with no Float in sight
-                // stay Numeric (resolved to the Int fallback by apply_types).
                 if known.iter().any(|t| matches!(t, Type::Float)) {
                     Type::Float
                 } else if known.iter().all(|t| matches!(t, Type::Int)) {
@@ -745,60 +1036,113 @@ impl Operator {
             Lt | Gt | Eq | Le | Ge | Ne => Type::Bool,
             And | Or => Type::Bool,
             Not => {
-                if matches!(arg_types.first(), Some(Type::Bool)) {
-                    Type::Bool
-                } else {
-                    Type::Any
-                }
+                    if matches!(arg_types.first(), Some(Type::Bool)) {
+                        Type::Bool
+                    } else {
+                        Type::Any
+                    }
             },
-            ListHead => Type::Any,
-            ListTail => Type::Any,
-            ListNew | ListConcat => Type::Any,
-            ListCons => Type::Any,
-            ListLen => Type::Int,
-            VectorLen => Type::Int,
-            VectorGet => Type::Any,
-            VectorSet => Type::Any,
-            VectorNew => Type::Vector,
-            VectorPush => Type::Vector,
-            MapNew | MapAssoc | MapDissoc | MapMerge => Type::Map,
-            MapGet => Type::Any,
-            MapContains => Type::Any,
-            MapKeys | MapVals => Type::List,
-            MapLen => Type::Int,
-            SetNew | SetAdd | SetRemove | SetUnion | SetIntersection | SetDifference => Type::Set,
-            SetContains => Type::Any,
-            SetLen => Type::Int,
+            // PROJECT — `ListHead`/`VectorGet` are the monomorphic list/vector
+            ListHead | VectorGet => arg(0).and_then(Type::elem).cloned().unwrap_or(Type::Any),
+
+            // PROJECT — `first` ITERATES, so a Map yields an entry, not a value.
+            First => arg(0).and_then(Type::seq_elem).unwrap_or(Type::Any),
+
+            // PROJECT — `get`/`nth` INDEX
+            Get | Nth => match arg(0) {
+                Some(Type::Map(_, v_ty)) => (**v_ty).clone(),
+                Some(coll) => coll.elem().cloned().unwrap_or(Type::Any),
+                None => Type::Any,
+            },
+            MapGet => arg(0).and_then(Type::map_value).cloned().unwrap_or(Type::Any),
+
+            // REST — PRESERVES the container (and a not-yet-derived one stays
+            // not-yet-derived, same rule as `with_elem`).
+            ListTail | Rest =>
+                arg(0).filter(|t| t.elem().is_some() || t.map_key().is_some()
+                    || matches!(t, Type::Bottom))
+                    .cloned().unwrap_or(Type::Any),
+            // SEQ — always a cons list by definition ("collection → list or nil").
+            Seq => arg(0).and_then(Type::seq_elem).map(Type::list).unwrap_or(Type::Any),
+
+            // PRESERVE — removal cannot introduce a new element type.
+            MapDissoc => arg(0).filter(|t| matches!(t, Type::Map(..)))
+                .cloned().unwrap_or(Type::map_of_any()),
+            SetRemove | SetDifference => arg(0).filter(|t| matches!(t, Type::Set(..)))
+                .cloned().unwrap_or(Type::set_of_any()),
+            MapMerge =>  match (arg(0), arg(1)) {
+                    (Some(Type::Map(k1, v1)), Some(Type::Map(k2, v2))) =>
+                        Type::map(k1.join(k2), v1.join(v2)),
+                    _ => Type::map_of_any(),
+            },
+            // WIDEN — note `cons`'s container is arg 1; every other op's is arg 0.
+            ListCons => arg(1).map(|c| c.with_elem(arg_or_any(0))).unwrap_or(Type::Any),
+            VectorPush | SetAdd => arg(0).map(|c| c.with_elem(arg_or_any(1)))
+                .unwrap_or(Type::Any),
+            VectorSet => arg(0).map(|c| c.with_elem(arg_or_any(2))).unwrap_or(Type::Any),
+
+            // WIDEN, Map explicit 
+            Conj => match arg(0) {
+                Some(Type::Map(..)) => Type::map_of_any(),
+                Some(coll) => coll.with_elem(arg_or_any(1)),
+                None => Type::Any,
+            },
+            // WIDEN, Map explicit — `(assoc m k v)` widens both parameters from
+            // SEPARATE args. 
+            Assoc | MapAssoc => match arg(0) {
+                Some(Type::Map(k_ty, v_ty)) =>
+                    Type::map(k_ty.join(arg_or_any(1)), v_ty.join(arg_or_any(2))),
+                Some(vec @ Type::Vector(..)) => vec.with_elem(arg_or_any(2)),
+                Some(Type::Bottom) => Type::Bottom,
+                _ => Type::Any,
+            },
+
+            // n-ARY constructors. 
+            ListNew => Type::list(Type::join_all(arg_types.iter())),
+            VectorNew => Type::vector(Type::join_all(arg_types.iter())),
+            SetNew => Type::set(Type::join_all(arg_types.iter())),
+            // concat/union take COLLECTIONS, so they fold their args' elements
+            // rather than the args themselves. Erased inputs fold to `Any`, 
+            ListConcat => Type::list(Type::join_all(arg_types.iter().filter_map(Type::elem))),
+            SetUnion | SetIntersection => Type::set(Type::join_all(arg_types.iter().filter_map(Type::elem))),
+            MapNew => Type::map_type_from_elems(arg_types),
+            MapKeys => arg(0).and_then(Type::map_key).cloned().map(Type::list)
+                .unwrap_or(Type::list_of_any()),
+            MapVals => arg(0).and_then(Type::map_value).cloned().map(Type::list)
+                .unwrap_or(Type::list_of_any()),
+
+            MapContains => Type::Bool,
+            ListLen | VectorLen | MapLen | SetLen => Type::Int,
             StringConcat => Type::String,
             StringLen => Type::Int,
-            // Polymorphic ops: refine result type when collection type is known
-            Count => Type::Any, // runtime returns boxed int (ptr)
-            EmptyQ | ContainsQ => Type::Any, // runtime returns boxed bool (ptr)
-            First | Get | Nth => Type::Any, // element type unknown without generics
-            Rest => match arg_types.first() {
-                Some(Type::Vector) => Type::Vector,
-                Some(Type::List) => Type::List,
-                _ => Type::Any,
-            },
-            Seq => Type::Any, // always returns list or nil
-            Conj => match arg_types.first() {
-                Some(Type::Vector) => Type::Vector,
-                Some(Type::List) => Type::List,
-                Some(Type::Set) => Type::Set,
-                Some(Type::Map) => Type::Map,
-                _ => Type::Any,
-            },
-            Assoc => match arg_types.first() {
-                Some(Type::Vector) => Type::Vector,
-                Some(Type::Map) => Type::Map,
-                _ => Type::Any,
-            },
+            Count => Type::Int, 
+            EmptyQ | ContainsQ | SetContains => Type::Bool, 
             IsSymbol | IsKeyword | IsString | IsList | IsNil | IsNumber | IsInt
             | IsFloat | IsBool | IsFn | IsMap | IsVector | IsSet => Type::Bool,
             Println => Type::Any, // returns nil
             NanoTime => Type::Int,
             Require => Type::Any, // returns nil
         }
+    }
+
+    pub(crate) fn dest_rep(&self, ty: &Type) -> Rep { 
+        use Operator::*;
+        match self {
+            // -> *mut LispValLayout
+            Count | First | Rest | Seq | EmptyQ | Get | Nth | Conj | ContainsQ
+            | SetContains | MapGet | MapContains | ListHead | VectorGet => Rep::Boxed,
+            // everything else: rep follows the type
+            _ => Rep::canonical(ty),
+        }
+    }
+
+    //compute result type of primitive operation
+    pub(crate) fn result_type_rep(&self, arg_types: &[Type]) -> TypeRep {
+        let ty = self.result_type(arg_types);
+        let rep = self.dest_rep(&ty);
+
+        TypeRep { ty, rep }
+
     }
 }
 
@@ -807,31 +1151,44 @@ impl Operator {
 #[derive(Debug, Clone, PartialEq)]
 pub struct TypedValue {
     pub id: SsaId,
-    pub ty: Type,
-    pub rep: Rep,
+    pub ty: TypeRep,
 }
 
 impl TypedValue {
     /// A value in its type's canonical representation.
     pub fn new(id: SsaId, ty: Type) -> TypedValue {
-        let rep = Rep::canonical(&ty);
-        TypedValue { id, ty, rep }
+        Self{ id, ty: ty.into() }
+    }
+
+    pub fn ty(&self) -> &Type {
+        &self.ty.ty
+    }
+
+    pub fn rep(&self) -> Rep {
+        self.ty.rep
     }
 
     /// A value of the given type in the boxed representation
     /// (*mut LispValLayout), regardless of the type's canonical rep.
     pub fn boxed(id: SsaId, ty: Type) -> TypedValue {
-        TypedValue { id, ty, rep: Rep::Boxed }
+        Self { id, ty: TypeRep::boxed(ty) }
+    }
+
+    pub fn with_rep(id: SsaId, ty: TypeRep) -> TypedValue {
+        Self { id, ty }
     }
 }
 
 impl fmt::Display for TypedValue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // Only the non-canonical states are interesting: `%3: Int^boxed`.
-        if self.rep == Rep::canonical(&self.ty) {
-            write!(f, "{}: {}", self.id, self.ty)
+        // `TypeRep`'s own Display always prints the rep — that is the honest
+        // rendering of the pair — but in an IR dump marking every `Any` and
+        // every collection `^boxed` buries the one case a reader is looking for.
+        if self.rep() == Rep::canonical(self.ty()) {
+            write!(f, "{}: {}", self.id, self.ty.ty)
         } else {
-            write!(f, "{}: {}{}", self.id, self.ty, self.rep)
+            write!(f, "{}: {}", self.id, self.ty)
         }
     }
 }
@@ -855,7 +1212,7 @@ impl Constant {
             Constant::Bool(_) => Type::Bool,
             Constant::String(_) => Type::String,
             Constant::Unit => Type::Any, 
-            Constant::Nil => Type::List, // technically '() is a list? but also acts as bool 
+            Constant::Nil => Type::list(Type::Bottom), 
             Constant::Symbol(_) => Type::Any,
             Constant::Keyword(_) => Type::Any,
             Constant::Float(_) => Type::Float,
@@ -880,63 +1237,77 @@ mod ir_types_tests {
         assert_eq!(String, Bottom.join(&String));
 
         // Any always dominates
-        assert_eq!(Any, Any.join(&Vector));
+        assert_eq!(Any, Any.join(&Type::vector_of_any()));
 
         // Joins of distinct concrete types keep their members as a Union
         // (sorted by the Ord order); the REP of such a value is Boxed —
         // decided at the phi/return site, not by the lattice.
-        assert_eq!(Union(vec![String, List]), List.join(&String));
-        assert_eq!(Union(vec![String, List]), String.join(&List));
+        let list = Type::list_of_any();
+        assert_eq!(Union(vec![String, list.clone()]), list.join(&String));
+        assert_eq!(Union(vec![String, list.clone()]), String.join(&list));
         assert_eq!(Union(vec![Bool, String]), Bool.join(&String));
-        assert_eq!(Union(vec![Int, List]), Int.join(&List));
+        assert_eq!(Union(vec![Int, list.clone()]), Int.join(&list));
         assert_eq!(Union(vec![Int, Bool]), Int.join(&Bool));
         assert_eq!(Union(vec![Int, Bool]), Bool.join(&Int));
-        assert_eq!(Union(vec![Int, String, List]), Union(vec![String, List]).join(&Int));
-        assert_eq!(Union(vec![Int, String, List]), Int.join(&Union(vec![String, List])));
+        assert_eq!(Union(vec![Int, String, list.clone()]),
+            Union(vec![String, list.clone()]).join(&Int));
+        assert_eq!(Union(vec![Int, String, list.clone()]),
+            Int.join(&Union(vec![String, list.clone()])));
+
+        // Collections join elementwise; with erased elements this is identity.
+        assert_eq!(list, list.join(&list));
 
         // A union member that is the boxed-unknown absorbs the whole union.
-        assert_eq!(Any, Any.join(&Vector));
+        assert_eq!(Any, Any.join(&Type::vector_of_any()));
         assert_eq!(Any, Bool.join(&Any));
         assert_eq!(Any, Int.join(&Any));
 
         // Any dominates union
-        assert_eq!(Any, Union(vec![String, List]).join(&Any));
+        assert_eq!(Any, Union(vec![String, list]).join(&Any));
     }
 
     #[test]
     pub fn test_is_subtype_of() {
         use Type::*;
+        let list = Type::list_of_any();
+        let vector = Type::vector_of_any();
         // everythign is a subtype of Any
         assert!(Int.is_subtype_of(&Any));
         assert!(String.is_subtype_of(&Any));
-        assert!(List.is_subtype_of(&Any));
+        assert!(list.is_subtype_of(&Any));
         assert!(Union(vec![Int, String]).is_subtype_of(&Any));
-        assert!(Union(vec![Int, String, Union(vec![Bool, Vector])]).is_subtype_of(&Any));
-        
+        assert!(Union(vec![Int, String, Union(vec![Bool, vector.clone()])]).is_subtype_of(&Any));
+
         // Bottom is a suptype of very type
-        assert!(Bottom.is_subtype_of(&Vector));
-        assert!(Bottom.is_subtype_of(&List));
+        assert!(Bottom.is_subtype_of(&vector));
+        assert!(Bottom.is_subtype_of(&list));
         assert!(Bottom.is_subtype_of(&Union(vec![Int, String])));
-        assert!(Bottom.is_subtype_of(&Union(vec![Int, String, Union(vec![Bool, Vector])])));
-        
+        assert!(Bottom.is_subtype_of(&Union(vec![Int, String, Union(vec![Bool, vector.clone()])])));
+
 
         // Most types are not subtypes of each other
         assert!(!Int.is_subtype_of(&String));
-        assert!(!Bool.is_subtype_of(&Vector));
-        assert!(!List.is_subtype_of(&Vector));
-        assert!(!Union(vec![Int]).is_subtype_of(&Vector));
+        assert!(!Bool.is_subtype_of(&vector));
+        assert!(!list.is_subtype_of(&vector));
+        assert!(!Union(vec![Int]).is_subtype_of(&vector));
 
         // same types are subtypes
         assert!(String.is_subtype_of(&String));
-        assert!(Union(vec![Int, String, Union(vec![Bool, Vector])])
-            .is_subtype_of(&Union(vec![Int, String, Union(vec![Bool, Vector])])));
-        
+        assert!(Union(vec![Int, String, Union(vec![Bool, vector.clone()])])
+            .is_subtype_of(&Union(vec![Int, String, Union(vec![Bool, vector.clone()])])));
+
+        // Collections are covariant in their element (sound: immutable).
+        assert!(Type::list(Int).is_subtype_of(&Type::list(Any)));
+        assert!(!Type::list(Any).is_subtype_of(&Type::list(Int)));
+        assert!(!Type::list(Int).is_subtype_of(&Type::vector(Int)));
+        assert!(Type::map(Int, Int).is_subtype_of(&Type::map(Any, Any)));
+
         // concrete types are subtypes of Box
         assert!(Int.is_subtype_of(&Any));
         assert!(String.is_subtype_of(&Any));
         assert!(Bool.is_subtype_of(&Any));
-        assert!(List.is_subtype_of(&Any));
-        assert!(Vector.is_subtype_of(&Any));
+        assert!(list.is_subtype_of(&Any));
+        assert!(vector.is_subtype_of(&Any));
         assert!(Int.is_subtype_of(&Any));
 
 
@@ -954,55 +1325,55 @@ mod ir_types_tests {
             params: vec![Any, Any, Any], 
             return_type: Box::new(Int) 
         }.is_subtype_of(&Function { 
-            params: vec![Int, String, List], 
+            params: vec![Int, String, list.clone()],
             return_type: Box::new(Any) 
         }));
 
         // The opposite relation ship is not true
-        assert!(!Function { params: vec![Int, String, List], return_type: Box::new(Any) }
-        .is_subtype_of(&Function { 
-            params: vec![Any, Any, Any], 
-            return_type: Box::new(Int) 
+        assert!(!Function { params: vec![Int, String, list.clone()], return_type: Box::new(Any) }
+        .is_subtype_of(&Function {
+            params: vec![Any, Any, Any],
+            return_type: Box::new(Int)
         }));
 
         // same if some (all) of the types match exactly
         assert!(Function { 
-            params: vec![Any, String, List], 
+            params: vec![Any, String, list.clone()],
             return_type: Box::new(Int) 
         }.is_subtype_of(&Function { 
-            params: vec![Int, String, List], 
+            params: vec![Int, String, list.clone()],
             return_type: Box::new(Any) 
         }));
 
         // exact match is a subtype
         assert!(Function { 
-            params: vec![Int, String, List], 
+            params: vec![Int, String, list.clone()],
             return_type: Box::new(Int) 
         }.is_subtype_of(&Function { 
-            params: vec![Int, String, List], 
+            params: vec![Int, String, list.clone()],
             return_type: Box::new(Int) 
         }));
 
         // And of course it's false if  param count mismatch
-        assert!(!Function { params: vec![Int, String, List], return_type: Box::new(Any) }
-        .is_subtype_of(&Function { 
-            params: vec![Int], 
-            return_type: Box::new(Int) 
+        assert!(!Function { params: vec![Int, String, list.clone()], return_type: Box::new(Any) }
+        .is_subtype_of(&Function {
+            params: vec![Int],
+            return_type: Box::new(Int)
         }));
 
         // or if param types don't match
-        assert!(!Function { params: vec![Int, List, List], return_type: Box::new(Any) }
+        assert!(!Function { params: vec![Int, list.clone(), list.clone()], return_type: Box::new(Any) }
         .is_subtype_of(&Function { 
-            params: vec![Int, String, List], 
+            params: vec![Int, String, list.clone()],
             return_type: Box::new(Int) 
         }));
 
         // or if return_type doesn't check
         assert!(!Function { 
-            params: vec![Int, String, List], 
+            params: vec![Int, String, list.clone()],
             return_type: Box::new(Int) 
         }.is_subtype_of(&Function { 
-            params: vec![Int, String, List], 
+            params: vec![Int, String, list.clone()],
             return_type: Box::new(String) 
         }));
 
@@ -1047,19 +1418,19 @@ mod ir_types_tests {
     fn test_required_arg_types_list() {
         use Operator::*;
         assert_eq!(ListNew.required_arg_types(), vec![]);
-        assert_eq!(ListCons.required_arg_types(), vec![Type::Any, Type::List]);
-        assert_eq!(ListHead.required_arg_types(), vec![Type::List]);
-        assert_eq!(ListTail.required_arg_types(), vec![Type::List]);
-        assert_eq!(ListLen.required_arg_types(), vec![Type::List]);
+        assert_eq!(ListCons.required_arg_types(), vec![Type::Any, Type::list_of_any()]);
+        assert_eq!(ListHead.required_arg_types(), vec![Type::list_of_any()]);
+        assert_eq!(ListTail.required_arg_types(), vec![Type::list_of_any()]);
+        assert_eq!(ListLen.required_arg_types(), vec![Type::list_of_any()]);
     }
 
     #[test]
     fn test_required_arg_types_vector() {
         use Operator::*;
         assert_eq!(VectorNew.required_arg_types(), vec![]);
-        assert_eq!(VectorGet.required_arg_types(), vec![Type::Vector, Type::Int]);
-        assert_eq!(VectorSet.required_arg_types(), vec![Type::Vector, Type::Int, Type::Any]);
-        assert_eq!(VectorLen.required_arg_types(), vec![Type::Vector]);
+        assert_eq!(VectorGet.required_arg_types(), vec![Type::vector_of_any(), Type::Int]);
+        assert_eq!(VectorSet.required_arg_types(), vec![Type::vector_of_any(), Type::Int, Type::Any]);
+        assert_eq!(VectorLen.required_arg_types(), vec![Type::vector_of_any()]);
     }
 
     #[test]
@@ -1145,7 +1516,7 @@ mod ir_types_tests {
         assert_eq!(Int, Union(vec![Int, String]).meet(&Int));
         assert_eq!(Int, Int.meet(&Union(vec![Int, String])));
         // Incompatible narrowing is still a real contradiction.
-        assert_eq!(Bottom, Union(vec![Int, String]).meet(&List));
+        assert_eq!(Bottom, Union(vec![Int, String]).meet(&Type::list_of_any()));
         // Numeric constraint against a union keeps the numeric members.
         assert_eq!(Union(vec![Int, Float]), Union(vec![Int, Float, String]).meet(&Numeric));
     }
@@ -1157,12 +1528,456 @@ mod ir_types_tests {
         // canonical maps them Boxed. (Numeric is the documented transitional
         // exception: resolved to a concrete type by the apply_types sweep
         // before rep assignment, treated as an unboxed scalar until then.)
-        for ty in [Any, Union(vec![Int, String]), Bottom, String, List, Vector, Map, Set] {
+        for ty in [Any, Union(vec![Int, String]), Bottom, String, Type::list_of_any(),
+                   Type::vector_of_any(), Type::map_of_any(), Type::set_of_any(),
+                   // The element never affects the container's rep: a collection
+                   // is a boxed pointer whatever it holds. Phase 4's unboxed
+                   // storage changes the *payload* layout, not this.
+                   Type::list(Int), Type::vector(Float), Type::map(String, Int)] {
             assert_eq!(Rep::canonical(&ty), Rep::Boxed, "{ty} must be Boxed-canonical");
         }
         for ty in [Int, Float, Bool, Numeric] {
             assert_eq!(Rep::canonical(&ty), Rep::Native, "{ty} must be Native-canonical");
         }
+    }
+
+    #[test]
+    fn test_collection_concreteness_is_container_only() {
+        use Type::*;
+        // M3's rewrite_calls freezes Call→DirectCall only when every arg type
+        // is_concrete(). The container's tag and ABI are fully determined
+        // regardless of its element, so parameterizing must NOT make
+        // List(Any) abstract — that would silently revert the freeze for every
+        // list-taking call site.
+        assert!(Type::list_of_any().is_concrete());
+        assert!(Type::vector_of_any().is_concrete());
+        assert!(Type::map_of_any().is_concrete());
+        assert!(Type::set_of_any().is_concrete());
+        // Refined and un-inhabited elements are equally concrete containers.
+        assert!(Type::list(Int).is_concrete());
+        assert!(Type::list(Bottom).is_concrete());
+        assert!(Type::list(Union(vec![Int, String])).is_concrete());
+        // The negative half. Without these the whole predicate can be replaced
+        // by `true` and every test still passes — which is exactly what a
+        // mutation run reported, and it gates M3's monomorphization.
+        assert!(!Any.is_concrete());
+        assert!(!Bottom.is_concrete());
+        assert!(!Numeric.is_concrete());
+        assert!(!Union(vec![Int, String]).is_concrete());
+    }
+
+    #[test]
+    fn test_sanitize_abstract_reaches_every_depth() {
+        use Type::*;
+        // The counterpart to the test above: `List(Bottom)` IS concrete, so
+        // nothing else stops it from keying a specialization. Sanitization is
+        // what keeps an uninhabited element out of a clone's param types.
+        assert_eq!(Any, Bottom.sanitize_abstract());
+        assert_eq!(Any, Numeric.sanitize_abstract());
+        assert_eq!(Type::list_of_any(), Type::list(Bottom).sanitize_abstract());
+        assert_eq!(Type::vector_of_any(), Type::vector(Numeric).sanitize_abstract());
+        assert_eq!(Type::set_of_any(), Type::set(Bottom).sanitize_abstract());
+        assert_eq!(Type::map_of_any(), Type::map(Bottom, Numeric).sanitize_abstract());
+        // Nested, and through a Function's params and return.
+        assert_eq!(Type::list(Type::vector(Any)),
+            Type::list(Type::vector(Bottom)).sanitize_abstract());
+        assert_eq!(
+            Type::Function { params: vec![Type::list(Any)], return_type: Box::new(Any) },
+            Type::Function {
+                params: vec![Type::list(Bottom)],
+                return_type: Box::new(Numeric),
+            }.sanitize_abstract());
+        // Inhabited types are untouched — sanitization must not erase M4's gains.
+        assert_eq!(Type::list(Int), Type::list(Int).sanitize_abstract());
+        assert_eq!(Union(vec![Int, String]), Union(vec![Int, String]).sanitize_abstract());
+    }
+
+    #[test]
+    fn test_contradicts_sees_element_conflicts_that_meet_cannot() {
+        use Type::*;
+        // The whole reason this predicate exists: the meet of two conflicting
+        // containers is NOT Bottom, so a top-level emptiness test misses it.
+        assert_eq!(Type::vector(Bottom), Type::vector(Int).meet(&Type::vector(String)));
+        assert_ne!(Bottom, Type::vector(Int).meet(&Type::vector(String)));
+        assert!(Type::vector(Int).contradicts(&Type::vector(String)));
+
+        // Top-level contradictions still count.
+        assert!(Int.contradicts(&String));
+        assert!(Type::list(Int).contradicts(&Type::vector(Int)));
+
+        // …and every container.
+        assert!(Type::list(Int).contradicts(&Type::list(String)));
+        assert!(Type::set(Int).contradicts(&Type::set(String)));
+        assert!(Type::map(String, Int).contradicts(&Type::map(String, Bool)));
+        assert!(Type::map(String, Int).contradicts(&Type::map(Int, Int)));
+        // Nested, one level down.
+        assert!(Type::vector(Type::vector(Int))
+            .contradicts(&Type::vector(Type::vector(String))));
+
+        // Symmetric — the annotation may be on either side of the comparison.
+        assert!(Type::vector(String).contradicts(&Type::vector(Int)));
+    }
+
+    #[test]
+    fn test_contradicts_permits_the_satisfiable_cases() {
+        use Type::*;
+        // `(let [v@[Int] []] …)` — an EMPTY vector satisfies both claims, and is
+        // exactly why an element conflict collapses the element rather than the
+        // container. Bottom is not concrete, so the guard exempts it.
+        assert!(!Type::vector(Int).contradicts(&Type::vector(Bottom)));
+        assert!(!Type::vector(Bottom).contradicts(&Type::vector(Int)));
+        // An unrefined value is what an annotation is FOR — narrowing, not
+        // conflicting.
+        assert!(!Type::vector(Int).contradicts(&Type::vector(Any)));
+        assert!(!Type::vector(Int).contradicts(&Any));
+        // A union element that still contains the asserted type is satisfiable.
+        assert!(!Type::vector(Int).contradicts(&Type::vector(Union(vec![Int, String]))));
+        // Identical types never contradict.
+        assert!(!Type::vector(Int).contradicts(&Type::vector(Int)));
+        assert!(!Int.contradicts(&Int));
+        // Numeric narrows to Int rather than conflicting with it.
+        assert!(!Int.contradicts(&Numeric));
+    }
+
+    #[test]
+    fn test_numeric_element_can_never_drive_a_native_rep() {
+        // `apply_types` guarantees no bare `Numeric` reaches rep assignment, but
+        // that sweep does not look INSIDE a parametric wrapper — and arithmetic
+        // over abstract operands genuinely produces `Vector<Numeric>` in a
+        // generic body. It needs no sweep of its own, because both routes from
+        // an element type to a representation force Boxed anyway.
+        //
+        // Route 1: every element READ is boxed regardless of what it reads.
+        use Operator::*;
+        for op in [First, Get, Nth, Rest, Seq, Count, ListHead, VectorGet, MapGet] {
+            assert_eq!(Rep::Boxed, op.dest_rep(&Type::Numeric),
+                "{op:?} must box its dest — a Numeric element would otherwise
+                 land in a register with no decided width");
+        }
+        // Route 2: the container is a heap value, so its own rep is Boxed no
+        // matter what the element says.
+        assert_eq!(Rep::Boxed, Rep::canonical(&Type::vector(Type::Numeric)));
+        assert_eq!(Rep::Boxed, Rep::canonical(&Type::list(Type::Numeric)));
+        assert_eq!(Rep::Boxed, Rep::canonical(&Type::map(Type::Numeric, Type::Numeric)));
+        // For contrast, a BARE Numeric is exactly the case that is Native and
+        // therefore does need the §5e sweep — this is why the two differ.
+        assert_eq!(Rep::Native, Rep::canonical(&Type::Numeric));
+    }
+
+    #[test]
+    fn test_cap_depth_keeps_a_matrix_and_widens_past_it() {
+        use Type::*;
+        // Depth 2 is the budget: a matrix survives exactly.
+        assert_eq!(Type::vector(Type::vector(Float)),
+            Type::vector(Type::vector(Float)).cap_depth());
+        // The level PAST the cap becomes Any — the outer shape is kept, only
+        // the unbounded tail is dropped.
+        assert_eq!(Type::list(Type::list(Any)),
+            Type::list(Type::list(Type::list(Int))).cap_depth());
+        assert_eq!(Type::list(Type::list(Any)),
+            Type::list(Type::list(Type::list(Type::list(Int)))).cap_depth());
+        // Shallow types are untouched, and a Map spends one level for both params.
+        assert_eq!(Int, Int.cap_depth());
+        assert_eq!(Type::list(Int), Type::list(Int).cap_depth());
+        assert_eq!(Type::map(Type::list(Int), Type::list(String)),
+            Type::map(Type::list(Int), Type::list(String)).cap_depth());
+        // A Map's own level counts, so each param keeps one more and no others.
+        assert_eq!(Type::map(Type::list(Any), Type::list(Any)),
+            Type::map(Type::list(Type::list(Int)), Type::list(Type::list(Int))).cap_depth());
+        // Every container arm spends budget, not just the two the tests above
+        // happen to nest — the Set arm's decrement survived a mutation run.
+        assert_eq!(Type::set(Type::set(Any)),
+            Type::set(Type::set(Type::set(Int))).cap_depth());
+        assert_eq!(Type::list(Type::set(Any)),
+            Type::list(Type::set(Type::list(Int))).cap_depth());
+    }
+
+    #[test]
+    fn test_container_constructors_cannot_build_past_the_cap() {
+        use Type::*;
+        // The invariant is enforced at construction, so no caller has to
+        // remember to widen — including the ones that build types indirectly.
+        assert_eq!(Type::list(Type::list(Any)),
+            Type::list(Type::list(Type::list(Int))));
+        assert_eq!(Type::vector(Type::vector(Any)),
+            Type::vector(Type::vector(Type::vector(Float))));
+        // …through `with_elem`,
+        assert_eq!(Type::list(Type::list(Any)),
+            Type::list(Type::list(Type::list(Int))).with_elem(&Type::list(Type::list(Int))));
+        // …and through `join`, which is how a phi could otherwise deepen a type
+        // once per loop iteration.
+        assert_eq!(Type::list(Type::list(Any)),
+            Type::list(Type::list(Int)).join(&Type::list(Type::list(Type::list(Int)))));
+    }
+
+    #[test]
+    fn test_spec_key_sanitizes_its_param_types() {
+        use Type::*;
+        // The key is the enforcement point: analysis, rewrite_calls and
+        // runtime_specialize all build one, so none of them can key a clone on
+        // an uninhabited element even when handed raw types.
+        let key = SpecKey::canonical(FunctionId(7), &[Type::list(Bottom), Numeric], &[None, None]);
+        assert_eq!(&[Type::list_of_any(), Any][..], key.param_types());
+        // Keys built from the two sides of the same call agree after sanitizing.
+        assert_eq!(key, SpecKey::canonical(FunctionId(7), &[Type::list_of_any(), Any], &[None, None]));
+    }
+
+    #[test]
+    fn test_collection_join_is_elementwise() {
+        use Type::*;
+        // Same container joins its elements; the element join is the ordinary
+        // lattice join, so it stays honest about members.
+        assert_eq!(Type::list(Int), Type::list(Int).join(&Type::list(Int)));
+        assert_eq!(Type::list(Union(vec![Int, Float])),
+            Type::list(Int).join(&Type::list(Float)));
+        assert_eq!(Type::list(Any), Type::list(Int).join(&Type::list(Any)));
+        // Bottom is the element-join identity — this is what makes the empty
+        // list absorb into a typed list once Stage 2 types nil as List(Bottom).
+        assert_eq!(Type::list(Int), Type::list(Bottom).join(&Type::list(Int)));
+        // Different containers do NOT merge elementwise — they union, exactly
+        // as the nullary variants did.
+        assert_eq!(Union(vec![Type::list(Int), Type::vector(Int)]),
+            Type::list(Int).join(&Type::vector(Int)));
+        // Maps join key and value independently.
+        assert_eq!(Type::map(String, Union(vec![Int, Float])),
+            Type::map(String, Int).join(&Type::map(String, Float)));
+        // Vector and Set need their own cases: their join arms can be DELETED
+        // with every other assertion here still passing, since the List and Map
+        // cases exercise different arms.
+        assert_eq!(Type::vector(Union(vec![Int, Float])),
+            Type::vector(Int).join(&Type::vector(Float)));
+        assert_eq!(Type::set(Union(vec![Int, Float])),
+            Type::set(Int).join(&Type::set(Float)));
+    }
+
+    #[test]
+    fn test_collection_meet_is_elementwise() {
+        use Type::*;
+        // An @'(Int) annotation narrows an unrefined list — the Solution A path.
+        assert_eq!(Type::list(Int), Type::list(Any).meet(&Type::list(Int)));
+        assert_eq!(Type::list(Int), Type::list(Int).meet(&Type::list(Any)));
+        // Incompatible elements collapse the ELEMENT to Bottom, not the whole
+        // type: List(Bottom) is inhabited (by nil), so this is the honest
+        // answer rather than a contradiction. Note the cost — an annotation
+        // that conflicts with inference yields a weaker diagnostic than a
+        // scalar mismatch does.
+        assert_eq!(Type::list(Bottom), Type::list(Int).meet(&Type::list(String)));
+        // Different containers are still a genuine contradiction.
+        assert_eq!(Bottom, Type::list(Int).meet(&Type::vector(Int)));
+        // Per-container arms, same reason as the join test: Vector, Set and Map
+        // each have their own and none is reached by the List cases above.
+        assert_eq!(Type::vector(Int), Type::vector(Any).meet(&Type::vector(Int)));
+        assert_eq!(Type::set(Int), Type::set(Any).meet(&Type::set(Int)));
+        assert_eq!(Type::map(String, Int),
+            Type::map(Any, Any).meet(&Type::map(String, Int)));
+    }
+
+    #[test]
+    fn test_erased_collections_behave_like_the_old_nullary_variants() {
+        use Type::*;
+        // Stage-1 pin: with every element erased to Any, the lattice answers
+        // are identical to the pre-M4 nullary ones. If Stage 2 changes any of
+        // these, it is changing behavior for UNANNOTATED, UNINFERRED code —
+        // which it must not.
+        let list = Type::list_of_any();
+        let vector = Type::vector_of_any();
+        assert_eq!(list, list.join(&list));
+        assert_eq!(list, list.meet(&list));
+        assert_eq!(Union(vec![list.clone(), vector.clone()]), list.join(&vector));
+        assert_eq!(Bottom, list.meet(&vector));
+        assert_eq!(Any, list.join(&Any));
+        assert_eq!(list, list.meet(&Any));
+        assert!(list.is_subtype_of(&Any));
+        assert!(!list.is_subtype_of(&vector));
+    }
+
+    // ===== Element accessors =====
+
+    #[test]
+    fn test_elem_is_the_homogeneous_trio_only() {
+        use Type::*;
+        assert_eq!(Some(&Int), Type::list(Int).elem());
+        assert_eq!(Some(&Int), Type::vector(Int).elem());
+        assert_eq!(Some(&Int), Type::set(Int).elem());
+        // Map is absent BY DESIGN: two parameters, no single element. Answering
+        // `V` here would be right for `get` and wrong for `first`, which is the
+        // conflation `seq_elem`/`map_value` exist to prevent.
+        assert_eq!(None, Type::map(String, Int).elem());
+        assert_eq!(None, Int.elem());
+        assert_eq!(None, Any.elem());
+    }
+
+    #[test]
+    fn test_seq_elem_yields_entries_for_maps() {
+        use Type::*;
+        // The trio iterates its element...
+        assert_eq!(Some(Int), Type::list(Int).seq_elem());
+        assert_eq!(Some(Int), Type::set(Int).seq_elem());
+        // ...a Map iterates ENTRIES. `runtime.rs :: map_entry_vector` builds a
+        // 2-element TAG_VECTOR, and our Vector is homogeneous, so [K V] is the
+        // sound-but-lossy Vector<K ⊔ V>.
+        assert_eq!(Some(Type::vector(Union(vec![Int, String]))),
+            Type::map(String, Int).seq_elem());
+        // Same K and V collapse — no spurious union.
+        assert_eq!(Some(Type::vector(Int)), Type::map(Int, Int).seq_elem());
+        assert_eq!(None, Int.seq_elem());
+    }
+
+    #[test]
+    fn test_map_key_and_value_accessors() {
+        use Type::*;
+        assert_eq!(Some(&String), Type::map(String, Int).map_key());
+        assert_eq!(Some(&Int), Type::map(String, Int).map_value());
+        assert_eq!(None, Type::list(Int).map_key());
+        assert_eq!(None, Type::list(Int).map_value());
+    }
+
+    #[test]
+    fn test_with_elem_widens_and_never_claims_identity() {
+        use Type::*;
+        // Widen, not replace.
+        assert_eq!(Type::list(Union(vec![Int, String])), Type::list(Int).with_elem(&String));
+        assert_eq!(Type::vector(Int), Type::vector(Int).with_elem(&Int));
+        // Bottom is join's identity — this is the property that lets an empty
+        // list absorb into a typed one (the `range` fixpoint).
+        assert_eq!(Type::list(Int), Type::list(Bottom).with_elem(&Int));
+        // Map is absent on purpose: its parameters aren't reachable through a
+        // single element. Falling through to `self.clone()` would be an active
+        // lie (conj CAN change a map's parameters), so the answer is Any.
+        assert_eq!(Any, Type::map(String, Int).with_elem(&Int));
+        // Non-collections likewise never claim "nothing changed".
+        assert_eq!(Any, Int.with_elem(&Int));
+    }
+
+    #[test]
+    fn test_join_all_identity_is_bottom() {
+        use Type::*;
+        let empty: [Type; 0] = [];
+        assert_eq!(Bottom, Type::join_all(empty.iter()));
+        assert_eq!(Int, Type::join_all([Int].iter()));
+        assert_eq!(Union(vec![Int, String]), Type::join_all([Int, String].iter()));
+        // Bottom members drop out rather than poisoning the fold.
+        assert_eq!(Int, Type::join_all([Bottom, Int, Bottom].iter()));
+    }
+
+    // ===== result_type: the four collection shapes =====
+
+    #[test]
+    fn test_rest_preserves_the_container_but_seq_converts() {
+        use Operator::*;
+        use Type::*;
+        // The poly_* contract: work across collection types, keep the type
+        // as-is. Every container can drop its first element cheaply — cons-cell
+        // tail, imbl::Vector::skip(1) (O(log n), structural sharing), hash-trie
+        // remove — so none of them degrade.
+        assert_eq!(Type::list(Int), Rest.result_type(&[Type::list(Int)]));
+        assert_eq!(Type::vector(Int), Rest.result_type(&[Type::vector(Int)]));
+        assert_eq!(Type::set(Int), Rest.result_type(&[Type::set(Int)]));
+        assert_eq!(Type::map(String, Int), Rest.result_type(&[Type::map(String, Int)]));
+        assert_eq!(Any, Rest.result_type(&[Int]));
+
+        // `seq` is the explicit conversion to a list, so the seq view is still
+        // reachable — a Map's is a list of ENTRIES.
+        assert_eq!(Type::list(Int), Seq.result_type(&[Type::vector(Int)]));
+        assert_eq!(Type::list(Type::vector(Union(vec![Int, String]))),
+            Seq.result_type(&[Type::map(String, Int)]));
+    }
+
+    #[test]
+    fn test_result_type_first_iterates_but_get_indexes() {
+        use Operator::*;
+        use Type::*;
+        // The two questions that a single `elem()` would have conflated.
+        assert_eq!(Type::vector(Union(vec![Int, String])),
+            First.result_type(&[Type::map(String, Int)]));   // entry
+        assert_eq!(Int, Get.result_type(&[Type::map(String, Int), String]));   // value
+        // On the trio they coincide, which is why the conflation stays
+        // invisible until a Map shows up.
+        assert_eq!(Int, First.result_type(&[Type::list(Int)]));
+        assert_eq!(Int, Get.result_type(&[Type::vector(Int), Int]));
+    }
+
+    #[test]
+    fn test_result_type_widen_uses_the_right_argument() {
+        use Operator::*;
+        use Type::*;
+        // cons's container is arg 1 and its new element is arg 0 — the
+        // asymmetry that makes `(cons 1 '())` a List<Int> rather than dropping
+        // the head's type on the floor.
+        assert_eq!(Type::list(Int), ListCons.result_type(&[Int, Type::list(Bottom)]));
+        assert_eq!(Type::list(Union(vec![Int, String])),
+            ListCons.result_type(&[String, Type::list(Int)]));
+        // Everyone else's container is arg 0.
+        assert_eq!(Type::vector(Union(vec![Int, String])),
+            VectorPush.result_type(&[Type::vector(Int), String]));
+        assert_eq!(Type::set(Union(vec![Int, String])),
+            SetAdd.result_type(&[Type::set(Int), String]));
+        // VectorSet's value is arg 2 — arg 1 is the INDEX and must not be joined.
+        assert_eq!(Type::vector(Union(vec![Int, String])),
+            VectorSet.result_type(&[Type::vector(Int), Int, String]));
+    }
+
+    #[test]
+    fn test_result_type_assoc_widens_map_params_independently() {
+        use Operator::*;
+        use Type::*;
+        // This is the precision `with_elem` structurally cannot express: two
+        // parameters widened from two distinct args. It is why Map keeps an
+        // explicit arm instead of being folded into the trio.
+        // Union members are sorted by the Ord cascade (Int < Float < Bool < String).
+        assert_eq!(Type::map(Union(vec![Int, String]), Union(vec![Int, Bool])),
+            Assoc.result_type(&[Type::map(String, Int), Int, Bool]));
+        // On a Vector, assoc widens the element from arg 2.
+        assert_eq!(Type::vector(Union(vec![Int, String])),
+            Assoc.result_type(&[Type::vector(Int), Int, String]));
+    }
+
+    #[test]
+    fn test_result_type_removal_preserves_the_container() {
+        use Operator::*;
+        use Type::*;
+        // Removing can never introduce a new element type.
+        assert_eq!(Type::set(Int), SetRemove.result_type(&[Type::set(Int), Int]));
+        assert_eq!(Type::set(Int),
+            SetDifference.result_type(&[Type::set(Int), Type::set(String)]));
+        assert_eq!(Type::map(String, Int),
+            MapDissoc.result_type(&[Type::map(String, Int), String]));
+    }
+
+    #[test]
+    fn test_result_type_nary_ops_fold_every_argument() {
+        use Operator::*;
+        use Type::*;
+        // These PrimOps are n-ary (we have no variadic *user* functions, but
+        // codegen's ListConcat arm builds an args.len()-sized array). Folding
+        // only args 0 and 1 would silently drop the rest.
+        assert_eq!(Type::list(Union(vec![Int, Bool, String])),
+            ListConcat.result_type(&[Type::list(Int), Type::list(String), Type::list(Bool)]));
+        assert_eq!(Type::set(Union(vec![Int, Bool, String])),
+            SetUnion.result_type(&[Type::set(Int), Type::set(String), Type::set(Bool)]));
+    }
+
+    #[test]
+    fn test_result_type_collection_ops_are_unchanged_when_elements_are_erased() {
+        use Operator::*;
+        use Type::*;
+        // The Stage-2 safety net, mirroring the Stage-1 one: with erased
+        // elements every collection arm must still answer exactly what it did
+        // pre-M4, or this refactor changed behavior for real programs.
+        let list = Type::list_of_any();
+        let vector = Type::vector_of_any();
+        assert_eq!(Any, First.result_type(&[list.clone()]));
+        assert_eq!(Any, Get.result_type(&[vector.clone(), Int]));
+        assert_eq!(Any, ListHead.result_type(&[list.clone()]));
+        assert_eq!(list, Rest.result_type(&[list.clone()]));
+        assert_eq!(list, ListCons.result_type(&[Any, list.clone()]));
+        assert_eq!(vector, VectorPush.result_type(&[vector.clone(), Any]));
+        // Non-collection / missing args degrade to Any, never to Bottom: a
+        // Bottom claim would make the value vanish from every phi it reaches.
+        assert_eq!(Any, First.result_type(&[Int]));
+        assert_eq!(Any, First.result_type(&[]));
+        assert_eq!(Any, ListCons.result_type(&[]));
+        assert_eq!(Any, VectorPush.result_type(&[Int, Int]));
     }
 
     #[test]
@@ -1181,7 +1996,7 @@ mod ir_types_tests {
         // Numeric ⊓ non-numeric is inconsistent → Bottom.
         assert_eq!(Bottom, Numeric.meet(&String));
         assert_eq!(Bottom, String.meet(&Numeric));
-        assert_eq!(Bottom, Numeric.meet(&List));
+        assert_eq!(Bottom, Numeric.meet(&Type::list_of_any()));
     }
 
     #[test]
@@ -1224,7 +2039,8 @@ mod ir_types_tests {
         // codegen's `emit_instruction` Coerce case, THEN update this expected list.
         use Type::*;
         let types = [
-            Int, Float, Bool, String, List, Vector, Map, Set,
+            Int, Float, Bool, String, Type::list_of_any(), Type::vector_of_any(),
+            Type::map_of_any(), Type::set_of_any(),
             Any, Numeric, Any, Bottom,
         ];
         let edges: Vec<(&Type, &Type)> = types.iter()
@@ -1260,8 +2076,13 @@ mod ir_types_tests {
         // on union members — the only consumer of Ord — is unsound. This fails
         // if Numeric/Float are declared in a different position than the manual
         // Ord cascade places them.
+        // Includes parameterized collections so the payload-comparing Ord arms
+        // are exercised against the derived PartialOrd, not just the cascade.
         let types = [
-            Int, Float, Bool, String, List, Vector, Map, Set, Any,
+            Int, Float, Bool, String,
+            Type::list_of_any(), Type::list(Int), Type::vector_of_any(), Type::vector(Int),
+            Type::map_of_any(), Type::map(String, Int), Type::set_of_any(), Type::set(Int),
+            Any,
             Function { params: vec![Int], return_type: Box::new(Int) },
             Numeric, Any, Union(vec![Int, String]), Bottom,
         ];

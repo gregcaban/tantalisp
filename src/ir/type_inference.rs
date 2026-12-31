@@ -23,7 +23,7 @@ pub fn infer_namespace(namespace: &mut CompilationState) -> Result<()> {
         // Pass 1: Forward analysis (recursive from entry function)
         if let Some(entry_fn_id) = ai.cs.entry_fn_id {
             let entry = ai.cs.functions.get(&entry_fn_id).unwrap();
-            let param_types: Vec<Type> = entry.params.iter().map(|p| p.ty.clone()).collect();
+            let param_types: Vec<Type> = entry.params.iter().map(|p| p.ty.ty.clone()).collect();
             let param_fn_ids: Vec<Option<FunctionId>> = vec![None; param_types.len()];
             ai.analyze_function(entry_fn_id, &param_types, &param_fn_ids, SpecAbi::Canonical)?;
         }
@@ -54,7 +54,7 @@ fn track_closures(namespace: &mut CompilationState) -> Result<()> {
             .flat_map(|bb| bb.instructions.iter())
             .filter_map(|instr| {
                 if let Instruction::MakeClosure { dest, func, .. } = instr {
-                    Some((dest.id, dest.ty.clone(), *func))
+                    Some((dest.id, dest.ty().clone(), *func))
                 } else {
                     None
                 }
@@ -92,7 +92,7 @@ fn backward_refine(ai: &mut AbstractInterpreter) -> Result<()> {
         })
         .filter(|(id, _)| {
             // Skip functions that were already forward-analyzed via a call site
-            !ai.cs.specialization_cache.keys().any(|(orig, _, _, _)| orig == *id)
+            !ai.cs.has_specialization_of(**id)
         })
         .filter_map(|(id, f)| {
             ConstraintSolver::solve_function(f).map(|params| (*id, params))
@@ -114,9 +114,42 @@ fn backward_refine(ai: &mut AbstractInterpreter) -> Result<()> {
 
 #[cfg(test)]
 mod type_inference_tests {
-    use crate::{ir::{namespaces::Namespaces, ir_builder::IrLoweringContext}, lexer::tokenize, parser::parse};
+    use crate::{ir::{namespaces::Namespaces, ir_builder::IrLoweringContext,
+        ir_types::{Rep, TypeRep}}, lexer::tokenize, parser::parse};
 
     use super::*;
+
+    /// Every instruction dest `(Type, Rep)` produced by lowering + inferring
+    /// `source`. Element production is a property of what the passes PRODUCE,
+    /// so these assertions look for a shape rather than naming an SSA id —
+    /// which keeps them stable when unrelated lowering changes renumber things.
+    fn inferred_dests(source: &str) -> Vec<TypeRep> {
+        let mut ir = source_to_ir(source).expect("lowering failed");
+        infer_namespace(&mut ir).expect("inference failed");
+
+        ir.functions.values()
+            .flat_map(|f| f.blocks.iter())
+            .flat_map(|bb| bb.instructions.iter())
+            .filter_map(|i| i.dest().map(|d| d.ty.clone()))
+            .collect()
+    }
+
+    /// `source` produces a value of exactly this type somewhere.
+    fn assert_produces(source: &str, expected: Type) {
+        let produced = inferred_dests(source);
+        assert!(produced.iter().any(|tr| tr.ty == expected),
+            "`{source}` should produce {expected}, got {:?}",
+            produced.iter().map(|tr| tr.ty.to_string()).collect::<Vec<_>>());
+    }
+
+    /// Same, but pins the representation too — `First` on a typed collection is
+    /// the case where type and rep deliberately disagree (`Int^boxed`).
+    fn assert_produces_rep(source: &str, expected: Type, rep: Rep) {
+        let produced = inferred_dests(source);
+        assert!(produced.iter().any(|tr| tr.ty == expected && tr.rep == rep),
+            "`{source}` should produce {expected} as {rep:?}, got {:?}",
+            produced.iter().map(|tr| format!("{}/{:?}", tr.ty, tr.rep)).collect::<Vec<_>>());
+    }
 
     fn source_to_ir(source: &str) -> Result<CompilationState> {
         let mut cs = CompilationState::new();
@@ -142,7 +175,7 @@ mod type_inference_tests {
                 f.params.len() == param_count
                     && !f.blocks.is_empty()
                     && !f.is_entry_point()
-                    && f.params.iter().zip(param_types).all(|(p, t)| p.ty == *t)
+                    && f.params.iter().zip(param_types).all(|(p, t)| p.ty() == t)
             })
     }
 
@@ -167,9 +200,9 @@ mod type_inference_tests {
         let max_clone = find_specialized_function(&ir, 2, &[Type::Int, Type::Int])
             .expect("Couldn't find specialized max clone");
 
-        assert_eq!(max_clone.params[0].ty, Type::Int,
+        assert_eq!(max_clone.params[0].ty(), &Type::Int,
             "Clone first parameter should be Int from call site");
-        assert_eq!(max_clone.params[1].ty, Type::Int,
+        assert_eq!(max_clone.params[1].ty(), &Type::Int,
             "Clone second parameter should be Int from call site");
         assert_eq!(max_clone.return_type, Type::Int,
             "Clone return type should be Int");
@@ -197,8 +230,8 @@ mod type_inference_tests {
         let formula_clone = find_specialized_function(&ir, 2, &[Type::Int, Type::Int])
             .expect("Couldn't find specialized formula clone");
 
-        assert_eq!(formula_clone.params[0].ty, Type::Int);
-        assert_eq!(formula_clone.params[1].ty, Type::Int);
+        assert_eq!(formula_clone.params[0].ty(), &Type::Int);
+        assert_eq!(formula_clone.params[1].ty(), &Type::Int);
         assert_eq!(formula_clone.return_type, Type::Int);
     }
 
@@ -216,16 +249,16 @@ mod type_inference_tests {
         let clone = find_specialized_function(&ir, 2, &[Type::Int, Type::Int])
             .expect("Couldn't find specialized clone");
 
-        assert_eq!(clone.params[0].ty, Type::Int);
-        assert_eq!(clone.params[1].ty, Type::Int);
+        assert_eq!(clone.params[0].ty(), &Type::Int);
+        assert_eq!(clone.params[1].ty(), &Type::Int);
         assert_eq!(clone.return_type, Type::Bool,
             "Comparison operators should return Bool");
 
         let original = ir.functions.values()
             .find(|f| f.params.len() == 2 && !f.is_entry_point() && !ir.clone_origins.contains_key(&f.id))
             .expect("Couldn't find original");
-        assert_eq!(original.params[0].ty, Type::Any);
-        assert_eq!(original.params[1].ty, Type::Any);
+        assert_eq!(original.params[0].ty(), &Type::Any);
+        assert_eq!(original.params[1].ty(), &Type::Any);
     }
 
     #[test]
@@ -296,16 +329,16 @@ mod type_inference_tests {
         let add_clone = find_specialized_function(&ir, 2, &[Type::Int, Type::Int])
             .expect("Couldn't find specialized add clone");
 
-        assert_eq!(double_clone.params[0].ty, Type::Int);
+        assert_eq!(double_clone.params[0].ty(), &Type::Int);
         assert_eq!(double_clone.return_type, Type::Int);
 
-        assert_eq!(add_clone.params[0].ty, Type::Int);
-        assert_eq!(add_clone.params[1].ty, Type::Int);
+        assert_eq!(add_clone.params[0].ty(), &Type::Int);
+        assert_eq!(add_clone.params[1].ty(), &Type::Int);
         assert_eq!(add_clone.return_type, Type::Int);
 
         let double_orig = ir.functions.values()
             .find(|f| f.params.len() == 1 && !f.blocks.is_empty() && !f.is_entry_point()
-                && f.params[0].ty == Type::Any);
+                && f.params[0].ty() == &Type::Any);
         assert!(double_orig.is_some(), "Original double should keep Any params");
     }
 
@@ -335,9 +368,9 @@ mod type_inference_tests {
                 && !ir.clone_origins.contains_key(&f.id))
             .expect("Couldn't find original add");
 
-        assert_eq!(original.params[0].ty, Type::Any,
+        assert_eq!(original.params[0].ty(), &Type::Any,
             "Original params stay Any");
-        assert_eq!(original.params[1].ty, Type::Any,
+        assert_eq!(original.params[1].ty(), &Type::Any,
             "Original params stay Any");
         assert_eq!(original.return_type, Type::Any,
             "Originals return BoxedLispVal for ptr ABI");
@@ -349,7 +382,7 @@ mod type_inference_tests {
 
         // And no Numeric may survive into any function's signature or return type.
         for f in ir.functions.values() {
-            assert!(f.params.iter().all(|p| p.ty != Type::Numeric),
+            assert!(f.params.iter().all(|p| p.ty() != &Type::Numeric),
                 "Numeric param leaked into {}", f.name);
             assert_ne!(f.return_type, Type::Numeric,
                 "Numeric return type leaked into {}", f.name);
@@ -370,9 +403,9 @@ mod type_inference_tests {
             .find(|f| f.params.len() == 2 && !f.is_entry_point() && !ir.clone_origins.contains_key(&f.id))
             .expect("Couldn't find original apply function");
 
-        assert_eq!(apply_fn.params[0].ty, Type::Any,
+        assert_eq!(apply_fn.params[0].ty(), &Type::Any,
             "Function parameter type unknown without usage");
-        assert_eq!(apply_fn.params[1].ty, Type::Any,
+        assert_eq!(apply_fn.params[1].ty(), &Type::Any,
             "Argument type unknown without usage");
 
         assert_eq!(apply_fn.return_type, Type::Any,
@@ -393,7 +426,7 @@ mod type_inference_tests {
 
         let identity_fn = find_function_with_params(&ir, 1).expect("Couldn't find function");
 
-        let param_type = &identity_fn.params[0].ty;
+        let param_type = identity_fn.params[0].ty();
 
         let is_general = matches!(param_type, Type::Any) ||
                          matches!(param_type, Type::Union(_));
@@ -430,7 +463,7 @@ mod type_inference_tests {
 
         println!("Inner closure param type: {:?}", inner_fn.params[0].ty);
 
-        let is_inferred = inner_fn.params[0].ty == Type::Int;
+        let is_inferred = inner_fn.params[0].ty() == &Type::Int;
         if !is_inferred {
             println!("LIMITATION: Indirect call through closure didn't refine parameter");
         }
@@ -452,7 +485,7 @@ mod type_inference_tests {
         let fact_clone = find_specialized_function(&ir, 1, &[Type::Int])
             .expect("Couldn't find specialized factorial clone");
 
-        assert_eq!(fact_clone.params[0].ty, Type::Int,
+        assert_eq!(fact_clone.params[0].ty(), &Type::Int,
             "Specialized clone parameter should be Int from call site");
         assert_eq!(fact_clone.return_type, Type::Int,
             "Specialized clone return type should be Int");
@@ -576,11 +609,283 @@ mod type_inference_tests {
         let int_int_clones: Vec<_> = ir.functions.values()
             .filter(|f| f.params.len() == 2 && !f.is_entry_point()
                 && ir.clone_origins.contains_key(&f.id)
-                && f.params[0].ty == Type::Int && f.params[1].ty == Type::Int)
+                && f.params[0].ty() == &Type::Int && f.params[1].ty() == &Type::Int)
             .collect();
 
         assert_eq!(int_int_clones.len(), 1,
             "Two calls with same types should reuse one clone, got {}", int_int_clones.len());
+    }
+
+    // ========================================================================
+    // Element production (M4). Everything below was verified by reading IR
+    // dumps by hand while the feature was built — which is exactly why it
+    // needs to be pinned: none of it survives a refactor otherwise.
+    // ========================================================================
+
+    #[test]
+    fn test_literals_produce_their_element_type() {
+        assert_produces("(list 1 2 3)", Type::list(Type::Int));
+        assert_produces("[1 2 3]", Type::vector(Type::Int));
+        assert_produces("#{1 2}", Type::set(Type::Int));
+        assert_produces(r#"(list "a" "b")"#, Type::list(Type::String));
+        assert_produces("[1.5 2.5]", Type::vector(Type::Float));
+        // Quoted literals go down a different lowering path (MakeList, not the
+        // ListNew primop) and must agree.
+        assert_produces("'(1 2 3)", Type::list(Type::Int));
+    }
+
+    #[test]
+    fn test_map_literal_types_keys_and_values_separately() {
+        assert_produces(r#"{"a" 1}"#, Type::map(Type::String, Type::Int));
+        assert_produces(r#"{"a" 1 "b" 2.5}"#,
+            Type::map(Type::String, Type::Union(vec![Type::Int, Type::Float])));
+    }
+
+    #[test]
+    fn test_mixed_elements_join_rather_than_erase() {
+        // The join is the honest answer — a union, not `Any`. `Any` would throw
+        // away everything a downstream `first` could still narrow.
+        assert_produces(r#"(list 1 "s")"#,
+            Type::list(Type::Union(vec![Type::Int, Type::String])));
+        assert_produces(r#"[1 "s"]"#,
+            Type::vector(Type::Union(vec![Type::Int, Type::String])));
+    }
+
+    #[test]
+    fn test_empty_literal_has_bottom_element() {
+        // Bottom is join's identity, which is what lets an empty collection
+        // absorb into a typed one instead of poisoning it to `Any`.
+        assert_produces("(list)", Type::list(Type::Bottom));
+        assert_produces("'()", Type::list(Type::Bottom));
+    }
+
+    #[test]
+    fn test_cons_head_widens_the_element() {
+        assert_produces("(cons 1 (list 2 3))", Type::list(Type::Int));
+        assert_produces(r#"(cons "s" (list 1))"#,
+            Type::list(Type::Union(vec![Type::Int, Type::String])));
+        // Consing onto the empty list is where Bottom-as-identity pays off.
+        assert_produces("(cons 1 '())", Type::list(Type::Int));
+    }
+
+    #[test]
+    fn test_conj_and_assoc_widen_from_the_added_value() {
+        assert_produces("(conj [1 2] 3)", Type::vector(Type::Int));
+        assert_produces(r#"(conj [1 2] "s")"#,
+            Type::vector(Type::Union(vec![Type::Int, Type::String])));
+        assert_produces(r#"(assoc {"a" 1} "b" 2)"#, Type::map(Type::String, Type::Int));
+        assert_produces(r#"(assoc {"a" 1} "b" 2.5)"#,
+            Type::map(Type::String, Type::Union(vec![Type::Int, Type::Float])));
+    }
+
+    #[test]
+    fn test_concat_folds_every_argument_not_just_the_first_two() {
+        // n-ary: a fold that stopped at arity 2 would silently drop `Bool`.
+        assert_produces(r#"(concat (list 1) (list "s") (list true))"#,
+            Type::list(Type::Union(vec![Type::Int, Type::Bool, Type::String])));
+    }
+
+    #[test]
+    fn test_rest_preserves_the_container_and_its_element() {
+        // Contract, not an optimization: it is what lets a specialized loop
+        // keep its element type across iterations.
+        assert_produces("(rest (list 1 2 3))", Type::list(Type::Int));
+        assert_produces("(rest [1 2 3])", Type::vector(Type::Int));
+    }
+
+    #[test]
+    fn test_element_read_is_the_element_type_but_boxed() {
+        // The Stage 4 split in one assertion: `first` of a `List<Int>` is an
+        // `Int` the runtime hands back as a `*mut LispValLayout`. Claiming
+        // native here is what used to panic codegen in `get_int_operand`.
+        assert_produces_rep("(first (list 1 2 3))", Type::Int, Rep::Boxed);
+        assert_produces_rep("(first [1.5])", Type::Float, Rep::Boxed);
+        // `count` is an Int the same way — boxed, but honestly typed.
+        assert_produces_rep("(count (list 1 2 3))", Type::Int, Rep::Boxed);
+        // A nested read yields the inner container, still boxed.
+        assert_produces_rep("(first [[1.5 2.5]])", Type::vector(Type::Float), Rep::Boxed);
+    }
+
+    #[test]
+    fn test_nesting_is_preserved_to_the_cap_and_widened_past_it() {
+        // A matrix is the deepest shape real code needs, and it survives intact.
+        assert_produces("[[1.5 2.5] [3.5 4.5]]", Type::vector(Type::vector(Type::Float)));
+        // Deeper widens rather than minting unbounded SpecKey variety.
+        assert_produces("[[[1]]]", Type::vector(Type::vector(Type::Any)));
+    }
+
+    #[test]
+    fn test_recursive_builder_fixpoints_to_a_typed_element() {
+        // The engine of M4. A cons-shaped recursion cannot type its element in
+        // one pass: the self-call is answered `Bottom` by the recursion guard,
+        // so round one only learns `List<Bottom>` from the nil branch. Round two
+        // feeds that back and `ListCons(Int, List<Bottom>)` closes it to
+        // `List<Int>`. Without the iteration this returns `List<Any>` and every
+        // consumer downstream of `range` stays erased.
+        let source = r#"
+(def build (fn [i n]
+  (if (>= i n)
+      '()
+      (cons i (build (+ i 1) n)))))
+(build 0 5)"#;
+
+        let mut ir = source_to_ir(source).expect("Failed");
+
+        infer_namespace(&mut ir).expect("Inference failed");
+
+        let clone_returns: Vec<_> = ir.functions.values()
+            .filter(|f| ir.clone_origins.contains_key(&f.id))
+            .map(|f| f.return_type.clone())
+            .collect();
+
+        assert!(clone_returns.contains(&Type::list(Type::Int)),
+            "recursive builder should fixpoint to List<Int>, got {clone_returns:?}");
+    }
+
+    #[test]
+    fn test_mutually_recursive_builder_fixpoints_to_a_typed_element() {
+        // Stage 7. Same cons-shaped recursion as above, but the cycle runs
+        // through a second function. The inner `a` is answered `Bottom` by the
+        // recursion guard, `b` completes on that provisional answer — and the
+        // iteration re-seeds only `a`, so unless `b`'s cache entry is evicted
+        // per round it keeps its first-round `List<Bottom>` and the cycle
+        // settles one level short, silently erasing the element.
+        let source = r#"
+(def a (fn [n]
+  (if (<= n 0)
+      '()
+      (cons n (b (- n 1))))))
+(def b (fn [n] (a n)))
+(a 5)"#;
+
+        let mut ir = source_to_ir(source).expect("Failed");
+
+        infer_namespace(&mut ir).expect("Inference failed");
+
+        let clone_returns: Vec<_> = ir.functions.values()
+            .filter(|f| ir.clone_origins.contains_key(&f.id))
+            .map(|f| f.return_type.clone())
+            .collect();
+
+        assert!(clone_returns.contains(&Type::list(Type::Int)),
+            "mutually recursive builder should fixpoint to List<Int>, got {clone_returns:?}");
+    }
+
+    #[test]
+    fn test_mutual_recursion_cycle_is_rewritten_to_direct_calls() {
+        // The other half of Stage 7. Eviction drops a provisional entry from the
+        // spec cache wholesale, and `rewrite_calls` reads that same cache to turn
+        // `Call` into `DirectCall`. So a cycle member that is evicted in the final
+        // round and never re-derived loses its rewrite silently: the types stay
+        // right, the call just degrades to an indirect one. Nothing else in the
+        // suite notices that.
+        let source = r#"
+(def a (fn [n]
+  (if (<= n 0)
+      '()
+      (cons n (b (- n 1))))))
+(def b (fn [n] (a n)))
+(a 5)"#;
+
+        let mut ir = source_to_ir(source).expect("Failed");
+
+        infer_namespace(&mut ir).expect("Inference failed");
+
+        let clone_ids: Vec<_> = ir.functions.values()
+            .filter(|f| ir.clone_origins.contains_key(&f.id))
+            .map(|f| f.id)
+            .collect();
+        assert!(clone_ids.len() >= 2,
+            "each cycle member should get a clone, got {clone_ids:?}");
+
+        for id in &clone_ids {
+            let f = &ir.functions[id];
+
+            let kept_indirect = f.blocks.iter()
+                .flat_map(|bb| &bb.instructions)
+                .any(|i| matches!(i, Instruction::Call { .. }));
+            assert!(!kept_indirect,
+                "clone {id} kept an indirect Call — its callee's spec-cache entry \
+                 was evicted and never re-derived");
+
+            // Every DirectCall that leaves this clone must land on another clone,
+            // never on an unspecialized original.
+            let outgoing: Vec<_> = f.blocks.iter()
+                .flat_map(|bb| &bb.instructions)
+                .filter_map(|i| match i {
+                    Instruction::DirectCall { func, .. } => Some(*func),
+                    _ => None,
+                })
+                .filter(|t| t != id)
+                .collect();
+            assert!(!outgoing.is_empty(),
+                "clone {id} lost its cross-call to the other cycle member");
+            assert!(outgoing.iter().all(|t| ir.clone_origins.contains_key(t)),
+                "clone {id} calls unspecialized originals: {outgoing:?}");
+        }
+    }
+
+    #[test]
+    fn test_recursion_fixpoint_terminates_on_unbounded_nesting() {
+        // The chain ascends, but parametric nesting makes the lattice's height
+        // unbounded until the depth cap lands: each round wraps another List
+        // around the last. MAX_FIXPOINT_ROUNDS must stop it and degrade to a
+        // sound answer instead of looping or blowing the stack.
+        let source = r#"
+(def nest (fn [n]
+  (if (<= n 0)
+      '()
+      (cons (nest (- n 1)) '()))))
+(nest 3)"#;
+
+        let mut ir = source_to_ir(source).expect("Failed");
+
+        infer_namespace(&mut ir).expect("Inference should terminate, not diverge");
+
+        // And it degrades to an erased element rather than shipping whatever
+        // depth the last round happened to reach.
+        let deepest = ir.functions.values()
+            .filter(|f| ir.clone_origins.contains_key(&f.id))
+            .map(|f| nesting_depth(&f.return_type))
+            .max().unwrap_or(0);
+
+        assert!(deepest <= 2,
+            "unsettled recursion must not ship a deeply nested type, got depth {deepest}");
+    }
+
+    /// How many parametric wrappers deep a type goes: `List<List<Int>>` is 2.
+    fn nesting_depth(ty: &Type) -> usize {
+        match ty.elem() {
+            Some(inner) => 1 + nesting_depth(inner),
+            None => 0,
+        }
+    }
+
+    #[test]
+    fn test_empty_collection_arg_never_keys_a_bottom_element_clone() {
+        // Since M4 an empty literal is `List(Bottom)` / `Vector(Bottom)` — Bottom
+        // is the element-join identity. But `List(Bottom).is_concrete()` is true,
+        // so nothing else stops it from keying a clone whose param element type
+        // is uninhabited; `SpecKey` sanitizes it to `List(Any)` instead. Both
+        // sides of the call (analysis and rewrite_calls) key the same way.
+        let source = r#"
+(def len (fn [xs] (count xs)))
+(len '())
+(len [])"#;
+
+        let mut ir = source_to_ir(source).expect("Failed");
+
+        infer_namespace(&mut ir).expect("Inference failed");
+
+        let bottom_element_params: Vec<_> = ir.functions.values()
+            .flat_map(|f| f.params.iter().map(move |p| (f.id, p.ty().clone())))
+            .filter(|(_, ty)| matches!(ty.elem(), Some(Type::Bottom))
+                || matches!(ty.map_key(), Some(Type::Bottom))
+                || matches!(ty.map_value(), Some(Type::Bottom)))
+            .collect();
+
+        assert!(bottom_element_params.is_empty(),
+            "no clone may be specialized on an uninhabited element, got {bottom_element_params:?}");
     }
 
     #[test]
@@ -636,7 +941,7 @@ mod type_inference_tests {
         // double-square could match square's clone, so just check at least one exists with Int return
         let all_int_1param_clones: Vec<_> = ir.functions.values()
             .filter(|f| f.params.len() == 1 && ir.clone_origins.contains_key(&f.id)
-                && f.params[0].ty == Type::Int && f.return_type == Type::Int)
+                && f.params[0].ty() == &Type::Int && f.return_type == Type::Int)
             .collect();
         assert!(all_int_1param_clones.len() >= 2,
             "At least square and double-square should have Int→Int clones, got {}", all_int_1param_clones.len());
@@ -665,7 +970,7 @@ mod type_inference_tests {
             for instr in &bb.instructions {
                 if let Instruction::DirectCall { func, dest, .. } = instr {
                     if *func == clone.id {
-                        assert_eq!(dest.ty, clone.return_type,
+                        assert_eq!(dest.ty(), &clone.return_type,
                             "Self-recursive DirectCall dest type ({}) must match function return type ({})",
                             dest.ty, clone.return_type);
                     }
@@ -692,7 +997,7 @@ mod type_inference_tests {
         // Check all function params
         for (id, f) in &ir.functions {
             for (i, p) in f.params.iter().enumerate() {
-                assert_ne!(p.ty, Type::Bottom,
+                assert_ne!(p.ty(), &Type::Bottom,
                     "Function {} param {} is Bottom", id, i);
             }
         }
@@ -703,7 +1008,7 @@ mod type_inference_tests {
                 for bb in &f.blocks {
                     for instr in &bb.instructions {
                         if let Some(dest) = instr.dest() {
-                            assert_ne!(dest.ty, Type::Bottom,
+                            assert_ne!(dest.ty(), &Type::Bottom,
                                 "Function {} instruction %{} has Bottom dest type", id, dest.id);
                         }
                     }
@@ -736,7 +1041,7 @@ mod type_inference_tests {
         // We only check that no clone has Int/Bool/etc. refined params from backward inference.
         let backward_refined_clone = ir.functions.values()
             .find(|f| !f.is_entry_point() && ir.clone_origins.contains_key(&f.id)
-                && f.params.iter().any(|p| matches!(p.ty, Type::Int | Type::Bool)));
+                && f.params.iter().any(|p| matches!(p.ty(), Type::Int | Type::Bool)));
         assert!(backward_refined_clone.is_none(),
             "HOF with unconstrained param should NOT get backward-specialized with concrete types");
 
@@ -744,7 +1049,7 @@ mod type_inference_tests {
         let original = ir.functions.values()
             .find(|f| f.params.len() == 2 && !f.is_entry_point() && !ir.clone_origins.contains_key(&f.id))
             .expect("Couldn't find original function");
-        assert_eq!(original.params[0].ty, Type::Any);
+        assert_eq!(original.params[0].ty(), &Type::Any);
     }
 
     #[test]
@@ -763,7 +1068,7 @@ mod type_inference_tests {
         let clones: Vec<_> = ir.functions.values()
             .filter(|f| f.params.len() == 2 && !f.is_entry_point()
                 && ir.clone_origins.contains_key(&f.id)
-                && f.params[0].ty == Type::Int && f.params[1].ty == Type::Int)
+                && f.params[0].ty() == &Type::Int && f.params[1].ty() == &Type::Int)
             .collect();
 
         assert_eq!(clones.len(), 1,
@@ -788,7 +1093,7 @@ mod type_inference_tests {
         // No function should have Bottom params
         for (id, f) in &ir.functions {
             for (i, p) in f.params.iter().enumerate() {
-                assert_ne!(p.ty, Type::Bottom,
+                assert_ne!(p.ty(), &Type::Bottom,
                     "Function {} param {} has Bottom type — should never happen", id, i);
             }
         }

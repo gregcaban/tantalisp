@@ -259,12 +259,24 @@ fn cmd_run(
                 skipped: false,
             });
 
+            // A gate-failed benchmark records the *failure* (name, what it
+            // produced, what was expected) but no timings: it did not run the
+            // workload the name claims, so its samples would sit in history
+            // looking like a data point. Found the hard way on 2026-07-29,
+            // when a broken `println` made sumf report 1.08ms alongside
+            // "FAILED (got None)" and the trend table charted the 1.08ms.
+            let (warmup_ns, iters_ns) = if ok {
+                (parsed.warmup_ns, parsed.iters_ns)
+            } else {
+                (Vec::new(), Vec::new())
+            };
+
             bench_results.push(results::BenchmarkResult {
                 name: b.toml.name.clone(),
                 impl_name: spec.name.to_string(),
                 params: results::BenchParams { warmup, iters },
-                warmup_ns: parsed.warmup_ns,
-                iters_ns: parsed.iters_ns,
+                warmup_ns,
+                iters_ns,
                 result: parsed.result,
                 expected: b.toml.expected.clone(),
                 ok,
@@ -316,7 +328,7 @@ fn print_geomean_summary(bench_results: &[results::BenchmarkResult], impl_specs:
     let tantalisp_mins: std::collections::HashMap<&str, i64> = bench_results
         .iter()
         .filter(|b| b.impl_name == "tantalisp" && b.ok)
-        .filter_map(|b| stats::compute(&b.iters_ns).map(|s| (b.name.as_str(), s.min)))
+        .filter_map(|b| stats::compute(b.samples()).map(|s| (b.name.as_str(), s.min)))
         .collect();
 
     if tantalisp_mins.is_empty() {
@@ -333,7 +345,7 @@ fn print_geomean_summary(bench_results: &[results::BenchmarkResult], impl_specs:
             .iter()
             .filter(|b| b.impl_name == spec.name && b.ok)
             .filter_map(|b| {
-                let rival_min = stats::compute(&b.iters_ns)?.min;
+                let rival_min = stats::compute(b.samples())?.min;
                 let tanta_min = *tantalisp_mins.get(b.name.as_str())?;
                 if rival_min <= 0 {
                     return None;

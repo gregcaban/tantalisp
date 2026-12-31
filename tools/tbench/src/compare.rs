@@ -122,11 +122,11 @@ pub fn diff(a: &ResultsFile, b: &ResultsFile) -> (Vec<Row>, Vec<String>, Vec<Str
             continue;
         };
         let (Some(old_range), Some(new_range)) =
-            (stats::range(&ra.iters_ns), stats::range(&rb.iters_ns))
+            (stats::range(ra.samples()), stats::range(rb.samples()))
         else {
             continue;
         };
-        let (Some(os), Some(ns)) = (stats::compute(&ra.iters_ns), stats::compute(&rb.iters_ns))
+        let (Some(os), Some(ns)) = (stats::compute(ra.samples()), stats::compute(rb.samples()))
         else {
             continue;
         };
