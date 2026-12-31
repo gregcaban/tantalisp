@@ -1,0 +1,7 @@
+name = "respec"
+tags = ["micro"]
+expected = "(2000 2000.0)"
+warmup = 5
+iters = 10
+timeout_secs = 120
+status = "ok"

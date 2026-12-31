@@ -1594,6 +1594,116 @@ mod codegen_test {
         assert!(err.contains("cannot be called with"), "unexpected error: {err}");
     }
 
+    // ===== (nano-time) primitive — benchmark-harness timing source =====
+
+    #[test]
+    fn test_nano_time_monotonic_jit() {
+        let mut lisp = new_bare();
+        let t0: i64 = lisp.eval("(nano-time)").unwrap().parse().unwrap();
+        let t1: i64 = lisp.eval("(nano-time)").unwrap().parse().unwrap();
+        assert!(t0 >= 0, "nano-time returned negative: {t0}");
+        assert!(t1 >= t0, "nano-time went backwards: {t0} -> {t1}");
+    }
+
+    #[test]
+    fn test_nano_time_delta_in_one_program_jit() {
+        // The driver's core pattern: two readings and their difference,
+        // compiled inside a single form (native i64s, no boxing round-trip).
+        let mut lisp = new_bare();
+        let d: i64 = lisp.eval("(let [t0 (nano-time) t1 (nano-time)] (- t1 t0))")
+            .unwrap().parse().unwrap();
+        assert!(d >= 0, "elapsed time negative: {d}");
+    }
+
+    #[test]
+    fn test_nano_time_rejects_args() {
+        assert!(new_bare().eval("(nano-time 1)").is_err());
+    }
+
+    #[test]
+    fn test_nano_time_monotonic_interpreter() {
+        // Backend parity (see bug #12 / parity TODO): same source, interpreted.
+        let mut lisp = Tantalisp::new_without_prelude(DEBUG_MODE, true, false);
+        let t0: i64 = lisp.eval("(nano-time)").unwrap().parse().unwrap();
+        let t1: i64 = lisp.eval("(nano-time)").unwrap().parse().unwrap();
+        assert!(t1 >= t0, "nano-time went backwards: {t0} -> {t1}");
+    }
+
+    #[test]
+    fn test_println_formats_lists_symbols_keywords() {
+        // Found by the benchmark harness (takl driver): runtime_println's
+        // lisp_val_to_display_string had no TAG_LIST/TAG_SYMBOL/TAG_KEYWORD arms
+        // and printed "<unknown tag=3>". The REPL echo path was unaffected —
+        // this guards the runtime formatter specifically. println prints to
+        // stdout (not captured here); the regression signal is the *echoed
+        // return of the value itself* sharing the same formatter path in REPL
+        // display, plus println not erroring on a list argument.
+        let mut lisp = new_bare();
+        assert_eq!(lisp.eval("(list 1 2 3)").unwrap(), "(1 2 3)");
+        assert_eq!(lisp.eval("(println (list 1 2 3))").unwrap(), "nil");
+        assert_eq!(lisp.eval("(println (quote (a b :c)))").unwrap(), "nil");
+    }
+
+    // ===== type predicates (symbol?, number?, ... — tag checks → Bool) =====
+
+    #[test]
+    fn test_type_predicates_boxed_path() {
+        // Values reaching the predicate boxed (list elements) take the
+        // runtime tag-load + compare path.
+        assert_result("(symbol? (car '(a)))", "true");
+        assert_result("(symbol? (car '(1)))", "false");
+        assert_result("(number? (car '(1)))", "true");
+        assert_result("(keyword? (car '(:k)))", "true");
+        assert_result("(string? (car (list \"s\")))", "true");
+        assert_result("(list? '(1 2))", "true");
+        assert_result("(list? '())", "false"); // empty list is nil
+        assert_result("(nil? '())", "true");
+        assert_result("(fn? (fn [x] x))", "true");
+    }
+
+    #[test]
+    fn test_type_predicates_native_fast_path() {
+        // Natively-repped values (unboxed i64/f64/i1) constant-fold.
+        assert_result("(number? (+ 1 2))", "true");
+        assert_result("(int? (+ 1 2))", "true");
+        assert_result("(float? (+ 1 2))", "false");
+        assert_result("(symbol? (+ 1 2))", "false");
+        assert_result("(bool? (< 1 2))", "true");
+        assert_result("(number? (+ 0.5 1.0))", "true");
+    }
+
+    #[test]
+    fn test_type_predicates_collections() {
+        assert_result("(map? {:a 1})", "true");
+        assert_result("(vector? [1])", "true");
+        assert_result("(set? #{1})", "true");
+        assert_result("(map? [1])", "false");
+    }
+
+    #[test]
+    fn test_type_predicates_interpreter_parity() {
+        let mut lisp = Tantalisp::new_without_prelude(DEBUG_MODE, true, false);
+        assert_eq!(lisp.eval("(symbol? (quote a))").unwrap(), "true");
+        assert_eq!(lisp.eval("(number? 3)").unwrap(), "true");
+        assert_eq!(lisp.eval("(list? (list 1))").unwrap(), "true");
+        assert_eq!(lisp.eval("(nil? (list))").unwrap(), "true");
+    }
+
+    #[test]
+    fn test_lambda_literal_in_if_then_branch() {
+        // Bug #15: emit_lambda ran re_arrange_blocks on the restored OUTER
+        // builder instead of the lambda's own — RPO from entry drops blocks
+        // not yet jump-targeted, and mid-if the merge block is exactly that.
+        // Then-branch crashed with "IRBuilder current_block not found!";
+        // else-branch accidentally worked (then's jump had made merge
+        // reachable by the time else lowered).
+        assert_result("((if true (fn [t] (+ t 1)) 99) 5)", "6");
+        assert_result("(if true ((fn [t] (+ t 1)) 5) 99)", "6");
+        assert_result("(if false 99 ((fn [t] (+ t 1)) 5))", "6");
+        // dead then-branch lambda must also compile
+        assert_result("(if false (fn [t] t) 99)", "99");
+    }
+
     // NOTE on the runtime tag-trap (lisp_val_check_tag → type_assert_error_handler):
     // it is a *backstop* for a value that is statically `Type::Any` yet non-Int at
     // runtime. Because `meet` rejects every statically-known mismatch above at

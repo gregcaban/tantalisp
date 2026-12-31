@@ -5,7 +5,7 @@ use std::{
 
 use crate::{
     Backend, Tantalisp, codegen::runtime::{
-        self, DispatchCache, JitCompilerHandle, TAG_FLOAT, TAG_KEYWORD, TAG_LIST, TAG_SYMBOL, alloc_closure, alloc_cons_cell, alloc_lisp_val, alloc_string, lisp_val_decref, lisp_val_incref, lisp_val_print_refcount, runtime_equals, runtime_get_var, runtime_list_concat, runtime_lookup_fn, runtime_map_assoc, runtime_map_contains, runtime_map_dissoc, runtime_map_get, runtime_map_keys, runtime_map_len, runtime_map_merge, runtime_map_new, runtime_map_vals, runtime_poly_assoc, runtime_poly_conj, runtime_poly_contains, runtime_poly_count, runtime_poly_empty_q, runtime_poly_first, runtime_poly_get, runtime_poly_nth, runtime_poly_rest, runtime_poly_seq, runtime_println, runtime_register_fn, runtime_require, runtime_set_add, runtime_set_contains, runtime_set_difference, runtime_set_intersection, runtime_set_len, runtime_set_new, runtime_set_remove, runtime_set_union, runtime_set_var, runtime_specialize_and_call, runtime_vector_get, runtime_vector_len, runtime_vector_new, runtime_vector_push, runtime_vector_set, type_assert_error_handler, value_not_a_function_error_handler
+        self, DispatchCache, JitCompilerHandle, TAG_FLOAT, TAG_KEYWORD, TAG_LIST, TAG_SYMBOL, alloc_closure, alloc_cons_cell, alloc_lisp_val, alloc_string, lisp_val_decref, lisp_val_incref, lisp_val_print_refcount, runtime_equals, runtime_get_var, runtime_list_concat, runtime_lookup_fn, runtime_map_assoc, runtime_map_contains, runtime_map_dissoc, runtime_map_get, runtime_map_keys, runtime_map_len, runtime_map_merge, runtime_map_new, runtime_map_vals, runtime_poly_assoc, runtime_poly_conj, runtime_poly_contains, runtime_poly_count, runtime_poly_empty_q, runtime_poly_first, runtime_poly_get, runtime_poly_nth, runtime_poly_rest, runtime_poly_seq, runtime_nano_time, runtime_println, runtime_register_fn, runtime_require, runtime_set_add, runtime_set_contains, runtime_set_difference, runtime_set_intersection, runtime_set_len, runtime_set_new, runtime_set_remove, runtime_set_union, runtime_set_var, runtime_specialize_and_call, runtime_vector_get, runtime_vector_len, runtime_vector_new, runtime_vector_push, runtime_vector_set, type_assert_error_handler, value_not_a_function_error_handler
     }, ir::{
         abstract_interpreter::AbstractInterpreter, instructions::{self, CompilationState, Function, Instruction, Terminator}, ir_types::{BlockId, Constant, FunctionId, FunctionSpecializationInterner, Operator, Rep, SpecAbi, SpecializationKey, SsaId, SymbolId, Type::self, TypedValue}, lower_to_ir, ref_count_optimizer::RefCountOptimizer, type_applicator::{CoerceAction, TypeApplicator, coerce}
     }, parser::SExpr
@@ -13,7 +13,7 @@ use crate::{
 use crate::ir::namespaces::Namespaces;
 use anyhow::{Result, anyhow, bail};
 use inkwell::{
-    AddressSpace, FloatPredicate, IntPredicate, basic_block::BasicBlock, builder::Builder, context::Context, execution_engine::{ExecutionEngine, JitFunction}, module::Module, types::{BasicMetadataTypeEnum, BasicTypeEnum, FunctionType, PointerType, StructType}, values::{BasicMetadataValueEnum, BasicValue, BasicValueEnum, FloatValue, FunctionValue, InstructionValue, IntValue, PhiValue, PointerValue}
+    AddressSpace, FloatPredicate, IntPredicate, basic_block::BasicBlock, builder::Builder, context::Context, execution_engine::{ExecutionEngine, JitFunction}, module::Module, passes::PassBuilderOptions, targets::{CodeModel, InitializationConfig, RelocMode, Target, TargetMachine}, types::{BasicMetadataTypeEnum, BasicTypeEnum, FunctionType, PointerType, StructType}, values::{BasicMetadataValueEnum, BasicValue, BasicValueEnum, FloatValue, FunctionValue, InstructionValue, IntValue, PhiValue, PointerValue}
 };
 
 #[cfg(target_pointer_width = "64")]
@@ -68,6 +68,9 @@ pub struct CodeGen<'ctx> {
     ctx: &'ctx Context,
     module: Module<'ctx>,
     builder: Builder<'ctx>,
+    // Middle-end pass target — LLVM runs no IR passes without one (the engine's
+    // OptimizationLevel only tunes backend codegen).
+    target_machine: TargetMachine,
 
     //the boxed type LispVal
     lisp_val_type: StructType<'ctx>,
@@ -99,6 +102,7 @@ pub struct CodeGen<'ctx> {
 
     // I/O runtime FFI
     runtime_println_fn: FunctionValue<'ctx>,
+    runtime_nano_time_fn: FunctionValue<'ctx>,
 
     // runtime equals
     runtime_equals_fn: FunctionValue<'ctx>,
@@ -479,6 +483,34 @@ impl<'ctx> CodeGen<'ctx> {
         let module = ctx.create_module("tantalisp_main");
         let builder = ctx.create_builder();
 
+        // TargetMachine for the middle-end pass pipeline (run_passes needs one).
+        // Failure here means the JIT couldn't work at all, so expect() is fine.
+        Target::initialize_native(&InitializationConfig::default())
+            .expect("failed to initialize native LLVM target");
+        let triple = TargetMachine::get_default_triple();
+        let target_machine = Target::from_triple(&triple)
+            .expect("failed to resolve native target triple")
+            .create_target_machine(
+                &triple,
+                &TargetMachine::get_host_cpu_name().to_string(),
+                &TargetMachine::get_host_cpu_features().to_string(),
+                inkwell::OptimizationLevel::Aggressive,
+                RelocMode::Default,
+                CodeModel::JITDefault,
+            )
+            .expect("failed to create native target machine");
+
+        // Stamp the module with the real target triple + datalayout. Without
+        // this the module has NO datalayout, and any pass that computes type
+        // layouts (instcombine's GEP→byte-offset canonicalization, notably)
+        // uses default struct layout — LispValLayout's i64 data field lands at
+        // offset 4 instead of the ABI-correct 8, disagreeing with the Rust
+        // #[repr(C)] structs in runtime.rs → miscompile/segfault (bug #13).
+        // The execution engine used to stamp this implicitly, but only at
+        // engine creation — too late for the pass pipeline, which runs first.
+        module.set_triple(&triple);
+        module.set_data_layout(&target_machine.get_target_data().get_data_layout());
+
         // Ptr type
         let ptr_type = ctx.ptr_type(AddressSpace::default());
 
@@ -599,6 +631,10 @@ impl<'ctx> CodeGen<'ctx> {
         let runtime_println_fn = module.add_function("runtime_println",
             ptr_type.fn_type(&[ptr_type.into()], false), None);
 
+        // runtime_nano_time() -> i64 — monotonic clock for (nano-time)
+        let runtime_nano_time_fn = module.add_function("runtime_nano_time",
+            ctx.i64_type().fn_type(&[], false), None);
+
         // require function declaration
         let runtime_require_fn = module.add_function("runtime_require",
             ptr_type.fn_type(&[ptr_type.into(), ptr_type.into()], false), None);
@@ -699,6 +735,7 @@ impl<'ctx> CodeGen<'ctx> {
             value_not_a_function_error_handler_fn,
             type_assert_error_handler_fn,
             runtime_println_fn,
+            runtime_nano_time_fn,
             runtime_equals_fn,
             runtime_require_fn,
             runtime_list_concat_fn,
@@ -734,6 +771,7 @@ impl<'ctx> CodeGen<'ctx> {
             runtime_poly_assoc_fn,
             runtime_poly_contains_fn,
             runtime_poly_empty_q_fn,
+            target_machine,
             current_function: None,
             current_block_id: None,
             runtime_env: Box::into_raw(Box::new(Vec::new())),
@@ -758,6 +796,25 @@ impl<'ctx> CodeGen<'ctx> {
     fn create_execution_engine_for_repl(&mut self) -> Result<&ExecutionEngine<'ctx>> {
         // Clone the module so the original isn't consumed
         let module_clone = self.module.clone();
+
+        // Middle-end IR passes. Without this NOTHING optimizes our IR — the
+        // engine's OptimizationLevel below is backend-only. simplifycfg first:
+        // our if-emission always merges through a phi block, so calls are never
+        // in literal tail position until the CFG is normalized; tailcallelim
+        // then turns direct recursive tail calls (div2/sum shape) into loops.
+        // Run on the clone: the source module stays as emitted (debug dumps
+        // show honest pre-pass IR, and repeated optimization can't compound).
+        // TANTALISP_LLVM_PASSES overrides the pipeline (new-PM syntax, e.g.
+        // "default<O1>") — for benchmarking pass configurations without a
+        // rebuild. The default is the measured sweet spot; see
+        // proposals/benchmark-driven-optimization.md.
+        let pipeline = match std::env::var("TANTALISP_LLVM_PASSES") {
+            Ok(p) if !p.trim().is_empty() => p,
+            _ => "function(simplifycfg,instcombine,tailcallelim)".to_string(),
+        };
+        module_clone
+            .run_passes(&pipeline, &self.target_machine, PassBuilderOptions::create())
+            .map_err(|e| anyhow!("LLVM pass pipeline '{}' failed: {}", pipeline, e))?;
 
         // Create execution engine from the clone
         let engine = module_clone
@@ -797,6 +854,7 @@ impl<'ctx> CodeGen<'ctx> {
 
         // I/O FFI
         engine.add_global_mapping(&self.runtime_println_fn, runtime_println as *const () as usize);
+        engine.add_global_mapping(&self.runtime_nano_time_fn, runtime_nano_time as *const () as usize);
 
         // runtime_equals
         engine.add_global_mapping(&self.runtime_equals_fn, runtime_equals as *const () as usize);
@@ -1616,6 +1674,48 @@ impl<'ctx> CodeGen<'ctx> {
         Ok(false)
     }
 
+    /// Type predicates (symbol?, number?, ...): true iff the value's runtime
+    /// tag is one of `tags`. Natively-repped values carry their type in the
+    /// LLVM value kind, so the answer is a compile-time constant: i1 = Bool,
+    /// wider ints = Int, floats = Float. Boxed values get a tag load + compare
+    /// (or-chain for multi-tag predicates like number?).
+    fn emit_type_pred(&mut self, ssa: &SsaId, tags: &[u8]) -> Result<BasicValueEnum<'ctx>> {
+        let (_, _, val) = self.lookup_ssa_id_with_type(ssa)?;
+        let val = *val;
+        let bool_ty = self.ctx.bool_type();
+
+        if val.is_int_value() {
+            let native_tag = if val.into_int_value().get_type().get_bit_width() == 1 {
+                TAG_BOOL
+            } else {
+                TAG_INT
+            };
+            return Ok(bool_ty.const_int(tags.contains(&native_tag) as u64, false).into());
+        }
+        if val.is_float_value() {
+            return Ok(bool_ty.const_int(tags.contains(&TAG_FLOAT) as u64, false).into());
+        }
+
+        let ptr = val.into_pointer_value();
+        let tag = self.lisp_val_tag(ptr)?;
+        let mut acc = self.builder.build_int_compare(
+            IntPredicate::EQ,
+            tag,
+            self.ctx.i8_type().const_int(tags[0] as u64, false),
+            "tag_pred",
+        )?;
+        for t in &tags[1..] {
+            let cmp = self.builder.build_int_compare(
+                IntPredicate::EQ,
+                tag,
+                self.ctx.i8_type().const_int(*t as u64, false),
+                "tag_pred_alt",
+            )?;
+            acc = self.builder.build_or(acc, cmp, "tag_pred_or")?;
+        }
+        Ok(acc.into())
+    }
+
     fn emit_equals(&mut self, args: &[SsaId], negate: bool) -> Result<BasicValueEnum<'ctx>> {
         let (ty0, _, _) = self.lookup_ssa_id_with_type(&args[0])?;
         let (ty1, _, _) = self.lookup_ssa_id_with_type(&args[1])?;
@@ -1743,6 +1843,24 @@ impl<'ctx> CodeGen<'ctx> {
                     }
                     _ => bail!("println expects 1 argument"),
                 }
+            },
+            Operator::IsSymbol => self.emit_type_pred(&args[0], &[TAG_SYMBOL]),
+            Operator::IsKeyword => self.emit_type_pred(&args[0], &[TAG_KEYWORD]),
+            Operator::IsString => self.emit_type_pred(&args[0], &[TAG_STRING]),
+            Operator::IsList => self.emit_type_pred(&args[0], &[TAG_LIST]),
+            Operator::IsNil => self.emit_type_pred(&args[0], &[TAG_NIL]),
+            Operator::IsNumber => self.emit_type_pred(&args[0], &[TAG_INT, TAG_FLOAT]),
+            Operator::IsInt => self.emit_type_pred(&args[0], &[TAG_INT]),
+            Operator::IsFloat => self.emit_type_pred(&args[0], &[TAG_FLOAT]),
+            Operator::IsBool => self.emit_type_pred(&args[0], &[TAG_BOOL]),
+            Operator::IsFn => self.emit_type_pred(&args[0], &[TAG_LAMBDA]),
+            Operator::IsMap => self.emit_type_pred(&args[0], &[TAG_MAP]),
+            Operator::IsVector => self.emit_type_pred(&args[0], &[TAG_VECTOR]),
+            Operator::IsSet => self.emit_type_pred(&args[0], &[TAG_SET]),
+            Operator::NanoTime => {
+                if !args.is_empty() { bail!("nano-time expects no arguments"); }
+                Ok(self.builder.build_call(self.runtime_nano_time_fn, &[], "nano_time")?
+                    .try_as_basic_value().left().ok_or(anyhow!("runtime_nano_time returned void"))?)
             },
             Operator::Require => {
                 match args {

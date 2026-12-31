@@ -575,8 +575,25 @@ pub enum Operator {
         EmptyQ,      // empty?: is collection empty → Bool
         Seq,         // seq: collection → list (or nil if empty)
         Nth,         // nth: by index (list + vector only)
+        // Type predicates — one runtime tag check (or a compile-time constant
+        // for natively-repped values) → Bool
+        IsSymbol,
+        IsKeyword,
+        IsString,
+        IsList,
+        IsNil,
+        IsNumber,
+        IsInt,
+        IsFloat,
+        IsBool,
+        IsFn,
+        IsMap,
+        IsVector,
+        IsSet,
         // I/O
         Println,
+        // Monotonic clock in nanoseconds (benchmarking/timing)
+        NanoTime,
         // require ns
         Require,
 }
@@ -625,7 +642,10 @@ impl Operator {
             Conj => vec![Type::Any, Type::Any],
             Get | ContainsQ | Nth => vec![Type::Any, Type::Any],
             Assoc => vec![Type::Any, Type::Any, Type::Any],
+            IsSymbol | IsKeyword | IsString | IsList | IsNil | IsNumber | IsInt
+            | IsFloat | IsBool | IsFn | IsMap | IsVector | IsSet => vec![Type::Any],
             Println => vec![Type::Any],
+            NanoTime => vec![],
             Require => vec![Type::Any],
         }
     }
@@ -660,8 +680,23 @@ impl Operator {
             "assoc" => Some(Operator::Assoc),
             "contains?" => Some(Operator::ContainsQ),
             "empty?" => Some(Operator::EmptyQ),
+            // Type predicates
+            "symbol?" => Some(Operator::IsSymbol),
+            "keyword?" => Some(Operator::IsKeyword),
+            "string?" => Some(Operator::IsString),
+            "list?" => Some(Operator::IsList),
+            "nil?" => Some(Operator::IsNil),
+            "number?" => Some(Operator::IsNumber),
+            "int?" => Some(Operator::IsInt),
+            "float?" => Some(Operator::IsFloat),
+            "bool?" => Some(Operator::IsBool),
+            "fn?" => Some(Operator::IsFn),
+            "map?" => Some(Operator::IsMap),
+            "vector?" => Some(Operator::IsVector),
+            "set?" => Some(Operator::IsSet),
             // I/O
             "println" => Some(Operator::Println),
+            "nano-time" => Some(Operator::NanoTime),
             // require ns
             "require" => Some(Operator::Require),
             // Collection constructors (list/cons already matched above)
@@ -758,7 +793,10 @@ impl Operator {
                 Some(Type::Map) => Type::Map,
                 _ => Type::Any,
             },
+            IsSymbol | IsKeyword | IsString | IsList | IsNil | IsNumber | IsInt
+            | IsFloat | IsBool | IsFn | IsMap | IsVector | IsSet => Type::Bool,
             Println => Type::Any, // returns nil
+            NanoTime => Type::Int,
             Require => Type::Any, // returns nil
         }
     }

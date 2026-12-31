@@ -1,0 +1,5 @@
+;; sumf — float/numeric-tower specialization path (M2/M3 tag-typed dispatch).
+;; reduce + 0.0 over a range forces the + PrimOp to specialize against the
+;; Float accumulator on every step, exercising the same machinery verified by
+;; the `(reduce + 0.0 (list 1.5 2.5))` => 4.0 landmark in the M2/M3 handoff.
+(def main (fn [] (reduce + 0.0 (range 8000))))

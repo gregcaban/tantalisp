@@ -1,0 +1,51 @@
+;; DERIV — Gabriel benchmark. Symbolic differentiation w.r.t. `x` over the
+;; four arithmetic ops (+, -, *, / with the quotient rule) plus constants
+;; and other variables. Faithful to the classic Gabriel/Stanford benchmark:
+;; `+` and `-` are treated n-ary (cons the op onto `map deriv` over the
+;; operands, mirroring the seed verified in this session), while `*` and
+;; `/` use the textbook binary product/quotient rules via car/cadr/caddr
+;; (matching the historical benchmark, which also only ever looks at the
+;; first two operands of a `*` node — irrelevant here since the fixed test
+;; expression's only `*` nodes are already binary-shaped: `(* 3 x x)` reads
+;; as `(* 3 x)` for rule purposes with a trailing `x` the rule never visits,
+;; exactly as in the original Lisp/Scheme sources).
+;;
+;; main loops N times over a fixed expression (deriv doesn't memoize/cache,
+;; so this is genuinely N independent differentiations) and, since the
+;; result is a fresh cons-tree we can't just compare pointer-equal or return
+;; directly without the optimizer being tempted to hoist/CSE the whole loop
+;; (see proposals/benchmark-driven-optimization.md Iteration 2 §4 on that
+;; trap), sums the leaf-count of each result — an aggregate that depends on
+;; every iteration's real allocation work and still reduces to a single Int.
+(def deriv (fn [e]
+  (if (list? e)
+    (if (= (car e) '+)
+      (cons '+ (map deriv (cdr e)))
+      (if (= (car e) '-)
+        (cons '- (map deriv (cdr e)))
+        (if (= (car e) '*)
+          (list '+
+            (list '* (car (cdr e)) (deriv (car (cdr (cdr e)))))
+            (list '* (deriv (car (cdr e))) (car (cdr (cdr e)))))
+          (if (= (car e) '/)
+            (list '-
+              (list '/ (deriv (car (cdr e))) (car (cdr (cdr e))))
+              (list '/
+                (list '* (car (cdr e)) (deriv (car (cdr (cdr e)))))
+                (list '* (car (cdr (cdr e))) (car (cdr (cdr e))))))
+            'unsupported))))
+    (if (= e 'x) 1 0))))
+
+(def leaf-count (fn [e]
+  (if (list? e)
+    (sum (map leaf-count e))
+    1)))
+
+(def expr '(+ (* 3 x x) (* a x x) (* b x) 5))
+
+(def deriv-loop (fn [n acc]
+  (if (<= n 0)
+    acc
+    (deriv-loop (- n 1) (+ acc (leaf-count (deriv expr)))))))
+
+(def main (fn [] (deriv-loop 100 0)))

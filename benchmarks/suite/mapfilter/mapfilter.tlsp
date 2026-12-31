@@ -1,0 +1,16 @@
+;; mapfilter — HOF pipeline over lists, exercising specialization through
+;; indirect calls (map/filter dispatch via function-pointer args, prelude sum
+;; as the fold). Uses fn-literal wrappers for the map/filter callbacks rather
+;; than passing the bare `+`/`>` operators as values — see note below.
+;;
+;; Note (2026-07-23): passing the bare builtin `+` directly to `map` (i.e.
+;; `(map + lst)`) did NOT crash on this build — it silently applies `+` as a
+;; unary identity function to each element (since `+` with one arg returns
+;; that arg), so `(map + xs)` computes something different from
+;; `(map (fn [a] (+ a 1)) xs)` rather than erroring. Kept the explicit wrapper
+;; here since it's the intended workload (increment, not identity) — CLAUDE.md
+;; bug #5 ("builtin operators not first-class") is about this gap, but it did
+;; not manifest as a hard failure in this test.
+(def inc1 (fn [a] (+ a 1)))
+(def big (fn [x] (> x 1250)))
+(def main (fn [] (sum (map inc1 (filter big (range 5000))))))

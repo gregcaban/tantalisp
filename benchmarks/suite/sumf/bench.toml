@@ -1,0 +1,7 @@
+name = "sumf"
+tags = ["micro"]
+expected = "31996000.0"
+warmup = 3
+iters = 10
+timeout_secs = 120
+status = "ok"

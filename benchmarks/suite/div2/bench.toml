@@ -1,0 +1,10 @@
+name = "div2"
+tags = ["gabriel"]
+expected = "500000"
+warmup = 3
+iters = 10
+timeout_secs = 120
+status = "ok"
+# NOTE: still no TCO (see CLAUDE.md). 1000000 no longer overflows only because
+# codegen_v2 frames got leaner; deeper recursion (e.g. 100000000) still
+# overflows the stack. This param is not a faithful stress test for TCO.
