@@ -4,16 +4,16 @@ use std::{
 };
 
 use crate::{
-    Backend, Tantalisp, codegen::runtime::{
-        self, DispatchCache, JitCompilerHandle, TAG_FLOAT, TAG_KEYWORD, TAG_LIST, TAG_RECORD, TAG_SYMBOL, alloc_closure, alloc_cons_cell, alloc_lisp_val, alloc_string, lisp_val_decref, lisp_val_incref, lisp_val_print_refcount, runtime_equals, runtime_get_var, runtime_list_concat, runtime_lookup_fn, runtime_map_assoc, runtime_map_contains, runtime_map_dissoc, runtime_map_get, runtime_map_keys, runtime_map_len, runtime_map_merge, runtime_map_new, runtime_map_vals, runtime_nano_time, runtime_poly_assoc, runtime_poly_conj, runtime_poly_contains, runtime_poly_count, runtime_poly_empty_q, runtime_poly_first, runtime_poly_get, runtime_poly_nth, runtime_poly_rest, runtime_poly_seq, runtime_println, runtime_register_fn, runtime_str, runtime_require, runtime_set_add, runtime_set_contains, runtime_set_difference, runtime_set_intersection, runtime_set_len, runtime_set_new, runtime_set_remove, runtime_set_union, runtime_set_var, runtime_specialize_and_call, runtime_vector_get, runtime_vector_len, runtime_vector_new, runtime_vector_push, runtime_vector_set, type_assert_error_handler, value_not_a_function_error_handler
-    }, ir::{
+    Backend, Tantalisp, codegen::{orc_jit::LLJit, runtime::{
+        self, DispatchCache, JitCompilerHandle, TAG_FLOAT, TAG_KEYWORD, TAG_LIST, TAG_RECORD, TAG_SYMBOL, alloc_closure, alloc_cons_cell, alloc_lisp_val, alloc_string, lisp_val_decref, lisp_val_incref, lisp_val_print_refcount, runtime_equals, runtime_get_var, runtime_list_concat, runtime_lookup_fn, runtime_map_assoc, runtime_map_contains, runtime_map_dissoc, runtime_map_get, runtime_map_keys, runtime_map_len, runtime_map_merge, runtime_map_new, runtime_map_vals, runtime_nano_time, runtime_poly_assoc, runtime_poly_conj, runtime_poly_contains, runtime_poly_count, runtime_poly_empty_q, runtime_poly_first, runtime_poly_get, runtime_poly_nth, runtime_poly_rest, runtime_poly_seq, runtime_println, runtime_register_fn, runtime_require, runtime_set_add, runtime_set_contains, runtime_set_difference, runtime_set_intersection, runtime_set_len, runtime_set_new, runtime_set_remove, runtime_set_union, runtime_set_var, runtime_specialize_and_call, runtime_str, runtime_vector_get, runtime_vector_len, runtime_vector_new, runtime_vector_push, runtime_vector_set, type_assert_error_handler, value_not_a_function_error_handler
+    }}, ir::{
         abstract_interpreter::AbstractInterpreter, compilation_state::{CompilationState, SpecKey}, instructions::{self, Function, Instruction, Terminator}, ir_types::{BlockId, Constant, FunctionId, FunctionSpecializationInterner, Operator, Rep, SpecAbi, SpecializationKey, SsaId, SymbolId, Type, TypeId as IrTypeId, TypeRep, TypedValue}, lower_to_ir, ref_count_optimizer::RefCountOptimizer, type_applicator::{CoerceAction, TypeApplicator, coerce}
     }, parser::SExpr
 };
 use crate::ir::namespaces::Namespaces;
 use anyhow::{Result, anyhow, bail};
 use inkwell::{
-    AddressSpace, FloatPredicate, IntPredicate, basic_block::BasicBlock, builder::Builder, context::Context, execution_engine::{ExecutionEngine, JitFunction}, module::Module, passes::PassBuilderOptions, targets::{CodeModel, InitializationConfig, RelocMode, Target, TargetMachine}, types::{BasicMetadataTypeEnum, BasicTypeEnum, FunctionType, PointerType, StructType}, values::{BasicMetadataValueEnum, BasicValue, BasicValueEnum, FloatValue, FunctionValue, InstructionValue, IntValue, PhiValue, PointerValue}
+    AddressSpace, FloatPredicate, IntPredicate, basic_block::BasicBlock, builder::Builder, context::Context, module::Module, passes::PassBuilderOptions, targets::{CodeModel, InitializationConfig, RelocMode, Target, TargetMachine}, types::{BasicMetadataTypeEnum, BasicTypeEnum, FunctionType, PointerType, StructType}, values::{BasicMetadataValueEnum, BasicValue, BasicValueEnum, FloatValue, FunctionValue, InstructionValue, IntValue, PhiValue, PointerValue}
 };
 
 #[cfg(target_pointer_width = "64")]
@@ -36,7 +36,7 @@ fn specialize_trampoline(
         // Split borrow: the specialization pipeline mutates the backend while
         // reading the method table (inference sites 1–3) from namespaces.
         let Tantalisp { namespaces, backend, .. } = t;
-        let Backend::Jit { codegen, cs } = backend else {
+        let Backend::Jit { codegen, cs, jit } = backend else {
             return std::ptr::null();
         };
         let arg_tags = std::slice::from_raw_parts(arg_tags_ptr, arg_count as usize);
@@ -48,7 +48,7 @@ fn specialize_trampoline(
         // panic, but a degraded session beats no session — and the batch
         // emitter has already kept the LLVM module itself consistent.
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            codegen.runtime_specialize(cs, namespaces, function_id, arg_tags)
+            codegen.runtime_specialize(jit, cs, namespaces, function_id, arg_tags)
         })).unwrap_or_else(|payload| {
             runtime::set_runtime_error(format!(
                 "internal compiler panic during runtime specialization of function {}: {}",
@@ -112,13 +112,13 @@ fn method_resolve_trampoline(
     unsafe {
         let t = &mut *(tantalisp_ptr as *mut Tantalisp);
         let Tantalisp { namespaces, backend, .. } = t;
-        let Backend::Jit { codegen, cs } = backend else {
+        let Backend::Jit { codegen, cs, jit } = backend else {
             return std::ptr::null();
         };
         let keys = std::slice::from_raw_parts(type_keys_ptr, arg_count as usize);
         // Same panic containment as specialize_trampoline — see there.
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            codegen.runtime_resolve_method(cs, namespaces, method_id, keys)
+            codegen.runtime_resolve_method(jit, cs, namespaces, method_id, keys)
         })).unwrap_or_else(|payload| {
             runtime::set_runtime_error(format!(
                 "internal compiler panic during method dispatch of method {}: {}",
@@ -128,26 +128,14 @@ fn method_resolve_trampoline(
     }
 }
 
-pub struct CodeGen<'ctx> {
-    ctx: &'ctx Context,
-    module: Module<'ctx>,
-    builder: Builder<'ctx>,
-    // Middle-end pass target — LLVM runs no IR passes without one (the engine's
-    // OptimizationLevel only tunes backend codegen).
-    target_machine: TargetMachine,
-
-    //the boxed type LispVal
-    lisp_val_type: StructType<'ctx>,
-
-    //Cons cell type for constructing lisp lists
-    cons_cell_type: StructType<'ctx>,
-
-    //Closure type
-    closure_val_type: StructType<'ctx>,
-
-    //Record type (deftype instances) — {type_id, field_count, fields[]}
-    record_val_type: StructType<'ctx>,
-    array_val_type: StructType<'ctx>,
+/// Declarations of runtime helper functions (alloc, refcount, collection FFI,
+/// polymorphic dispatch, error handlers). Extracted from `CodeGen` so a future
+/// ORC migration can re-declare these per-module (Phase B1) rather than once
+/// per whole-session module. None of these fn types reference the context-level
+/// opaque struct types (LispValLayout, ConsCellLayout, ClosureLayout,
+/// RecordLayout, ArrayLayout) — those stay context-owned in `CodeGen::new`
+/// because minting them twice produces a distinct "Name.0" type.
+pub(crate) struct RuntimeFns<'ctx> {
     runtime_array_new_fn: FunctionValue<'ctx>,
     runtime_array_from_values_fn: FunctionValue<'ctx>,
     runtime_array_get_fn: FunctionValue<'ctx>,
@@ -159,9 +147,6 @@ pub struct CodeGen<'ctx> {
     record_type_error_handler_fn: FunctionValue<'ctx>,
     runtime_record_type_id_fn: FunctionValue<'ctx>,
     match_no_variant_error_handler_fn: FunctionValue<'ctx>,
-
-    //handle to ptr_type, because it's used all over the place
-    ptr_type: PointerType<'ctx>,
 
     //necessary Runtime functions (alloc builtins, retain, release, lookups in global Env)
     alloc_lisp_val_fn: FunctionValue<'ctx>,
@@ -186,7 +171,7 @@ pub struct CodeGen<'ctx> {
     // runtime equals
     runtime_equals_fn: FunctionValue<'ctx>,
 
-    // runtime require 
+    // runtime require
     runtime_require_fn: FunctionValue<'ctx>,
     // Collection runtime FFI
     runtime_list_concat_fn: FunctionValue<'ctx>,
@@ -229,515 +214,16 @@ pub struct CodeGen<'ctx> {
     runtime_poly_empty_q_fn: FunctionValue<'ctx>,
 
     memcpy_fn: FunctionValue<'ctx>,
-    //track function parameters during lambda compilation
-    current_function: Option<FunctionValue<'ctx>>,
-    // IR block currently being emitted. Splitters (lisp_val_check_tag's tag trap,
-    // the indirect-call guard) re-point `basic_blocks[current_block_id]` to their
-    // terminal sub-block so successor Phis resolve to the block that actually
-    // branches out and where the value is defined.
-    current_block_id: Option<BlockId>,
-    // print debug info like LLVM IR
-    debug: bool,
 
-    // Runtime symbol table - use raw pointer for stable address
-    runtime_env: *mut Vec<*mut LispValLayout>,
-    // Runtime Function table (FunctionId -> FunctionPointer) lookup
-    function_table: *mut Vec<*const u8>,
-    // Dispatch cache for runtime specialization
-    dispatch_cache: *mut DispatchCache,
-    // Dynamic protocol dispatch cache (§9.3) — two-level type keys
-    method_dispatch_cache: *mut runtime::MethodDispatchCache,
     runtime_method_dispatch_fn: FunctionValue<'ctx>,
-    // Compiler handle for runtime specialization callbacks
-    compiler_handle: *mut JitCompilerHandle,
-    
-    // Mapping IR Ids to LLVM values
-    ssa_values: HashMap<SsaId, (TypeRep, BasicValueEnum<'ctx>)>,
-    basic_blocks: HashMap<BlockId, BasicBlock<'ctx>>,
-    functions: HashMap<SpecializationKey, FunctionValue<'ctx>>,
-    // Track which FunctionIds have been emitted to LLVM (for incremental compilation)
-    emitted_functions: HashSet<FunctionId>,
-
-    pending_phis: Vec<(PhiValue<'ctx>, Vec<(SsaId, BlockId)>)>,
-    function_interner: FunctionSpecializationInterner,
-
-    // Keep execution engines alive so JIT-compiled code remains valid
-    // Function pointers stored in runtime_env point to code in these engines
-    execution_engines: Vec<ExecutionEngine<'ctx>>,
 }
 
-/// Binary arithmetic op over two same-typed operands. `$get` is the operand
-/// accessor (`get_int_operand` / `get_float_operand`) that selects the int vs
-/// float path; `$llvm_op` is the matching builder method (`build_int_add`,
-/// `build_float_add`, …).
-macro_rules! emit_binop {
-    ($self:expr, $get:ident, $arg0:expr, $arg1:expr, $llvm_op:ident, $label:expr) => {{
-        let lhs = $self.$get($arg0)?;
-        let rhs = $self.$get($arg1)?;
-        Ok($self.builder.$llvm_op(lhs, rhs, $label)?.into())
-    }};
-}
-
-/// Comparison binop. `$get` selects the path, `$cmp` is the builder method
-/// (`build_int_compare` / `build_float_compare`), `$pred` its predicate — use an
-/// ordered `FloatPredicate::O*` for floats so a NaN operand yields false (IEEE).
-macro_rules! emit_cmp_binop {
-    ($self:expr, $get:ident, $arg0:expr, $arg1:expr, $cmp:ident, $pred:expr, $label:expr) => {{
-        let lhs = $self.$get($arg0)?;
-        let rhs = $self.$get($arg1)?;
-        Ok($self.builder.$cmp($pred, lhs, rhs, $label)?.into())
-    }};
-}
-
-/// Compile-time dispatch table for numeric binops. Each row maps an `Operator`
-/// to its int and float implementations; the macro expands every row into the
-/// unboxed-int and unboxed-float arms (float selected by `prim_op_is_float`).
-/// This is the single source of the operator→impl mapping — the seed of the
-/// Julia-style numeric method table. Add a numeric type by adding a column here.
-///   `arith` rows: (int builder, float builder, label base) — label gets `_int`/`_float`.
-///   `cmp`   rows: (IntPredicate, ordered FloatPredicate, label).
-macro_rules! numeric_binop {
-    ($self:expr, $op:expr, $args:expr,
-        arith { $($aop:ident => ($iop:ident, $fop:ident, $lbl:literal)),* $(,)? }
-        cmp   { $($cop:ident => ($ipred:expr, $fpred:expr, $clbl:literal)),* $(,)? }
-    ) => {
-        match $op {
-            $(
-                Operator::$aop if $self.prim_op_is_float($args)? =>
-                    emit_binop!($self, get_float_operand, $args[0], $args[1], $fop, concat!($lbl, "_float")),
-                Operator::$aop =>
-                    emit_binop!($self, get_int_operand, $args[0], $args[1], $iop, concat!($lbl, "_int")),
-            )*
-            $(
-                Operator::$cop if $self.prim_op_is_float($args)? =>
-                    emit_cmp_binop!($self, get_float_operand, $args[0], $args[1], build_float_compare, $fpred, $clbl),
-                Operator::$cop =>
-                    emit_cmp_binop!($self, get_int_operand, $args[0], $args[1], build_int_compare, $ipred, $clbl),
-            )*
-            other => unreachable!("emit_numeric_binop reached with non-numeric operator {other:?}"),
-        }
-    };
-}
-
-
-impl<'ctx> CodeGen<'ctx> {
-    pub fn repl_compile(&mut self, cs: &mut CompilationState, tantalisp_ptr: *mut std::ffi::c_void) -> Result<String> {
-
-        // A new eval line may define globals a previously-failed runtime
-        // specialization was missing — give those tag tuples a fresh attempt.
-        unsafe { (*self.dispatch_cache).purge_failures(); }
-        // Method dispatch is invalidated wholesale: an extend-type on this
-        // line can change what ANY cached (method, type-key) resolves to.
-        // Coarse but correct; refine to per-method purging if profiles care.
-        unsafe { (*self.method_dispatch_cache).clear(); }
-
-        // Delete old entry function from LLVM module and our tracking maps
-        if let Some(entry_fn) = cs.get_entry_fn() {
-            if let Some(llvm_fn) = self.module.get_function(&entry_fn.name) {
-                unsafe { llvm_fn.delete(); }
-            }
-            self.emitted_functions.remove(&entry_fn.id);
-        }
-
-        if self.debug {
-            println!("-------- SSA IR ----------");
-            println!("{}", cs.to_string());
-            println!("--------------------------\n");
-        }
-
-        let entry_fn_name = self.emit_ns(cs)?;
-
-
-        if self.debug {
-            println!("-------- LLVM IR ---------");
-            self.module.print_to_stderr();
-            println!("--------------------------");
-        }
-
-        let engine = self.create_execution_engine_for_repl()?;
-
-        unsafe {
-            type MainFunc = unsafe extern "C" fn() -> *mut LispValLayout;
-            let jit_function: JitFunction<MainFunc> = engine.get_function(&entry_fn_name)?;
-
-            // Guard restores the previous handle on drop (success, `?`, or panic).
-            let _handle_scope = self.setup_compiler_handle(tantalisp_ptr);
-            let lisp_val_ptr = jit_function.call();
-
-            if let Some(err) = runtime::take_runtime_error() {
-                bail!(err);
-            }
-            if lisp_val_ptr.is_null() {
-                bail!("JIT returned null pointer");
-            }
-            // TODO - how to print things if we can't depend on result always being a LispVal ?
-            lisp_val_to_string(lisp_val_ptr)
-            // Ok("TODO - Learn how to print results".to_string())
-            // let res = lisp_val_ptr ;
-            // Ok(format!("{}", res))
-        }
-    }
-
-    pub fn eval_to_sexpr(&mut self, cs: &mut CompilationState, ns: &mut Namespaces, expr: &SExpr, tantalisp_ptr: *mut std::ffi::c_void) -> Result<SExpr> {
-
-        lower_to_ir(
-                cs,
-                ns,
-            &[expr.clone()],
-            self.debug
-        )?;      
-
-        // Delete old entry function from LLVM module and our tracking maps
-        if let Some(entry_fn) = cs.get_entry_fn() {
-            if let Some(llvm_fn) = self.module.get_function(&entry_fn.name) {
-                unsafe { llvm_fn.delete(); }
-            }
-            self.emitted_functions.remove(&entry_fn.id);
-        }
-
-        if self.debug {
-            println!("-------- SSA IR ----------");
-            println!("{}", cs.to_string());
-            println!("--------------------------\n");
-        }
-
-        let entry_fn_name = self.emit_ns(cs)?;
-
-
-        if self.debug {
-            println!("-------- LLVM IR ---------");
-            self.module.print_to_stderr();
-            println!("--------------------------");
-        }
-
-        let engine = self.create_execution_engine_for_repl()?;
-
-        unsafe {
-            type MainFunc = unsafe extern "C" fn() -> *mut LispValLayout;
-            let jit_function: JitFunction<MainFunc> = engine.get_function(&entry_fn_name)?;
-
-            // Guard restores the previous handle on drop (success, `?`, or panic).
-            let _handle_scope = self.setup_compiler_handle(tantalisp_ptr);
-            let lisp_val_ptr = jit_function.call();
-
-            if let Some(err) = runtime::take_runtime_error() {
-                bail!(err);
-            }
-            if lisp_val_ptr.is_null() {
-                bail!("JIT returned null pointer");
-            }
-            lisp_val_to_sexpr(lisp_val_ptr)
-        }
-    }
-
-    fn lisp_val_tag_to_type(tag: u8) -> Result<Type> {
-        match tag {
-            TAG_INT => Ok(Type::Int),
-            TAG_FLOAT => Ok(Type::Float),
-            TAG_CHAR => Ok(Type::Char),
-            TAG_BOOL => Ok(Type::Bool),
-            TAG_STRING => Ok(Type::String),
-            TAG_NIL => Ok(Type::Nil),
-            TAG_LAMBDA => Ok(Type::Any),  //Ok(Type::Function { params: (), return_type: () }), Would be ideal, but how can we get function signature here?
-            TAG_LIST => Ok(Type::list_of_any()),
-            TAG_VECTOR => Ok(Type::vector_of_any()),
-            TAG_MAP => Ok(Type::map_of_any()),
-            TAG_SET => Ok(Type::set_of_any()),
-            // The tag byte alone cannot name a specific Record(tid) — the id
-            // lives in the payload. `Any` is correct-but-unspecialized for the
-            // function-dispatch cache; the method-dispatch cache (Phase P)
-            // uses a two-level (tag, type_id) key instead.
-            TAG_RECORD => Ok(Type::Any),
-            // Arrays DON'T settle for Any: the composite dispatch byte
-            // (200 + elem_tag) carries the element, which is the whole point.
-            t if t >= runtime::TAG_ARRAY_DISPATCH_BASE => {
-                Self::array_elem_tag_to_type(t - runtime::TAG_ARRAY_DISPATCH_BASE)
-                    .map(|e| Type::Array(Box::new(e)))
-            }
-            _ => Ok(Type::Any),
-        }
-    }
-
-    fn array_elem_tag_to_type(elem_tag: u8) -> Result<Type> {
-        match elem_tag {
-            TAG_INT => Ok(Type::Int),
-            TAG_FLOAT => Ok(Type::Float),
-            TAG_CHAR => Ok(Type::Char),
-            TAG_BOOL => Ok(Type::Bool),
-            other => bail!("invalid array element tag {other}"),
-        }
-    }
-
-    fn runtime_specialize_inner(&mut self, cs: &mut CompilationState, nss: &Namespaces, function_id: u32, arg_tags: &[u8]) -> Result<usize> {
-        // Tag-typed specialization: the runtime tags become the clone's param
-        // types, with the AllBoxed ABI (every param (T, Boxed), boxed return)
-        // required by the universal indirect call site.
-        let param_types: Vec<Type> = arg_tags.iter()
-            .map(|&tag| CodeGen::lisp_val_tag_to_type(tag))
-            .collect::<Result<Vec<Type>>>()?;
-        self.specialize_for_types(cs, nss, FunctionId(function_id), param_types)
-    }
-
-    /// The type-driven core of runtime specialization, shared by the
-    /// tag-keyed function path above and method dispatch (§9.3), whose keys
-    /// carry MORE than a tag — a record's nominal identity — so its param
-    /// types can be precise `Record(tid)`s rather than tag-erased `Any`s.
-    fn specialize_for_types(&mut self, cs: &mut CompilationState, nss: &Namespaces, func_id: FunctionId, param_types: Vec<Type>) -> Result<usize> {
-        let no_fn_ids: Vec<Option<FunctionId>> = vec![None; param_types.len()];
-
-        // Create specialized clone and analyze
-        let mut ai = AbstractInterpreter::new(cs, nss);
-        ai.analyze_function(func_id, &param_types, &no_fn_ids, SpecAbi::AllBoxed)?;
-
-
-        let spec_cache = ai.take_spec_cache();
-
-        // Find the clone that was created for the requested (fn, tags)
-        let cache_key = SpecKey::all_boxed(func_id, &param_types);
-        let &clone_id = spec_cache.get(&cache_key).ok_or(anyhow!("runtime_specialise: Empty spec_cache for {:?}", cache_key))?;
-
-        // The analysis may create more clones than the requested one (callees
-        // reached from the body get their own Canonical clones, DirectCalled
-        // by rewrite_calls) — every clone not yet through codegen must be
-        // compiled here, or its callers fail LLVM lookup. Each clone's abi
-        // comes from its spec-cache key.
-        let mut to_compile: Vec<(FunctionId, SpecAbi)> = Vec::new();
-        let mut seen: HashSet<FunctionId> = HashSet::new();
-        for (key, id) in &spec_cache {
-            if self.emitted_functions.contains(id) || !seen.insert(*id) {
-                continue;
-            }
-            // The entry function is memoized by analysis too but is never
-            // (re)compiled from the runtime path.
-            if cs.functions.get(id).map(|f| f.is_entry_point()).unwrap_or(true) {
-                continue;
-            }
-            to_compile.push((*id, key.abi()));
-        }
-
-        // Pass pipeline per clone, same order as apply_all. Must run for ALL
-        // clones before any signature is declared — apply_types finalizes the
-        // return type the signature uses.
-        for (id, abi) in &to_compile {
-            let mut clone_fn = cs.functions.get(id)
-                .ok_or(anyhow!("runtime_specialise: Function not found for clone_id: {id}"))?
-                .clone();
-            TypeApplicator::rewrite_calls(cs, nss, &mut clone_fn, &spec_cache);
-            TypeApplicator::apply_types(cs, &mut clone_fn, *abi);
-            if *abi == SpecAbi::AllBoxed {
-                // The indirect-call ABI needs a boxed return even when the
-                // body now computes a native scalar (see normalize_boxed_return).
-                TypeApplicator::normalize_boxed_return(cs, &mut clone_fn);
-            }
-            TypeApplicator::insert_numeric_coercions(cs, nss, &mut clone_fn);
-            TypeApplicator::normalize_call_args(cs, &mut clone_fn)?;
-            // Was MISSING from this path until SP1 commit 1: a TypeAssert (an
-            // annotated param) or Narrow (occurrence narrowing — present in
-            // every `(if s …)` body a HOF pulls through here) surviving into
-            // codegen hits its unreachable! arm. apply_all order.
-            TypeApplicator::lower_type_asserts(cs, &mut clone_fn)?;
-            RefCountOptimizer::run(&mut clone_fn)?;
-            cs.functions.insert(*id, clone_fn);
-        }
-
-        // Two-pass via the guarded batch emitter: declare ALL signatures first
-        // (a clone body may DirectCall a sibling from this batch), then emit.
-        let batch: Vec<FunctionId> = to_compile.iter().map(|(id, _)| *id).collect();
-        self.emit_function_batch(cs, &batch)?;
-
-        let fn_name = cs.functions.get(&clone_id)
-            .map(|f| f.name.clone())
-            .ok_or(anyhow!("runtime_specialise: requested clone {clone_id} missing after emission"))?;
-
-        // Create a new execution engine from the updated module
-        self.create_execution_engine_for_repl().and_then(|engine| {
-             match engine.get_function_address(&fn_name) {
-                Ok(addr) => Ok(addr),
-                Err(e) => bail!(e),
-            }
-        })
-
-    }
-
-    /// §9.3's resolve-and-compile: map runtime type keys back to `Type`s
-    /// (records by nominal id — `record_type` keeps the sum invariant),
-    /// resolve the method entry, and compile the chosen impl with the
-    /// AllBoxed ABI the dispatch call site uses. Null (cached as a negative
-    /// entry by the caller) on any miss, with the specific error recorded.
-    /// A runtime dispatch key (`method_type_key`) back to the `Type` it
-    /// stands for — records by nominal id (`record_type` keeps the sum
-    /// invariant), arrays by element tag, everything else by tag. Shared with
-    /// `runtime_satisfies`, which asks the same question of one value.
-    pub(crate) fn type_from_method_key(nss: &Namespaces, key: u64) -> Result<Type> {
-        let tag = (key & 0xff) as u8;
-        if tag == TAG_RECORD {
-            Ok(nss.record_type(IrTypeId((key >> 8) as u32)))
-        } else if tag == runtime::TAG_ARRAY {
-            CodeGen::array_elem_tag_to_type((key >> 8) as u8)
-                .map(|e| Type::Array(Box::new(e)))
-        } else {
-            CodeGen::lisp_val_tag_to_type(tag)
-        }
-    }
-
-    fn runtime_resolve_method(&mut self, cs: &mut CompilationState, nss: &Namespaces, method_id: u32, type_keys: &[u64]) -> *const u8 {
-        use crate::ir::method_table::{MethodBody, Resolution};
-        let mid = SymbolId(method_id);
-        let method_name = nss.symbol_name(mid).unwrap_or("?").to_string();
-
-        let arg_types: Result<Vec<Type>> = type_keys.iter()
-            .map(|&key| CodeGen::type_from_method_key(nss, key))
-            .collect();
-        let arg_types = match arg_types {
-            Ok(t) => t,
-            Err(e) => {
-                runtime::set_runtime_error(format!("method dispatch: {e}"));
-                return std::ptr::null();
-            }
-        };
-
-        let Some(entry) = nss.method_entry(mid) else {
-            runtime::set_runtime_error(format!("method dispatch: unknown method '{method_name}'"));
-            return std::ptr::null();
-        };
-        let impl_fid = match entry.resolve(&arg_types) {
-            Resolution::One(mi) => match &mi.body {
-                MethodBody::Function(fid) => *fid,
-                // An Intrinsic row's compilable form is the cached arity-N
-                // primop wrapper (SP1 c2) — specializing it for the concrete
-                // arg types collapses the wrapper to the operator's own
-                // codegen. NOT the method's fallback stub: that body is a
-                // MethodCall, and dispatching to it would recurse forever.
-                MethodBody::Intrinsic(op) => {
-                    crate::ir::ir_builder::intrinsic_wrapper(cs, op, arg_types.len())
-                }
-            },
-            // Top-type impl (`extend-type Any …`): a miss with a registered
-            // fallback compiles the fallback for THESE arg types — the
-            // seq-walk's Map clone is a Map-typed clone. Unresolved counts
-            // as a miss HERE (unlike the static sites): runtime keys are as
-            // concrete as they will ever get — a lambda arg keys as Any
-            // permanently, so no more information is coming.
-            Resolution::NoMethod | Resolution::Unresolved if entry.fallback.is_some() =>
-                entry.fallback.unwrap(),
-            // Phase O: the seeded rows of an adopted operator are narrower
-            // than the operator itself — nothing matches `(+ 1 2.5)`, and
-            // answering "no method '+' for (Int, Float)" would be a lie. The
-            // wrapper collapses to the operator's own codegen, mixed-numeric
-            // coercion and all. Only the WIDENED reading rescues a miss here:
-            // runtime keys are concrete, so a miss the coercion cannot reach
-            // is a genuine "no method" and must be reported as one rather than
-            // compiled into a PrimOp that dies on the operand's tag.
-            _ => match entry.intrinsic_fallback(&arg_types) {
-                Some(op) => crate::ir::ir_builder::intrinsic_wrapper(cs, &op, arg_types.len()),
-                None => {
-                    runtime::set_runtime_error(format!(
-                        "no method '{}' for ({})",
-                        method_name,
-                        arg_types.iter().map(|t| nss.display_type(t)).collect::<Vec<_>>().join(", ")));
-                    return std::ptr::null();
-                }
-            },
-        };
-
-        match self.specialize_for_types(cs, nss, impl_fid, arg_types) {
-            Ok(addr) => addr as *const u8,
-            Err(e) => {
-                runtime::set_runtime_error(format!(
-                    "method dispatch: failed to compile impl of '{method_name}': {e}"));
-                std::ptr::null()
-            }
-        }
-    }
-
-    /// Runtime specialization: compile a new version of a function for specific arg types.
-    /// Called from the JitCompilerHandle callback during JIT execution.
-    /// Returns the function pointer for the new specialization, or null on failure.
-    fn runtime_specialize(&mut self, cs: &mut CompilationState, nss: &Namespaces, function_id: u32, arg_tags: &[u8]) -> *const u8 {
-        match self.runtime_specialize_inner(cs, nss, function_id, arg_tags) {
-            Ok(addr) => addr as *const u8,
-            Err(e) => {
-                // Null tells the caller to fall back to the all-Any function-table
-                // entry; the error itself would otherwise vanish, so surface it.
-                eprintln!("runtime_specialize failed for function_id={}: {}", function_id, e);
-                std::ptr::null()
-            },
-        }
-    }
-
-    /// Set up the compiler handle for runtime specialization.
-    /// Must be called before JIT execution and cleared after.
-    /// Install this CodeGen as the active compiler handle, returning the
-    /// PREVIOUS handle state so it can be restored. A `require` triggers nested
-    /// compilation of the required namespace (eval_source → eval_to_sexpr),
-    /// which sets up its own handle; on exit it must RESTORE the outer handle,
-    /// not null it — otherwise a second `require` in the same compiled form
-    /// (e.g. multi-spec `(:require [a] [b])`) sees a cleared context.
-    #[must_use = "the guard restores the previous handle on drop — binding it to _ restores immediately"]
-    fn setup_compiler_handle(&mut self, tantalisp_ptr: *mut std::ffi::c_void) -> CompilerHandleScope {
-        unsafe {
-            let scope = CompilerHandleScope {
-                handle: self.compiler_handle,
-                saved_specialize_fn: (*self.compiler_handle).specialize_fn,
-                saved_resolve_method_fn: (*self.compiler_handle).resolve_method_fn,
-                saved_tantalisp_ptr: (*self.compiler_handle).tantalisp_ptr,
-                saved_active_tantalisp: runtime::set_active_tantalisp(tantalisp_ptr),
-            };
-            (*self.compiler_handle).specialize_fn = Some(specialize_trampoline);
-            (*self.compiler_handle).resolve_method_fn = Some(method_resolve_trampoline);
-            (*self.compiler_handle).tantalisp_ptr = tantalisp_ptr;
-            scope
-        }
-    }
-
-    pub fn new(ctx: &'ctx Context, debug_mode: bool) -> Self {
-        let module = ctx.create_module("tantalisp_main");
-        let builder = ctx.create_builder();
-
-        // TargetMachine for the middle-end pass pipeline (run_passes needs one).
-        // Failure here means the JIT couldn't work at all, so expect() is fine.
-        Target::initialize_native(&InitializationConfig::default())
-            .expect("failed to initialize native LLVM target");
-        let triple = TargetMachine::get_default_triple();
-        let target_machine = Target::from_triple(&triple)
-            .expect("failed to resolve native target triple")
-            .create_target_machine(
-                &triple,
-                &TargetMachine::get_host_cpu_name().to_string(),
-                &TargetMachine::get_host_cpu_features().to_string(),
-                inkwell::OptimizationLevel::Aggressive,
-                RelocMode::Default,
-                CodeModel::JITDefault,
-            )
-            .expect("failed to create native target machine");
-
-        // Stamp the module with the real target triple + datalayout. Without
-        // this the module has NO datalayout, and any pass that computes type
-        // layouts (instcombine's GEP→byte-offset canonicalization, notably)
-        // uses default struct layout — LispValLayout's i64 data field lands at
-        // offset 4 instead of the ABI-correct 8, disagreeing with the Rust
-        // #[repr(C)] structs in runtime.rs → miscompile/segfault (bug #13).
-        // The execution engine used to stamp this implicitly, but only at
-        // engine creation — too late for the pass pipeline, which runs first.
-        module.set_triple(&triple);
-        module.set_data_layout(&target_machine.get_target_data().get_data_layout());
-
-        // Ptr type
-        let ptr_type = ctx.ptr_type(AddressSpace::default());
-
-        let lisp_val_type = ctx.opaque_struct_type("LispValLayout");
-        lisp_val_type.set_body(
-            &[
-                ctx.i8_type().into(),  // tag
-                ctx.i64_type().into(), // union { i32, bool, ptr(String), ptr(List)}
-                ctx.i32_type().into(), // reference count
-            ],
-            false,
-        );
-
-        let cons_cell_type = ctx.opaque_struct_type("ConsCellLayout");
-        cons_cell_type.set_body(&[ptr_type.into(), ptr_type.into()], false);
-
+impl<'ctx> RuntimeFns<'ctx> {
+    pub(crate) fn declare(
+        ctx: &'ctx Context,
+        module: &Module<'ctx>,
+        ptr_type: PointerType<'ctx>,
+    ) -> RuntimeFns<'ctx> {
         //Declare alloc_* fns for LispVal, ConsCell, string etc.
         let alloc_lisp_val_type = ptr_type.fn_type(&[], false);
         let alloc_lisp_val_fn = module.add_function("alloc_lisp_val", alloc_lisp_val_type, None);
@@ -746,35 +232,12 @@ impl<'ctx> CodeGen<'ctx> {
         let alloc_cons_cell_fn =
             module.add_function("alloc_cons_cell", calloc_cons_cell_type, None);
 
-        let closure_val_type = ctx.opaque_struct_type("ClosureLayout");
-        closure_val_type.set_body(&[
-            ctx.i32_type().into(), // FunctionId
-            ctx.i32_type().into(), // captured_count 
-            ptr_type.array_type(0).into() // captures - flat list of captured *LispVals, will allocated here
-        ], false);
-
         let alloc_closure_val_type = ptr_type.fn_type(
             &[
                 ctx.i32_type().into(),
                 ctx.i32_type().into()], false);
         let alloc_closure_val_fn = module.add_function("alloc_closure", alloc_closure_val_type, None);
 
-        let record_val_type = ctx.opaque_struct_type("RecordLayout");
-        record_val_type.set_body(&[
-            ctx.i32_type().into(), // type_id
-            ctx.i32_type().into(), // field_count
-            ptr_type.array_type(0).into() // fields — flat array of boxed *LispVals
-        ], false);
-
-        // ArrayLayout { elem_tag: u8, _pad: [u8;7], len: u64, data: *mut u8 }
-        // — offsets 0 / 8 / 16, matching the repr(C) struct in runtime.rs.
-        let array_val_type = ctx.opaque_struct_type("ArrayLayout");
-        array_val_type.set_body(&[
-            ctx.i8_type().into(),                    // elem_tag
-            ctx.i8_type().array_type(7).into(),      // padding
-            ctx.i64_type().into(),                   // len
-            ptr_type.into(),                         // data
-        ], false);
         // runtime_array_new(elem_tag: i8, len: i64) -> ptr
         let runtime_array_new_fn = module.add_function("runtime_array_new",
             ptr_type.fn_type(&[ctx.i8_type().into(), ctx.i64_type().into()], false), None);
@@ -857,7 +320,7 @@ impl<'ctx> CodeGen<'ctx> {
         let runtime_equals_fn_type = ptr_type.fn_type(&[ptr_type.into(), ptr_type.into()], false);
         let runtime_equals_fn = module.add_function("runtime_equals", runtime_equals_fn_type, None);
 
-        //pub extern "C" fn runtime_register_fn(table_ptr: *mut std::ffi::c_void, function_id: u32, fn_ptr: *const u8) 
+        //pub extern "C" fn runtime_register_fn(table_ptr: *mut std::ffi::c_void, function_id: u32, fn_ptr: *const u8)
         let runtime_register_function_type = ctx.void_type().fn_type(&[
             ptr_type.into(), //function_table_ptr
             ctx.i32_type().into(), // function_id
@@ -994,16 +457,7 @@ impl<'ctx> CodeGen<'ctx> {
         let runtime_poly_contains_fn = module.add_function("runtime_poly_contains", poly_2_fn_type, None);
         let runtime_poly_empty_q_fn = module.add_function("runtime_poly_empty_q", poly_1_fn_type, None);
 
-        Self {
-            ctx,
-            module,
-            builder,
-            ptr_type,
-            lisp_val_type,
-            cons_cell_type,
-            closure_val_type,
-            record_val_type,
-            array_val_type,
+        RuntimeFns {
             runtime_array_new_fn,
             runtime_array_from_values_fn,
             runtime_array_get_fn,
@@ -1072,6 +526,539 @@ impl<'ctx> CodeGen<'ctx> {
             runtime_poly_assoc_fn,
             runtime_poly_contains_fn,
             runtime_poly_empty_q_fn,
+        }
+    }
+}
+
+pub struct CodeGen<'ctx> {
+    ctx: &'ctx Context,
+    module: Module<'ctx>,
+    batch_counter: u64,
+    builder: Builder<'ctx>,
+    // Middle-end pass target — LLVM runs no IR passes without one (the engine's
+    // OptimizationLevel only tunes backend codegen).
+    target_machine: TargetMachine,
+
+    //the boxed type LispVal
+    lisp_val_type: StructType<'ctx>,
+
+    //Cons cell type for constructing lisp lists
+    cons_cell_type: StructType<'ctx>,
+
+    //Closure type
+    closure_val_type: StructType<'ctx>,
+
+    //Record type (deftype instances) — {type_id, field_count, fields[]}
+    record_val_type: StructType<'ctx>,
+    array_val_type: StructType<'ctx>,
+
+    //handle to ptr_type, because it's used all over the place
+    ptr_type: PointerType<'ctx>,
+
+    // Declarations of runtime helper functions — see RuntimeFns.
+    rt: RuntimeFns<'ctx>,
+
+    //track function parameters during lambda compilation
+    current_function: Option<FunctionValue<'ctx>>,
+    // IR block currently being emitted. Splitters (lisp_val_check_tag's tag trap,
+    // the indirect-call guard) re-point `basic_blocks[current_block_id]` to their
+    // terminal sub-block so successor Phis resolve to the block that actually
+    // branches out and where the value is defined.
+    current_block_id: Option<BlockId>,
+    // print debug info like LLVM IR
+    debug: bool,
+
+    // Runtime symbol table - use raw pointer for stable address
+    runtime_env: *mut Vec<*mut LispValLayout>,
+    // Runtime Function table (FunctionId -> FunctionPointer) lookup
+    function_table: *mut Vec<*const u8>,
+    // Dispatch cache for runtime specialization
+    dispatch_cache: *mut DispatchCache,
+    // Dynamic protocol dispatch cache (§9.3) — two-level type keys
+    method_dispatch_cache: *mut runtime::MethodDispatchCache,
+    // Compiler handle for runtime specialization callbacks
+    compiler_handle: *mut JitCompilerHandle,
+    
+    // Mapping IR Ids to LLVM values
+    ssa_values: HashMap<SsaId, (TypeRep, BasicValueEnum<'ctx>)>,
+    basic_blocks: HashMap<BlockId, BasicBlock<'ctx>>,
+    functions: HashMap<SpecializationKey, FunctionValue<'ctx>>,
+    // Track which FunctionIds have been emitted to LLVM (for incremental compilation)
+    emitted_functions: HashSet<FunctionId>,
+    pending_phis: Vec<(PhiValue<'ctx>, Vec<(SsaId, BlockId)>)>,
+    function_interner: FunctionSpecializationInterner,
+}
+
+/// Binary arithmetic op over two same-typed operands. `$get` is the operand
+/// accessor (`get_int_operand` / `get_float_operand`) that selects the int vs
+/// float path; `$llvm_op` is the matching builder method (`build_int_add`,
+/// `build_float_add`, …).
+macro_rules! emit_binop {
+    ($self:expr, $get:ident, $arg0:expr, $arg1:expr, $llvm_op:ident, $label:expr) => {{
+        let lhs = $self.$get($arg0)?;
+        let rhs = $self.$get($arg1)?;
+        Ok($self.builder.$llvm_op(lhs, rhs, $label)?.into())
+    }};
+}
+
+/// Comparison binop. `$get` selects the path, `$cmp` is the builder method
+/// (`build_int_compare` / `build_float_compare`), `$pred` its predicate — use an
+/// ordered `FloatPredicate::O*` for floats so a NaN operand yields false (IEEE).
+macro_rules! emit_cmp_binop {
+    ($self:expr, $get:ident, $arg0:expr, $arg1:expr, $cmp:ident, $pred:expr, $label:expr) => {{
+        let lhs = $self.$get($arg0)?;
+        let rhs = $self.$get($arg1)?;
+        Ok($self.builder.$cmp($pred, lhs, rhs, $label)?.into())
+    }};
+}
+
+/// Compile-time dispatch table for numeric binops. Each row maps an `Operator`
+/// to its int and float implementations; the macro expands every row into the
+/// unboxed-int and unboxed-float arms (float selected by `prim_op_is_float`).
+/// This is the single source of the operator→impl mapping — the seed of the
+/// Julia-style numeric method table. Add a numeric type by adding a column here.
+///   `arith` rows: (int builder, float builder, label base) — label gets `_int`/`_float`.
+///   `cmp`   rows: (IntPredicate, ordered FloatPredicate, label).
+macro_rules! numeric_binop {
+    ($self:expr, $op:expr, $args:expr,
+        arith { $($aop:ident => ($iop:ident, $fop:ident, $lbl:literal)),* $(,)? }
+        cmp   { $($cop:ident => ($ipred:expr, $fpred:expr, $clbl:literal)),* $(,)? }
+    ) => {
+        match $op {
+            $(
+                Operator::$aop if $self.prim_op_is_float($args)? =>
+                    emit_binop!($self, get_float_operand, $args[0], $args[1], $fop, concat!($lbl, "_float")),
+                Operator::$aop =>
+                    emit_binop!($self, get_int_operand, $args[0], $args[1], $iop, concat!($lbl, "_int")),
+            )*
+            $(
+                Operator::$cop if $self.prim_op_is_float($args)? =>
+                    emit_cmp_binop!($self, get_float_operand, $args[0], $args[1], build_float_compare, $fpred, $clbl),
+                Operator::$cop =>
+                    emit_cmp_binop!($self, get_int_operand, $args[0], $args[1], build_int_compare, $ipred, $clbl),
+            )*
+            other => unreachable!("emit_numeric_binop reached with non-numeric operator {other:?}"),
+        }
+    };
+}
+
+
+impl<'ctx> CodeGen<'ctx> {
+    pub fn repl_compile(&mut self, jit: &mut LLJit, cs: &mut CompilationState, tantalisp_ptr: *mut std::ffi::c_void) -> Result<String> {
+
+        // A new eval line may define globals a previously-failed runtime
+        // specialization was missing — give those tag tuples a fresh attempt.
+        unsafe { (*self.dispatch_cache).purge_failures(); }
+        // Method dispatch is invalidated wholesale: an extend-type on this
+        // line can change what ANY cached (method, type-key) resolves to.
+        // Coarse but correct; refine to per-method purging if profiles care.
+        unsafe { (*self.method_dispatch_cache).clear(); }
+
+        if let Some(entry_fn) = cs.get_entry_fn() {
+            self.emitted_functions.remove(&entry_fn.id);
+        }
+
+        if self.debug {
+            println!("-------- SSA IR ----------");
+            println!("{}", cs.to_string());
+            println!("--------------------------\n");
+        }
+
+        let entry_fn_name = self.emit_ns(jit, cs)?;
+
+        unsafe {
+            type MainFunc = unsafe extern "C" fn() -> *mut LispValLayout;
+            let addr:u64 = jit.lookup(&entry_fn_name)?;
+            let main_fn: MainFunc = std::mem::transmute(addr as usize) ;
+
+            // Guard restores the previous handle on drop (success, `?`, or panic).
+            let _handle_scope = self.setup_compiler_handle(tantalisp_ptr);
+            let lisp_val_ptr = main_fn();
+
+            if let Some(err) = runtime::take_runtime_error() {
+                bail!(err);
+            }
+            if lisp_val_ptr.is_null() {
+                bail!("JIT returned null pointer");
+            }
+            // TODO - how to print things if we can't depend on result always being a LispVal ?
+            lisp_val_to_string(lisp_val_ptr)
+            // Ok("TODO - Learn how to print results".to_string())
+            // let res = lisp_val_ptr ;
+            // Ok(format!("{}", res))
+        }
+    }
+
+    pub fn eval_to_sexpr(&mut self, jit: &mut LLJit, cs: &mut CompilationState, ns: &mut Namespaces, expr: &SExpr, tantalisp_ptr: *mut std::ffi::c_void) -> Result<SExpr> {
+
+        lower_to_ir(
+                cs,
+                ns,
+            &[expr.clone()],
+            self.debug
+        )?;      
+
+        if let Some(entry_fn) = cs.get_entry_fn() {
+            self.emitted_functions.remove(&entry_fn.id);
+        }
+
+        if self.debug {
+            println!("-------- SSA IR ----------");
+            println!("{}", cs.to_string());
+            println!("--------------------------\n");
+        }
+
+        let entry_fn_name = self.emit_ns(jit, cs)?;
+
+        unsafe {
+            type MainFunc = unsafe extern "C" fn() -> *mut LispValLayout;
+            let addr: u64 = jit.lookup(&entry_fn_name)?;
+            let main_fn: MainFunc = std::mem::transmute(addr as usize);
+
+            // Guard restores the previous handle on drop (success, `?`, or panic).
+            let _handle_scope = self.setup_compiler_handle(tantalisp_ptr);
+            let lisp_val_ptr = main_fn();
+
+            if let Some(err) = runtime::take_runtime_error() {
+                bail!(err);
+            }
+            if lisp_val_ptr.is_null() {
+                bail!("JIT returned null pointer");
+            }
+            lisp_val_to_sexpr(lisp_val_ptr)
+        }
+    }
+
+    fn lisp_val_tag_to_type(tag: u8) -> Result<Type> {
+        match tag {
+            TAG_INT => Ok(Type::Int),
+            TAG_FLOAT => Ok(Type::Float),
+            TAG_CHAR => Ok(Type::Char),
+            TAG_BOOL => Ok(Type::Bool),
+            TAG_STRING => Ok(Type::String),
+            TAG_NIL => Ok(Type::Nil),
+            TAG_LAMBDA => Ok(Type::Any),  //Ok(Type::Function { params: (), return_type: () }), Would be ideal, but how can we get function signature here?
+            TAG_LIST => Ok(Type::list_of_any()),
+            TAG_VECTOR => Ok(Type::vector_of_any()),
+            TAG_MAP => Ok(Type::map_of_any()),
+            TAG_SET => Ok(Type::set_of_any()),
+            // The tag byte alone cannot name a specific Record(tid) — the id
+            // lives in the payload. `Any` is correct-but-unspecialized for the
+            // function-dispatch cache; the method-dispatch cache (Phase P)
+            // uses a two-level (tag, type_id) key instead.
+            TAG_RECORD => Ok(Type::Any),
+            // Arrays DON'T settle for Any: the composite dispatch byte
+            // (200 + elem_tag) carries the element, which is the whole point.
+            t if t >= runtime::TAG_ARRAY_DISPATCH_BASE => {
+                Self::array_elem_tag_to_type(t - runtime::TAG_ARRAY_DISPATCH_BASE)
+                    .map(|e| Type::Array(Box::new(e)))
+            }
+            _ => Ok(Type::Any),
+        }
+    }
+
+    fn array_elem_tag_to_type(elem_tag: u8) -> Result<Type> {
+        match elem_tag {
+            TAG_INT => Ok(Type::Int),
+            TAG_FLOAT => Ok(Type::Float),
+            TAG_CHAR => Ok(Type::Char),
+            TAG_BOOL => Ok(Type::Bool),
+            other => bail!("invalid array element tag {other}"),
+        }
+    }
+
+    fn runtime_specialize_inner(&mut self,jit: &mut LLJit,  cs: &mut CompilationState, nss: &Namespaces, function_id: u32, arg_tags: &[u8]) -> Result<usize> {
+        // Tag-typed specialization: the runtime tags become the clone's param
+        // types, with the AllBoxed ABI (every param (T, Boxed), boxed return)
+        // required by the universal indirect call site.
+        let param_types: Vec<Type> = arg_tags.iter()
+            .map(|&tag| CodeGen::lisp_val_tag_to_type(tag))
+            .collect::<Result<Vec<Type>>>()?;
+        self.specialize_for_types(jit, cs, nss, FunctionId(function_id), param_types)
+    }
+
+    /// The type-driven core of runtime specialization, shared by the
+    /// tag-keyed function path above and method dispatch (§9.3), whose keys
+    /// carry MORE than a tag — a record's nominal identity — so its param
+    /// types can be precise `Record(tid)`s rather than tag-erased `Any`s.
+    fn specialize_for_types(&mut self, jit: &mut LLJit, cs: &mut CompilationState, nss: &Namespaces, func_id: FunctionId, param_types: Vec<Type>) -> Result<usize> {
+        let no_fn_ids: Vec<Option<FunctionId>> = vec![None; param_types.len()];
+
+        // Create specialized clone and analyze
+        let mut ai = AbstractInterpreter::new(cs, nss);
+        ai.analyze_function(func_id, &param_types, &no_fn_ids, SpecAbi::AllBoxed)?;
+
+
+        let spec_cache = ai.take_spec_cache();
+
+        // Find the clone that was created for the requested (fn, tags)
+        let cache_key = SpecKey::all_boxed(func_id, &param_types);
+        let &clone_id = spec_cache.get(&cache_key).ok_or(anyhow!("runtime_specialise: Empty spec_cache for {:?}", cache_key))?;
+
+        // The analysis may create more clones than the requested one (callees
+        // reached from the body get their own Canonical clones, DirectCalled
+        // by rewrite_calls) — every clone not yet through codegen must be
+        // compiled here, or its callers fail LLVM lookup. Each clone's abi
+        // comes from its spec-cache key.
+        let mut to_compile: Vec<(FunctionId, SpecAbi)> = Vec::new();
+        let mut seen: HashSet<FunctionId> = HashSet::new();
+        for (key, id) in &spec_cache {
+            if self.emitted_functions.contains(id) || !seen.insert(*id) {
+                continue;
+            }
+            // The entry function is memoized by analysis too but is never
+            // (re)compiled from the runtime path.
+            if cs.functions.get(id).map(|f| f.is_entry_point()).unwrap_or(true) {
+                continue;
+            }
+            to_compile.push((*id, key.abi()));
+        }
+
+        // Pass pipeline per clone, same order as apply_all. Must run for ALL
+        // clones before any signature is declared — apply_types finalizes the
+        // return type the signature uses.
+        for (id, abi) in &to_compile {
+            let mut clone_fn = cs.functions.get(id)
+                .ok_or(anyhow!("runtime_specialise: Function not found for clone_id: {id}"))?
+                .clone();
+            TypeApplicator::rewrite_calls(cs, nss, &mut clone_fn, &spec_cache);
+            TypeApplicator::apply_types(cs, &mut clone_fn, *abi);
+            if *abi == SpecAbi::AllBoxed {
+                // The indirect-call ABI needs a boxed return even when the
+                // body now computes a native scalar (see normalize_boxed_return).
+                TypeApplicator::normalize_boxed_return(cs, &mut clone_fn);
+            }
+            TypeApplicator::insert_numeric_coercions(cs, nss, &mut clone_fn);
+            TypeApplicator::normalize_call_args(cs, &mut clone_fn)?;
+            // Was MISSING from this path until SP1 commit 1: a TypeAssert (an
+            // annotated param) or Narrow (occurrence narrowing — present in
+            // every `(if s …)` body a HOF pulls through here) surviving into
+            // codegen hits its unreachable! arm. apply_all order.
+            TypeApplicator::lower_type_asserts(cs, &mut clone_fn)?;
+            RefCountOptimizer::run(&mut clone_fn)?;
+            cs.functions.insert(*id, clone_fn);
+        }
+
+        // Two-pass via the guarded batch emitter: declare ALL signatures first
+        // (a clone body may DirectCall a sibling from this batch), then emit.
+        let batch: Vec<FunctionId> = to_compile.iter().map(|(id, _)| *id).collect();
+        self.emit_function_batch(jit, cs, &batch)?;
+
+        let fn_name = cs.functions.get(&clone_id)
+            .map(|f| f.name.clone())
+            .ok_or(anyhow!("runtime_specialise: requested clone {clone_id} missing after emission"))?;
+
+        // The clone's module is already in the JITDylib (emit_function_batch
+        // added it); lookup triggers materialization on first use.
+        jit.lookup(&fn_name).map(|addr| addr as usize)
+    }
+
+    /// §9.3's resolve-and-compile: map runtime type keys back to `Type`s
+    /// (records by nominal id — `record_type` keeps the sum invariant),
+    /// resolve the method entry, and compile the chosen impl with the
+    /// AllBoxed ABI the dispatch call site uses. Null (cached as a negative
+    /// entry by the caller) on any miss, with the specific error recorded.
+    /// A runtime dispatch key (`method_type_key`) back to the `Type` it
+    /// stands for — records by nominal id (`record_type` keeps the sum
+    /// invariant), arrays by element tag, everything else by tag. Shared with
+    /// `runtime_satisfies`, which asks the same question of one value.
+    pub(crate) fn type_from_method_key(nss: &Namespaces, key: u64) -> Result<Type> {
+        let tag = (key & 0xff) as u8;
+        if tag == TAG_RECORD {
+            Ok(nss.record_type(IrTypeId((key >> 8) as u32)))
+        } else if tag == runtime::TAG_ARRAY {
+            CodeGen::array_elem_tag_to_type((key >> 8) as u8)
+                .map(|e| Type::Array(Box::new(e)))
+        } else {
+            CodeGen::lisp_val_tag_to_type(tag)
+        }
+    }
+
+    fn runtime_resolve_method(&mut self, jit: &mut LLJit, cs: &mut CompilationState, nss: &Namespaces, method_id: u32, type_keys: &[u64]) -> *const u8 {
+        use crate::ir::method_table::{MethodBody, Resolution};
+        let mid = SymbolId(method_id);
+        let method_name = nss.symbol_name(mid).unwrap_or("?").to_string();
+
+        let arg_types: Result<Vec<Type>> = type_keys.iter()
+            .map(|&key| CodeGen::type_from_method_key(nss, key))
+            .collect();
+        let arg_types = match arg_types {
+            Ok(t) => t,
+            Err(e) => {
+                runtime::set_runtime_error(format!("method dispatch: {e}"));
+                return std::ptr::null();
+            }
+        };
+
+        let Some(entry) = nss.method_entry(mid) else {
+            runtime::set_runtime_error(format!("method dispatch: unknown method '{method_name}'"));
+            return std::ptr::null();
+        };
+        let impl_fid = match entry.resolve(&arg_types) {
+            Resolution::One(mi) => match &mi.body {
+                MethodBody::Function(fid) => *fid,
+                // An Intrinsic row's compilable form is the cached arity-N
+                // primop wrapper (SP1 c2) — specializing it for the concrete
+                // arg types collapses the wrapper to the operator's own
+                // codegen. NOT the method's fallback stub: that body is a
+                // MethodCall, and dispatching to it would recurse forever.
+                MethodBody::Intrinsic(op) => {
+                    crate::ir::ir_builder::intrinsic_wrapper(cs, op, arg_types.len())
+                }
+            },
+            // Top-type impl (`extend-type Any …`): a miss with a registered
+            // fallback compiles the fallback for THESE arg types — the
+            // seq-walk's Map clone is a Map-typed clone. Unresolved counts
+            // as a miss HERE (unlike the static sites): runtime keys are as
+            // concrete as they will ever get — a lambda arg keys as Any
+            // permanently, so no more information is coming.
+            Resolution::NoMethod | Resolution::Unresolved if entry.fallback.is_some() =>
+                entry.fallback.unwrap(),
+            // Phase O: the seeded rows of an adopted operator are narrower
+            // than the operator itself — nothing matches `(+ 1 2.5)`, and
+            // answering "no method '+' for (Int, Float)" would be a lie. The
+            // wrapper collapses to the operator's own codegen, mixed-numeric
+            // coercion and all. Only the WIDENED reading rescues a miss here:
+            // runtime keys are concrete, so a miss the coercion cannot reach
+            // is a genuine "no method" and must be reported as one rather than
+            // compiled into a PrimOp that dies on the operand's tag.
+            _ => match entry.intrinsic_fallback(&arg_types) {
+                Some(op) => crate::ir::ir_builder::intrinsic_wrapper(cs, &op, arg_types.len()),
+                None => {
+                    runtime::set_runtime_error(format!(
+                        "no method '{}' for ({})",
+                        method_name,
+                        arg_types.iter().map(|t| nss.display_type(t)).collect::<Vec<_>>().join(", ")));
+                    return std::ptr::null();
+                }
+            },
+        };
+
+        match self.specialize_for_types(jit, cs, nss, impl_fid, arg_types) {
+            Ok(addr) => addr as *const u8,
+            Err(e) => {
+                runtime::set_runtime_error(format!(
+                    "method dispatch: failed to compile impl of '{method_name}': {e}"));
+                std::ptr::null()
+            }
+        }
+    }
+
+    /// Runtime specialization: compile a new version of a function for specific arg types.
+    /// Called from the JitCompilerHandle callback during JIT execution.
+    /// Returns the function pointer for the new specialization, or null on failure.
+    fn runtime_specialize(&mut self, jit: &mut LLJit, cs: &mut CompilationState, nss: &Namespaces, function_id: u32, arg_tags: &[u8]) -> *const u8 {
+        match self.runtime_specialize_inner(jit, cs, nss, function_id, arg_tags) {
+            Ok(addr) => addr as *const u8,
+            Err(e) => {
+                // Null tells the caller to fall back to the all-Any function-table
+                // entry; the error itself would otherwise vanish, so surface it.
+                eprintln!("runtime_specialize failed for function_id={}: {}", function_id, e);
+                std::ptr::null()
+            },
+        }
+    }
+
+    /// Set up the compiler handle for runtime specialization.
+    /// Must be called before JIT execution and cleared after.
+    /// Install this CodeGen as the active compiler handle, returning the
+    /// PREVIOUS handle state so it can be restored. A `require` triggers nested
+    /// compilation of the required namespace (eval_source → eval_to_sexpr),
+    /// which sets up its own handle; on exit it must RESTORE the outer handle,
+    /// not null it — otherwise a second `require` in the same compiled form
+    /// (e.g. multi-spec `(:require [a] [b])`) sees a cleared context.
+    #[must_use = "the guard restores the previous handle on drop — binding it to _ restores immediately"]
+    fn setup_compiler_handle(&mut self, tantalisp_ptr: *mut std::ffi::c_void) -> CompilerHandleScope {
+        unsafe {
+            let scope = CompilerHandleScope {
+                handle: self.compiler_handle,
+                saved_specialize_fn: (*self.compiler_handle).specialize_fn,
+                saved_resolve_method_fn: (*self.compiler_handle).resolve_method_fn,
+                saved_tantalisp_ptr: (*self.compiler_handle).tantalisp_ptr,
+                saved_active_tantalisp: runtime::set_active_tantalisp(tantalisp_ptr),
+            };
+            (*self.compiler_handle).specialize_fn = Some(specialize_trampoline);
+            (*self.compiler_handle).resolve_method_fn = Some(method_resolve_trampoline);
+            (*self.compiler_handle).tantalisp_ptr = tantalisp_ptr;
+            scope
+        }
+    }
+
+    pub fn new(ctx: &'ctx Context, debug_mode: bool) -> Self {
+        let module = ctx.create_module("batch_0");
+        let builder = ctx.create_builder();
+
+        // TargetMachine for the middle-end pass pipeline (run_passes needs one).
+        // Failure here means the JIT couldn't work at all, so expect() is fine.
+        Target::initialize_native(&InitializationConfig::default())
+            .expect("failed to initialize native LLVM target");
+        let triple = TargetMachine::get_default_triple();
+        let target_machine = Target::from_triple(&triple)
+            .expect("failed to resolve native target triple")
+            .create_target_machine(
+                &triple,
+                &TargetMachine::get_host_cpu_name().to_string(),
+                &TargetMachine::get_host_cpu_features().to_string(),
+                inkwell::OptimizationLevel::Aggressive,
+                RelocMode::Default,
+                CodeModel::JITDefault,
+            )
+            .expect("failed to create native target machine");
+
+        // Ptr type
+        let ptr_type = ctx.ptr_type(AddressSpace::default());
+
+        let lisp_val_type = ctx.opaque_struct_type("LispValLayout");
+        lisp_val_type.set_body(
+            &[
+                ctx.i8_type().into(),  // tag
+                ctx.i64_type().into(), // union { i32, bool, ptr(String), ptr(List)}
+                ctx.i32_type().into(), // reference count
+            ],
+            false,
+        );
+
+        let cons_cell_type = ctx.opaque_struct_type("ConsCellLayout");
+        cons_cell_type.set_body(&[ptr_type.into(), ptr_type.into()], false);
+
+        let closure_val_type = ctx.opaque_struct_type("ClosureLayout");
+        closure_val_type.set_body(&[
+            ctx.i32_type().into(), // FunctionId
+            ctx.i32_type().into(), // captured_count
+            ptr_type.array_type(0).into() // captures - flat list of captured *LispVals, will allocated here
+        ], false);
+
+        let record_val_type = ctx.opaque_struct_type("RecordLayout");
+        record_val_type.set_body(&[
+            ctx.i32_type().into(), // type_id
+            ctx.i32_type().into(), // field_count
+            ptr_type.array_type(0).into() // fields — flat array of boxed *LispVals
+        ], false);
+
+        // ArrayLayout { elem_tag: u8, _pad: [u8;7], len: u64, data: *mut u8 }
+        // — offsets 0 / 8 / 16, matching the repr(C) struct in runtime.rs.
+        let array_val_type = ctx.opaque_struct_type("ArrayLayout");
+        array_val_type.set_body(&[
+            ctx.i8_type().into(),                    // elem_tag
+            ctx.i8_type().array_type(7).into(),      // padding
+            ctx.i64_type().into(),                   // len
+            ptr_type.into(),                         // data
+        ], false);
+
+        let rt = RuntimeFns::declare(ctx, &module, ptr_type);
+
+        Self {
+            ctx,
+            module,
+            batch_counter: 0,
+            builder,
+            ptr_type,
+            lisp_val_type,
+            cons_cell_type,
+            closure_val_type,
+            record_val_type,
+            array_val_type,
+            rt,
             target_machine,
             current_function: None,
             current_block_id: None,
@@ -1089,143 +1076,114 @@ impl<'ctx> CodeGen<'ctx> {
             basic_blocks: HashMap::new(),
             functions: HashMap::new(),
             emitted_functions: HashSet::new(),
-            execution_engines: Vec::new(),
             function_interner: FunctionSpecializationInterner::new(),
             pending_phis: Vec::new()
         }
     }
 
-
-    fn create_execution_engine_for_repl(&mut self) -> Result<&ExecutionEngine<'ctx>> {
-        // Clone the module so the original isn't consumed
-        let module_clone = self.module.clone();
-
-        // Middle-end IR passes. Without this NOTHING optimizes our IR — the
-        // engine's OptimizationLevel below is backend-only. simplifycfg first:
-        // our if-emission always merges through a phi block, so calls are never
-        // in literal tail position until the CFG is normalized; tailcallelim
-        // then turns direct recursive tail calls (div2/sum shape) into loops.
-        // Run on the clone: the source module stays as emitted (debug dumps
-        // show honest pre-pass IR, and repeated optimization can't compound).
-        // TANTALISP_LLVM_PASSES overrides the pipeline (new-PM syntax, e.g.
-        // "default<O1>") — for benchmarking pass configurations without a
-        // rebuild. The default is the measured sweet spot; see
-        // proposals/benchmark-driven-optimization.md.
-        let pipeline = match std::env::var("TANTALISP_LLVM_PASSES") {
+    /// Middle-end IR pass pipeline, run per batch module before the JIT
+    /// handoff. Without this NOTHING optimizes our IR — the backend's codegen
+    /// opt level (Aggressive, set in LLJit::new's TargetMachine) is
+    /// backend-only. Order matters: simplifycfg first, because our
+    /// if-emission always merges through a phi block, so calls are never in
+    /// literal tail position until the CFG is normalized; tailcallelim then
+    /// turns direct recursive tail calls (the div2/sum shape) into loops —
+    /// dropping it silently reintroduces the div2 stack overflow.
+    /// TANTALISP_LLVM_PASSES overrides the pipeline (new-PM syntax, e.g.
+    /// "default<O1>") for benchmarking pass configurations without a rebuild.
+    /// The default is the measured sweet spot; see
+    /// proposals/benchmark-driven-optimization.md.
+    fn llvm_opto_passes() -> String {
+        match std::env::var("TANTALISP_LLVM_PASSES") {
             Ok(p) if !p.trim().is_empty() => p,
             _ => "function(simplifycfg,instcombine,tailcallelim)".to_string(),
-        };
-        module_clone
-            .run_passes(&pipeline, &self.target_machine, PassBuilderOptions::create())
-            .map_err(|e| anyhow!("LLVM pass pipeline '{}' failed: {}", pipeline, e))?;
-
-        // Create execution engine from the clone
-        let engine = module_clone
-            .create_jit_execution_engine(inkwell::OptimizationLevel::Aggressive)
-            .map_err(|e| anyhow!("Failed to create JIT execution engine: {}", e))?;
-
-        // Register our runtime helper functions with the JIT
-        // This tells the JIT where to find these symbols at runtime
-
-        // Map them to the actual Rust function addresses
-        engine.add_global_mapping(&self.runtime_get_var_fn, runtime_get_var as *const () as usize);
-
-        engine.add_global_mapping(&self.runtime_set_var_fn, runtime_set_var as *const () as usize);
-
-        engine.add_global_mapping(&self.retain_fn, lisp_val_incref as *const () as usize);
-
-        engine.add_global_mapping(&self.release_fn, lisp_val_decref as *const () as usize);
-
-        // Map allocation functions
-        engine.add_global_mapping(&self.alloc_lisp_val_fn, alloc_lisp_val as *const () as usize);
-
-        engine.add_global_mapping(&self.alloc_cons_cell_fn, alloc_cons_cell as *const () as usize);
-
-        engine.add_global_mapping(&self.alloc_string_fn, alloc_string as *const () as usize);
-
-        engine.add_global_mapping(&self.alloc_closure_val_fn, alloc_closure as *const () as usize);
-
-        engine.add_global_mapping(&self.print_refcount_fn, lisp_val_print_refcount as *const () as usize);
-
-        engine.add_global_mapping(&self.runtime_lookup_function_fn, runtime_lookup_fn as *const () as usize);
-
-        engine.add_global_mapping(&self.runtime_register_function_fn, runtime_register_fn as *const () as usize);
-
-        engine.add_global_mapping(&self.runtime_specialize_and_call_fn, runtime_specialize_and_call as *const () as usize);
-        engine.add_global_mapping(&self.value_not_a_function_error_handler_fn, value_not_a_function_error_handler as *const () as usize);
-        engine.add_global_mapping(&self.type_assert_error_handler_fn, type_assert_error_handler as *const () as usize);
-
-        engine.add_global_mapping(&self.runtime_record_new_fn, runtime::runtime_record_new as *const () as usize);
-        engine.add_global_mapping(&self.runtime_record_get_dyn_fn, runtime::runtime_record_get_dyn as *const () as usize);
-        engine.add_global_mapping(&self.record_type_error_handler_fn, runtime::record_type_error_handler as *const () as usize);
-        engine.add_global_mapping(&self.runtime_record_type_id_fn, runtime::runtime_record_type_id as *const () as usize);
-        engine.add_global_mapping(&self.match_no_variant_error_handler_fn, runtime::match_no_variant_error_handler as *const () as usize);
-        engine.add_global_mapping(&self.runtime_array_new_fn, runtime::runtime_array_new as *const () as usize);
-        engine.add_global_mapping(&self.runtime_array_from_values_fn, runtime::runtime_array_from_values as *const () as usize);
-        engine.add_global_mapping(&self.runtime_array_get_fn, runtime::runtime_array_get as *const () as usize);
-        engine.add_global_mapping(&self.runtime_array_set_fn, runtime::runtime_array_set as *const () as usize);
-        engine.add_global_mapping(&self.runtime_array_len_fn, runtime::runtime_array_len as *const () as usize);
-        engine.add_global_mapping(&self.array_bounds_error_handler_fn, runtime::array_bounds_error_handler as *const () as usize);
-        engine.add_global_mapping(&self.runtime_method_dispatch_fn, runtime::runtime_method_dispatch as *const () as usize);
-
-        // I/O FFI
-        engine.add_global_mapping(&self.runtime_println_fn, runtime_println as *const () as usize);
-        engine.add_global_mapping(&self.runtime_nano_time_fn, runtime_nano_time as *const () as usize);
-
-        // runtime_equals
-        engine.add_global_mapping(&self.runtime_equals_fn, runtime_equals as *const () as usize);
-
-        // runtime require FFI
-        engine.add_global_mapping(&self.runtime_require_fn, runtime_require as *const () as usize);
-        // Collection FFI
-        engine.add_global_mapping(&self.runtime_list_concat_fn, runtime_list_concat as *const () as usize);
-        engine.add_global_mapping(&self.runtime_str_fn, runtime_str as *const () as usize);
-        engine.add_global_mapping(&self.runtime_vector_new_fn, runtime_vector_new as *const () as usize);
-        engine.add_global_mapping(&self.runtime_vector_get_fn, runtime_vector_get as *const () as usize);
-        engine.add_global_mapping(&self.runtime_vector_set_fn, runtime_vector_set as *const () as usize);
-        engine.add_global_mapping(&self.runtime_vector_len_fn, runtime_vector_len as *const () as usize);
-        engine.add_global_mapping(&self.runtime_vector_push_fn, runtime_vector_push as *const () as usize);
-        engine.add_global_mapping(&self.runtime_map_new_fn, runtime_map_new as *const () as usize);
-        engine.add_global_mapping(&self.runtime_map_get_fn, runtime_map_get as *const () as usize);
-        engine.add_global_mapping(&self.runtime_map_assoc_fn, runtime_map_assoc as *const () as usize);
-        engine.add_global_mapping(&self.runtime_map_dissoc_fn, runtime_map_dissoc as *const () as usize);
-        engine.add_global_mapping(&self.runtime_map_contains_fn, runtime_map_contains as *const () as usize);
-        engine.add_global_mapping(&self.runtime_map_len_fn, runtime_map_len as *const () as usize);
-        engine.add_global_mapping(&self.runtime_map_keys_fn, runtime_map_keys as *const () as usize);
-        engine.add_global_mapping(&self.runtime_map_vals_fn, runtime_map_vals as *const () as usize);
-        engine.add_global_mapping(&self.runtime_map_merge_fn, runtime_map_merge as *const () as usize);
-        engine.add_global_mapping(&self.runtime_set_new_fn, runtime_set_new as *const () as usize);
-        engine.add_global_mapping(&self.runtime_set_contains_fn, runtime_set_contains as *const () as usize);
-        engine.add_global_mapping(&self.runtime_set_add_fn, runtime_set_add as *const () as usize);
-        engine.add_global_mapping(&self.runtime_set_remove_fn, runtime_set_remove as *const () as usize);
-        engine.add_global_mapping(&self.runtime_set_union_fn, runtime_set_union as *const () as usize);
-        engine.add_global_mapping(&self.runtime_set_intersection_fn, runtime_set_intersection as *const () as usize);
-        engine.add_global_mapping(&self.runtime_set_difference_fn, runtime_set_difference as *const () as usize);
-        engine.add_global_mapping(&self.runtime_set_len_fn, runtime_set_len as *const () as usize);
-        engine.add_global_mapping(&self.runtime_poly_count_fn, runtime_poly_count as *const () as usize);
-        engine.add_global_mapping(&self.runtime_poly_first_fn, runtime_poly_first as *const () as usize);
-        engine.add_global_mapping(&self.runtime_poly_rest_fn, runtime_poly_rest as *const () as usize);
-        engine.add_global_mapping(&self.runtime_poly_seq_fn, runtime_poly_seq as *const () as usize);
-        engine.add_global_mapping(&self.runtime_poly_get_fn, runtime_poly_get as *const () as usize);
-        engine.add_global_mapping(&self.runtime_poly_nth_fn, runtime_poly_nth as *const () as usize);
-        engine.add_global_mapping(&self.runtime_char_at_fn, runtime::runtime_char_at as *const () as usize);
-        engine.add_global_mapping(&self.runtime_char_int_fn, runtime::runtime_char_int as *const () as usize);
-        engine.add_global_mapping(&self.runtime_satisfies_fn, runtime::runtime_satisfies as *const () as usize);
-        engine.add_global_mapping(&self.runtime_poly_conj_fn, runtime_poly_conj as *const () as usize);
-        engine.add_global_mapping(&self.runtime_poly_assoc_fn, runtime_poly_assoc as *const () as usize);
-        engine.add_global_mapping(&self.runtime_poly_contains_fn, runtime_poly_contains as *const () as usize);
-        engine.add_global_mapping(&self.runtime_poly_empty_q_fn, runtime_poly_empty_q as *const () as usize);
-
-        // Store the engine to keep JIT-compiled code alive
-        // Function pointers stored in runtime_env point to code in these engines
-        self.execution_engines.push(engine);
-
-        Ok(self.execution_engines.last().unwrap())
+        }
     }
 
+    /// The runtime ABI as data: every (LLVM symbol name, Rust fn address) pair
+    /// JIT'd code may reference. Single source of truth — consumed by the
+    /// per-engine add_global_mapping replay today, and by
+    /// `LLJit::define_absolute_symbols` (one batch, once per session) at the
+    /// ORC flip. Names must match the `module.add_function` declarations in
+    /// `CodeGen::new`; a name/declaration mismatch surfaces as a loud
+    /// "Symbols not found" at first materialization of a referencing module.
+    pub(crate) fn runtime_symbol_table() -> Vec<(&'static str, usize)> {
+        macro_rules! sym {
+            ($f:ident) => { (stringify!($f), $f as *const () as usize) };
+            ($name:ident, $f:path) => { (stringify!($name), $f as *const () as usize) };
+        }
+        vec![
+            sym!(runtime_get_var),
+            sym!(runtime_set_var),
+            sym!(lisp_val_incref),
+            sym!(lisp_val_decref),
+            sym!(alloc_lisp_val),
+            sym!(alloc_cons_cell),
+            sym!(alloc_string),
+            sym!(alloc_closure),
+            sym!(lisp_val_print_refcount),
+            sym!(runtime_lookup_fn),
+            sym!(runtime_register_fn),
+            sym!(runtime_specialize_and_call),
+            sym!(value_not_a_function_error_handler),
+            sym!(type_assert_error_handler),
+            sym!(runtime_record_new, runtime::runtime_record_new),
+            sym!(runtime_record_get_dyn, runtime::runtime_record_get_dyn),
+            sym!(record_type_error_handler, runtime::record_type_error_handler),
+            sym!(runtime_record_type_id, runtime::runtime_record_type_id),
+            sym!(match_no_variant_error_handler, runtime::match_no_variant_error_handler),
+            sym!(runtime_array_new, runtime::runtime_array_new),
+            sym!(runtime_array_from_values, runtime::runtime_array_from_values),
+            sym!(runtime_array_get, runtime::runtime_array_get),
+            sym!(runtime_array_set, runtime::runtime_array_set),
+            sym!(runtime_array_len, runtime::runtime_array_len),
+            sym!(array_bounds_error_handler, runtime::array_bounds_error_handler),
+            sym!(runtime_method_dispatch, runtime::runtime_method_dispatch),
+            sym!(runtime_println),
+            sym!(runtime_nano_time),
+            sym!(runtime_equals),
+            sym!(runtime_require),
+            sym!(runtime_list_concat),
+            sym!(runtime_str),
+            sym!(runtime_vector_new),
+            sym!(runtime_vector_get),
+            sym!(runtime_vector_set),
+            sym!(runtime_vector_len),
+            sym!(runtime_vector_push),
+            sym!(runtime_map_new),
+            sym!(runtime_map_get),
+            sym!(runtime_map_assoc),
+            sym!(runtime_map_dissoc),
+            sym!(runtime_map_contains),
+            sym!(runtime_map_len),
+            sym!(runtime_map_keys),
+            sym!(runtime_map_vals),
+            sym!(runtime_map_merge),
+            sym!(runtime_set_new),
+            sym!(runtime_set_contains),
+            sym!(runtime_set_add),
+            sym!(runtime_set_remove),
+            sym!(runtime_set_union),
+            sym!(runtime_set_intersection),
+            sym!(runtime_set_difference),
+            sym!(runtime_set_len),
+            sym!(runtime_poly_count),
+            sym!(runtime_poly_first),
+            sym!(runtime_poly_rest),
+            sym!(runtime_poly_seq),
+            sym!(runtime_poly_get),
+            sym!(runtime_poly_nth),
+            sym!(runtime_char_at, runtime::runtime_char_at),
+            sym!(runtime_char_int, runtime::runtime_char_int),
+            sym!(runtime_satisfies, runtime::runtime_satisfies),
+            sym!(runtime_poly_conj),
+            sym!(runtime_poly_assoc),
+            sym!(runtime_poly_contains),
+            sym!(runtime_poly_empty_q),
+        ]
+    }
 
-
-    fn emit_ns(&mut self, ns: &mut CompilationState) -> Result<String> {
+    fn emit_ns(&mut self, jit: &mut LLJit, ns: &mut CompilationState) -> Result<String> {
         // Incremental compilation: only compile functions not already emitted
         let new_functions: Vec<FunctionId> = ns.functions.keys()
             .filter(|fid| !self.emitted_functions.contains(fid))
@@ -1261,7 +1219,7 @@ impl<'ctx> CodeGen<'ctx> {
             })
             .cloned()
             .collect();
-        self.emit_function_batch(ns, &batch)?;
+        self.emit_function_batch(jit, ns, &batch)?;
 
         let entry_fn = ns
             .get_entry_fn()
@@ -1289,7 +1247,9 @@ impl<'ctx> CodeGen<'ctx> {
     /// Deleting the WHOLE batch on failure is sound: nothing emitted before
     /// this batch can reference a batch function (older bodies were emitted
     /// when these didn't exist), and intra-batch references die together.
-    fn emit_function_batch(&mut self, cs: &mut CompilationState, batch: &[FunctionId]) -> Result<()> {
+    fn emit_function_batch(&mut self, jit: &mut LLJit, cs: &mut CompilationState, batch: &[FunctionId]) -> Result<()> {
+        self.begin_batch_module();
+
         let result = (|| -> Result<()> {
             for fid in batch {
                 self.declare_function(cs, *fid)?;
@@ -1308,14 +1268,32 @@ the function batch was discarded and the session continues", f.name);
                 }
             }
             Ok(())
-        })();
+        })().and_then(|()| {
+            // Batch is valid: optimize, then hand it to the JITDylib.
+            // add_module CONSUMES the batch module — every FunctionValue
+            // pointing into it dangles, which is why begin_batch_module
+            // clears self.functions each batch. Cross-batch calls were
+            // emitted against declarations; the dylib joins them to
+            // definitions by name at materialization.
+            let batch_module = std::mem::replace(&mut self.module, self.ctx.create_module("batch_done"));
+            if self.debug {
+                println!("-------- LLVM IR (batch) ---------");
+                batch_module.print_to_stderr();
+                println!("----------------------------------");
+            }
+            let opto_pipeline = Self::llvm_opto_passes();
+            batch_module.run_passes(&opto_pipeline, &self.target_machine, PassBuilderOptions::create())?;
+            jit.add_module(batch_module)?;
+            Ok(())
+        });
 
         if let Err(e) = result {
+            // Containment is wholesale now: drop the batch module (whichever of
+            // batch/placeholder self.module currently holds). The session module
+            // was never touched, so no per-function LLVM deletion is needed.
+            self.module = self.ctx.create_module("batch_discarded");
             for fid in batch {
                 if let Some(f) = cs.functions.get(fid) {
-                    if let Some(llvm_f) = self.module.get_function(&f.name) {
-                        unsafe { llvm_f.delete(); }
-                    }
                     let param_types: Vec<Type> = f.params.iter().map(|p| p.ty().clone()).collect();
                     let key = self.function_key(*fid, &param_types);
                     self.functions.remove(&key);
@@ -1333,6 +1311,30 @@ the function batch was discarded and the session continues", f.name);
             return Err(e);
         }
         Ok(())
+    }
+
+    /// Start a fresh per-batch emission module. Runtime declarations are
+    /// re-made against it and the callee FunctionValue cache is cleared —
+    /// values cached from previous batches died when their module was consumed
+    /// by `jit.add_module`.
+    fn begin_batch_module(&mut self) {
+        self.batch_counter += 1;
+        let m = self.ctx.create_module(&format!("batch_{}", self.batch_counter));
+        // Stamp the real triple + datalayout BEFORE any passes run. Without a
+        // datalayout, any pass that computes type layouts (instcombine's
+        // GEP→byte-offset canonicalization, notably) uses default struct
+        // rules — LispValLayout's i64 data field lands at offset 4 instead of
+        // the ABI-correct 8, disagreeing with the #[repr(C)] structs in
+        // runtime.rs → miscompile/segfault (bug #13). MCJIT used to stamp
+        // this implicitly at engine creation — too late for the pass
+        // pipeline, and gone entirely since the ORC flip; this is now the
+        // ONLY place the invariant is enforced.
+        m.set_triple(&self.target_machine.get_triple());
+        m.set_data_layout(&self.target_machine.get_target_data().get_data_layout());
+        self.rt = RuntimeFns::declare(self.ctx, &m, self.ptr_type);
+        self.module = m;
+        self.functions.clear();
+        self.current_function = None;
     }
 
     /// Declare a function's LLVM signature from its IR params/return and
@@ -1371,7 +1373,7 @@ the function batch was discarded and the session continues", f.name);
     fn emit_fn_body(&mut self, f: &Function, ns: &CompilationState) -> Result<()> {
         // Function already declared and registered in pass 1, just get it
         let arg_types: Vec<Type> = f.params.iter().map(|p| p.ty().clone()).collect();
-        let fn_val = self.lookup_function(f.id, &arg_types)?;
+        let fn_val = self.lookup_function(ns, f.id, &arg_types)?;
 
         self.current_function = Some(fn_val);
 
@@ -1505,8 +1507,8 @@ the function batch was discarded and the session continues", f.name);
                     alloca
                 };
                 let result = self.builder.build_call(
-                    self.runtime_vector_new_fn, &[arr_alloca.into(), count_val.into()], "vec_new"
-                )?.try_as_basic_value().left().ok_or(anyhow!("runtime_vector_new returned void"))?;
+                    self.rt.runtime_vector_new_fn, &[arr_alloca.into(), count_val.into()], "vec_new"
+                )?.try_as_basic_value().basic().ok_or(anyhow!("runtime_vector_new returned void"))?;
                 self.bind_ssa(dest, result);
                 Ok(())
             },
@@ -1533,8 +1535,8 @@ the function batch was discarded and the session continues", f.name);
                     self.builder.build_store(k_gep, k_ptr)?;
                     self.builder.build_store(v_gep, v_ptr)?;
                 }
-                let result = self.builder.build_call(self.runtime_map_new_fn, &[keys_alloca.into(), vals_alloca.into(), count_val.into()], "map_new")?
-                    .try_as_basic_value().left().ok_or(anyhow!("runtime_map_new returned void"))?;
+                let result = self.builder.build_call(self.rt.runtime_map_new_fn, &[keys_alloca.into(), vals_alloca.into(), count_val.into()], "map_new")?
+                    .try_as_basic_value().basic().ok_or(anyhow!("runtime_map_new returned void"))?;
                 self.bind_ssa(dest, result);
                 Ok(())
             },
@@ -1550,8 +1552,8 @@ the function batch was discarded and the session continues", f.name);
                     let gep = unsafe { self.builder.build_gep(arr_type, arr_alloca, &[self.ctx.i64_type().const_zero(), self.ctx.i64_type().const_int(i as u64, false)], &format!("se_{}", i))? };
                     self.builder.build_store(gep, elem_ptr)?;
                 }
-                let result = self.builder.build_call(self.runtime_set_new_fn, &[arr_alloca.into(), count_val.into()], "set_new")?
-                    .try_as_basic_value().left().ok_or(anyhow!("runtime_set_new returned void"))?;
+                let result = self.builder.build_call(self.rt.runtime_set_new_fn, &[arr_alloca.into(), count_val.into()], "set_new")?
+                    .try_as_basic_value().basic().ok_or(anyhow!("runtime_set_new returned void"))?;
                 self.bind_ssa(dest, result);
                 Ok(())
             },
@@ -1603,7 +1605,7 @@ the function batch was discarded and the session continues", f.name);
                 let cache_ptr = self.method_dispatch_cache_as_ptr()?;
                 let handle_ptr = self.compiler_handle_as_ptr()?;
                 let result = self.builder.build_call(
-                    self.runtime_method_dispatch_fn,
+                    self.rt.runtime_method_dispatch_fn,
                     &[
                         cache_ptr.into(),
                         handle_ptr.into(),
@@ -1612,7 +1614,7 @@ the function batch was discarded and the session continues", f.name);
                         self.ctx.i32_type().const_int(arg_count as u64, false).into(),
                     ],
                     "method_dispatch",
-                )?.try_as_basic_value().left()
+                )?.try_as_basic_value().basic()
                     .ok_or(anyhow!("runtime_method_dispatch returned void"))?;
 
                 // Boxed ptr out of the runtime; unbox if the dest is native.
@@ -1658,10 +1660,10 @@ the function batch was discarded and the session continues", f.name);
                     alloca
                 };
                 let result = self.builder.build_call(
-                    self.runtime_record_new_fn,
+                    self.rt.runtime_record_new_fn,
                     &[tid_val.into(), count_val.into(), arr_alloca.into()],
                     "record_new",
-                )?.try_as_basic_value().left().ok_or(anyhow!("runtime_record_new returned void"))?;
+                )?.try_as_basic_value().basic().ok_or(anyhow!("runtime_record_new returned void"))?;
                 self.bind_ssa(dest, result);
                 Ok(())
             },
@@ -1698,9 +1700,9 @@ the function batch was discarded and the session continues", f.name);
             self.bind_ssa(dest, sentinel.as_basic_value_enum());
             return Ok(());
         }
-        let id32 = self.builder.build_call(self.runtime_record_type_id_fn,
+        let id32 = self.builder.build_call(self.rt.runtime_record_type_id_fn,
             &[val.into_pointer_value().into()], "record_type_id")?
-            .try_as_basic_value().left()
+            .try_as_basic_value().basic()
             .ok_or(anyhow!("runtime_record_type_id returned void"))?
             .into_int_value();
         let id64 = self.builder.build_int_z_extend(id32, self.ctx.i64_type(), "record_type_id_i64")?;
@@ -1720,9 +1722,9 @@ the function batch was discarded and the session continues", f.name);
             // a null so it reports the generic message.
             self.ptr_type.const_null()
         };
-        let nil = self.builder.build_call(self.match_no_variant_error_handler_fn,
+        let nil = self.builder.build_call(self.rt.match_no_variant_error_handler_fn,
             &[arg.into()], "match_fail")?
-            .try_as_basic_value().left()
+            .try_as_basic_value().basic()
             .ok_or(anyhow!("match_no_variant_error_handler returned void"))?;
         self.bind_ssa(dest, nil);
         Ok(())
@@ -1742,9 +1744,9 @@ the function batch was discarded and the session continues", f.name);
         let tag = Self::scalar_elem_tag(elem_ty)?;
         let tag_val = self.ctx.i8_type().const_int(tag as u64, false);
         let len_val = self.get_int_operand(*len)?;
-        let arr = self.builder.build_call(self.runtime_array_new_fn,
+        let arr = self.builder.build_call(self.rt.runtime_array_new_fn,
             &[tag_val.into(), len_val.into()], "make_array")?
-            .try_as_basic_value().left().ok_or(anyhow!("runtime_array_new returned void"))?;
+            .try_as_basic_value().basic().ok_or(anyhow!("runtime_array_new returned void"))?;
         self.bind_ssa(dest, arr);
         Ok(())
     }
@@ -1768,9 +1770,9 @@ the function batch was discarded and the session continues", f.name);
             self.builder.build_store(gep, boxed)?;
         }
         let count_val = self.ctx.i64_type().const_int(count as u64, false);
-        let arr = self.builder.build_call(self.runtime_array_from_values_fn,
+        let arr = self.builder.build_call(self.rt.runtime_array_from_values_fn,
             &[tag_val.into(), arr_alloca.into(), count_val.into()], "array_from")?
-            .try_as_basic_value().left().ok_or(anyhow!("runtime_array_from_values returned void"))?;
+            .try_as_basic_value().basic().ok_or(anyhow!("runtime_array_from_values returned void"))?;
         self.bind_ssa(dest, arr);
         Ok(())
     }
@@ -1781,9 +1783,9 @@ the function batch was discarded and the session continues", f.name);
     fn emit_satisfies(&mut self, dest: &TypedValue, protocol: IrTypeId, value: &SsaId) -> Result<()> {
         let pid = self.ctx.i32_type().const_int(protocol.0 as u64, false);
         let val = self.ensure_boxed(value)?;
-        let result = self.builder.build_call(self.runtime_satisfies_fn,
+        let result = self.builder.build_call(self.rt.runtime_satisfies_fn,
             &[pid.into(), val.into()], "satisfies")?
-            .try_as_basic_value().left().ok_or(anyhow!("runtime_satisfies returned void"))?;
+            .try_as_basic_value().basic().ok_or(anyhow!("runtime_satisfies returned void"))?;
         self.bind_ssa(dest, result);
         Ok(())
     }
@@ -1811,7 +1813,7 @@ the function batch was discarded and the session continues", f.name);
         self.builder.build_conditional_branch(in_bounds, ok_bb, trap_bb)?;
 
         self.builder.position_at_end(trap_bb);
-        self.builder.build_call(self.array_bounds_error_handler_fn,
+        self.builder.build_call(self.rt.array_bounds_error_handler_fn,
             &[idx.into(), len.into()], "bounds_fail")?;
         match current_fn.get_type().get_return_type() {
             Some(t) if t.is_pointer_type() => {
@@ -1863,9 +1865,9 @@ the function batch was discarded and the session continues", f.name);
             // Generic escape: boxed runtime call (correct, slow).
             let a = self.ensure_boxed(arr)?;
             let i = self.ensure_boxed(idx)?;
-            let out = self.builder.build_call(self.runtime_array_get_fn,
+            let out = self.builder.build_call(self.rt.runtime_array_get_fn,
                 &[a.into(), i.into()], "aget_generic")?
-                .try_as_basic_value().left().ok_or(anyhow!("runtime_array_get returned void"))?;
+                .try_as_basic_value().basic().ok_or(anyhow!("runtime_array_get returned void"))?;
             self.bind_ssa(dest, out);
         }
         Ok(())
@@ -1921,11 +1923,11 @@ the function batch was discarded and the session continues", f.name);
         let a = self.ensure_boxed(arr)?;
         let i = self.ensure_boxed(idx)?;
         let v = self.ensure_boxed(value)?;
-        let out = self.builder.build_call(self.runtime_array_set_fn,
+        let out = self.builder.build_call(self.rt.runtime_array_set_fn,
             &[a.into(), i.into(), v.into()], "aset_generic")?
-            .try_as_basic_value().left().ok_or(anyhow!("runtime_array_set returned void"))?;
+            .try_as_basic_value().basic().ok_or(anyhow!("runtime_array_set returned void"))?;
         // The runtime returns the stored value +1; nothing binds it — release.
-        self.builder.build_call(self.release_fn, &[out.into()], "")?;
+        self.builder.build_call(self.rt.release_fn, &[out.into()], "")?;
         Ok(())
     }
 
@@ -1951,9 +1953,9 @@ the function batch was discarded and the session continues", f.name);
             self.bind_ssa(dest, len);
         } else {
             let a = self.ensure_boxed(arr)?;
-            let len = self.builder.build_call(self.runtime_array_len_fn,
+            let len = self.builder.build_call(self.rt.runtime_array_len_fn,
                 &[a.into()], "alength_generic")?
-                .try_as_basic_value().left().ok_or(anyhow!("runtime_array_len returned void"))?;
+                .try_as_basic_value().basic().ok_or(anyhow!("runtime_array_len returned void"))?;
             self.bind_ssa(dest, len);
         }
         Ok(())
@@ -1988,7 +1990,7 @@ the function batch was discarded and the session continues", f.name);
         };
         let field = self.builder.build_load(self.ptr_type, slot, "record_field_load")?;
         // +1 ref out, like `car` — the receiver keeps its own field refs.
-        self.builder.build_call(self.retain_fn, &[field.into()], "")?;
+        self.builder.build_call(self.rt.retain_fn, &[field.into()], "")?;
         self.bind_ssa(dest, field);
         Ok(())
     }
@@ -2011,7 +2013,7 @@ the function batch was discarded and the session continues", f.name);
         self.builder.build_conditional_branch(is_ok, ok_bb, trap_bb)?;
 
         self.builder.position_at_end(trap_bb);
-        self.builder.build_call(self.record_type_error_handler_fn,
+        self.builder.build_call(self.rt.record_type_error_handler_fn,
             &[actual.into(), expected_val.into()],
             "record_type_fail")?;
         match current_fn.get_type().get_return_type() {
@@ -2072,7 +2074,7 @@ the function batch was discarded and the session continues", f.name);
     }
 
     fn emit_load_global(&mut self, dest: &TypedValue, sym_id: &SymbolId, _expected_type: &Option<Type>) -> Result<()> {
-        let func_val = self.runtime_get_var_fn;
+        let func_val = self.rt.runtime_get_var_fn;
         // get SymbolId int and use it a index into the slot array
         let SymbolId(slot_index) = *sym_id;
         let symbol_index_val = self.ctx.i64_type().const_int(slot_index as u64, false);
@@ -2087,7 +2089,7 @@ the function batch was discarded and the session continues", f.name);
             env_ptr.into(),
             symbol_index_val.into()
         ], "load_global")?;
-        let call_result = call_val.try_as_basic_value().left().ok_or(anyhow!("Failed to get call result as basic value"))?;
+        let call_result = call_val.try_as_basic_value().basic().ok_or(anyhow!("Failed to get call result as basic value"))?;
 
         self.bind_ssa(dest, call_result);
 
@@ -2095,7 +2097,7 @@ the function batch was discarded and the session continues", f.name);
     }
 
     fn emit_store_global(&mut self, dest: &TypedValue, sym_id: &SymbolId, val_id: &SsaId, _expected_type: &Option<Type>) -> Result<()> {
-        let func_val = self.runtime_set_var_fn;
+        let func_val = self.rt.runtime_set_var_fn;
 
         // get SymbolId int and use it a index into the slot array
         let SymbolId(slot_index) = *sym_id;
@@ -2118,7 +2120,7 @@ the function batch was discarded and the session continues", f.name);
         ], "store_global")?;
         let call_result = call_val
                 .try_as_basic_value()
-                .left()
+                .basic()
                 .ok_or(anyhow!("Failed to get call result as basic value"))?;
 
         self.bind_ssa(dest, call_result);
@@ -2200,14 +2202,14 @@ the function batch was discarded and the session continues", f.name);
             (Type::Function { .. } | Type::Any, Some(func_id)) if !target_has_captures && !is_original => {
                 let f = ns.lookup_function(func_id).ok_or(anyhow!("emit_call: FunctionId {:?} not in namespace", func_id))?;
                 let param_types: Vec<Type> = f.params.iter().map(|p| p.ty().clone()).collect();
-                let func_val = self.lookup_function(func_id, &param_types)?;
+                let func_val = self.lookup_function(ns, func_id, &param_types)?;
                 let mut arg_vals: Vec<BasicMetadataValueEnum> = Vec::new();
                 let user_args: Vec<BasicMetadataValueEnum> = args.iter()
                     .map(|a| Ok((*self.lookup_ssa_id(a)?).into()))
                     .collect::<Result<_>>()?;
                 arg_vals.extend(user_args);
                 let call_val = self.builder.build_call(func_val, &arg_vals, "direct_function_call")?;
-                let call_result = call_val.try_as_basic_value().left().ok_or(anyhow!("Failed to get call result as basic value"))?;
+                let call_result = call_val.try_as_basic_value().basic().ok_or(anyhow!("Failed to get call result as basic value"))?;
                 self.bind_ssa(dest, call_result);
                 Ok(())
             }
@@ -2285,7 +2287,7 @@ the function batch was discarded and the session continues", f.name);
                 let compiler_handle_ptr = self.compiler_handle_as_ptr()?;
 
                 let call_val = self.builder.build_call(
-                    self.runtime_specialize_and_call_fn,
+                    self.rt.runtime_specialize_and_call_fn,
                     &[
                         dispatch_cache_ptr.into(),
                         fn_table_ptr.into(),
@@ -2297,7 +2299,7 @@ the function batch was discarded and the session continues", f.name);
                     ],
                     "specialize_and_call"
                 )?;
-                let call_result = call_val.try_as_basic_value().left()
+                let call_result = call_val.try_as_basic_value().basic()
                     .ok_or(anyhow!("Failed to get call result as basic value"))?;
                 self.builder.build_unconditional_branch(merge_bb)?;
                 let call_bb_end = self.builder.get_insert_block()
@@ -2306,10 +2308,11 @@ the function batch was discarded and the session continues", f.name);
                 // --- callee is not a function: clean error, yield nil ---
                 self.builder.position_at_end(not_fn_bb);
                 let err_val = self.builder.build_call(
-                    self.value_not_a_function_error_handler_fn,
+                    self.rt.value_not_a_function_error_handler_fn,
                     &[tag.into()],
                     "not_a_function")?
-                    .try_as_basic_value().left()
+                    .try_as_basic_value()
+                    .basic()
                     .ok_or(anyhow!("value_not_a_function_error_handler returned void"))?;
                 self.builder.build_unconditional_branch(merge_bb)?;
                 let not_fn_bb_end = self.builder.get_insert_block()
@@ -2355,7 +2358,7 @@ the function batch was discarded and the session continues", f.name);
         let f = ns.lookup_function(func).ok_or(anyhow!("emit_direct_call: FunctionId {:?} not in namespace", func))?;
         let param_types: Vec<Type> = f.params.iter().map(|p| p.ty().clone()).collect();
 
-        let func_val = self.lookup_function(func, &param_types)?;
+        let func_val = self.lookup_function(ns, func, &param_types)?;
         let has_captures = f.blocks.iter()
             .flat_map(|bb| bb.instructions.iter())
             .any(|i| matches!(i, Instruction::LoadCapture { .. }));
@@ -2379,7 +2382,7 @@ the function batch was discarded and the session continues", f.name);
             .collect::<Result<_>>()?;
         arg_vals.extend(user_args);
         let call_val = self.builder.build_call(func_val, &arg_vals, "direct_function_call")?;
-        let call_result = call_val.try_as_basic_value().left().ok_or(anyhow!("Failed to get call result as basic value"))?;
+        let call_result = call_val.try_as_basic_value().basic().ok_or(anyhow!("Failed to get call result as basic value"))?;
         self.bind_ssa(dest, call_result);
         Ok(())
     }
@@ -2444,11 +2447,21 @@ the function batch was discarded and the session continues", f.name);
         self.emitted_functions.insert(id);
     }
 
-    fn lookup_function(&mut self, id: FunctionId, arg_types: &[Type]) -> Result<FunctionValue<'ctx>> {
-        let fn_spec_key = self.function_key(id, &arg_types);
-        self.functions.get(&fn_spec_key)
-            .copied()
-            .ok_or(anyhow!("Function: {:?} not found with types {:?}", id, arg_types))
+    fn lookup_function(&mut self, ns: &CompilationState, id: FunctionId, arg_types: &[Type]) -> Result<FunctionValue<'ctx>> {
+        let fn_spec_key = self.function_key(id, arg_types);
+        if let Some(f) = self.functions.get(&fn_spec_key) {
+            return Ok(*f);
+        }
+        // Cross-batch reference: the callee was emitted in an earlier batch,
+        // whose module is already linked into the session. Declare it in the
+        // CURRENT batch module — the linker joins declaration to definition
+        // by name when this batch is linked in.
+        if self.emitted_functions.contains(&id) {
+            self.declare_function(ns, id)?;
+            return self.functions.get(&fn_spec_key).copied()
+                .ok_or(anyhow!("re-declared {:?} but key not registered (arg-type mismatch? {:?})", id, arg_types));
+        }
+        Err(anyhow!("Function: {:?} not found with types {:?}", id, arg_types))
     }
     
     fn emit_unbox(&mut self, dest: &TypedValue, value: &SsaId, expected_type: &Type) -> Result<()> {
@@ -2644,13 +2657,13 @@ the function batch was discarded and the session continues", f.name);
             let a0 = self.ensure_boxed(&args[0])?;
             let a1 = self.ensure_boxed(&args[1])?;
 
-            let result = self.builder.build_call(self.runtime_equals_fn, 
+            let result = self.builder.build_call(self.rt.runtime_equals_fn, 
                 &[
                     a0.into(),
                     a1.into()
                 ], "runtime_equals")?
                 .try_as_basic_value()
-                .left()
+                .basic()
                 .ok_or(anyhow!("runtime_equals error"))?; 
             let boolean_result = self.unbox_bool(result.into_pointer_value())?;
             if negate {
@@ -2738,8 +2751,8 @@ the function batch was discarded and the session continues", f.name);
                     }
                     alloca
                 };
-                let result = self.builder.build_call(self.runtime_list_concat_fn, &[arr_alloca.into(), count_val.into()], "list_concat")?
-                    .try_as_basic_value().left().ok_or(anyhow!("runtime_list_concat returned void"))?;
+                let result = self.builder.build_call(self.rt.runtime_list_concat_fn, &[arr_alloca.into(), count_val.into()], "list_concat")?
+                    .try_as_basic_value().basic().ok_or(anyhow!("runtime_list_concat returned void"))?;
                 Ok(result)
             },
             Operator::Str => {
@@ -2766,8 +2779,8 @@ the function batch was discarded and the session continues", f.name);
                     }
                     alloca
                 };
-                let result = self.builder.build_call(self.runtime_str_fn, &[arr_alloca.into(), count_val.into()], "str_concat")?
-                    .try_as_basic_value().left().ok_or(anyhow!("runtime_str returned void"))?;
+                let result = self.builder.build_call(self.rt.runtime_str_fn, &[arr_alloca.into(), count_val.into()], "str_concat")?
+                    .try_as_basic_value().basic().ok_or(anyhow!("runtime_str returned void"))?;
                 Ok(result)
             },
             Operator::Println => {
@@ -2781,8 +2794,8 @@ the function batch was discarded and the session continues", f.name);
                             Rep::Boxed => val.into_pointer_value(),
                             Rep::Native => self.box_value(val, &ty, rep)?
                         };
-                        let result = self.builder.build_call(self.runtime_println_fn, &[val_ptr.into()], "println")?
-                            .try_as_basic_value().left().ok_or(anyhow!("runtime_println returned void"))?;
+                        let result = self.builder.build_call(self.rt.runtime_println_fn, &[val_ptr.into()], "println")?
+                            .try_as_basic_value().basic().ok_or(anyhow!("runtime_println returned void"))?;
                         Ok(result)
                     }
                     _ => bail!("println expects 1 argument"),
@@ -2804,8 +2817,8 @@ the function batch was discarded and the session continues", f.name);
             Operator::IsSet => self.emit_type_pred(&args[0], &[TAG_SET]),
             Operator::NanoTime => {
                 if !args.is_empty() { bail!("nano-time expects no arguments"); }
-                Ok(self.builder.build_call(self.runtime_nano_time_fn, &[], "nano_time")?
-                    .try_as_basic_value().left().ok_or(anyhow!("runtime_nano_time returned void"))?)
+                Ok(self.builder.build_call(self.rt.runtime_nano_time_fn, &[], "nano_time")?
+                    .try_as_basic_value().basic().ok_or(anyhow!("runtime_nano_time returned void"))?)
             },
             Operator::Require => {
                 match args {
@@ -2815,11 +2828,11 @@ the function batch was discarded and the session continues", f.name);
                             let tantalisp_handle = self.compiler_handle_as_ptr()?;
                             let val_ptr =    val.into_pointer_value();
                             let result = self.builder
-                                .build_call(self.runtime_require_fn, 
+                                .build_call(self.rt.runtime_require_fn, 
                                     &[ tantalisp_handle.into(),  val_ptr.into()], 
                                     "require")?
                             .try_as_basic_value()
-                            .left()
+                            .basic()
                             .ok_or(anyhow!("runtime_require returned void"))?;
 
                             Ok(result)
@@ -2842,10 +2855,10 @@ the function batch was discarded and the session continues", f.name);
                         let name_ptr = self.lookup_ssa_id(name_ssa)?.into_pointer_value();
                         let handle = self.compiler_handle_as_ptr()?;
                         let result = self.builder.build_call(
-                            self.runtime_record_get_dyn_fn,
+                            self.rt.runtime_record_get_dyn_fn,
                             &[handle.into(), recv_ptr.into(), name_ptr.into()],
                             "record_get_dyn",
-                        )?.try_as_basic_value().left()
+                        )?.try_as_basic_value().basic()
                             .ok_or(anyhow!("runtime_record_get_dyn returned void"))?;
                         Ok(result)
                     }
@@ -2981,8 +2994,8 @@ the function batch was discarded and the session continues", f.name);
                     self.builder.build_store(gep, arg_ptr)?;
                 }
                 Ok(self.builder.build_call(
-                    self.runtime_vector_new_fn, &[arr_alloca.into(), count_val.into()], "vec_new"
-                )?.try_as_basic_value().left().ok_or(anyhow!("runtime_vector_new returned void"))?)
+                    self.rt.runtime_vector_new_fn, &[arr_alloca.into(), count_val.into()], "vec_new"
+                )?.try_as_basic_value().basic().ok_or(anyhow!("runtime_vector_new returned void"))?)
             },
             Operator::VectorGet => {
                 // (nth vec idx) -> element
@@ -2995,8 +3008,8 @@ the function batch was discarded and the session continues", f.name);
                     self.unbox_int(idx_val.into_pointer_value())?
                 };
                 Ok(self.builder.build_call(
-                    self.runtime_vector_get_fn, &[vec_val.into(), idx_i64.into()], "vec_get"
-                )?.try_as_basic_value().left().ok_or(anyhow!("runtime_vector_get returned void"))?)
+                    self.rt.runtime_vector_get_fn, &[vec_val.into(), idx_i64.into()], "vec_get"
+                )?.try_as_basic_value().basic().ok_or(anyhow!("runtime_vector_get returned void"))?)
             },
             Operator::VectorSet => {
                 // (assoc vec idx val) -> new vec
@@ -3015,23 +3028,23 @@ the function batch was discarded and the session continues", f.name);
                     self.box_int(new_val.into_int_value())?
                 };
                 Ok(self.builder.build_call(
-                    self.runtime_vector_set_fn, &[vec_val.into(), idx_i64.into(), new_ptr.into()], "vec_set"
-                )?.try_as_basic_value().left().ok_or(anyhow!("runtime_vector_set returned void"))?)
+                    self.rt.runtime_vector_set_fn, &[vec_val.into(), idx_i64.into(), new_ptr.into()], "vec_set"
+                )?.try_as_basic_value().basic().ok_or(anyhow!("runtime_vector_set returned void"))?)
             },
             Operator::VectorLen => {
                 // (count vec) -> int
                 if args.len() != 1 { bail!("VectorLen expects 1 arg (vec)"); }
                 let vec_val = *self.lookup_ssa_id(&args[0])?;
                 Ok(self.builder.build_call(
-                    self.runtime_vector_len_fn, &[vec_val.into()], "vec_len"
-                )?.try_as_basic_value().left().ok_or(anyhow!("runtime_vector_len returned void"))?)
+                    self.rt.runtime_vector_len_fn, &[vec_val.into()], "vec_len"
+                )?.try_as_basic_value().basic().ok_or(anyhow!("runtime_vector_len returned void"))?)
             },
             Operator::VectorPush => {
                 if args.len() != 2 { bail!("VectorPush expects 2 args (vec, val)"); }
                 let vec_val = *self.lookup_ssa_id(&args[0])?;
                 let elem_ptr = self.boxed_operand(&args[1])?;
-                Ok(self.builder.build_call(self.runtime_vector_push_fn, &[vec_val.into(), elem_ptr.into()], "vec_push")?
-                    .try_as_basic_value().left().ok_or(anyhow!("vec_push void"))?)
+                Ok(self.builder.build_call(self.rt.runtime_vector_push_fn, &[vec_val.into(), elem_ptr.into()], "vec_push")?
+                    .try_as_basic_value().basic().ok_or(anyhow!("vec_push void"))?)
             },
             Operator::MapNew => {
                 let count = args.len() / 2;
@@ -3048,62 +3061,62 @@ the function batch was discarded and the session continues", f.name);
                     self.builder.build_store(k_gep, k_ptr)?;
                     self.builder.build_store(v_gep, v_ptr)?;
                 }
-                Ok(self.builder.build_call(self.runtime_map_new_fn, &[keys_alloca.into(), vals_alloca.into(), count_val.into()], "map_new")?
-                    .try_as_basic_value().left().ok_or(anyhow!("map_new void"))?)
+                Ok(self.builder.build_call(self.rt.runtime_map_new_fn, &[keys_alloca.into(), vals_alloca.into(), count_val.into()], "map_new")?
+                    .try_as_basic_value().basic().ok_or(anyhow!("map_new void"))?)
             },
             Operator::MapGet => {
                 if args.len() != 2 { bail!("MapGet expects 2 args (map, key)"); }
                 let map_val = *self.lookup_ssa_id(&args[0])?;
                 let key_ptr = self.boxed_operand(&args[1])?;
-                Ok(self.builder.build_call(self.runtime_map_get_fn, &[map_val.into(), key_ptr.into()], "map_get")?
-                    .try_as_basic_value().left().ok_or(anyhow!("map_get void"))?)
+                Ok(self.builder.build_call(self.rt.runtime_map_get_fn, &[map_val.into(), key_ptr.into()], "map_get")?
+                    .try_as_basic_value().basic().ok_or(anyhow!("map_get void"))?)
             },
             Operator::MapAssoc => {
                 if args.len() != 3 { bail!("MapAssoc expects 3 args (map, key, val)"); }
                 let map_val = *self.lookup_ssa_id(&args[0])?;
                 let key_ptr = self.boxed_operand(&args[1])?;
                 let val_ptr = self.boxed_operand(&args[2])?;
-                Ok(self.builder.build_call(self.runtime_map_assoc_fn, &[map_val.into(), key_ptr.into(), val_ptr.into()], "map_assoc")?
-                    .try_as_basic_value().left().ok_or(anyhow!("map_assoc void"))?)
+                Ok(self.builder.build_call(self.rt.runtime_map_assoc_fn, &[map_val.into(), key_ptr.into(), val_ptr.into()], "map_assoc")?
+                    .try_as_basic_value().basic().ok_or(anyhow!("map_assoc void"))?)
             },
             Operator::MapDissoc => {
                 if args.len() != 2 { bail!("MapDissoc expects 2 args (map, key)"); }
                 let map_val = *self.lookup_ssa_id(&args[0])?;
                 let key_ptr = self.boxed_operand(&args[1])?;
-                Ok(self.builder.build_call(self.runtime_map_dissoc_fn, &[map_val.into(), key_ptr.into()], "map_dissoc")?
-                    .try_as_basic_value().left().ok_or(anyhow!("map_dissoc void"))?)
+                Ok(self.builder.build_call(self.rt.runtime_map_dissoc_fn, &[map_val.into(), key_ptr.into()], "map_dissoc")?
+                    .try_as_basic_value().basic().ok_or(anyhow!("map_dissoc void"))?)
             },
             Operator::MapContains => {
                 if args.len() != 2 { bail!("MapContains expects 2 args (map, key)"); }
                 let map_val = *self.lookup_ssa_id(&args[0])?;
                 let key_ptr = self.boxed_operand(&args[1])?;
-                Ok(self.builder.build_call(self.runtime_map_contains_fn, &[map_val.into(), key_ptr.into()], "map_contains")?
-                    .try_as_basic_value().left().ok_or(anyhow!("map_contains void"))?)
+                Ok(self.builder.build_call(self.rt.runtime_map_contains_fn, &[map_val.into(), key_ptr.into()], "map_contains")?
+                    .try_as_basic_value().basic().ok_or(anyhow!("map_contains void"))?)
             },
             Operator::MapKeys => {
                 if args.len() != 1 { bail!("MapKeys expects 1 arg (map)"); }
                 let map_val = *self.lookup_ssa_id(&args[0])?;
-                Ok(self.builder.build_call(self.runtime_map_keys_fn, &[map_val.into()], "map_keys")?
-                    .try_as_basic_value().left().ok_or(anyhow!("map_keys void"))?)
+                Ok(self.builder.build_call(self.rt.runtime_map_keys_fn, &[map_val.into()], "map_keys")?
+                    .try_as_basic_value().basic().ok_or(anyhow!("map_keys void"))?)
             },
             Operator::MapVals => {
                 if args.len() != 1 { bail!("MapVals expects 1 arg (map)"); }
                 let map_val = *self.lookup_ssa_id(&args[0])?;
-                Ok(self.builder.build_call(self.runtime_map_vals_fn, &[map_val.into()], "map_vals")?
-                    .try_as_basic_value().left().ok_or(anyhow!("map_vals void"))?)
+                Ok(self.builder.build_call(self.rt.runtime_map_vals_fn, &[map_val.into()], "map_vals")?
+                    .try_as_basic_value().basic().ok_or(anyhow!("map_vals void"))?)
             },
             Operator::MapLen => {
                 if args.len() != 1 { bail!("MapLen expects 1 arg (map)"); }
                 let map_val = *self.lookup_ssa_id(&args[0])?;
-                Ok(self.builder.build_call(self.runtime_map_len_fn, &[map_val.into()], "map_len")?
-                    .try_as_basic_value().left().ok_or(anyhow!("map_len void"))?)
+                Ok(self.builder.build_call(self.rt.runtime_map_len_fn, &[map_val.into()], "map_len")?
+                    .try_as_basic_value().basic().ok_or(anyhow!("map_len void"))?)
             },
             Operator::MapMerge => {
                 if args.len() != 2 { bail!("MapMerge expects 2 args (map1, map2)"); }
                 let m1 = *self.lookup_ssa_id(&args[0])?;
                 let m2 = *self.lookup_ssa_id(&args[1])?;
-                Ok(self.builder.build_call(self.runtime_map_merge_fn, &[m1.into(), m2.into()], "map_merge")?
-                    .try_as_basic_value().left().ok_or(anyhow!("map_merge void"))?)
+                Ok(self.builder.build_call(self.rt.runtime_map_merge_fn, &[m1.into(), m2.into()], "map_merge")?
+                    .try_as_basic_value().basic().ok_or(anyhow!("map_merge void"))?)
             },
             Operator::SetNew => {
                 let count = args.len();
@@ -3115,56 +3128,56 @@ the function batch was discarded and the session continues", f.name);
                     let gep = unsafe { self.builder.build_gep(arr_type, arr_alloca, &[self.ctx.i64_type().const_zero(), self.ctx.i64_type().const_int(i as u64, false)], &format!("set_elem_{}", i))? };
                     self.builder.build_store(gep, arg_ptr)?;
                 }
-                Ok(self.builder.build_call(self.runtime_set_new_fn, &[arr_alloca.into(), count_val.into()], "set_new")?
-                    .try_as_basic_value().left().ok_or(anyhow!("set_new void"))?)
+                Ok(self.builder.build_call(self.rt.runtime_set_new_fn, &[arr_alloca.into(), count_val.into()], "set_new")?
+                    .try_as_basic_value().basic().ok_or(anyhow!("set_new void"))?)
             },
             Operator::SetContains => {
                 if args.len() != 2 { bail!("SetContains expects 2 args (set, elem)"); }
                 let set_val = *self.lookup_ssa_id(&args[0])?;
                 let elem_ptr = self.boxed_operand(&args[1])?;
-                Ok(self.builder.build_call(self.runtime_set_contains_fn, &[set_val.into(), elem_ptr.into()], "set_contains")?
-                    .try_as_basic_value().left().ok_or(anyhow!("set_contains void"))?)
+                Ok(self.builder.build_call(self.rt.runtime_set_contains_fn, &[set_val.into(), elem_ptr.into()], "set_contains")?
+                    .try_as_basic_value().basic().ok_or(anyhow!("set_contains void"))?)
             },
             Operator::SetAdd => {
                 if args.len() != 2 { bail!("SetAdd expects 2 args (set, elem)"); }
                 let set_val = *self.lookup_ssa_id(&args[0])?;
                 let elem_ptr = self.boxed_operand(&args[1])?;
-                Ok(self.builder.build_call(self.runtime_set_add_fn, &[set_val.into(), elem_ptr.into()], "set_add")?
-                    .try_as_basic_value().left().ok_or(anyhow!("set_add void"))?)
+                Ok(self.builder.build_call(self.rt.runtime_set_add_fn, &[set_val.into(), elem_ptr.into()], "set_add")?
+                    .try_as_basic_value().basic().ok_or(anyhow!("set_add void"))?)
             },
             Operator::SetRemove => {
                 if args.len() != 2 { bail!("SetRemove expects 2 args (set, elem)"); }
                 let set_val = *self.lookup_ssa_id(&args[0])?;
                 let elem_ptr = self.boxed_operand(&args[1])?;
-                Ok(self.builder.build_call(self.runtime_set_remove_fn, &[set_val.into(), elem_ptr.into()], "set_remove")?
-                    .try_as_basic_value().left().ok_or(anyhow!("set_remove void"))?)
+                Ok(self.builder.build_call(self.rt.runtime_set_remove_fn, &[set_val.into(), elem_ptr.into()], "set_remove")?
+                    .try_as_basic_value().basic().ok_or(anyhow!("set_remove void"))?)
             },
             Operator::SetUnion => {
                 if args.len() != 2 { bail!("SetUnion expects 2 args"); }
                 let s1 = *self.lookup_ssa_id(&args[0])?;
                 let s2 = *self.lookup_ssa_id(&args[1])?;
-                Ok(self.builder.build_call(self.runtime_set_union_fn, &[s1.into(), s2.into()], "set_union")?
-                    .try_as_basic_value().left().ok_or(anyhow!("set_union void"))?)
+                Ok(self.builder.build_call(self.rt.runtime_set_union_fn, &[s1.into(), s2.into()], "set_union")?
+                    .try_as_basic_value().basic().ok_or(anyhow!("set_union void"))?)
             },
             Operator::SetIntersection => {
                 if args.len() != 2 { bail!("SetIntersection expects 2 args"); }
                 let s1 = *self.lookup_ssa_id(&args[0])?;
                 let s2 = *self.lookup_ssa_id(&args[1])?;
-                Ok(self.builder.build_call(self.runtime_set_intersection_fn, &[s1.into(), s2.into()], "set_intersection")?
-                    .try_as_basic_value().left().ok_or(anyhow!("set_intersection void"))?)
+                Ok(self.builder.build_call(self.rt.runtime_set_intersection_fn, &[s1.into(), s2.into()], "set_intersection")?
+                    .try_as_basic_value().basic().ok_or(anyhow!("set_intersection void"))?)
             },
             Operator::SetDifference => {
                 if args.len() != 2 { bail!("SetDifference expects 2 args"); }
                 let s1 = *self.lookup_ssa_id(&args[0])?;
                 let s2 = *self.lookup_ssa_id(&args[1])?;
-                Ok(self.builder.build_call(self.runtime_set_difference_fn, &[s1.into(), s2.into()], "set_difference")?
-                    .try_as_basic_value().left().ok_or(anyhow!("set_difference void"))?)
+                Ok(self.builder.build_call(self.rt.runtime_set_difference_fn, &[s1.into(), s2.into()], "set_difference")?
+                    .try_as_basic_value().basic().ok_or(anyhow!("set_difference void"))?)
             },
             Operator::SetLen => {
                 if args.len() != 1 { bail!("SetLen expects 1 arg (set)"); }
                 let set_val = *self.lookup_ssa_id(&args[0])?;
-                Ok(self.builder.build_call(self.runtime_set_len_fn, &[set_val.into()], "set_len")?
-                    .try_as_basic_value().left().ok_or(anyhow!("set_len void"))?)
+                Ok(self.builder.build_call(self.rt.runtime_set_len_fn, &[set_val.into()], "set_len")?
+                    .try_as_basic_value().basic().ok_or(anyhow!("set_len void"))?)
             },
             Operator::StringConcat => todo!(),
             Operator::StringLen => todo!(),
@@ -3173,11 +3186,11 @@ the function batch was discarded and the session continues", f.name);
             Operator::Count | Operator::First | Operator::Rest | Operator::Seq | Operator::EmptyQ => {
                 let coll = self.ensure_boxed(&args[0])?;
                 let func = match op {
-                    Operator::Count => self.runtime_poly_count_fn,
-                    Operator::First => self.runtime_poly_first_fn,
-                    Operator::Rest => self.runtime_poly_rest_fn,
-                    Operator::Seq => self.runtime_poly_seq_fn,
-                    Operator::EmptyQ => self.runtime_poly_empty_q_fn,
+                    Operator::Count => self.rt.runtime_poly_count_fn,
+                    Operator::First => self.rt.runtime_poly_first_fn,
+                    Operator::Rest => self.rt.runtime_poly_rest_fn,
+                    Operator::Seq => self.rt.runtime_poly_seq_fn,
+                    Operator::EmptyQ => self.rt.runtime_poly_empty_q_fn,
                     _ => unreachable!(),
                 };
                 let name = match op {
@@ -3189,24 +3202,24 @@ the function batch was discarded and the session continues", f.name);
                     _ => unreachable!(),
                 };
                 Ok(self.builder.build_call(func, &[coll.into()], name)?
-                    .try_as_basic_value().left().ok_or(anyhow!("{} returned void", name))?)
+                    .try_as_basic_value().basic().ok_or(anyhow!("{} returned void", name))?)
             }
             Operator::CharInt => {
                 if args.len() != 1 { bail!("char-int expects 1 argument"); }
                 let c = self.ensure_boxed(&args[0])?;
-                Ok(self.builder.build_call(self.runtime_char_int_fn, &[c.into()], "char_int")?
-                    .try_as_basic_value().left().ok_or(anyhow!("runtime_char_int returned void"))?)
+                Ok(self.builder.build_call(self.rt.runtime_char_int_fn, &[c.into()], "char_int")?
+                    .try_as_basic_value().basic().ok_or(anyhow!("runtime_char_int returned void"))?)
             }
             Operator::Get | Operator::Nth | Operator::Conj | Operator::ContainsQ
             | Operator::CharAt => {
                 let a0 = self.ensure_boxed(&args[0])?;
                 let a1 = self.ensure_boxed(&args[1])?;
                 let func = match op {
-                    Operator::Get => self.runtime_poly_get_fn,
-                    Operator::Nth => self.runtime_poly_nth_fn,
-                    Operator::Conj => self.runtime_poly_conj_fn,
-                    Operator::ContainsQ => self.runtime_poly_contains_fn,
-                    Operator::CharAt => self.runtime_char_at_fn,
+                    Operator::Get => self.rt.runtime_poly_get_fn,
+                    Operator::Nth => self.rt.runtime_poly_nth_fn,
+                    Operator::Conj => self.rt.runtime_poly_conj_fn,
+                    Operator::ContainsQ => self.rt.runtime_poly_contains_fn,
+                    Operator::CharAt => self.rt.runtime_char_at_fn,
                     _ => unreachable!(),
                 };
                 let name = match op {
@@ -3218,14 +3231,14 @@ the function batch was discarded and the session continues", f.name);
                     _ => unreachable!(),
                 };
                 Ok(self.builder.build_call(func, &[a0.into(), a1.into()], name)?
-                    .try_as_basic_value().left().ok_or(anyhow!("{} returned void", name))?)
+                    .try_as_basic_value().basic().ok_or(anyhow!("{} returned void", name))?)
             }
             Operator::Assoc => {
                 let coll = self.ensure_boxed(&args[0])?;
                 let key = self.ensure_boxed(&args[1])?;
                 let val = self.ensure_boxed(&args[2])?;
-                Ok(self.builder.build_call(self.runtime_poly_assoc_fn, &[coll.into(), key.into(), val.into()], "assoc")?
-                    .try_as_basic_value().left().ok_or(anyhow!("assoc returned void"))?)
+                Ok(self.builder.build_call(self.rt.runtime_poly_assoc_fn, &[coll.into(), key.into(), val.into()], "assoc")?
+                    .try_as_basic_value().basic().ok_or(anyhow!("assoc returned void"))?)
             }
 
         }
@@ -3258,7 +3271,7 @@ the function batch was discarded and the session continues", f.name);
 
         //Copy the string data using memcpy
         //memcpy(dest, src, size)
-        self.builder.build_call(self.memcpy_fn, 
+        self.builder.build_call(self.rt.memcpy_fn, 
             &[
             str_ptr.into(),
             src_str.as_pointer_value().into(),
@@ -3280,7 +3293,7 @@ the function batch was discarded and the session continues", f.name);
     }
 
     fn call_retain(&mut self, val: BasicValueEnum<'ctx>) -> Result<()>{
-        self.builder.build_call(self.retain_fn, &[val.into()], "retain_call")?;
+        self.builder.build_call(self.rt.retain_fn, &[val.into()], "retain_call")?;
         Ok(())
     }
 
@@ -3295,7 +3308,7 @@ the function batch was discarded and the session continues", f.name);
 
     // Helper to release a BasicValueEnum directly (for call cleanup)
     fn call_release(&mut self, val: BasicValueEnum<'ctx>) -> Result<()> {
-        self.builder.build_call(self.release_fn, &[val.into()], "release_call")?;
+        self.builder.build_call(self.rt.release_fn, &[val.into()], "release_call")?;
         Ok(())
     }
 
@@ -3390,7 +3403,7 @@ the function batch was discarded and the session continues", f.name);
 
         //Copy the string data using memcpy
         //memcpy(dest, src, size)
-        self.builder.build_call(self.memcpy_fn, 
+        self.builder.build_call(self.rt.memcpy_fn, 
             &[
             str_ptr.into(),
             src_str.as_pointer_value().into(),
@@ -3418,7 +3431,7 @@ the function batch was discarded and the session continues", f.name);
 
         //Copy the string data using memcpy
         //memcpy(dest, src, size)
-        self.builder.build_call(self.memcpy_fn, 
+        self.builder.build_call(self.rt.memcpy_fn, 
             &[
             str_ptr.into(),
             src_str.as_pointer_value().into(),
@@ -3452,7 +3465,7 @@ the function batch was discarded and the session continues", f.name);
 
         //Copy the string data using memcpy
         //memcpy(dest, src, size)
-        self.builder.build_call(self.memcpy_fn, 
+        self.builder.build_call(self.rt.memcpy_fn, 
             &[
             str_ptr.into(),
             src_str.as_pointer_value().into(),
@@ -3486,7 +3499,7 @@ the function batch was discarded and the session continues", f.name);
 
         //Copy the string data using memcpy
         //memcpy(dest, src, size)
-        self.builder.build_call(self.memcpy_fn, 
+        self.builder.build_call(self.rt.memcpy_fn, 
             &[
             str_ptr.into(),
             src_str.as_pointer_value().into(),
@@ -3785,7 +3798,7 @@ the function batch was discarded and the session continues", f.name);
     fn call_alloc_fn(&self, alloc_fn: FunctionValue<'ctx>, args: &[BasicMetadataValueEnum<'ctx>]) -> Result<PointerValue<'ctx>> {
         let ptr = self.builder
             .build_call(alloc_fn,  args, "call_alloc_fn")?.try_as_basic_value()
-            .left()
+            .basic()
             .ok_or(anyhow!("Failed to call call_alloc_fn" ))?;
     
         let val_ptr = self.builder
@@ -3798,13 +3811,13 @@ the function batch was discarded and the session continues", f.name);
     
     //Allocate a LispVal on the heap and return a pointer to it
     fn alloc_lisp_val(&self) -> Result<PointerValue<'ctx>> {
-        let val_ptr = self.call_alloc_fn(self.alloc_lisp_val_fn, &[])?;
+        let val_ptr = self.call_alloc_fn(self.rt.alloc_lisp_val_fn, &[])?;
     
          Ok(val_ptr)   
     }
 
     fn alloc_cons_cell(&self) -> Result<PointerValue<'ctx>>  { 
-        let val_ptr = self.call_alloc_fn(self.alloc_cons_cell_fn, &[])?;
+        let val_ptr = self.call_alloc_fn(self.rt.alloc_cons_cell_fn, &[])?;
     
         Ok(val_ptr)   
     }
@@ -3812,7 +3825,7 @@ the function batch was discarded and the session continues", f.name);
     fn alloc_closure(&self, function_id: u32, captured_count: u32) -> Result<PointerValue<'ctx>> {
         let function_id = self.ctx.i32_type().const_int(function_id as u64, false);
         let captured_count = self.ctx.i32_type().const_int(captured_count as u64, false);
-        let val_ptr = self.call_alloc_fn(self.alloc_closure_val_fn, &[
+        let val_ptr = self.call_alloc_fn(self.rt.alloc_closure_val_fn, &[
             function_id.into(),
             captured_count.into()
         ])?;
@@ -3820,7 +3833,7 @@ the function batch was discarded and the session continues", f.name);
     }
 
     fn alloc_string(&self, size: IntValue<'ctx>) -> Result<PointerValue<'ctx>>  { 
-        let val_ptr = self.call_alloc_fn(self.alloc_string_fn, &[size.into()])?;
+        let val_ptr = self.call_alloc_fn(self.rt.alloc_string_fn, &[size.into()])?;
     
         Ok(val_ptr)   
     }
@@ -3871,7 +3884,7 @@ the function batch was discarded and the session continues", f.name);
 
         // on failed check, record the error, then bail out of current_fn
         self.builder.position_at_end(trap_bb);
-        self.builder.build_call(self.type_assert_error_handler_fn, 
+        self.builder.build_call(self.rt.type_assert_error_handler_fn, 
             &[tag.into(), expected_tag.into()], 
             "type_assert_fail")?;
         match current_fn.get_type().get_return_type() {
