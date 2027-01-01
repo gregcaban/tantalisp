@@ -1182,6 +1182,15 @@ impl Ord for Type {
 pub enum Operator {
         // Arithmetic
         Add, Sub, Mul, Div, Mod,
+        // Bitwise, on the 64-bit two's-complement pattern of an Int. A shift
+        // count is taken modulo 64.
+        BitAnd, BitOr, BitXor, BitNot,
+        BitShl, BitShr, BitUshr,
+        BitCount,
+        // Numeric conversions. `double`: an Int as the nearest Float, a Float
+        // unchanged. `long`: a Float truncated toward zero, saturating at the
+        // Int range and 0 for NaN; an Int unchanged.
+        ToFloat, ToInt,
         // Comparisons
         Lt, Gt, Eq, Le, Ge, Ne,
         // Logical
@@ -1295,6 +1304,18 @@ pub(crate) const PRIMOP_NAMES: &[(&str, Operator)] = &[
     ("*", Operator::Mul),
     ("/", Operator::Div),
     ("mod", Operator::Mod),
+    ("bit-and", Operator::BitAnd),
+    ("bit-or", Operator::BitOr),
+    ("bit-xor", Operator::BitXor),
+    ("bit-not", Operator::BitNot),
+    ("bit-shift-left", Operator::BitShl),
+    ("bit-shift-right", Operator::BitShr),
+    ("unsigned-bit-shift-right", Operator::BitUshr),
+    ("bit-count", Operator::BitCount),
+    ("double", Operator::ToFloat),
+    ("float", Operator::ToFloat),
+    ("long", Operator::ToInt),
+    ("int", Operator::ToInt),
     ("<", Operator::Lt),
     (">", Operator::Gt),
     ("=", Operator::Eq),
@@ -1472,6 +1493,9 @@ impl Operator {
         use Operator::*;
         match self {
             Add | Sub | Mul | Div | Mod => vec![Type::Numeric, Type::Numeric],
+            BitAnd | BitOr | BitXor | BitShl | BitShr | BitUshr => vec![Type::Int, Type::Int],
+            BitNot | BitCount => vec![Type::Int],
+            ToFloat | ToInt => vec![Type::Numeric],
             Lt | Gt | Le | Ge => vec![Type::Numeric, Type::Numeric],
             Eq | Ne => vec![Type::Any, Type::Any],
             Or => vec![Type::Bool, Type::Bool],
@@ -1611,6 +1635,16 @@ impl Operator {
             "*" => Some(Operator::Mul),
             "/" => Some(Operator::Div),
             "mod" => Some(Operator::Mod),
+            "bit-and" => Some(Operator::BitAnd),
+            "bit-or" => Some(Operator::BitOr),
+            "bit-xor" => Some(Operator::BitXor),
+            "bit-not" => Some(Operator::BitNot),
+            "bit-shift-left" => Some(Operator::BitShl),
+            "bit-shift-right" => Some(Operator::BitShr),
+            "unsigned-bit-shift-right" => Some(Operator::BitUshr),
+            "bit-count" => Some(Operator::BitCount),
+            "double" | "float" => Some(Operator::ToFloat),
+            "long" | "int" => Some(Operator::ToInt),
             "<" => Some(Operator::Lt),
             ">" => Some(Operator::Gt),
             "=" => Some(Operator::Eq),
@@ -1729,6 +1763,9 @@ impl Operator {
         let default_ty = |i: usize| arg_types.get(i).cloned();
         match self {
             Add | Sub | Mul | Div | Mod => Operator::numeric_flavor(arg_types),
+            BitAnd | BitOr | BitXor | BitNot | BitShl | BitShr | BitUshr | BitCount => Type::Int,
+            ToFloat => Type::Float,
+            ToInt => Type::Int,
             Lt | Gt | Eq | Le | Ge | Ne => Type::Bool,
             Or => Type::Bool,
             Not => {

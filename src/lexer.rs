@@ -70,6 +70,16 @@ impl<'a> Tokenizer<'a> {
             text.push(self.consume().ok_or_else(|| { anyhow!("Failed to consume number")})?); // consume leading '+' | '-' sign
         }
         let int_part = self.consume_while(|ch| ch.is_ascii_digit());
+        if int_part == "0" && matches!(self.peek(), Some(&'x') | Some(&'X')) {
+            self.consume(); // consume 'x'
+            let digits = self.consume_while(|c| is_symbol_char(&c));
+            if digits.is_empty() || digits.len() > 16 || !digits.chars().all(|c| c.is_ascii_hexdigit()) {
+                bail!("Invalid hexadecimal literal '{}0x{}': expected 1 to 16 hex digits", text, digits);
+            }
+            // The literal names a 64-bit pattern: 0xffffffffffffffff is -1.
+            let bits = u64::from_str_radix(&digits, 16)? as i64;
+            return Ok(Token::Int(if text == "-" { bits.wrapping_neg() } else { bits }));
+        }
         // if no digits folow sign
        
         if int_part.is_empty() {
@@ -78,31 +88,34 @@ impl<'a> Tokenizer<'a> {
             return Ok(Token::Symbol(text));
         }
         text.push_str(&int_part);
+        let mut is_float = false;
         if self.peek() == Some(&'.') {
             self.consume(); // consume '.'
-            let frac_part = self.consume_while(|ch| ch.is_ascii_digit()); 
+            let frac_part = self.consume_while(|ch| ch.is_ascii_digit());
             text.push('.');
             text.push_str(&frac_part);
-
-            if matches!(self.peek(), Some(&'e') | Some(&'E')) {
-                self.consume(); // consume 'e'|'E'
-                let mut exp_sign = String::new();
-                if matches!(self.peek(), Some(&'-') | Some(&'+')) {
-                    exp_sign.push(self.consume()
-                        .ok_or_else(|| {anyhow!("Invalid float exponent, '{}e'", text)})?); // consume '+' | '-' exp sign 
-                }
-                let digits = self.consume_while(|ch| {ch.is_ascii_digit()});
-                if digits.is_empty() {
-                    bail!("Invalid float exponent, '{}e{}'", text, exp_sign);
-                }
-                text.push('e');
-                text.push_str(&exp_sign);
-                text.push_str(&digits);
+            is_float = true;
+        }
+        if matches!(self.peek(), Some(&'e') | Some(&'E')) {
+            self.consume(); // consume 'e'|'E'
+            let mut exp_sign = String::new();
+            if matches!(self.peek(), Some(&'-') | Some(&'+')) {
+                exp_sign.push(self.consume()
+                    .ok_or_else(|| {anyhow!("Invalid float exponent, '{}e'", text)})?); // consume '+' | '-' exp sign
             }
+            let digits = self.consume_while(|ch| {ch.is_ascii_digit()});
+            if digits.is_empty() {
+                bail!("Invalid float exponent, '{}e{}'", text, exp_sign);
+            }
+            text.push('e');
+            text.push_str(&exp_sign);
+            text.push_str(&digits);
+            is_float = true;
+        }
 
+        if is_float {
             Ok(Token::Float(text.parse()?))
-        } 
-        else {
+        } else {
             Ok(Token::Int(text.parse()?))
         }
     }
@@ -492,6 +505,38 @@ mod lexer_tests {
     #[test]
     fn positive_signed_int() {
         assert_eq!(tokenize("+3").unwrap(), vec![Int(3)]);
+    }
+
+    #[test]
+    fn hexadecimal_int_is_a_64_bit_pattern() {
+        assert_eq!(tokenize("0xff 0XFF 0x0").unwrap(), vec![Int(255), Int(255), Int(0)]);
+        assert_eq!(tokenize("0x7fffffffffffffff").unwrap(), vec![Int(i64::MAX)]);
+        assert_eq!(tokenize("0xffffffffffffffff").unwrap(), vec![Int(-1)]);
+        assert_eq!(tokenize("0x8000000000000000").unwrap(), vec![Int(i64::MIN)]);
+        assert_eq!(tokenize("-0x10 +0x10").unwrap(), vec![Int(-16), Int(16)]);
+        assert_eq!(tokenize("(f 0x1f)").unwrap(),
+            vec![LeftParen, Token::symbol("f"), Int(31), RightParen]);
+    }
+
+    #[test]
+    fn malformed_hexadecimal_int_is_an_error() {
+        assert!(tokenize("0x").is_err());
+        assert!(tokenize("0xfg").is_err());
+        assert!(tokenize("0x12345678901234567").is_err());
+    }
+
+    #[test]
+    fn float_with_an_exponent_and_no_point() {
+        assert_eq!(tokenize("1e30").unwrap(), vec![Float(1e30)]);
+        assert_eq!(tokenize("1E3 -2e3 +2e3").unwrap(), vec![Float(1000.0), Float(-2000.0), Float(2000.0)]);
+        assert_eq!(tokenize("5e-1 5e+1").unwrap(), vec![Float(0.5), Float(50.0)]);
+        assert_eq!(tokenize("(f 1e3)").unwrap(),
+            vec![LeftParen, Token::symbol("f"), Float(1000.0), RightParen]);
+        assert!(tokenize("1e").is_err());
+        assert!(tokenize("1ex").is_err());
+        assert!(tokenize("1e-").is_err());
+        // Not numbers: a symbol that merely contains digits and an `e`.
+        assert_eq!(tokenize("e30 x1e3").unwrap(), vec![Token::symbol("e30"), Token::symbol("x1e3")]);
     }
 
     #[test]

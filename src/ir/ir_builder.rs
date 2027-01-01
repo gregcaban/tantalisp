@@ -3023,7 +3023,8 @@ impl<'n> IrLoweringContext<'n> {
     fn emit_method_call(&mut self, ns:&str, m_id: MethodId, args: Vec<SsaId>) -> Result<SsaId> {
         let me = self.namespaces.method_entry(m_id).expect("just resolved by caller");
         let nary_arith = args.len() > 2 && me.intrinsic_core
-            .is_some_and(|op| matches!(op, Operator::Add | Operator::Sub | Operator::Mul | Operator::Div ));
+            .is_some_and(|op| matches!(op, Operator::Add | Operator::Sub | Operator::Mul | Operator::Div
+                | Operator::BitAnd | Operator::BitOr | Operator::BitXor));
         let first_with_default = args.len() == 2 && me.seeded_operator() == Some(Operator::First);
 
         if nary_arith {
