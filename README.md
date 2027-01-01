@@ -25,10 +25,10 @@ A JIT-compiled Lisp interpreter written in Rust with LLVM backend via Inkwell.
 ### Prerequisites
 
 - Rust (edition 2024)
-- LLVM 18.x
+- LLVM 23.x
 - Cargo
 
-#### Installing LLVM 18+
+#### Installing LLVM 23
 
 **macOS (Homebrew - Recommended):**
 
@@ -36,14 +36,14 @@ A JIT-compiled Lisp interpreter written in Rust with LLVM backend via Inkwell.
 brew install llvm
 ```
 
-Homebrew typically installs the latest LLVM (18+) which is compatible. No environment variables needed - Inkwell will automatically find it via Homebrew paths.
+Homebrew installs the latest LLVM (23 at the time of writing). No environment variables needed - Inkwell finds it through `llvm-config` on your PATH (`/usr/local/opt/llvm/bin` or `/opt/homebrew/opt/llvm/bin`).
 
 **Linux (Ubuntu/Debian):**
 
 ```bash
 wget https://apt.llvm.org/llvm.sh
 chmod +x llvm.sh
-sudo ./llvm.sh 18
+sudo ./llvm.sh 23
 ```
 
 **Linux (Fedora/RHEL):**
@@ -61,14 +61,14 @@ sudo pacman -S llvm
 **Verify installation:**
 
 ```bash
-llvm-config --version  # Should show 18.x or higher
+llvm-config --version  # Should show 23.x
 ```
 
-**Note:** The project uses LLVM 18 via Inkwell, but LLVM 18-20 are all compatible. If you encounter issues finding LLVM, you can explicitly set:
+**Note:** The project uses LLVM 23 via Inkwell (`llvm23-1`); the ORC C API it relies on changed in LLVM 21, so older LLVMs will not build. If you encounter issues finding LLVM, you can explicitly set:
 
 ```bash
-export LLVM_SYS_180_PREFIX="$(brew --prefix llvm)"  # macOS
-export LLVM_SYS_180_PREFIX="/usr/lib/llvm-18"       # Linux
+export LLVM_SYS_231_PREFIX="$(brew --prefix llvm)"  # macOS
+export LLVM_SYS_231_PREFIX="/usr/lib/llvm-23"       # Linux
 ```
 
 ### Build
