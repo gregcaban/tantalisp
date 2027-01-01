@@ -34,7 +34,7 @@ pub fn infer_namespace(cs: &mut CompilationState, nss: &Namespaces) -> Result<()
         }
 
         // Pass 2: Backward constraint solving
-        backward_refine(&mut ai)?;
+        backward_refine(&mut ai);
 
         // Note: all-Any clones for closure targets are no longer pre-compiled here.
         // They are compiled on demand by runtime_specialize_and_call during JIT execution.
@@ -90,55 +90,43 @@ fn is_determined_param(t: &Type) -> bool {
     t.is_concrete() || matches!(t, Type::Protocol(..))
 }
 
-/// Use operator constraints to backward-infer parameter types for uncalled
-/// original functions. If `(+ a b)` appears in a function body, we know
-/// `a` and `b` must be `Int` — even without a call site.
-fn backward_refine(ai: &mut AbstractInterpreter) -> Result<()> {
-    let refinements: Vec<(FunctionId, Vec<Type>)> = ai.cs.functions
+/// Use operator constraints to backward-infer parameter types for an
+/// original function: if `(cos x)` appears in a body and `cos` takes an F64,
+/// `x` must be a `Float`, even without a call site.
+///
+/// Each original is solved once, on the form that defines it, and the answer
+/// is recorded in `backward_solutions`. No function is analyzed and no clone
+/// is minted here: a function gets its first specialization at its first
+/// call.
+fn backward_refine(ai: &mut AbstractInterpreter) {
+    let unsolved: Vec<FunctionId> = ai.cs.functions
         .iter()
-        .filter(|(id, _)| {
-            let is_entry = ai.cs.functions.get(id)
-                .map(|f| f.is_entry_point()).unwrap_or(false);
-            let is_clone = ai.cs.clone_origins.contains_key(id);
-            !(is_entry || is_clone)
-        })
-        .filter(|(id, _)| {
-            // Skip functions that were already forward-analyzed via a call site
-            !ai.cs.has_specialization_of(**id)
-        })
-        .filter_map(|(id, f)| {
-            let declared: Vec<Type> = f.params.iter().map(|p| p.ty().clone()).collect();
-            ConstraintSolver::solve_function(f, ai.nss, ai.cs)
-                // A protocol-bounded signature needs no NARROWING to be worth
-                // analyzing — the bound is already on the param, so the solver
-                // reports "nothing changed", and yet the body can now be typed
-                // against the protocol's declared method sigs (§9.4 consumer
-                // 3). Without this arm the rule below would have no site to
-                // fire at: every other clone is keyed on concrete types, where
-                // dispatch resolves statically instead.
-                .or_else(|| declared.iter()
-                    .any(|t| matches!(t, Type::Protocol(..)))
-                    .then_some(declared))
-                .map(|params| (*id, params))
-        })
-        // Only specialize when every param is fully determined — partial
-        // specializations (with Any remaining) can create bad clones for HOFs
-        // with recursion. A PROTOCOL bound counts as determined even though it
-        // is not concrete (§9.4 consumer 3): it names exactly the methods the
-        // body may call, which is what the analysis needs, and the resulting
-        // clone is the GENERIC version — Julia's model, where bounds serve the
-        // generic version and monomorphization serves the hot one. The key
-        // sanitizes the bound to `Any`, so this clone is also the one an
-        // abstract-argument call site reuses.
-        .filter(|(_, params)| params.iter().all(is_determined_param))
+        .filter(|(id, f)| !f.is_entry_point()
+            && !ai.cs.clone_origins.contains_key(id)
+            && !ai.cs.backward_solutions.contains_key(id))
+        .map(|(id, _)| *id)
         .collect();
 
-    for (orig_id, refined_params) in refinements {
-        let param_fn_ids = vec![None; refined_params.len()];
-        ai.analyze_function(orig_id, &refined_params, &param_fn_ids, SpecAbi::Canonical)?;
+    for id in unsolved {
+        let f = &ai.cs.functions[&id];
+        let declared: Vec<Type> = f.params.iter().map(|p| p.ty().clone()).collect();
+        // A protocol-bounded signature needs no NARROWING to be an answer:
+        // the bound is already on the param, so the solver reports "nothing
+        // changed", and yet the body can be typed against the protocol's
+        // declared method sigs (§9.4 consumer 3).
+        let solution = ConstraintSolver::solve_function(f, ai.nss, ai.cs)
+            .or_else(|| declared.iter()
+                .any(|t| matches!(t, Type::Protocol(..)))
+                .then_some(declared))
+            // Only when every param is determined — a partial answer (with
+            // Any remaining) says nothing a specialization could be keyed on.
+            // A PROTOCOL bound counts as determined even though it is not
+            // concrete: it names exactly the methods the body may call.
+            .filter(|params| params.iter().all(is_determined_param));
+        ai.cs.backward_solutions.insert(id, solution);
+        #[cfg(test)]
+        { ai.cs.backward_solver_runs += 1; }
     }
-
-    Ok(())
 }
 
 

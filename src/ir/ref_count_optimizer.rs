@@ -27,8 +27,16 @@ impl RefCountOptimizer {
     }
 
     pub fn process(&mut self, ns: &mut CompilationState) -> Result<()> {
-        for (_, f) in &mut ns.functions { 
+        for (id, f) in &mut ns.functions {
+            if !f.is_entry_point() && ns.finished_functions.contains(id) {
+                continue;
+            }
             self.process_function(f)?;
+            #[cfg(test)]
+            { *ns.refcount_passes.entry(*id).or_insert(0) += 1; }
+            if !f.is_entry_point() {
+                ns.finished_functions.insert(*id);
+            }
         }
 
         Ok(())

@@ -15,13 +15,20 @@
 #   bin/test_all.sh 8          # sharded, 8 ways
 #   bin/test_all.sh 1          # the old sequential path, for a clean bisect
 #
-# NOTE: this covers the LIB suite only, as it always has. The 13 integration
-# binaries are run separately (`cargo test --tests`); they are already separate
-# processes and so already run concurrently.
+# The integration binaries under tests/ run after the lib suite, one binary at a
+# time, each single-threaded.
+#
+#   bin/test_all.sh --lib      # lib suite only
+#   bin/test_all.sh --lib 8    # lib suite only, 8 ways
 
 set -uo pipefail
 cd "$(dirname "$0")/.."
 
+LIB_ONLY=0
+if [ "${1:-}" = "--lib" ]; then
+    LIB_ONLY=1
+    shift
+fi
 SHARDS="${1:-4}"
 
 echo "=== Tantalisp Test Suite ==="
@@ -40,9 +47,24 @@ else
     EXIT_CODE=$?
 fi
 
+if [ "$LIB_ONLY" = "0" ]; then
+    echo ""
+    echo "Running the integration binaries (single-threaded)..."
+    echo ""
+    cargo test --test '*' -- --test-threads=1
+    INTEGRATION_CODE=$?
+    if [ $EXIT_CODE -eq 0 ]; then
+        EXIT_CODE=$INTEGRATION_CODE
+    fi
+fi
+
 echo ""
 if [ $EXIT_CODE -eq 0 ]; then
-    echo "✓ All tests passed!"
+    if [ "$LIB_ONLY" = "1" ]; then
+        echo "✓ Lib suite passed (integration binaries not run)."
+    else
+        echo "✓ All tests passed!"
+    fi
 else
     echo "✗ Some tests failed (exit code: $EXIT_CODE)"
 fi

@@ -598,6 +598,11 @@ impl Namespaces {
         n.resolve_type(name, &self.namespaces)
     }
 
+    /// The macro `name` defined in namespace `ns` itself (no refers).
+    pub fn macro_def_mut(&mut self, ns: &str, name: &str) -> Option<&mut MacroDef> {
+        self.namespaces.get_mut(ns)?.macros.get_mut(name)
+    }
+
     pub fn resolve_macro<'a>(&'a self, name: &str) -> Option<&'a MacroDef> {
         let current_ns = self.current()?;
         current_ns.resolve_macro(name, &self.namespaces)

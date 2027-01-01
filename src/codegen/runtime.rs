@@ -177,7 +177,10 @@ pub enum MapKey {
     Bool(bool),
     Char(char),
     String(String),
-    Keyword(String)
+    Keyword(String),
+    /// A symbol by its (possibly namespace-qualified) name: a key of its
+    /// own, distinct from the string that spells it.
+    Symbol(String),
 }
 
 // Safety: collection element pointers are managed by refcounting
@@ -1032,22 +1035,8 @@ unsafe fn specialize_and_call(
             return fail(format!("runtime_specialize_and_call: no function found for function_id={}", function_id));
         }
 
-        // Build arg array: [closure_ptr, arg0, arg1, ...]
         // The function expects (env, args...) with all-ptr ABI
-        let total_args = 1 + count;
-        let mut call_args: Vec<*mut LispValLayout> = Vec::with_capacity(total_args);
-        call_args.push(closure_ptr as *mut LispValLayout); // env
-        for i in 0..count {
-            call_args.push(*args.add(i));
-        }
-
-        let ffi = (count > 4).then(|| {
-            use libffi::middle::{Arg, Cif, Type};
-            let cif = Cif::new((0..total_args).map(|_| Type::pointer()), Type::pointer());
-            let ffi_args: Vec<Arg> = call_args.iter().map(Arg::new).collect();
-            (cif, ffi_args)
-        });
-        let result = protected(|| call_all_ptr(fn_ptr, &call_args, ffi.as_ref()));
+        let result = call_boxed(fn_ptr, closure_ptr as *mut LispValLayout, std::slice::from_raw_parts(args, count));
         if !packed_rest.is_null() {
             lisp_val_decref(packed_rest);
         }
@@ -1481,6 +1470,20 @@ pub extern "C" fn runtime_vector_push(vec_ptr: *mut LispValLayout, val: *mut Lis
 // Map runtime FFI
 // ============================================================================
 
+/// Guard for every operation that puts a key into a map or an element into
+/// a set: a value `MapKey` cannot hold faithfully is an error, not a silent
+/// loss. Call it before the operation owns anything, so the trap skips no
+/// destructor. Lookups do not call it: a key that cannot be present is a
+/// miss.
+fn key_ok(op: &str, role: &str, val: *mut LispValLayout) -> bool {
+    let tag = if val.is_null() { None } else { Some(unsafe { (*val).tag }) };
+    if matches!(tag, Some(TAG_INT | TAG_BOOL | TAG_CHAR | TAG_STRING | TAG_KEYWORD | TAG_SYMBOL)) {
+        return true;
+    }
+    trap(format!("{op}: {} cannot be a {role}", with_article(tag.map_or("null", tag_name))));
+    false
+}
+
 /// Extract a MapKey from a LispVal. Returns None for unhashable types (lambdas, lists, etc).
 fn lisp_val_to_map_key(val: *mut LispValLayout) -> Option<MapKey> {
     unsafe {
@@ -1488,8 +1491,11 @@ fn lisp_val_to_map_key(val: *mut LispValLayout) -> Option<MapKey> {
             TAG_INT => Some(MapKey::Int((*val).data)),
             TAG_BOOL => Some(MapKey::Bool((*val).data != 0)),
             TAG_CHAR => char::from_u32((*val).data as u32).map(MapKey::Char),
-            TAG_STRING | TAG_SYMBOL => {
+            TAG_STRING => {
                 lisp_val_data_as_string(val).map(|s| MapKey::String(s))
+            }
+            TAG_SYMBOL => {
+                lisp_val_data_as_string(val).map(|s| MapKey::Symbol(s))
             }
             TAG_KEYWORD  => {
                 lisp_val_data_as_string(val).map(|s| MapKey::Keyword(s))
@@ -1500,9 +1506,7 @@ fn lisp_val_to_map_key(val: *mut LispValLayout) -> Option<MapKey> {
 }
 
 /// Convert a MapKey back to an SExpr (used when reflecting a runtime map/set
-/// back into an AST, e.g. macro expansion). NOTE: symbol keys are stored as
-/// `MapKey::String` (see `lisp_val_to_map_key`), so this round-trips them as
-/// `SExpr::String` — the symbol/string distinction is lost in map keys.
+/// back into an AST, e.g. macro expansion).
 pub fn map_key_to_sexpr(key: &MapKey) -> SExpr {
     match key {
         MapKey::Int(i) => SExpr::Int(*i),
@@ -1514,11 +1518,19 @@ pub fn map_key_to_sexpr(key: &MapKey) -> SExpr {
                     SExpr::qualified_keyword(ns, sym),
                 _ => SExpr::keyword(k),
             }
+        MapKey::Symbol(name) => match name.split_once('/') {
+                Some((ns, sym)) if !ns.is_empty() && !sym.is_empty() =>
+                    SExpr::qualified_symbol(ns, sym),
+                _ => SExpr::symbol(name),
+            }
     }
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn runtime_map_new(keys: *const *mut LispValLayout, vals: *const *mut LispValLayout, count: u64) -> *mut LispValLayout {
+    for i in 0..count as usize {
+        if !key_ok("map", "map key", unsafe { *keys.add(i) }) { return alloc_lisp_val(); }
+    }
     let mut map = imbl::HashMap::new();
     for i in 0..count as usize {
         unsafe {
@@ -1557,6 +1569,7 @@ pub extern "C" fn runtime_map_get(map_ptr: *mut LispValLayout, key_ptr: *mut Lis
 #[unsafe(no_mangle)]
 pub extern "C" fn runtime_map_assoc(map_ptr: *mut LispValLayout, key_ptr: *mut LispValLayout, val: *mut LispValLayout) -> *mut LispValLayout {
     if !receiver_tag_ok("assoc", map_ptr, TAG_MAP) { return alloc_lisp_val(); }
+    if !key_ok("assoc", "map key", key_ptr) { return alloc_lisp_val(); }
     unsafe {
         let tl_map = &*((*map_ptr).data as *const TlMap);
         let mut new_map = tl_map.0.clone();
@@ -1666,6 +1679,9 @@ pub extern "C" fn runtime_map_merge(map1_ptr: *mut LispValLayout, map2_ptr: *mut
 
 #[unsafe(no_mangle)]
 pub extern "C" fn runtime_set_new(elements: *const *mut LispValLayout, count: u64) -> *mut LispValLayout {
+    for i in 0..count as usize {
+        if !key_ok("set", "set element", unsafe { *elements.add(i) }) { return alloc_lisp_val(); }
+    }
     let mut set = imbl::HashSet::new();
     for i in 0..count as usize {
         let elem = unsafe { *elements.add(i) };
@@ -1702,6 +1718,7 @@ pub extern "C" fn runtime_set_contains(set_ptr: *mut LispValLayout, key_ptr: *mu
 #[unsafe(no_mangle)]
 pub extern "C" fn runtime_set_add(set_ptr: *mut LispValLayout, val: *mut LispValLayout) -> *mut LispValLayout {
     if !receiver_tag_ok("conj", set_ptr, TAG_SET) { return alloc_lisp_val(); }
+    if !key_ok("conj", "set element", val) { return alloc_lisp_val(); }
     unsafe {
         let tl_set = &*((*set_ptr).data as *const TlSet);
         let mut new_set = tl_set.0.clone();
@@ -2341,6 +2358,7 @@ pub extern "C" fn runtime_poly_conj(coll: *mut LispValLayout, elem: *mut LispVal
                 result
             }
             TAG_SET => {
+                if !key_ok("conj", "set element", elem) { return alloc_lisp_val(); }
                 if let Some(map_key) = lisp_val_to_map_key(elem) {
                     let tl_set = &*((*coll).data as *const TlSet);
                     let mut new_set = tl_set.0.clone();
@@ -2362,6 +2380,7 @@ pub extern "C" fn runtime_poly_conj(coll: *mut LispValLayout, elem: *mut LispVal
                     if pair_vec.0.len() == 2 {
                         let k = pair_vec.0.get(0).unwrap().ptr();
                         let v = pair_vec.0.get(1).unwrap().ptr();
+                        if !key_ok("conj", "map key", k) { return alloc_lisp_val(); }
                         if let Some(map_key) = lisp_val_to_map_key(k) {
                             let tl_map = &*((*coll).data as *const TlMap);
                             let mut new_map = tl_map.0.clone();
@@ -2420,6 +2439,7 @@ pub extern "C" fn runtime_poly_assoc(coll: *mut LispValLayout, key: *mut LispVal
                 }
             }
             TAG_MAP => {
+                if !key_ok("assoc", "map key", key) { return alloc_lisp_val(); }
                 if let Some(map_key) = lisp_val_to_map_key(key) {
                     let tl_map = &*((*coll).data as *const TlMap);
                     let mut new_map = tl_map.0.clone();
@@ -2586,6 +2606,11 @@ fn map_key_to_lisp_val(key: &MapKey) -> *mut LispValLayout {
             MapKey::Keyword(k) => {
                 (*lisp_val).tag = TAG_KEYWORD;
                 let c_str = std::ffi::CString::new(k.as_str()).unwrap();
+                (*lisp_val).data = c_str.into_raw() as i64;
+            },
+            MapKey::Symbol(name) => {
+                (*lisp_val).tag = TAG_SYMBOL;
+                let c_str = std::ffi::CString::new(name.as_str()).unwrap();
                 (*lisp_val).data = c_str.into_raw() as i64;
             },
         }
@@ -2965,6 +2990,137 @@ fn symbol_vector(names: &[String]) -> *mut LispValLayout {
 pub extern "C" fn runtime_error(msg: *mut LispValLayout) -> *mut LispValLayout {
     trap(text_of(msg).unwrap_or_else(|| lisp_val_to_display_string(msg)));
     alloc_nil()
+}
+
+static GENSYM_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A symbol name no reader can produce twice: `prefix__N`, with `N` drawn
+/// from one process-wide counter.
+pub(crate) fn next_gensym(prefix: &str) -> String {
+    let n = GENSYM_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    format!("{prefix}__{n}")
+}
+
+/// `(gensym "t")` — a fresh symbol named `t__N`.
+pub extern "C" fn runtime_gensym(prefix: *mut LispValLayout) -> *mut LispValLayout {
+    match text_of(prefix) {
+        Some(prefix) => lisp_text(TAG_SYMBOL, &next_gensym(&prefix)),
+        None => {
+            trap("gensym: expected a string prefix, as in (gensym \"t\")".to_string());
+            alloc_nil()
+        }
+    }
+}
+
+/// A form as the runtime value a macro function receives for it: the inverse
+/// of `lisp_val_to_sexpr`, and the same value a `quote` of the form builds.
+/// Atoms become boxed scalars, strings, symbols and keywords; a list becomes
+/// a chain of cons cells; a vector, map or set becomes the runtime
+/// collection. The result is owned by the caller.
+///
+/// A map or set whose key or element a runtime map cannot hold faithfully is
+/// refused, before anything is allocated for it: the error names the type
+/// and the key.
+pub(crate) fn sexpr_to_lisp_val(form: &SExpr) -> Result<*mut LispValLayout, String> {
+    check_form_keys(form)?;
+    Ok(form_to_lisp_val(form))
+}
+
+fn check_form_keys(form: &SExpr) -> Result<(), String> {
+    let hashable = |e: &SExpr| matches!(e,
+        SExpr::Int(_) | SExpr::Bool(_) | SExpr::Char(_) | SExpr::String(_) | SExpr::Keyword(..) | SExpr::Symbol(..));
+    let kind = |e: &SExpr| match e {
+        SExpr::List(_) => "a List",
+        SExpr::Vector(_) => "a Vector",
+        SExpr::Map(_) => "a Map",
+        SExpr::Set(_) => "a Set",
+        SExpr::Float(_) => "a Float",
+        _ => "this value",
+    };
+    match form {
+        SExpr::List(xs) | SExpr::Vector(xs) => xs.iter().try_for_each(check_form_keys),
+        SExpr::Map(pairs) => pairs.iter().try_for_each(|(k, v)| {
+            if !hashable(k) {
+                return Err(format!("{} cannot be a map key: {k}", kind(k)));
+            }
+            check_form_keys(v)
+        }),
+        SExpr::Set(xs) => xs.iter().try_for_each(|x| {
+            if !hashable(x) {
+                return Err(format!("{} cannot be a set element: {x}", kind(x)));
+            }
+            Ok(())
+        }),
+        SExpr::BuiltinFn(..) | SExpr::Atom(_) => Err(format!("{form} is not a form the reader can produce")),
+        _ => Ok(()),
+    }
+}
+
+fn form_to_lisp_val(form: &SExpr) -> *mut LispValLayout {
+    let scalar = |tag: u8, data: i64| {
+        let v = alloc_lisp_val();
+        unsafe { (*v).tag = tag; (*v).data = data; }
+        v
+    };
+    let qualified = |ns: &str, name: &str| if ns.is_empty() { name.to_string() } else { format!("{ns}/{name}") };
+    match form {
+        SExpr::Int(i) => scalar(TAG_INT, *i),
+        SExpr::Float(f) => scalar(TAG_FLOAT, f.to_bits() as i64),
+        SExpr::Char(c) => scalar(TAG_CHAR, *c as i64),
+        SExpr::Bool(b) => scalar(TAG_BOOL, *b as i64),
+        SExpr::String(s) => lisp_text(TAG_STRING, s),
+        // A special form or an operator keeps its bare name whatever
+        // namespace the reader stamped on it, as `quote` lowers it.
+        SExpr::Symbol(ns, name) if crate::ir::special_forms::is_special_form(name)
+            || crate::ir::special_forms::is_prim_op(ns, name) => lisp_text(TAG_SYMBOL, name),
+        SExpr::Symbol(ns, name) => lisp_text(TAG_SYMBOL, &qualified(ns, name)),
+        SExpr::Keyword(ns, name) => lisp_text(TAG_KEYWORD, &qualified(ns, name)),
+        SExpr::List(xs) => {
+            let mut tail = runtime_empty_list();
+            for x in xs.iter().rev() {
+                let cell = alloc_cons_cell();
+                unsafe {
+                    (*cell).head = form_to_lisp_val(x);
+                    (*cell).tail = tail;
+                }
+                tail = scalar(TAG_LIST, cell as i64);
+            }
+            tail
+        }
+        SExpr::Vector(xs) => {
+            let elems: Vec<*mut LispValLayout> = xs.iter().map(form_to_lisp_val).collect();
+            runtime_vector_new(elems.as_ptr(), elems.len() as u64)
+        }
+        SExpr::Map(pairs) => {
+            let keys: Vec<*mut LispValLayout> = pairs.iter().map(|(k, _)| form_to_lisp_val(k)).collect();
+            let vals: Vec<*mut LispValLayout> = pairs.iter().map(|(_, v)| form_to_lisp_val(v)).collect();
+            let map = runtime_map_new(keys.as_ptr(), vals.as_ptr(), keys.len() as u64);
+            for k in keys { lisp_val_decref(k); }
+            map
+        }
+        SExpr::Set(xs) => {
+            let elems: Vec<*mut LispValLayout> = xs.iter().map(form_to_lisp_val).collect();
+            let set = runtime_set_new(elems.as_ptr(), elems.len() as u64);
+            for e in elems { lisp_val_decref(e); }
+            set
+        }
+        SExpr::BuiltinFn(..) | SExpr::Atom(_) => alloc_nil(),
+    }
+}
+
+/// Call compiled code that has the all-boxed ABI `(env, args…) -> ptr`.
+pub(crate) fn call_boxed(fn_ptr: *const u8, env: *mut LispValLayout, args: &[*mut LispValLayout]) -> Result<*mut LispValLayout, Trapped> {
+    let mut call_args: Vec<*mut LispValLayout> = Vec::with_capacity(1 + args.len());
+    call_args.push(env);
+    call_args.extend_from_slice(args);
+
+    let ffi = (args.len() > 4).then(|| {
+        use libffi::middle::{Arg, Cif, Type};
+        let cif = Cif::new((0..call_args.len()).map(|_| Type::pointer()), Type::pointer());
+        let ffi_args: Vec<Arg> = call_args.iter().map(Arg::new).collect();
+        (cif, ffi_args)
+    });
+    protected(|| unsafe { call_all_ptr(fn_ptr, &call_args, ffi.as_ref()) })
 }
 
 /// `(spit path content)` — write a file, overwriting.
@@ -3444,6 +3600,7 @@ pub fn lisp_val_to_display_string(val: *mut LispValLayout) -> String {
                         MapKey::Char(c) => crate::parser::char_display(*c),
                         MapKey::String(s) => format!("\"{}\"", s),
                         MapKey::Keyword(k) => format!(":{}", k),
+                        MapKey::Symbol(name) => name.clone(),
                     };
                     format!("{} {}", key_str, lisp_val_to_display_string(v.ptr()))
                 }).collect();
@@ -3458,6 +3615,7 @@ pub fn lisp_val_to_display_string(val: *mut LispValLayout) -> String {
                         MapKey::Char(c) => crate::parser::char_display(*c),
                         MapKey::String(s) => format!("\"{}\"", s),
                         MapKey::Keyword(k) => format!(":{}", k),
+                        MapKey::Symbol(name) => name.clone(),
                     }
                 }).collect();
                 format!("#{{{}}}", contents.join(" "))

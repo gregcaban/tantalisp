@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use anyhow::{Context, Result, bail};
 use crate::ir::compilation_state::{CompilationState, SpecKey};
 use crate::ir::ir_types::SpecAbi;
+use crate::ir::ref_count_optimizer::RefCountOptimizer;
 use crate::ir::namespaces::{Namespaces, CORE_NAMESPACE_NAME};
 
 use super::instructions::{Function, InferredField, Instruction, SsaInfo, Terminator};
@@ -1371,8 +1372,15 @@ impl TypeApplicator {
         Ok(())
     }
 
-    /// Apply types to all functions that need it. Originals get register_and_normalize,
-    /// entry functions and clones get full rewrite_calls + apply_types.
+    /// Apply types to every function that is not finished yet. Originals get
+    /// register_and_normalize, entry functions and clones get full
+    /// rewrite_calls + apply_types.
+    ///
+    /// A function in `finished_functions` is skipped: an emitted clone's
+    /// machine code is final, and an original is a template whose pristine
+    /// `lowered_ir` is what gets cloned. `TANTALISP_CHECK_FINISHED=1` turns
+    /// on [`Self::check_finished`], which re-applies the skipped ones too and
+    /// fails if that would have changed anything.
     pub fn apply_all(
         ns: &mut CompilationState,
         nss: &Namespaces,
@@ -1380,31 +1388,19 @@ impl TypeApplicator {
     ) -> Result<()> {
         let func_ids: Vec<FunctionId> = ns.functions.keys().copied().collect();
         let mut rep_sweep: Vec<FunctionId> = Vec::new();
+        let mut skipped: Vec<FunctionId> = Vec::new();
 
         for func_id in func_ids {
             let is_entry = ns.functions.get(&func_id)
                 .map(|f| f.is_entry_point()).unwrap_or(false);
-            let is_clone = ns.clone_origins.contains_key(&func_id);
-
-            if is_entry || is_clone {
-                let mut function = ns.functions.get(&func_id).unwrap().clone();
-                Self::run_pipeline(ns, nss, &mut function, SpecAbi::Canonical, spec_cache)?;
-                ns.functions.insert(func_id, function);
+            if !is_entry && ns.finished_functions.contains(&func_id) {
+                skipped.push(func_id);
+                continue;
+            }
+            #[cfg(test)]
+            { *ns.type_applications.entry(func_id).or_insert(0) += 1; }
+            if Self::apply_one(ns, nss, func_id, SpecAbi::Canonical, spec_cache)? {
                 rep_sweep.push(func_id);
-            } else {
-                // Snapshot pristine blocks on originals before any mutation.
-                if let Some(f) = ns.functions.get_mut(&func_id) {
-                    if f.lowered_ir.is_none() {
-                        f.lowered_ir = Some(f.blocks.clone());
-                    }
-                }
-                Self::register_and_normalize(ns, &func_id);
-                // After the pristine snapshot above, so a runtime clone
-                // minted from `lowered_ir` still resolves for itself.
-                if let Some(mut f) = ns.functions.get(&func_id).cloned() {
-                    Self::lower_inferred_type(ns, nss, &mut f);
-                    ns.functions.insert(func_id, f);
-                }
             }
         }
 
@@ -1417,8 +1413,174 @@ impl TypeApplicator {
             ns.functions.insert(func_id, function);
         }
 
+        if check_finished_enabled() {
+            Self::check_finished(ns, nss, spec_cache, &skipped);
+        }
+
         Ok(())
     }
+
+    /// The first sweep for one function; true when it also needs the rep
+    /// sweep (an entry point or a clone).
+    fn apply_one(
+        ns: &mut CompilationState,
+        nss: &Namespaces,
+        func_id: FunctionId,
+        abi: SpecAbi,
+        spec_cache: &HashMap<SpecKey, FunctionId>,
+    ) -> Result<bool> {
+        let is_entry = ns.functions.get(&func_id)
+            .map(|f| f.is_entry_point()).unwrap_or(false);
+        let is_clone = ns.clone_origins.contains_key(&func_id);
+
+        if is_entry || is_clone {
+            let mut function = ns.functions.get(&func_id).unwrap().clone();
+            Self::run_pipeline(ns, nss, &mut function, abi, spec_cache)?;
+            ns.functions.insert(func_id, function);
+            return Ok(true);
+        }
+        // Snapshot pristine blocks on originals before any mutation.
+        if let Some(f) = ns.functions.get_mut(&func_id) {
+            if f.lowered_ir.is_none() {
+                f.lowered_ir = Some(f.blocks.clone());
+            }
+        }
+        Self::register_and_normalize(ns, &func_id);
+        // After the pristine snapshot above, so a runtime clone
+        // minted from `lowered_ir` still resolves for itself.
+        if let Some(mut f) = ns.functions.get(&func_id).cloned() {
+            Self::lower_inferred_type(ns, nss, &mut f);
+            ns.functions.insert(func_id, f);
+        }
+        Ok(false)
+    }
+
+    /// The checking mode for the skip in [`Self::apply_all`]: put every
+    /// skipped function through type application and the refcount pass again,
+    /// as every form used to, and panic if anything a later compilation can
+    /// read comes out different:
+    ///
+    /// - an original: all of it (a clone is minted from it, the backward
+    ///   solver and `track_closures` read its blocks);
+    /// - a clone: nothing of its own. Its blocks were emitted once and are
+    ///   never read again, and the signature recorded when they were emitted
+    ///   is the one that describes the machine code. Applying types to
+    ///   blocks that have already been through the pipeline is not
+    ///   idempotent: it can widen a union return type to `Any`, and it can
+    ///   flip the return representation from boxed to native, which is how
+    ///   a later form came to read a returned pointer as an integer
+    ///   (`benchmarks/suite/deriv` and `browse`, before the skip). A clone is
+    ///   still re-applied here, for what that does to the facts below;
+    /// - the type, rep and function identity of every SSA value that is not
+    ///   a parameter or a result inside one of those clones;
+    /// - every global binding.
+    ///
+    /// The state is restored afterwards, so a session behaves the same with
+    /// the mode on.
+    pub(crate) fn check_finished(
+        ns: &mut CompilationState,
+        nss: &Namespaces,
+        spec_cache: &HashMap<SpecKey, FunctionId>,
+        skipped: &[FunctionId],
+    ) {
+        let abis: HashMap<FunctionId, SpecAbi> = ns.specialization_cache.iter()
+            .map(|(key, id)| (*id, key.abi()))
+            .collect();
+        // A clone whose cache entry was purged can only be reached by code
+        // that is already emitted; its ABI is no longer recorded anywhere.
+        let checked: Vec<(FunctionId, SpecAbi)> = skipped.iter()
+            .filter_map(|id| match (ns.clone_origins.contains_key(id), abis.get(id)) {
+                (true, Some(abi)) => Some((*id, *abi)),
+                (true, None) => None,
+                (false, _) => Some((*id, SpecAbi::Canonical)),
+            })
+            .collect();
+
+        let readable = |ns: &CompilationState, id: &FunctionId| -> String {
+            if ns.clone_origins.contains_key(id) { String::new() } else { format!("{:?}", ns.functions[id]) }
+        };
+        let clone_body = |ns: &CompilationState, out: &mut std::collections::HashSet<SsaId>| {
+            for (id, _) in checked.iter().filter(|(id, _)| ns.clone_origins.contains_key(id)) {
+                let f = &ns.functions[id];
+                out.extend(f.params.iter().map(|p| p.id));
+                out.extend(f.blocks.iter()
+                    .flat_map(|bb| bb.instructions.iter())
+                    .filter_map(|i| i.dest().map(|d| d.id)));
+            }
+        };
+
+        let functions_before: Vec<(FunctionId, Function)> = checked.iter()
+            .map(|(id, _)| (*id, ns.functions[id].clone()))
+            .collect();
+        let readable_before: Vec<String> = checked.iter().map(|(id, _)| readable(ns, id)).collect();
+        let ssa_before = ns.ssa_types.clone();
+        let globals_before = ns.globals.clone();
+        let next_ssa_before = ns.next_ssa_id;
+        let mut private = std::collections::HashSet::new();
+        clone_body(ns, &mut private);
+
+        let mut changes: Vec<String> = Vec::new();
+        let mut rep_sweep: Vec<FunctionId> = Vec::new();
+        for (id, abi) in &checked {
+            match Self::apply_one(ns, nss, *id, *abi, spec_cache) {
+                Ok(true) => rep_sweep.push(*id),
+                Ok(false) => {}
+                Err(e) => changes.push(format!("{id}: type application fails now: {e}")),
+            }
+        }
+        for id in rep_sweep {
+            let mut function = ns.functions[&id].clone();
+            if let Err(e) = Self::finalize_reps(ns, &mut function) {
+                changes.push(format!("{id}: the rep sweep fails now: {e}"));
+            }
+            ns.functions.insert(id, function);
+        }
+        for (id, _) in &checked {
+            let mut function = ns.functions[id].clone();
+            if let Err(e) = RefCountOptimizer::run(&mut function) {
+                changes.push(format!("{id}: the refcount pass fails now: {e}"));
+            }
+            ns.functions.insert(*id, function);
+        }
+        clone_body(ns, &mut private);
+
+        for ((id, _), before) in checked.iter().zip(&readable_before) {
+            let after = readable(ns, id);
+            if *before != after {
+                changes.push(format!("function {id} changed\n--- finished\n{before}\n--- re-applied\n{after}"));
+            }
+        }
+        for (id, before) in ssa_before.iter().filter(|(id, _)| !private.contains(id)) {
+            let after = ns.ssa_types.get(id);
+            if after.map(|a| format!("{a:?}")) != Some(format!("{before:?}")) {
+                changes.push(format!("{id}: {before:?} became {after:?}"));
+            }
+        }
+        for (sym, before) in &globals_before {
+            let after = ns.globals.get(sym);
+            if after.map(|a| format!("{a:?}")) != Some(format!("{before:?}")) {
+                changes.push(format!("global {}: {before:?} became {after:?}", before.name));
+            }
+        }
+
+        for (id, function) in functions_before {
+            ns.functions.insert(id, function);
+        }
+        ns.ssa_types = ssa_before;
+        ns.globals = globals_before;
+        ns.next_ssa_id = next_ssa_before;
+
+        if !changes.is_empty() {
+            panic!("TANTALISP_CHECK_FINISHED: re-applying types to finished functions changed {} thing(s):\n{}",
+                changes.len(), changes.join("\n"));
+        }
+    }
+}
+
+/// `TANTALISP_CHECK_FINISHED=1`, read once.
+fn check_finished_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("TANTALISP_CHECK_FINISHED").is_ok_and(|v| !v.is_empty() && v != "0"))
 }
 
 #[cfg(test)]

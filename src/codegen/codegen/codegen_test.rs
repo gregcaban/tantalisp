@@ -3298,6 +3298,7 @@ mod codegen_test {
         // unchanged, and is in fact shown better by a concrete answer.
         let mut lisp = new_bare();
         lisp.eval("(def f (fn [s@(Seq Int)] (first s)))").unwrap();
+        assert_eq!(lisp.eval("(f (first (list (list 7 8) \"ab\")))").unwrap(), "7");
         let dests = bounded_clone_method_dests(&lisp);
         assert_eq!(dests, vec!["Int"],
             "(first s) must type as Int, the declared T with T bound");
@@ -3313,6 +3314,7 @@ mod codegen_test {
         // wrong would substitute Seq's Int into a variable that isn't Seq's.
         let mut lisp = new_bare();
         lisp.eval("(def f (fn [s@(Seq Int)] (nth s 0)))").unwrap();
+        assert_eq!(lisp.eval("(f (first (list (list 7 8) \"ab\")))").unwrap(), "7");
         let dests = bounded_clone_method_dests(&lisp);
         assert_eq!(dests, vec!["Any"],
             "an unrelated protocol's variable must not bind to Seq's argument");
@@ -4024,6 +4026,264 @@ mod codegen_test {
         assert_eq!(lisp.eval("(+ 1 2)").unwrap(), "3");
         // …including the function whose specialization just failed.
         assert_eq!(lisp.eval("(brk (fn [] (list 5)))").unwrap(), "(1 5)");
+    }
+
+    #[test]
+    fn the_refcount_pass_processes_each_function_once() {
+        let mut lisp = new_lisp();
+        lisp.eval("(defn twice [x] (* x 2))").unwrap();
+        lisp.eval("(defn join [a b] (str a b))").unwrap();
+        for _ in 0..5 {
+            assert_eq!(lisp.eval("(twice 21)").unwrap(), "42");
+            assert_eq!(lisp.eval("(join \"a\" \"b\")").unwrap(), "ab");
+            assert_eq!(lisp.eval("(sum (map twice (list 1 2 3)))").unwrap(), "12");
+        }
+        let Backend::Jit { cs, .. } = &lisp.backend else { panic!("JIT expected") };
+        let repeated: Vec<_> = cs.refcount_passes.iter()
+            .filter(|(id, n)| **n > 1 && !cs.functions.get(id).is_some_and(|f| f.is_entry_point()))
+            .collect();
+        assert!(repeated.is_empty(), "processed more than once: {repeated:?}");
+        let entry = cs.entry_fn_id.expect("the last form has an entry function");
+        assert!(cs.refcount_passes[&entry] >= 15, "the entry point is processed on every form");
+        assert!(!cs.finished_functions.contains(&entry));
+        assert!(cs.refcount_passes.len() > 10, "the prelude's functions were counted");
+    }
+
+    #[test]
+    fn an_evicted_function_leaves_the_finished_set() {
+        let mut lisp = new_bare();
+        lisp.eval("(def bump (fn [x] (+ x 1)))").unwrap();
+        {
+            let Backend::Jit { codegen, .. } = &mut lisp.backend else { panic!("JIT expected") };
+            codegen.fail_next_emission = true;
+        }
+        let err = lisp.eval("(bump 1)").expect_err("the forced failure must surface");
+        assert!(err.to_string().contains("forced emission failure"), "got: {err}");
+        {
+            let Backend::Jit { cs, .. } = &lisp.backend else { panic!("JIT expected") };
+            let stale: Vec<_> = cs.finished_functions.iter()
+                .filter(|id| !cs.functions.contains_key(id))
+                .collect();
+            assert!(stale.is_empty(), "evicted ids still marked finished: {stale:?}");
+        }
+        assert_eq!(lisp.eval("(bump 1)").unwrap(), "2");
+    }
+
+    #[test]
+    fn type_application_skips_finished_functions() {
+        let mut lisp = new_lisp();
+        lisp.eval("(defn twice [x] (* x 2))").unwrap();
+        for _ in 0..5 {
+            assert_eq!(lisp.eval("(twice 21)").unwrap(), "42");
+            assert_eq!(lisp.eval("(sum (map twice (list 1 2 3)))").unwrap(), "12");
+        }
+        let Backend::Jit { cs, .. } = &lisp.backend else { panic!("JIT expected") };
+        let repeated: Vec<_> = cs.type_applications.iter()
+            .filter(|(id, n)| **n > 1 && !cs.functions.get(id).is_some_and(|f| f.is_entry_point()))
+            .collect();
+        assert!(repeated.is_empty(), "applied more than once: {repeated:?}");
+        assert!(cs.type_applications.len() > 10, "the prelude's functions were counted");
+    }
+
+    #[test]
+    fn the_checking_mode_accepts_an_unchanged_session() {
+        let mut lisp = new_lisp();
+        lisp.eval("(defn twice [x] (* x 2))").unwrap();
+        assert_eq!(lisp.eval("(twice 21)").unwrap(), "42");
+        assert_eq!(lisp.eval("(sum (map twice (list 1 2)))").unwrap(), "6");
+        let Tantalisp { namespaces, backend, .. } = &mut lisp;
+        let Backend::Jit { cs, .. } = backend else { panic!("JIT expected") };
+        let finished: Vec<_> = cs.finished_functions.iter().copied().collect();
+        crate::ir::type_applicator::TypeApplicator::check_finished(
+            cs, namespaces, &std::collections::HashMap::new(), &finished);
+    }
+
+    #[test]
+    #[should_panic(expected = "TANTALISP_CHECK_FINISHED")]
+    fn the_checking_mode_reports_a_fact_that_re_application_would_change() {
+        let mut lisp = new_bare();
+        lisp.eval("(def bump (fn [x] (+ x 1)))").unwrap();
+        assert_eq!(lisp.eval("(bump 1)").unwrap(), "2");
+        let Tantalisp { namespaces, backend, .. } = &mut lisp;
+        let Backend::Jit { cs, .. } = backend else { panic!("JIT expected") };
+        let original = cs.lookup_global_binding(&namespaces.resolve("bump").unwrap())
+            .and_then(|b| b.function_id)
+            .expect("bump's original");
+        assert!(cs.finished_functions.contains(&original));
+        let param = cs.functions[&original].params[0].id;
+        cs.set_ssa_type(param, Type::String);
+        crate::ir::type_applicator::TypeApplicator::check_finished(
+            cs, namespaces, &std::collections::HashMap::new(), &[original]);
+    }
+
+    #[test]
+    fn the_backward_solver_runs_once_per_function_and_mints_nothing() {
+        let mut lisp = new_lisp();
+        lisp.eval("(defnative cos [x@F64] F64)").unwrap();
+        lisp.eval("(def deg (fn [x] (* (cos x) 57.3)))").unwrap();
+        lisp.eval("(def open (fn [xs] (first xs)))").unwrap();
+        for i in 0..10 {
+            assert_eq!(lisp.eval(&format!("(+ {i} 1)")).unwrap(), (i + 1).to_string());
+        }
+        let Tantalisp { namespaces, backend, .. } = &lisp;
+        let Backend::Jit { cs, .. } = backend else { panic!("JIT expected") };
+        let originals = cs.functions.iter()
+            .filter(|(id, f)| !f.is_entry_point() && !cs.clone_origins.contains_key(id))
+            .count();
+        assert_eq!(cs.backward_solver_runs as usize, originals);
+        assert_eq!(cs.backward_solutions.len(), originals);
+
+        let deg = cs.lookup_global_binding(&namespaces.resolve("deg").unwrap())
+            .and_then(|b| b.function_id)
+            .expect("deg is a function");
+        assert_eq!(cs.backward_solutions[&deg], Some(vec![Type::Float]));
+        assert!(!cs.clone_origins.values().any(|original| *original == deg), "no clone before a call");
+        let open = cs.lookup_global_binding(&namespaces.resolve("open").unwrap())
+            .and_then(|b| b.function_id)
+            .expect("open is a function");
+        assert!(cs.backward_solutions.contains_key(&open));
+    }
+
+    fn modules_built(lisp: &Tantalisp<'_>) -> u64 {
+        let Backend::Jit { codegen, .. } = &lisp.backend else { panic!("JIT expected") };
+        codegen.batch_counter
+    }
+
+    #[test]
+    fn a_declaration_builds_no_llvm_module() {
+        let mut lisp = new_bare();
+        let before = modules_built(&lisp);
+        assert_eq!(lisp.eval("(def f (fn [x] (+ x 1)))").unwrap(), "#<lambda>");
+        assert_eq!(lisp.eval("(deftype P [x@Int y@Int])").unwrap(), "#<lambda>");
+        assert_eq!(lisp.eval("(defsum Shape (Circle [r@Float]) (Rect [w@Float h@Float]))").unwrap(), "#<lambda>");
+        assert_eq!(lisp.eval("(defprotocol Len (len [x]))").unwrap(), "nil");
+        assert_eq!(lisp.eval("(extend-type String Len (len [s] 1))").unwrap(), "nil");
+        assert_eq!(lisp.eval("(defmacro m [x] x)").unwrap(), "()");
+        assert_eq!(lisp.eval("(in-ns other)").unwrap(), "nil");
+        assert_eq!(lisp.eval("(in-ns user)").unwrap(), "nil");
+        assert_eq!(modules_built(&lisp), before, "a declaration went through LLVM");
+
+        assert_eq!(lisp.eval("(f 1)").unwrap(), "2");
+        assert_eq!(lisp.eval("(.y (P 1 2))").unwrap(), "2");
+        assert_eq!(lisp.eval("(len \"abc\")").unwrap(), "1");
+        assert!(modules_built(&lisp) > before);
+    }
+
+    #[test]
+    fn the_core_protocols_load_without_an_llvm_module() {
+        assert_eq!(modules_built(&new_bare()), 0);
+    }
+
+    #[test]
+    fn the_bind_step_leaves_one_reference_in_the_global_slot() {
+        let mut lisp = new_bare();
+        lisp.eval("(def f (fn [x] x))").unwrap();
+        assert_eq!(lisp.global_refcount("f"), Some(1));
+        lisp.eval("(deftype P [x@Int])").unwrap();
+        assert_eq!(lisp.global_refcount("P"), Some(1));
+        lisp.eval("(defsum Shape (Circle [r@Float]) (Rect [w@Float h@Float]))").unwrap();
+        assert_eq!(lisp.global_refcount("Circle"), Some(1));
+        assert_eq!(lisp.global_refcount("Rect"), Some(1));
+        lisp.eval("(defprotocol Len (len [x]) (width [x y]))").unwrap();
+        assert_eq!(lisp.global_refcount("len"), Some(1));
+        assert_eq!(lisp.global_refcount("width"), Some(1));
+    }
+
+    #[test]
+    fn redefining_a_declared_function_releases_the_old_closure() {
+        let mut lisp = new_bare();
+        lisp.eval("(def f (fn [x] 1))").unwrap();
+        lisp.eval("(def kept f)").unwrap();
+        assert_eq!(lisp.global_refcount("f"), Some(2), "f and kept hold the same closure");
+        lisp.eval("(def f (fn [x] 2))").unwrap();
+        assert_eq!(lisp.global_refcount("kept"), Some(1), "the redefinition released f's reference");
+        assert_eq!(lisp.global_refcount("f"), Some(1));
+        for _ in 0..20 {
+            lisp.eval("(def f (fn [x] 3))").unwrap();
+            assert_eq!(lisp.global_refcount("f"), Some(1));
+        }
+        assert_eq!(lisp.eval("(kept 0)").unwrap(), "1");
+        assert_eq!(lisp.eval("(f 0)").unwrap(), "3");
+    }
+
+    fn macros_compiled(lisp: &Tantalisp<'_>) -> u64 {
+        let Backend::Jit { codegen, .. } = &lisp.backend else { panic!("JIT expected") };
+        codegen.macro_entries.len() as u64
+    }
+
+    #[test]
+    fn a_prelude_load_builds_a_module_only_for_each_macro_it_uses() {
+        let mut lisp = new_full_lisp();
+        let (modules, macros) = (modules_built(&lisp), macros_compiled(&lisp));
+        assert_eq!(modules, macros, "a prelude form went through LLVM");
+        assert!(macros >= 1, "defn is used while the prelude loads");
+        assert!(macros <= 35, "more macro functions than the prelude has macros");
+
+        assert_eq!(lisp.eval("(+ 1 2)").unwrap(), "3");
+        assert_eq!(modules_built(&lisp), modules + 1);
+    }
+
+    #[test]
+    fn a_macro_is_compiled_once_whatever_it_is_called_with() {
+        let mut lisp = new_bare();
+        lisp.eval("(defmacro show [x] `(quote ~x))").unwrap();
+        let before = modules_built(&lisp);
+        assert_eq!(macros_compiled(&lisp), 0, "nothing is compiled at defmacro");
+        let calls = ["(show 1)", "(show sym)", "(show (a b))", "(show [1 2])", "(show \"s\")",
+                     "(show :k)", "(show {:a 1})", "(show 1.5)", "(show 1)", "(show (c))"];
+        for call in calls {
+            lisp.eval(call).unwrap();
+        }
+        assert_eq!(macros_compiled(&lisp), 1);
+        assert_eq!(modules_built(&lisp), before + 1 + calls.len() as u64,
+            "one module for the macro and one for each form evaluated");
+    }
+
+    #[test]
+    fn a_macro_call_releases_its_arguments() {
+        let mut lisp = new_bare();
+        lisp.eval("(defmacro stash [x] (do (def held x) nil))").unwrap();
+        lisp.eval("(defmacro stash-rest [& xs] (do (def held-rest xs) nil))").unwrap();
+        lisp.eval("(defmacro stash-first [a & xs] (do (def held-first (first xs)) (def held-a a) nil))").unwrap();
+        for _ in 0..5 {
+            lisp.eval("(stash (a [b {:k c}] \"s\"))").unwrap();
+            assert_eq!(lisp.global_refcount("held"), Some(1), "the argument value is held by the global alone");
+            lisp.eval("(stash-rest (p q) r 3)").unwrap();
+            assert_eq!(lisp.global_refcount("held-rest"), Some(1), "the rest list is held by the global alone");
+            lisp.eval("(stash-first (z) (p q) r)").unwrap();
+            assert_eq!(lisp.global_refcount("held-first"), Some(1), "the rest list was released, its element lives on");
+            assert_eq!(lisp.global_refcount("held-a"), Some(1));
+        }
+        assert_eq!(lisp.eval("held").unwrap(), "(a [b {:k c}] s)");
+        assert_eq!(lisp.eval("held-rest").unwrap(), "((p q) r 3)");
+        assert_eq!(lisp.eval("held-first").unwrap(), "(p q)");
+    }
+
+    #[test]
+    fn a_macro_call_releases_its_result() {
+        let mut lisp = new_bare();
+        lisp.eval("(def form (list '+ 1 2))").unwrap();
+        lisp.eval("(defmacro ret [] form)").unwrap();
+        lisp.eval("(defmacro ret-arg [x] x)").unwrap();
+        lisp.eval("(defmacro keep [x] (do (def kept x) x))").unwrap();
+        for _ in 0..10 {
+            assert_eq!(lisp.eval("(ret)").unwrap(), "3");
+            assert_eq!(lisp.global_refcount("form"), Some(1), "the returned value was released after conversion");
+            assert_eq!(lisp.eval("(ret-arg (+ 2 2))").unwrap(), "4");
+            assert_eq!(lisp.eval("(keep (+ 3 3))").unwrap(), "6");
+            assert_eq!(lisp.global_refcount("kept"), Some(1), "argument and result are one value, released twice");
+        }
+    }
+
+    #[test]
+    fn a_failing_macro_call_releases_its_arguments() {
+        let mut lisp = new_bare();
+        lisp.eval("(defmacro boom [x] (do (def seen x) (first 5)))").unwrap();
+        for _ in 0..5 {
+            let err = lisp.eval("(boom (a b))").expect_err("the body traps").to_string();
+            assert!(err.contains("boom"), "the error names the macro: {err}");
+            assert_eq!(lisp.global_refcount("seen"), Some(1));
+        }
     }
 
     #[test]
@@ -6091,10 +6351,12 @@ mod codegen_test {
         let mut lisp = new_bare();
         lisp.eval("(defnative cos [x@F64] F64)").unwrap();
         lisp.eval("(def deg (fn [x] (* (cos x) 57.3)))").unwrap();
+        assert_eq!(lisp.eval("(first (get (fn-type deg) :implied-params))").unwrap(), "Float");
+        assert_eq!(lisp.eval("(count (get (fn-type deg) :specializations))").unwrap(), "0");
+        assert_eq!(lisp.eval("(deg 0.0)").unwrap(), "57.3");
         lisp.eval("(def s (first (get (fn-type deg) :specializations)))").unwrap();
         assert_eq!(lisp.eval("(get (first (get s :params)) :type)").unwrap(), "Float");
         assert_eq!(lisp.eval("(get (first (get s :params)) :rep)").unwrap(), ":Native");
-        assert_eq!(lisp.eval("(deg 0.0)").unwrap(), "57.3");
     }
 
     #[test]
@@ -6876,9 +7138,8 @@ mod codegen_test {
         let mut lisp = new_bare();
         lisp.eval("(defnative free [p@Ptr] Void)").unwrap();
         lisp.eval("(def release (fn [p] (free p)))").unwrap();
-        lisp.eval("(def s (first (get (fn-type release) :specializations)))").unwrap();
-        assert_eq!(lisp.eval("(get (first (get s :params)) :type)").unwrap(), "CPtr");
-        assert_eq!(lisp.eval("(get (first (get s :params)) :rep)").unwrap(), ":Boxed");
+        assert_eq!(lisp.eval("(first (get (fn-type release) :implied-params))").unwrap(), "CPtr");
+        assert_eq!(lisp.eval("(count (get (fn-type release) :specializations))").unwrap(), "0");
     }
 
     #[test]

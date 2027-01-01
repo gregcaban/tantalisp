@@ -1,0 +1,5 @@
+;; Fixture for tests/load_order.rs: the third form fails.
+(in-ns tests.fixtures.load_order_broken)
+(def before (fn [] :before))
+(def computed (no-such-function-in-broken-fixture 1))
+(def after (fn [] :after))

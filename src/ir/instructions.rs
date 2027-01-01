@@ -148,7 +148,12 @@ pub enum Instruction {
     LoadGlobal {
         dest: TypedValue,
         sym_id: SymbolId,
-        expected_type: Option<Type>
+        expected_type: Option<Type>,
+        /// The read assumes nothing about the global: not its type, not
+        /// which function it holds. Set inside a macro function, which is
+        /// compiled once and must see whatever the global holds when the
+        /// macro runs.
+        late_bound: bool,
     },
     StoreGlobal {
         dest: TypedValue,
@@ -583,11 +588,12 @@ impl Instruction {
                     expected_type: expected_type.clone(),
                 },
 
-            Instruction::LoadGlobal { dest, sym_id, expected_type } =>
+            Instruction::LoadGlobal { dest, sym_id, expected_type, late_bound } =>
                 Instruction::LoadGlobal {
                     dest: remap_tv(dest),
                     sym_id: *sym_id,
                     expected_type: expected_type.clone(),
+                    late_bound: *late_bound,
                 },
 
             Instruction::StoreGlobal { dest, sym_id, val_id, expected_type } =>
@@ -1079,9 +1085,10 @@ impl fmt::Display for Instruction {
             Instruction::Unbox { dest, value, expected_type } => {
                 write!(f, "  {} = unbox {} as {}", dest, value, expected_type)
             }
-            Instruction::LoadGlobal { dest, sym_id: id, expected_type } =>
-                 write!(f, "  {} = load_global {}{}", dest, *id, 
-                    if let Some(ty) = expected_type { format!(" as {}", ty)} else {"".to_string()}),
+            Instruction::LoadGlobal { dest, sym_id: id, expected_type, late_bound } =>
+                 write!(f, "  {} = load_global {}{}{}", dest, *id,
+                    if let Some(ty) = expected_type { format!(" as {}", ty)} else {"".to_string()},
+                    if *late_bound { " late" } else { "" }),
             Instruction::StoreGlobal { dest, sym_id: id, val_id: val, expected_type } =>
                 write!(f, "  {} = store_global {}, {} {}", dest, *id, val,
                     if let Some(ty) = expected_type { format!(" as {}", ty)} else {"".to_string()}),
@@ -1420,6 +1427,7 @@ use super::*;
             rest_param: None,
             ns: ns.to_string(),
             body: crate::parser::SExpr::Int(0),
+            function: None,
         }
     }
 
