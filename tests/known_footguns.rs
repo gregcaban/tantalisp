@@ -12,10 +12,9 @@
 //! leak fix that (1) had corrupted. The formerly-`#[ignore]`d tests now run
 //! un-ignored as regression guards — do not weaken their assertions.
 //!
-//! Still `#[ignore]`d, still open (neither is a refcount bug):
+//! Still `#[ignore]`d, still open (not a refcount bug):
 //! `an_annotation_can_widen_the_representation` (design problem —
-//! `proposals/annotation-widening-open-problem.md`) and
-//! `assoc_on_a_record_respects_the_field_type` (missing validation).
+//! `proposals/annotation-widening-open-problem.md`).
 //!
 //!        cargo test --test known_footguns -- --ignored --test-threads=1
 //!
@@ -200,12 +199,32 @@ fn map_only_operators_reject_a_wrong_receiver() {
 /// `core-stdlib.md` §6.3 originally asserted that a type-changing `assoc` was
 /// a runtime error. It is not; it is silently accepted. Corrected there.
 #[test]
-#[ignore = "known bug: assoc on a record ignores the declared field type"]
 fn assoc_on_a_record_respects_the_field_type() {
-    let (ok, out) = run("(deftype P [x@Int]) (println (assoc (P. 1) :x \"str\"))");
-    assert!(ok, "crashed: {out}");
-    assert!(!out.contains("#P{:x str}"),
-        "a type-changing assoc must not silently produce an ill-typed record: {out}");
+    let decls = "(deftype P [x@Int]) (deftype Q [f@Float p@P n]) ";
+    let (code, out, err) = common::run_with_stderr(&format!("{decls}(println (assoc (P. 1) :x \"str\"))"));
+    let all = format!("{out}{err}");
+    assert!(code.is_some(), "crashed: {all}");
+    assert!(!all.contains("#P{:x str}"),
+        "a type-changing assoc must not silently produce an ill-typed record: {all}");
+    assert!(all.contains("cannot assoc :x on P — the field is declared Int, got String"), "got: {all}");
+
+    let (_, out, err) = common::run_with_stderr(&format!("{decls}(println (assoc (Q. 1.5 (P. 1) 2) :f 3))"));
+    assert!(format!("{out}{err}").contains("the field is declared Float, got Int"));
+    let (_, out, err) = common::run_with_stderr(&format!("{decls}(println (assoc (Q. 1.5 (P. 1) 2) :p (Q. 1.5 (P. 1) 2)))"));
+    assert!(format!("{out}{err}").contains("the field is declared P, got Q"));
+
+    let arrs = "(deftype B [a@(Array Float)]) ";
+    let (_, out, err) = common::run_with_stderr(&format!("{arrs}(println (assoc (B. (make-array Float 2)) :a (make-array Int 2)))"));
+    assert!(format!("{out}{err}").contains("cannot assoc :a on B"), "got: {out}{err}");
+    assert!(format!("{out}{err}").contains("the field is declared Array<Float>, got Array<Int>"), "got: {out}{err}");
+    let (code, out, err) = common::run_with_stderr(&format!("{arrs}(println (alength (.a (assoc (B. (make-array Float 2)) :a (make-array Float 3)))))"));
+    assert!(code == Some(0) && out.contains('3') && !format!("{out}{err}").contains("cannot assoc"), "got: {out}{err}");
+
+    assert_survives(&format!("{decls}(println (assoc (P. 1) :x 7))"), "#P{:x 7}", "same-type assoc");
+    assert_survives(&format!("{decls}(println (assoc (Q. 1.5 (P. 1) 2) :p (P. 9)))"),
+        "#Q{:f 1.5 :p #P{:x 9} :n 2}", "record-typed field");
+    assert_survives(&format!("{decls}(println (assoc (Q. 1.5 (P. 1) 2) :n \"s\"))"),
+        "#Q{:f 1.5 :p #P{:x 1} :n s}", "unannotated field takes anything");
 }
 
 /// A type predicate does not NARROW, so an unreachable branch used to be
@@ -282,15 +301,14 @@ fn a_record_field_box_is_not_over_released() {
 /// Wolf3D bug (c), isolated (2026-09-24): Int colour channels through a
 /// closure doing Float math. `shade-table`'s lambda captures `rgb`, a
 /// `Vector<Int>`, and `(* (nth rgb 0) f)` with a Float `f` should coerce the
-/// Int; instead a checked Float unbox meets an Int box — "type assertion
-/// failed — value has tag 0, expected tag 11". Pre-existing (reproduces on
-/// `4847e67`); the sample works around it by writing the channels as Floats.
-/// Next experiment: `--debug` on this program, find the `shade-color` clone
-/// the lambda's call targets and the recorded types of its `f` argument.
-///
-///        cargo test --test known_footguns int_channels -- --ignored
+/// Int; instead a checked Float unbox met an Int box — "type assertion
+/// failed — value has tag 0, expected tag 11". FIXED 2026-11-02: not a
+/// capture bug — any BOXED `Any`/union operand of a Float-flavoured binop went
+/// through `unbox_float`, a one-tag check. `get_float_operand` now promotes a
+/// boxed number on its tag (`boxed_number_to_f64`), the rule the native float
+/// slot already followed. The field is read through `red`'s annotated param
+/// because `(.r x)` on a struct typed `Any` is a separate open bug (Wolf3D d).
 #[test]
-#[ignore]
 fn int_channels_through_a_float_closure_do_not_trap() {
     assert_survives(
         "(defnativestruct Color [r@U8 g@U8 b@U8 a@U8]) \
@@ -302,8 +320,67 @@ fn int_channels_through_a_float_closure_do_not_trap() {
          (defn shade-table [rgb k] \
            (into [] (map (fn [l] (shade-color rgb (* k (/ (+ l 1.0) LEVELS)))) (range LEVELS)))) \
          (def WALL_SHADES (into [] (map (fn [rgb] (shade-table rgb 1.0)) STYLES))) \
-         (println (.r (nth (nth WALL_SHADES 1) 7)))",
+         (defn red [c@Color] (.r c)) \
+         (println (red (nth (nth WALL_SHADES 1) 7)))",
         "40",
         "Int vector elements captured into Float math trap on a checked Float unbox",
+    );
+}
+
+/// Wolf3D bug (g): `(sort-by f coll)` with Float keys answered its input
+/// unsorted. `sort-by`'s comparator calls the CAPTURED `f`, so both operands
+/// of its `<` are indirect-call results typed `Any`; with no Float operand in
+/// sight codegen took the Int flavour, the checked unbox trapped on the Float
+/// key, `<` answered nil at every comparison and the merge kept the input
+/// order. FIXED 2026-11-03: a comparison whose operands have no static numeric
+/// flavour dispatches at runtime, as arithmetic on `Any` operands already did.
+#[test]
+fn sort_by_with_float_keys_sorts() {
+    assert_survives(
+        "(println (list (sort-by (fn [x] (- 0.0 x)) [1.0 3.0 2.0]) (sort-by (fn [x] x) (list 2.5 1.5))))",
+        "((3.0 2.0 1.0) (1.5 2.5))",
+        "a comparison of two Any operands takes the Int flavour and traps on a Float",
+    );
+}
+
+#[test]
+fn a_boxed_int_operand_promotes_into_float_arithmetic() {
+    assert_survives(
+        "(defn t [x] ((fn [l] (* x 0.5)) 1)) \
+         (println (list (t 112) (* (first (list 112 \"a\")) 0.5) (< (first (list 112 \"a\")) 0.5) \
+                        (let [x 112] (map (fn [l] (* x 0.5)) (range 3)))))",
+        "(56.0 56.0 false (56.0 56.0 56.0))",
+        "a boxed Any holding an Int meets the Float flavour's one-tag unbox: \
+         a trap in a direct call, a silent nil per element under map",
+    );
+}
+
+/// A local narrowed by `(if m …)` and passed on inside the branch, when `m`
+/// is a scalar the IR carries BOXED — a runtime-specialized clone's param, a
+/// record field, a `count` result. `Narrow`'s dest takes the canonical
+/// (native) rep; `lower_type_asserts` compared canonical reps of the two TYPES
+/// instead of the recorded reps, elided the narrow, and aliased the boxed ptr
+/// into a DirectCall argument `normalize_call_args` had already passed as
+/// native: "Call parameter type does not match function signature! ptr … i1".
+/// The Tetris frame loop (`handoff-docs/repro-2026-09-13-tetris/`) was this
+/// with `game-over`; by-value `Color` only pushed `frame` onto the dynamic
+/// path. FIXED 2026-11-02: the lowering coerces on the recorded reps.
+#[test]
+fn a_narrowed_boxed_scalar_is_unboxed_before_a_native_param() {
+    assert_survives(
+        "(defn g [n b] (if b n (- 0 n))) \
+         (defn f [n b] (if b (g n b) (+ 1 (g n b)))) \
+         (def h (if (= 1 1) f nil)) \
+         (println (list (h 5 true) (h 5 false)))",
+        "(5 -4)",
+        "a Bool param of an AllBoxed clone, narrowed by the if, reaches a native i1 param as a ptr",
+    );
+    assert_survives(
+        "(deftype P [x@Int]) \
+         (defn g [n] (+ n 1)) \
+         (defn f [p@P] (let [c (.x p)] (if c (g c) 0))) \
+         (println (f (P. 5)))",
+        "6",
+        "a record field (Int^boxed), narrowed by the if, reaches a native i64 param as a ptr",
     );
 }

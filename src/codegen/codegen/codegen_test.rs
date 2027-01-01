@@ -1874,8 +1874,8 @@ mod codegen_test {
         // Int branch runs; the String branch traps gracefully at runtime.
         let mut lisp = new_bare();
         lisp.eval(r#"(def gimme (fn [b] (if b 7 "nope")))"#).unwrap();
-        assert_eq!(lisp.eval("(let [x@Int (gimme true)] (+ x 1))").unwrap(), "8");
-        let err = lisp.eval("(let [x@Int (gimme false)] (+ x 1))").unwrap_err().to_string();
+        assert_eq!(lisp.eval("(let [x@Int (gimme (= 1 1))] (+ x 1))").unwrap(), "8");
+        let err = lisp.eval("(let [x@Int (gimme (= 1 2))] (+ x 1))").unwrap_err().to_string();
         assert!(err.contains("type assertion failed"), "unexpected error: {err}");
     }
 
@@ -3974,28 +3974,19 @@ mod codegen_test {
 
     #[test]
     fn test_failed_specialization_does_not_poison_the_module() {
-        // The boyer/Nil abort class, pinned structurally: an Err mid-emission
-        // must delete the half-built batch from the LLVM module. Without
-        // emit_function_batch's cleanup the NEXT eval aborts the whole
-        // process (inkwell Module::clone panics, non-unwinding, on a module
-        // holding an unterminated block) — so the assertions after the forced
-        // failure ARE the test.
+        // An Err mid-emission must leave no trace of the failed batch: the
+        // clones are evicted from the emitted set, `cs.functions` and the
+        // spec cache, so the same specialization can be requested again and
+        // the session keeps working. Without the eviction in
+        // `emit_function_batch` the retry below answers "Symbols not found".
+        // The failure is forced by `fail_next_emission`, which bails inside
+        // `emit_fn_body` once the function's blocks exist.
         let mut lisp = new_bare();
-        // The body keeps a ListCons so the finder below is unchanged, but the
-        // FAILURE now comes from the call position: consing onto a non-list
-        // tail became legal on 2026-08-11 (improper lists are representable at
-        // runtime and were already reachable through `Any`), so it no longer
-        // fails emission and cannot serve as the vehicle.
         lisp.eval("(def brk (fn [f] (cons 1 (f))))").unwrap();
 
         {
             let Tantalisp { namespaces, backend, .. } = &mut lisp;
             let Backend::Jit { codegen, cs, jit } = backend else { panic!("JIT expected") };
-            // The lambda ORIGINAL (what runtime_specialize is called with):
-            // not an entry point, not itself a clone — and specifically brk's
-            // body (the one with a ListCons): since core.tlsp, cs also holds
-            // the protocol method stubs, which the old shape-only predicate
-            // could pick out of HashMap order.
             let fid = *cs.functions.iter()
                 .find(|(id, f)| !f.is_entry_point()
                     && !cs.clone_origins.contains_key(id)
@@ -4005,18 +3996,47 @@ mod codegen_test {
                                 op: crate::ir::ir_types::Operator::ListCons, .. })))
                 .map(|(id, _)| id)
                 .expect("brk's function must exist");
-            // An Int is not callable — inference tolerates the shape but the
-            // call-position gate bails mid-emission, exactly boyer's shape.
-            let err = codegen.specialize_for_types(jit, cs, namespaces, fid, vec![Type::Int])
-                .expect_err("calling an Int-typed param must fail emission");
-            assert!(err.to_string().contains("only Type::Function allowed in call position"),
-                    "got: {err}");
+            let fn_ty = Type::Function { params: vec![], return_type: Box::new(Type::Any) };
+            codegen.fail_next_emission = true;
+            let err = codegen.specialize_for_types(jit, cs, namespaces, fid, vec![fn_ty.clone()])
+                .expect_err("the forced failure must surface");
+            assert!(err.to_string().contains("forced emission failure"), "got: {err}");
+            assert!(!codegen.fail_next_emission);
+            codegen.specialize_for_types(jit, cs, namespaces, fid, vec![fn_ty])
+                .expect("the same specialization compiles once nothing forces a failure");
         }
 
         // Module survived the failed batch: the session keeps working…
         assert_eq!(lisp.eval("(+ 1 2)").unwrap(), "3");
         // …including the function whose specialization just failed.
         assert_eq!(lisp.eval("(brk (fn [] (list 5)))").unwrap(), "(1 5)");
+    }
+
+    #[test]
+    fn calling_a_non_function_is_a_runtime_trap_not_a_compile_error() {
+        let mut lisp = new_bare();
+        assert_eq!(lisp.eval("(let [x 5] (if (fn? x) (x) x))").unwrap(), "5");
+        assert_eq!(lisp.eval("(let [x \"a\"] (if (fn? x) (x 1 2) x))").unwrap(), "a");
+        assert_eq!(lisp.eval("(let [x (fn [] 7)] (if (fn? x) (x) x))").unwrap(), "7");
+
+        lisp.eval("(def call (fn [f] (f)))").unwrap();
+        assert_eq!(lisp.eval("(call (fn [] 7))").unwrap(), "7");
+        for (form, ty) in [
+            ("(let [x 5] (x))", "Int"), ("(5 1 2)", "Int"), ("(let [x 2.5] (x))", "Float"),
+            ("(let [x true] (x))", "Bool"), ("(\"a\")", "String"), ("((list 1 2) 0)", "List"),
+            ("([1 2] 0)", "Vector"), ("({:a 1} :a)", "Map"), ("(:a {:a 1})", "Keyword"),
+            ("(call 5)", "Int"), ("(call 2.5)", "Float"), ("(call \"a\")", "String"), ("(call (list 1))", "List"),
+            ("(+ 1 (let [x 5] (x)))", "Int"), ("(if (= 1 1) (let [x 5] (x)) 0)", "Int"),
+        ] {
+            let err = lisp.eval(form).unwrap_err().to_string();
+            assert!(err.contains(&format!("cannot call a value of type {ty}")), "{form}: {err}");
+        }
+        assert_eq!(lisp.eval("(if (= 1 2) (let [x 5] (x)) 0)").unwrap(), "0");
+
+        lisp.eval("(def flag 0)").unwrap();
+        lisp.eval("(do (def flag 1) (let [x 5] (x)) (def flag 2))").unwrap_err();
+        assert_eq!(lisp.eval("flag").unwrap(), "1");
+        assert_eq!(lisp.eval("(call (fn [] 8))").unwrap(), "8");
     }
 
     #[test]
@@ -4387,11 +4407,31 @@ mod codegen_test {
     /// their runtime tags instead of assuming Int: the §5e Int fallback used
     /// to trap the moment one of them held a Float.
     #[test]
+    fn a_long_chain_of_conditional_bindings_converges() {
+        let mut lisp = new_bare();
+        let binds: Vec<String> = (1..=14)
+            .map(|i| format!("a{i} (if c (+ a{} 1) a{})", i - 1, i - 1))
+            .collect();
+        lisp.eval(&format!("(def f (fn [c] (let [a0 0 {}] a14)))", binds.join(" "))).unwrap();
+        assert_eq!(lisp.eval("(f true)").unwrap(), "14");
+        assert_eq!(lisp.eval("(f false)").unwrap(), "0");
+    }
+
+    #[test]
     fn arithmetic_on_any_operands_dispatches_at_runtime() {
         let mut lisp = new_bare();
         lisp.eval("(def step (fn [a] (+ a 1)))").unwrap();
         lisp.eval("(def gen-loop (fn [f n a] (if (<= n 0) a (gen-loop f (- n 1) (f a)))))").unwrap();
         assert_eq!(lisp.eval("(+ (gen-loop step 20 0) (gen-loop step 20 0.0))").unwrap(), "40.0");
+    }
+
+    #[test]
+    fn comparison_on_any_operands_dispatches_at_runtime() {
+        let mut lisp = new_bare();
+        lisp.eval("(def lt (fn [k] ((fn [] (< (k 1.0) (k 2.0))))))").unwrap();
+        assert_eq!(lisp.eval("(lt (fn [x] x))").unwrap(), "true");
+        assert_eq!(lisp.eval("(lt (fn [x] (- 0.0 x)))").unwrap(), "false");
+        assert_eq!(lisp.eval("(if (lt (fn [x] x)) 1 2)").unwrap(), "1");
     }
 
     #[test]
@@ -4631,6 +4671,268 @@ mod codegen_test {
         let xs0 = lisp.global_refcount("xs").unwrap();
         lisp.eval("(def g (fn [c] (let [k xs] (if c (count k) 1))))").unwrap();
         for form in ["(g false)", "(g false)", "(g true)", "(g false)"] {
+            lisp.eval(form).unwrap();
+            assert_eq!(lisp.global_refcount("xs").unwrap(), xs0, "{form} moved xs's refcount");
+        }
+    }
+
+    #[test]
+    fn a_type_predicate_on_a_concrete_type_prunes_the_dead_arm() {
+        let mut lisp = new_bare();
+        lisp.eval("(def force (fn [s] (if (fn? s) (s) s)))").unwrap();
+        for (form, want) in [
+            ("(force 5)", "5"), ("(force (fn [] 7))", "7"), ("(force \"abc\")", "abc"), ("(force 2.5)", "2.5"),
+            ("(force (list 1 2))", "(1 2)"), ("(force [1 2])", "[1 2]"), ("(force nil)", "nil"),
+            ("(force (first (list 5 \"a\")))", "5"), ("(force (first (list (fn [] 9) 1)))", "9"),
+        ] {
+            assert_eq!(lisp.eval(form).unwrap(), want, "{form}");
+        }
+        assert_eq!(itype(&mut lisp, "(force 5)"), "Int^Native");
+
+        lisp.eval("(def trampoline (fn [f] (let [r (f)] (if (fn? r) (trampoline r) r))))").unwrap();
+        assert_eq!(lisp.eval("(trampoline (fn [] (fn [] (fn [] 42))))").unwrap(), "42");
+
+        lisp.eval("(def keys-or-str (fn [x] (if (map? x) (count (keys x)) (str x))))").unwrap();
+        assert_eq!(lisp.eval("(keys-or-str 5)").unwrap(), "5");
+        assert_eq!(lisp.eval("(keys-or-str {:a 1})").unwrap(), "1");
+
+        lisp.eval("(def tag (fn [x] (if (string? x) x 0)))").unwrap();
+        assert_eq!(itype(&mut lisp, "(tag 5)"), "Int^Native");
+        assert_eq!(lisp.eval("(tag \"s\")").unwrap(), "s");
+    }
+
+    #[test]
+    fn a_proved_bool_decides_a_branch_through_bindings_combinators_and_calls() {
+        let mut lisp = Tantalisp::new_with_prelude_subset(
+            DEBUG_MODE, false, false, &["defn", "and", "or", "when", "cond", "if-not"]).unwrap();
+        lisp.eval("(def callable? (fn [x] (fn? x)))").unwrap();
+        for (name, body, on_int) in [
+            ("f-and", "(if (and (fn? s) (= 1 1)) (s) s)", "5"),
+            ("f-or", "(if (or (int? s) (fn? s)) (if (fn? s) (s) (+ s 1)) s)", "6"),
+            ("f-let", "(let [p (fn? s) q p] (if q (s) s))", "5"),
+            ("f-when", "(if (when (fn? s) true) (s) s)", "5"),
+            ("f-wrap", "(if (callable? s) (s) s)", "5"),
+            ("f-if-not", "(if-not (fn? s) s (s))", "5"),
+            ("f-cond", "(cond (int? s) (+ s 1) (fn? s) (s) :else s)", "6"),
+            ("f-nested", "(if (if (fn? s) true false) (s) s)", "5"),
+        ] {
+            lisp.eval(&format!("(def {name} (fn [s] {body}))")).unwrap();
+            for (arg, want) in [("5", on_int), ("(fn [] 7)", "7"), ("\"a\"", "a"), ("(first (list 5 \"a\"))", on_int)] {
+                let form = format!("({name} {arg})");
+                let got = lisp.eval(&form).unwrap_or_else(|e| panic!("{form}: {e}"));
+                assert_eq!(got, want, "{form}");
+            }
+        }
+        assert_eq!(itype(&mut lisp, "(f-wrap 5)"), "Int^Native");
+        assert_eq!(itype(&mut lisp, "(callable? 5)"), "Bool^Native");
+    }
+
+    #[test]
+    fn a_proved_bool_is_forgotten_wherever_it_is_stored() {
+        let mut lisp = new_bare();
+        assert_eq!(itype(&mut lisp, "(list (int? 5))"), "List<Bool>^Boxed");
+        assert_eq!(itype(&mut lisp, "(list true false)"), "List<Bool>^Boxed");
+        assert_eq!(itype(&mut lisp, "[true]"), "Vector<Bool>^Boxed");
+        assert_eq!(lisp.eval("(first (list (int? 5) (fn? 5)))").unwrap(), "true");
+
+        lisp.eval("(def flag true)").unwrap();
+        lisp.eval("(def pick (fn [] (if flag 1 2)))").unwrap();
+        assert_eq!(lisp.eval("(pick)").unwrap(), "1");
+        lisp.eval("(def flag false)").unwrap();
+        assert_eq!(lisp.eval("(pick)").unwrap(), "2");
+
+        lisp.eval("(def id (fn [b] (if b 1 2)))").unwrap();
+        assert_eq!(lisp.eval("(list (id true) (id false) (id (int? 5)))").unwrap(), "(1 2 1)");
+        lisp.eval("(def loop-flag (fn [n] (loop [i 0 seen false] (if (< i n) (recur (+ i 1) (int? i)) seen))))").unwrap();
+        assert_eq!(lisp.eval("(list (loop-flag 0) (loop-flag 3))").unwrap(), "(false true)");
+    }
+
+    #[test]
+    fn a_proved_bool_argument_specializes_the_callee_on_its_value() {
+        let mut lisp = new_bare();
+        lisp.eval("(def my-not (fn [b] (if b false true)))").unwrap();
+        lisp.eval("(def guard (fn [x] (if (my-not (int? x)) x (+ x 1))))").unwrap();
+        assert_eq!(lisp.eval("(list (guard 5) (guard \"a\"))").unwrap(), "(6 a)");
+        assert_eq!(itype(&mut lisp, "(guard 5)"), "Int^Native");
+        assert_eq!(itype(&mut lisp, "(guard \"a\")"), "String^Boxed");
+        assert_eq!(itype(&mut lisp, "(my-not (int? 5))"), "Bool^Native");
+
+        lisp.eval("(def pick (fn [flag a b] (if flag a b)))").unwrap();
+        assert_eq!(itype(&mut lisp, "(pick true 1 \"a\")"), "Int^Native");
+        assert_eq!(itype(&mut lisp, "(pick false 1 \"a\")"), "String^Boxed");
+        assert_eq!(lisp.eval("(list (pick true 1 \"a\") (pick false 1 \"a\") (pick (= 1 1) 1 \"a\") (pick (= 1 2) 1 \"a\"))").unwrap(),
+            "(1 a 1 a)");
+
+        lisp.eval("(def call-if (fn [flag f] (if flag (f) f)))").unwrap();
+        assert_eq!(lisp.eval("(call-if (fn? 5) 5)").unwrap(), "5");
+        assert_eq!(lisp.eval("(call-if (my-not (int? 5)) 5)").unwrap(), "5");
+        assert_eq!(lisp.eval("(call-if true (fn [] 7))").unwrap(), "7");
+
+        lisp.eval("(def flip (fn [flag n] (if (= n 0) flag (flip (my-not flag) (- n 1)))))").unwrap();
+        assert_eq!(lisp.eval("(list (flip true 3) (flip true 4) (flip false 1))").unwrap(), "(false true true)");
+        lisp.eval("(def both (fn [a b] (if a (if b 1 2) (if b 3 4))))").unwrap();
+        assert_eq!(lisp.eval("(list (both true true) (both true false) (both false true) (both false false) (both (= 1 1) false))").unwrap(),
+            "(1 2 3 4 2)");
+
+        lisp.eval("(def apply1 (fn [f x] (f x)))").unwrap();
+        assert_eq!(lisp.eval("(list (apply1 my-not true) (apply1 my-not false) (apply1 my-not nil))").unwrap(), "(false true true)");
+    }
+
+    #[test]
+    fn a_type_predicate_that_is_not_statically_decided_keeps_both_arms() {
+        let mut lisp = new_bare();
+        lisp.eval("(def kind (fn [x] (if (int? x) :int (if (string? x) :str (if (nil? x) :nil (if (list? x) :list :other))))))").unwrap();
+        for (form, want) in [
+            ("(kind 1)", ":int"), ("(kind \"a\")", ":str"), ("(kind nil)", ":nil"), ("(kind (list 1))", ":list"),
+            ("(kind '())", ":list"), ("(kind 2.5)", ":other"), ("(kind [1])", ":other"),
+            ("(kind (first (list 1 \"a\")))", ":int"), ("(kind (first (list \"a\" 1)))", ":str"),
+            ("(kind (get {:a 1} :b))", ":nil"),
+        ] {
+            assert_eq!(lisp.eval(form).unwrap(), want, "{form}");
+        }
+
+        lisp.eval("(def num (fn [x] (if (number? x) (if (int? x) :int :float) :nan)))").unwrap();
+        assert_eq!(lisp.eval("(num (+ 1 (first (list 2.5 \"a\"))))").unwrap(), ":float");
+        assert_eq!(lisp.eval("(num (+ 1 (first (list 2 \"a\"))))").unwrap(), ":int");
+
+        lisp.eval("(def end? (fn [y] (if (nil? y) :end :more)))").unwrap();
+        lisp.eval("(def tail (fn [xs] (if (empty? xs) nil (rest xs))))").unwrap();
+        assert_eq!(lisp.eval("(end? (tail (list 1 2)))").unwrap(), ":more");
+        assert_eq!(lisp.eval("(end? (tail (list)))").unwrap(), ":end");
+
+        lisp.eval("(def G \"x\")").unwrap();
+        lisp.eval("(def g (fn [] (if (string? G) 1 2)))").unwrap();
+        assert_eq!(lisp.eval("(g)").unwrap(), "1");
+        lisp.eval("(def G (list 1))").unwrap();
+        assert_eq!(lisp.eval("(g)").unwrap(), "2");
+        lisp.eval("(def h (fn [] (let [x G] (if (list? x) 1 2))))").unwrap();
+        assert_eq!(lisp.eval("(h)").unwrap(), "1");
+        lisp.eval("(def G {:a 1})").unwrap();
+        assert_eq!(lisp.eval("(h)").unwrap(), "2");
+    }
+
+    #[test]
+    fn a_decided_branch_inside_a_loop_and_a_nested_if_still_merges_correctly() {
+        let mut lisp = new_bare();
+        lisp.eval("(def sum-to (fn [n] (loop [i 0 acc 0] (if (< i n) (recur (+ i 1) (if (int? acc) (+ acc i) 0)) acc))))").unwrap();
+        assert_eq!(lisp.eval("(sum-to 5)").unwrap(), "10");
+        lisp.eval("(def nest (fn [x c] (let [y (if c (if (string? x) 1 2) 3)] (+ y (if (int? x) 10 20)))))").unwrap();
+        assert_eq!(lisp.eval("(nest 5 true)").unwrap(), "12");
+        assert_eq!(lisp.eval("(nest 5 false)").unwrap(), "13");
+        assert_eq!(lisp.eval("(nest \"s\" true)").unwrap(), "21");
+        lisp.eval("(def both (fn [x] (if (int? x) (if (int? x) 1 2) (if (string? x) 3 4))))").unwrap();
+        assert_eq!(lisp.eval("(list (both 1) (both \"a\") (both 2.5))").unwrap(), "(1 3 4)");
+    }
+
+    #[test]
+    fn cons_does_not_keep_an_extra_reference_to_a_boxed_head_or_tail() {
+        let mut lisp = new_bare();
+        lisp.eval("(def xs (list 1 2))").unwrap();
+        lisp.eval("(def k (str \"a\" \"b\"))").unwrap();
+        let (xs0, k0) = (lisp.global_refcount("xs").unwrap(), lisp.global_refcount("k").unwrap());
+        lisp.eval("(def any-head (fn [v] (count (cons (first (list v 1)) (list 9)))))").unwrap();
+        for form in ["(count (cons xs (list 9)))", "(count (cons k (list)))", "(any-head k)",
+                     "(count (cons 1 k))", "(count (cons k k))", "(count (cons xs xs))"] {
+            lisp.eval(form).unwrap();
+            assert_eq!(lisp.global_refcount("xs").unwrap(), xs0, "{form} moved xs's refcount");
+            assert_eq!(lisp.global_refcount("k").unwrap(), k0, "{form} moved k's refcount");
+        }
+    }
+
+    #[test]
+    fn collection_operators_leave_their_operands_refcounts_unchanged() {
+        let mut lisp = new_bare();
+        for def in [
+            "(deftype R [a])",
+            "(def k (str \"a\" \"b\"))",
+            "(def xs (list 1 2))",
+            "(def v [1 2])",
+            "(def m {:a 1 :b 2})",
+            "(def st #{1 2})",
+            "(def r (R. 5))",
+            "(def any-of (fn [x] (first (list x 1))))",
+            "(def conj-any (fn [c e] (count (conj c e))))",
+            "(def assoc-any (fn [c a b] (count (assoc c a b))))",
+            "(def get-any (fn [c a] (get c a)))",
+        ] {
+            lisp.eval(def).unwrap();
+        }
+        let probes = ["k", "xs", "v", "m", "st", "r"];
+        let base: Vec<i32> = probes.iter().map(|p| lisp.global_refcount(p).unwrap()).collect();
+        let forms = [
+            "(count (list k xs v m st r))",
+            "(count (cons k xs))", "(count (cons xs xs))", "(count (cons v (list)))", "(count (cons (any-of k) xs))",
+            "(count (concat xs xs))", "(count (concat xs (list k)))", "(count (concat xs v))", "(count (concat (list k) [k]))",
+            "(count xs)", "(first xs)", "(first (list k))", "(count (first (list xs)))", "(count (rest xs))", "(count (rest (list k k)))",
+            "(count (seq xs))", "(nth xs 0)", "(nth (list k k) 1)", "(count (conj xs k))", "(count (conj xs v))", "(empty? xs)",
+            "(count [k xs v m st r])", "(count (vec k xs))", "(count v)", "(count (conj v k))", "(count (conj v xs))",
+            "(count (assoc v 0 k))", "(count (assoc v 0 xs))", "(nth v 0)", "(nth [k k] 1)", "(get v 0)", "(get [k] 0)",
+            "(count (get [xs] 0))", "(first v)", "(first [k])", "(count (rest v))", "(count (rest [k k]))", "(count (seq v))",
+            "(count (seq [k]))", "(empty? v)", "(contains? v 0)",
+            "(count {:a k :b xs :c v :d m :e st :f r})", "(count {k 1})", "(count (hash-map :a k :b xs))", "(count m)",
+            "(count (assoc m :z k))", "(count (assoc m :z xs))", "(count (assoc m k 1))", "(count (assoc m :a k))",
+            "(get m :a)", "(get {:a k} :a)", "(count (get {:a xs} :a))", "(get m k)", "(count (dissoc m :a))",
+            "(count (dissoc {:a k} :a))", "(count (dissoc {k 1} k))", "(count (keys m))", "(count (keys {k 1}))",
+            "(count (vals m))", "(count (vals {:a k :b xs}))", "(count (merge m m))", "(count (merge m {:q k}))",
+            "(count (merge {:q k} m))", "(contains? m :a)", "(contains? m k)", "(empty? m)",
+            "(count #{k})", "(count (hash-set k \"z\"))", "(count st)", "(count (conj st k))", "(count (conj #{k} k))",
+            "(count (disj st 1))", "(count (disj #{k} k))", "(contains? st 1)", "(contains? #{k} k)",
+            "(count (union st st))", "(count (union st #{k}))", "(count (intersection st st))",
+            "(count (intersection #{k} #{k}))", "(count (difference st #{1}))", "(count (difference #{k} st))", "(empty? st)",
+            "(count (R. k))", "(.a (R. k))", "(count (.a (R. xs)))", "(.a r)", "(get r :a)", "(get (R. k) :a)",
+            "(count (assoc r :a k))", "(count (assoc (R. k) :a xs))",
+            "(count (str k k))", "(count (str xs v m st))",
+            "(conj-any xs k)", "(conj-any v k)", "(conj-any st k)", "(conj-any v xs)",
+            "(assoc-any m :z k)", "(assoc-any v 0 k)", "(assoc-any m k xs)", "(assoc-any r :a k)",
+            "(get-any m :a)", "(get-any v 0)", "(get-any {:a k} :a)", "(count (get-any [xs] 0))",
+        ];
+        let mut moved = Vec::new();
+        for form in forms {
+            if let Err(e) = lisp.eval(form) {
+                moved.push(format!("{form} failed: {e}"));
+                continue;
+            }
+            for (p, b) in probes.iter().zip(&base) {
+                let now = lisp.global_refcount(p).unwrap();
+                if now != *b {
+                    moved.push(format!("{form} moved {p}: {b} -> {now}"));
+                }
+            }
+        }
+        let now: Vec<i32> = probes.iter().map(|p| lisp.global_refcount(p).unwrap()).collect();
+        assert!(moved.is_empty(), "base {base:?}, now {now:?}\n{}", moved.join("\n"));
+    }
+
+    #[test]
+    fn a_closure_does_not_keep_an_extra_reference_to_a_boxed_capture() {
+        let mut lisp = new_bare();
+        lisp.eval("(def k (str \"a\" \"b\"))").unwrap();
+        lisp.eval("(def xs (list 1 2))").unwrap();
+        let (k0, xs0) = (lisp.global_refcount("k").unwrap(), lisp.global_refcount("xs").unwrap());
+        lisp.eval("(def mk (fn [c] (fn [] (count c))))").unwrap();
+        lisp.eval("(def mk2 (fn [a b] (fn [] (+ (count a) (count b)))))").unwrap();
+        for form in ["((mk k))", "((mk xs))", "((mk2 k xs))", "((mk2 xs xs))",
+                     "(let [c xs] ((fn [] (count c))))", "(count (list (mk k) (mk xs)))"] {
+            lisp.eval(form).unwrap();
+            assert_eq!(lisp.global_refcount("k").unwrap(), k0, "{form} moved k's refcount");
+            assert_eq!(lisp.global_refcount("xs").unwrap(), xs0, "{form} moved xs's refcount");
+        }
+    }
+
+    /// An owned value flowing into a phi while still live after the merge
+    /// keeps its own reference, so the phi gets a retained one. `(or a 5)`
+    /// is `(let [v a] (if v v 5))`: `a` used to be released at its last use
+    /// AND through `m`, freeing the box both still aliased. A second phi
+    /// taking the same value on one edge (`(loop [x a y a] …)`) is the
+    /// same transfer counted twice.
+    #[test]
+    fn a_phi_input_used_after_the_merge_is_not_double_released() {
+        let mut lisp = new_bare();
+        lisp.eval("(def xs (list 1 2))").unwrap();
+        let xs0 = lisp.global_refcount("xs").unwrap();
+        lisp.eval("(def g (fn [c] (let [a xs m (if c a (list 9))] (list (count m) (count a)))))").unwrap();
+        lisp.eval("(def h (fn [n] (let [a xs] (loop [x a y a i n] (if (> i 0) (recur y x (- i 1)) (count x))))))").unwrap();
+        for form in ["(g true)", "(g false)", "(h 0)", "(h 3)"] {
             lisp.eval(form).unwrap();
             assert_eq!(lisp.global_refcount("xs").unwrap(), xs0, "{form} moved xs's refcount");
         }
@@ -4960,6 +5262,64 @@ mod codegen_test {
         assert_eq!(lisp.eval("(get (get is :returns) :rep)").unwrap(), ":Native",
             "…while the impl clone answers natively — codegen bridges these inline");
         assert_eq!(lisp.eval("(get (first (get is :params)) :type)").unwrap(), "Cell");
+    }
+
+    #[test]
+    fn a_call_with_the_wrong_number_of_arguments_is_an_error() {
+        let mut lisp = new_bare();
+        lisp.eval("(def add2 (fn [a b] (+ a b)))").unwrap();
+        let err = |r: anyhow::Result<String>| r.unwrap_err().to_string();
+        assert!(err(lisp.eval("(add2 1 2 3)")).contains("add2 takes 2 argument(s), got 3"));
+        assert!(err(lisp.eval("(add2 1)")).contains("add2 takes 2 argument(s), got 1"));
+        assert!(err(lisp.eval("((fn [a b] a) 1)")).contains("takes 2 argument(s), got 1"));
+        assert!(err(lisp.eval("(let [f add2] (f 1 2 3))")).contains("takes 2 argument(s), got 3"));
+        assert!(err(lisp.eval("(let [f +] (f 1 2 3))")).contains("takes 2 argument(s), got 3"));
+        lisp.eval("(def ap3 (fn [f] (f 1 2 3)))").unwrap();
+        lisp.eval("(def ap1 (fn [f] (f 1)))").unwrap();
+        assert!(err(lisp.eval("(ap3 add2)")).contains("takes 2 argument(s), got 3"));
+        assert!(err(lisp.eval("(ap1 add2)")).contains("takes 2 argument(s), got 1"));
+        assert!(err(lisp.eval("(ap3 +)")).contains("takes 2 argument(s), got 3"));
+        assert_eq!(lisp.eval("(ap3 (fn [a & r] (count r)))").unwrap(), "2");
+        assert_eq!(lisp.eval("(add2 1 2)").unwrap(), "3");
+    }
+
+    #[test]
+    fn fixed_arity_primops_are_first_class_values() {
+        let mut lisp = new_bare();
+        lisp.eval("(def ap1 (fn [f x] (f x)))").unwrap();
+        lisp.eval("(def ap2 (fn [f x y] (f x y)))").unwrap();
+        lisp.eval("(def ap3 (fn [f x y z] (f x y z)))").unwrap();
+        assert_eq!(lisp.eval("(ap1 nil? nil)").unwrap(), "true");
+        assert_eq!(lisp.eval("(ap1 nil? 1)").unwrap(), "false");
+        assert_eq!(lisp.eval("(ap1 int? 1)").unwrap(), "true");
+        assert_eq!(lisp.eval("(ap1 string? 1)").unwrap(), "false");
+        assert_eq!(lisp.eval("(ap1 keys {:a 1})").unwrap(), "(:a)");
+        assert_eq!(lisp.eval("(ap1 char-int \\a)").unwrap(), "97");
+        assert_eq!(lisp.eval("(ap2 cons 1 (list 2))").unwrap(), "(1 2)");
+        assert_eq!(lisp.eval("(ap2 get {:a 1} :a)").unwrap(), "1");
+        assert_eq!(lisp.eval("(ap2 contains? {:a 1} :b)").unwrap(), "false");
+        assert_eq!(lisp.eval("(ap2 dissoc {:a 1 :b 2} :a)").unwrap(), "{:b 2}");
+        assert_eq!(lisp.eval("(ap2 mod 17 5)").unwrap(), "2");
+        assert_eq!(lisp.eval("(ap3 assoc {} :k 1)").unwrap(), "{:k 1}");
+        assert!(lisp.eval("(let [f nil?] (f 1 2))").unwrap_err().to_string()
+            .contains("takes 1 argument(s), got 2"));
+    }
+
+    #[test]
+    fn a_global_defined_after_the_function_reading_it_is_unboxed_at_the_use() {
+        let mut lisp = new_bare();
+        lisp.eval("(def f (fn [n] (- n T0)))").unwrap();
+        lisp.eval("(def g (fn [x] (* x F0)))").unwrap();
+        lisp.eval("(def h (fn [n] (if B0 (+ n T0) 0)))").unwrap();
+        lisp.eval("(def k (fn [n] (if (< n T0) T0 n)))").unwrap();
+        lisp.eval("(def T0 5)").unwrap();
+        lisp.eval("(def F0 2.5)").unwrap();
+        lisp.eval("(def B0 true)").unwrap();
+        assert_eq!(lisp.eval("(f 10)").unwrap(), "5");
+        assert_eq!(lisp.eval("(g 2.0)").unwrap(), "5.0");
+        assert_eq!(lisp.eval("(h 1)").unwrap(), "6");
+        assert_eq!(lisp.eval("(k 1)").unwrap(), "5");
+        assert_eq!(lisp.eval("(k 9)").unwrap(), "9");
     }
 
     #[test]
@@ -6198,10 +6558,10 @@ mod codegen_test {
         let err = lisp.eval("(n-of (Point. 1 2))").unwrap_err().to_string();
         assert!(err.contains("(Ptr Other)") && err.contains("(Ptr Point)"), "{err}");
         lisp.eval("(def pick (fn [c] (if c (Point. 1 2) (Other. 5))))").unwrap();
-        assert_eq!(itype(&mut lisp, "(pick true)"), "CPtr^Boxed");
+        assert_eq!(itype(&mut lisp, "(pick (= 1 1))"), "CPtr^Boxed");
         lisp.eval("(def relay (fn [x] (n-of x)))").unwrap();
-        assert_eq!(lisp.eval("(relay (pick false))").unwrap(), "5");
-        let err = lisp.eval("(relay (pick true))").unwrap_err().to_string();
+        assert_eq!(lisp.eval("(relay (pick (= 1 2)))").unwrap(), "5");
+        let err = lisp.eval("(relay (pick (= 1 1)))").unwrap_err().to_string();
         assert!(err.contains("expected a Other") && err.contains("found a Point"), "{err}");
         // An unstamped void* is the programmer's word, and passes.
         lisp.eval("(defnative malloc [n@USize] Ptr)").unwrap();
@@ -6265,8 +6625,8 @@ mod codegen_test {
         lisp.eval("(def bump (fn [o@Other] (set! (.n o) 1)))").unwrap();
         lisp.eval("(def pick (fn [c] (if c (Point. 1 2) (Other. 5))))").unwrap();
         lisp.eval("(def relay (fn [x] (bump x)))").unwrap();
-        assert_eq!(lisp.eval("(relay (pick false))").unwrap(), "1");
-        let err = lisp.eval("(relay (pick true))").unwrap_err().to_string();
+        assert_eq!(lisp.eval("(relay (pick (= 1 2)))").unwrap(), "1");
+        let err = lisp.eval("(relay (pick (= 1 1)))").unwrap_err().to_string();
         assert!(err.contains("expected a Other") && err.contains("found a Point"), "{err}");
         let err = lisp.eval("(bump NULL)").unwrap_err().to_string();
         assert!(err.contains("NULL"), "{err}");
@@ -6531,5 +6891,67 @@ mod codegen_test {
         let warnings = lisp.take_warnings();
         assert!(warnings.iter().any(|w| w.contains("overriding") && w.contains("len")), "{warnings:?}");
         assert_eq!(lisp.eval(r#"(len "abc")"#).unwrap(), "2");
+    }
+
+    // --- runtime traps abandon the form -----------------------------------
+
+    #[test]
+    fn a_trap_abandons_the_rest_of_the_form() {
+        let mut lisp = new_bare();
+        let err = lisp.eval("(do (def flag 1) (first '()) (def flag 2))").unwrap_err().to_string();
+        assert!(err.contains("first"), "{err}");
+        assert_eq!(lisp.eval("flag").unwrap(), "1");
+    }
+
+    #[test]
+    fn error_abandons_the_form() {
+        let mut lisp = new_bare();
+        let err = lisp.eval(r#"(do (error "boom") (def after 1))"#).unwrap_err().to_string();
+        assert!(err.contains("boom"), "{err}");
+        assert!(lisp.eval("after").is_err());
+    }
+
+    #[test]
+    fn a_trap_under_map_fails_the_form_instead_of_yielding_nil() {
+        let mut lisp = new_lisp();
+        lisp.eval("(def hits (make-array Int 1))").unwrap();
+        let err = lisp.eval("(map (fn [x] (do (aset! hits 0 (+ (aget hits 0) 1)) (nth [1] x))) (list 5 0 0))")
+            .unwrap_err().to_string();
+        assert!(err.contains("nth"), "{err}");
+        assert_eq!(lisp.eval("(aget hits 0)").unwrap(), "1");
+        assert_eq!(lisp.eval("(map (fn [x] (nth [1 2] x)) (list 0 1))").unwrap(), "(1 2)");
+    }
+
+    #[test]
+    fn a_trap_inside_a_dynamically_specialized_call_is_raised_through_it() {
+        let mut lisp = new_lisp();
+        lisp.eval("(def hits (make-array Int 1))").unwrap();
+        lisp.eval("(def g (fn [x] (let [v (nth x 5)] (aset! hits 0 (+ (aget hits 0) 1)) v)))").unwrap();
+        let err = lisp.eval("(map g (list [1] [2]))").unwrap_err().to_string();
+        assert!(err.contains("nth"), "{err}");
+        assert_eq!(lisp.eval("(aget hits 0)").unwrap(), "0");
+        assert_eq!(lisp.eval("(g [0 1 2 3 4 5 6])").unwrap(), "5");
+    }
+
+    #[test]
+    fn a_trap_inside_a_dynamically_dispatched_method_is_raised_through_it() {
+        let mut lisp = new_bare();
+        lisp.eval("(defprotocol Head (head [x]))").unwrap();
+        lisp.eval("(deftype Cell [v])").unwrap();
+        lisp.eval("(def hits (make-array Int 1))").unwrap();
+        lisp.eval("(extend-type Cell Head (head [c] (let [v (first (.v c))] (aset! hits 0 1) v)))").unwrap();
+        let err = lisp.eval("(head (first (list (Cell '()) 1)))").unwrap_err().to_string();
+        assert!(err.contains("first"), "{err}");
+        assert_eq!(lisp.eval("(aget hits 0)").unwrap(), "0");
+        assert_eq!(lisp.eval("(head (first (list (Cell (list 7)) 1)))").unwrap(), "7");
+    }
+
+    #[test]
+    fn a_trapping_loop_stops_at_the_first_trap() {
+        let mut lisp = new_bare();
+        lisp.eval("(def hits (make-array Int 1))").unwrap();
+        lisp.eval("(def spin (fn [n] (if (> n 0) (do (first '()) (aset! hits 0 (+ (aget hits 0) 1)) (spin (- n 1))) nil)))").unwrap();
+        assert!(lisp.eval("(spin 100000000)").is_err());
+        assert_eq!(lisp.eval("(aget hits 0)").unwrap(), "0");
     }
 }

@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use crate::{ffi::{ffi_types::CType, native_libs::NativeLibs}, ir::{instructions::{BasicBlock, Function, GlobalBinding, Instruction, SsaInfo}, ir_types::{BlockId, FunctionId, Rep, SpecAbi, SsaId, SymbolId, Type, TypeRep, TypedValue}}};
+use crate::{ffi::{ffi_types::CType, native_libs::NativeLibs}, ir::{instructions::{BasicBlock, Function, GlobalBinding, Instruction, SsaInfo, Terminator}, ir_types::{BlockId, FunctionId, Rep, SpecAbi, SsaId, SymbolId, Type, TypeRep, TypedValue}}};
 use anyhow::Result;
 use libffi::middle::Cif;
 
@@ -201,6 +201,36 @@ impl CompilationState {
         } else { None})
     }
 
+    pub(crate) fn decided_branch(&self, bb: &BasicBlock) -> Option<BlockId> {
+        let Terminator::Branch { condition, truthy_block, falsy_block } = &bb.terminator else { return None };
+        match self.lookup_ssa_type(condition)? {
+            Type::BoolConst(true) => Some(*truthy_block),
+            Type::BoolConst(false) => Some(*falsy_block),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn live_successors(&self, bb: &BasicBlock) -> Vec<BlockId> {
+        match self.decided_branch(bb) {
+            Some(target) => vec![target],
+            None => bb.terminator.successors(),
+        }
+    }
+
+    pub(crate) fn live_blocks(&self, f: &Function) -> HashSet<BlockId> {
+        let mut live = HashSet::from([f.entry_block]);
+        let mut stack = vec![f.entry_block];
+        while let Some(id) = stack.pop() {
+            let Some(bb) = f.find_bloc(id) else { continue };
+            for succ in self.live_successors(bb) {
+                if live.insert(succ) {
+                    stack.push(succ);
+                }
+            }
+        }
+        live
+    }
+
     pub(crate) fn lookup_ssa_info(&self, id: &SsaId) -> Option<&SsaInfo> {
         self.ssa_types.get(id)
     }
@@ -355,9 +385,16 @@ impl SpecKey {
     ) -> Self {
         Self {
             func,
-            param_types: param_types.iter().map(Type::sanitize_abstract).collect(),
+            param_types: param_types.iter().map(Self::key_type).collect(),
             param_fn_ids: param_fn_ids.to_vec(),
             abi,
+        }
+    }
+
+    fn key_type(ty: &Type) -> Type {
+        match ty {
+            Type::BoolConst(_) => ty.clone(),
+            _ => ty.sanitize_abstract(),
         }
     }
 
@@ -411,10 +448,10 @@ impl SpecKey {
         abi: SpecAbi,
     ) -> Option<SpecKey> {
         let (arg_types, arg_fn_ids) = cs.call_arg_info(args);
-        arg_types
-            .iter()
-            .all(Type::is_concrete)
-            .then(|| SpecKey::new(cs.original_of(func), &arg_types, &arg_fn_ids, abi))
+        let original = cs.original_of(func);
+        let arity_ok = cs.functions.get(&original).is_none_or(|f| f.params.len() == args.len());
+        (arity_ok && arg_types.iter().all(Type::is_concrete))
+            .then(|| SpecKey::new(original, &arg_types, &arg_fn_ids, abi))
     }
 }
 

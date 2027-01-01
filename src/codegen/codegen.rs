@@ -548,6 +548,8 @@ pub struct CodeGen<'ctx> {
     ctx: &'ctx Context,
     module: Module<'ctx>,
     batch_counter: u64,
+    #[cfg(test)]
+    pub(crate) fail_next_emission: bool,
     builder: Builder<'ctx>,
     // Middle-end pass target — LLVM runs no IR passes without one (the engine's
     // OptimizationLevel only tunes backend codegen).
@@ -697,11 +699,14 @@ impl<'ctx> CodeGen<'ctx> {
 
             // Guard restores the previous handle on drop (success, `?`, or panic).
             let _handle_scope = self.setup_compiler_handle(tantalisp_ptr);
-            let lisp_val_ptr = main_fn();
+            let lisp_val_ptr = runtime::trap::protected(|| main_fn());
 
             if let Some(err) = runtime::take_runtime_error() {
                 bail!(err);
             }
+            let Ok(lisp_val_ptr) = lisp_val_ptr else {
+                bail!("runtime trap without a recorded error");
+            };
             if lisp_val_ptr.is_null() {
                 bail!("JIT returned null pointer");
             }
@@ -742,11 +747,14 @@ impl<'ctx> CodeGen<'ctx> {
 
             // Guard restores the previous handle on drop (success, `?`, or panic).
             let _handle_scope = self.setup_compiler_handle(tantalisp_ptr);
-            let lisp_val_ptr = main_fn();
+            let lisp_val_ptr = runtime::trap::protected(|| main_fn());
 
             if let Some(err) = runtime::take_runtime_error() {
                 bail!(err);
             }
+            let Ok(lisp_val_ptr) = lisp_val_ptr else {
+                bail!("runtime trap without a recorded error");
+            };
             if lisp_val_ptr.is_null() {
                 bail!("JIT returned null pointer");
             }
@@ -1094,6 +1102,8 @@ impl<'ctx> CodeGen<'ctx> {
             ctx,
             module,
             batch_counter: 0,
+            #[cfg(test)]
+            fail_next_emission: false,
             builder,
             ptr_type,
             lisp_val_type,
@@ -1277,10 +1287,15 @@ impl<'ctx> CodeGen<'ctx> {
         // every line.
         for fid in &new_functions {
             let f = &cs.functions[fid];
-            if f.variadic && !cs.clone_origins.contains_key(fid) {
-                unsafe {
+            if cs.clone_origins.contains_key(fid) {
+                continue;
+            }
+            unsafe {
+                if f.variadic {
                     (*self.dispatch_cache).register_vararg(
                         fid.0, f.params.len().saturating_sub(1) as u32);
+                } else {
+                    (*self.dispatch_cache).register_arity(fid.0, f.params.len() as u32);
                 }
             }
         }
@@ -1475,6 +1490,11 @@ the function batch was discarded and the session continues", f.name);
         for bb in &f.blocks {
             let llvm_bb = self.ctx.append_basic_block(fn_val, &bb.id.to_string());
             self.basic_blocks.insert(bb.id, llvm_bb);  // Register block for phi node lookups
+        }
+
+        #[cfg(test)]
+        if std::mem::take(&mut self.fail_next_emission) {
+            bail!("forced emission failure in {}", f.name);
         }
 
         for bb in &f.blocks {
@@ -2355,7 +2375,23 @@ the function batch was discarded and the session continues", f.name);
                 Ok(())
             }
 
-            _ => bail!("Invalid type for SsaId: {}, only Type::Function allowed in call position, found: {}", func, lambda_type)
+            _ => {
+                let callee = *self.lookup_ssa_id(func)?;
+                let tag = if callee.is_pointer_value() {
+                    self.lisp_val_tag(callee.into_pointer_value())?
+                } else {
+                    self.ctx.i8_type().const_int(Self::scalar_elem_tag(&lambda_type)? as u64, false)
+                };
+                let nil = self.builder.build_call(
+                    self.rt.value_not_a_function_error_handler_fn,
+                    &[tag.into()],
+                    "not_a_function")?
+                    .try_as_basic_value()
+                    .basic()
+                    .ok_or(anyhow!("value_not_a_function_error_handler returned void"))?;
+                self.bind_ssa(dest, nil);
+                Ok(())
+            }
         }
     }
 
@@ -2736,10 +2772,7 @@ the function batch was discarded and the session continues", f.name);
         let boxed_lambda = self.box_lambda(f_id.0, captures.len())?;
         let closure_obj = self.lisp_val_data_as_ptr(boxed_lambda)?;
 
-        //closure owns captured variables, so we neet incref each 
         for (i, captured) in captures.iter().enumerate() {
-            self.emit_retain(captured)?;
-
             let captured_val = self.lookup_ssa_id(captured)?;
             let captured_val = captured_val.clone();
 
@@ -2976,8 +3009,9 @@ the function batch was discarded and the session continues", f.name);
         match (rep, ty) {
             (Rep::Native, Type::Float) => Ok(op_val.into_float_value()),
             // Nil: dead-branch operand, same rationale as get_int_operand.
-            (Rep::Boxed, Type::Float | Type::Any | Type::Union(_) | Type::Nil) => {
-                self.unbox_float(op_val.into_pointer_value())
+            (Rep::Boxed, Type::Float) => self.unbox_float(op_val.into_pointer_value()),
+            (Rep::Boxed, Type::Any | Type::Union(_) | Type::Nil) => {
+                self.boxed_number_to_f64(op_val.into_pointer_value())
             },
             _ => bail!("Unexpected value {}{} in get_float_operand — cannot produce an f64 from it", ty, rep)
         }
@@ -3295,7 +3329,7 @@ the function batch was discarded and the session continues", f.name);
                             match lst_ty {
                                 Type::List(..) | Type::Nil | Type::Any | Type::Union(_) => {
                                     // box_value checks if it needs to box or not
-                                    let new_elem_ptr = self.box_value(new_elem_val, &new_elem_ty, new_elem_rep, BoxOwnership::Owned)?;
+                                    let new_elem_ptr = self.box_value(new_elem_val, &new_elem_ty, new_elem_rep, BoxOwnership::Borrowed)?;
 
                                     // emit_cons returns a fresh rc-1 LispVal — already owned,
                                     // like ListNew's result. The RefCountOptimizer owns this
@@ -3323,8 +3357,8 @@ the function batch was discarded and the session continues", f.name);
                                 // while remaining reachable dynamically. Box
                                 // the tail exactly as the head is boxed.
                                 _ => {
-                                    let new_elem_ptr = self.box_value(new_elem_val, &new_elem_ty, new_elem_rep, BoxOwnership::Owned)?;
-                                    let tail_ptr = self.box_value(lst_val, &lst_ty, lst_rep, BoxOwnership::Owned)?;
+                                    let new_elem_ptr = self.box_value(new_elem_val, &new_elem_ty, new_elem_rep, BoxOwnership::Borrowed)?;
+                                    let tail_ptr = self.box_value(lst_val, &lst_ty, lst_rep, BoxOwnership::Borrowed)?;
                                     let new_lst_ptr = self.emit_cons(new_elem_ptr, tail_ptr)?;
                                     if dest.rep() == Rep::Native {
                                         Ok(self.unbox_list(new_lst_ptr)?.as_basic_value_enum())
@@ -4206,6 +4240,7 @@ the function batch was discarded and the session continues", f.name);
             Type::Bool if rep == Rep::Native => Ok(pred_val.into_int_value()),
             // Statically falsy: nil is the one always-false value.
             Type::Nil => Ok(self.ctx.bool_type().const_int(0, false)),
+            Type::BoolConst(_) => bail!("to_truthy: {ty} survived to codegen for SsaId {id}"),
             // A statically-known COLLECTION is truthy too since phase 2 —
             // `{}`/`[]`/`#{}`/`()` have no falsy value — but unlike the
             // scalar fold above this one gets a WARNING: a bare collection
@@ -4441,8 +4476,8 @@ the function batch was discarded and the session continues", f.name);
     }
 
     /// The one block-splitting trap: branch on `ok`; on the trap arm call
-    /// `handler` (which records the error, per the runtime's graceful-trap
-    /// contract), return a benign value from the current function, and
+    /// `handler`, which records the error and abandons the form (the benign
+    /// return after it runs only when no `protected` frame is active), and
     /// continue codegen in the ok block. Re-points the IR block map so
     /// successor phis cite the post-split block as their predecessor.
     fn trap_unless(&mut self, ok: IntValue<'ctx>, handler: FunctionValue<'ctx>,

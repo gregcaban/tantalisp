@@ -364,6 +364,7 @@ impl Instruction {
             Instruction::PrimOp {  op, .. } => op.dest_rep(ty),
             Instruction::Box { .. } => Rep::Boxed,
             Instruction::LoadCapture { .. } => Rep::Boxed,
+            Instruction::LoadGlobal { .. } => Rep::Boxed,
             // A field load is a boxed LispVal even when the declared field
             // type is a native scalar (Int^boxed) — Phase X changes this.
             Instruction::RecordGet { .. } => Rep::Boxed,

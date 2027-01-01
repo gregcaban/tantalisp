@@ -6,7 +6,6 @@ use crate::ir::namespaces::{Namespaces, CORE_NAMESPACE_NAME};
 
 use super::instructions::{Function, InferredField, Instruction, SsaInfo, Terminator};
 use super::ir_types::{BlockId, Constant, FunctionId, Rep, SsaId, Type, TypeRep, TypedValue};
-#[cfg(test)]
 use super::ir_types::Operator;
 
 /// What it takes to move a value from one `(Type, Rep)` state to another.
@@ -573,19 +572,20 @@ impl TypeApplicator {
             new_args: Vec<SsaId>,
         }
         let mut fixups: Vec<CallFixup> = Vec::new();
+        let declared_param = |p: &TypedValue| TypeRep { ty: p.ty.ty.widen_consts(), rep: p.ty.rep };
 
         for (block_idx, bb) in f.blocks.iter().enumerate() {
             for (instr_idx, instr) in bb.instructions.iter().enumerate() {
                 let (param_types, args): (Vec<TypeRep>, &Vec<SsaId>) = match instr {
                     Instruction::DirectCall { func, args, .. } => match cs.functions.get(func) {
-                        Some(target_fn) => (target_fn.params.iter().map(|p| p.ty.clone()).collect(), args),
+                        Some(target_fn) => (target_fn.params.iter().map(declared_param).collect(), args),
                         None => continue,
                     },
                     Instruction::Call { func, args, .. } => {
                         let Some(SsaInfo { function_id: Some(f_id), .. }) = cs.lookup_ssa_info(func).cloned()
                             else { continue };
                         match cs.functions.get(&f_id) {
-                            Some(target_fn) => (target_fn.params.iter().map(|p| p.ty.clone()).collect(), args),
+                            Some(target_fn) => (target_fn.params.iter().map(declared_param).collect(), args),
                             None => continue,
                         }
                     }
@@ -876,23 +876,61 @@ impl TypeApplicator {
         // method table as a `MethodCall` the runtime dispatches on the
         // operands' tags (compiling the operator wrapper for those types on a
         // miss, so mixed numerics and user `Arith` impls both work), with an
-        // honestly `Any^boxed` dest. A `Numeric` on anything else — a `First`
+        // honestly `Any^boxed` dest. A comparison has a `Bool` dest, so its
+        // operands carry the same signal: when their numeric flavor is
+        // `Numeric` the `<` used to take the Int flavor and trap on a Float
+        // (`sort-by` with Float keys through a captured key fn); it now
+        // dispatches the same way, landing the boxed result into the
+        // comparison's own native `Bool` dest through a checked `Unbox` — the
+        // dest keeps its rep, so a `Branch` reading it (invisible to the
+        // RefCountOptimizer, which is why the builder only gives a BOXED
+        // condition a `Truthy` use) is not left reading a released box. A
+        // `Numeric` on
+        // anything else — a `First`
         // over a `List(Numeric)` — still resolves to Int, keeping the
         // instruction's forced rep (`runtime_poly_first` returns a pointer
         // whatever the type says). Must run before the return-type join below
         // so f.return_type is never Numeric.
         for bb in &mut f.blocks {
-            for i in &mut bb.instructions {
-                if !i.dest().is_some_and(|d| d.ty.ty == Type::Numeric) {
-                    continue;
-                }
-                if let Instruction::PrimOp { dest, op, args } = i {
-                    if let Some(method) = op.name().and_then(|n| nss.resolve_fqs(CORE_NAMESPACE_NAME, n)) {
+            let mut ii = 0;
+            while ii < bb.instructions.len() {
+                let rewrite = match &bb.instructions[ii] {
+                    Instruction::PrimOp { dest, op, args } => {
+                        let dynamic_result = match op {
+                            Operator::Lt | Operator::Gt | Operator::Le | Operator::Ge => {
+                                let arg_types: Vec<Type> = args.iter()
+                                    .map(|a| ns.lookup_ssa_type(a).cloned().unwrap_or(Type::Any))
+                                    .collect();
+                                (Operator::numeric_flavor(&arg_types) == Type::Numeric).then_some(Type::Bool)
+                            }
+                            _ => (dest.ty.ty == Type::Numeric).then_some(Type::Any),
+                        };
+                        dynamic_result
+                            .and_then(|ty| op.name().and_then(|n| nss.resolve_fqs(CORE_NAMESPACE_NAME, n)).map(|m| (ty, m)))
+                            .map(|(ty, method)| (ty, method, dest.clone(), args.clone()))
+                    }
+                    _ => None,
+                };
+                if let Some((ty, method, dest, args)) = rewrite {
+                    if ty == Type::Bool {
+                        let boxed = TypedValue::with_rep(SsaId(ns.next_ssa_id), TypeRep::boxed(Type::Bool));
+                        ns.next_ssa_id += 1;
+                        ns.set_ssa_type_and_rep(boxed.id, boxed.ty.clone());
+                        bb.instructions[ii] = Instruction::MethodCall { dest: boxed.clone(), method, args };
+                        bb.instructions.insert(ii + 1, Instruction::Unbox { dest, value: boxed.id, expected_type: Type::Bool });
+                        ii += 2;
+                    } else {
                         let dest = TypedValue::with_rep(dest.id, TypeRep::boxed(Type::Any));
                         ns.set_ssa_type_and_rep(dest.id, dest.ty.clone());
-                        *i = Instruction::MethodCall { dest, method, args: args.clone() };
-                        continue;
+                        bb.instructions[ii] = Instruction::MethodCall { dest, method, args };
+                        ii += 1;
                     }
+                    continue;
+                }
+                let i = &mut bb.instructions[ii];
+                ii += 1;
+                if !i.dest().is_some_and(|d| d.ty.ty == Type::Numeric) {
+                    continue;
                 }
                 let rep = i.dest_rep(&Type::Int);
                 if let Some(dest) = i.dest_mut() {
@@ -1022,10 +1060,14 @@ impl TypeApplicator {
             for (ii, instr) in bb.instructions.iter().enumerate() {
                 if let Instruction::TypeAssert { dest, value, .. }
                      | Instruction::Narrow { dest, value, .. } = instr {
-                    let vty = ns.lookup_ssa_type(value).cloned().unwrap_or(Type::Any);
-                    let dty = ns.lookup_ssa_type(&dest.id).cloned().unwrap_or(dest.ty.ty.clone());
-                    let action = match coerce(
-                        &TypeRep::of(vty.clone()), &TypeRep::of(dty.clone()))
+                    let from = ns.lookup_ssa_info(value)
+                        .map(|i| TypeRep { ty: i.ty.clone(), rep: i.rep })
+                        .unwrap_or_else(|| TypeRep::boxed(Type::Any));
+                    let to = ns.lookup_ssa_info(&dest.id)
+                        .map(|i| TypeRep { ty: i.ty.clone(), rep: i.rep })
+                        .unwrap_or_else(|| dest.ty.clone());
+                    let (vty, dty) = (from.ty.clone(), to.ty.clone());
+                    let action = match coerce(&from, &to)
                         .with_context(|| format!(
                             "TypeAssert {vty} -> {dty}: unboxed scalar mismatch \
                              should have been a meet contradiction"))?
@@ -1199,20 +1241,76 @@ impl TypeApplicator {
         ns.functions.insert(*func_id, f);
     }
 
-    /// **The applicator pass pipeline — one list, one order, one place.**
+    fn prune_decided_branches(ns: &CompilationState, f: &mut Function) {
+        let decided: Vec<(BlockId, BlockId)> = f.blocks.iter()
+            .filter_map(|bb| ns.decided_branch(bb).map(|target| (bb.id, target)))
+            .collect();
+        if decided.is_empty() {
+            return;
+        }
+        let live = ns.live_blocks(f);
+        let mut cut: Vec<(BlockId, BlockId)> = Vec::new();
+        for (id, target) in decided {
+            if let Some(bb) = f.find_block_mut(id) {
+                cut.extend(bb.terminator
+                    .successors()
+                    .into_iter().filter(|s| *s != target)
+                    .map(|s| (id, s)));
+                bb.terminator = Terminator::Jump { target };
+            }
+        }
+        f.blocks.retain(|bb| live.contains(&bb.id));
+        for bb in &mut f.blocks {
+            let id = bb.id;
+            for i in &mut bb.instructions {
+                if let Instruction::Phi { incoming, .. } = i {
+                    incoming.retain(|(_, pred)| live.contains(pred) && !cut.contains(&(*pred, id)));
+                }
+            }
+        }
+    }
+
+    /// A proved Bool (`Type::BoolConst`) has done its job once the branches
+    /// it decides are pruned. Every type of this function goes back to plain
+    /// `Bool` here, so no later pass and no codegen arm ever meets one.
+    fn widen_bool_consts(ns: &mut CompilationState, f: &mut Function) {
+        let widen = |ns: &mut CompilationState, tv: &mut TypedValue| {
+            if tv.ty.ty.has_consts() {
+                tv.ty.ty = tv.ty.ty.widen_consts();
+            }
+            if let Some(info) = ns.ssa_types.get_mut(&tv.id) {
+                if info.ty.has_consts() {
+                    info.ty = info.ty.widen_consts();
+                }
+            }
+        };
+        for param in &mut f.params {
+            widen(ns, param);
+        }
+        for bb in &mut f.blocks {
+            for i in &mut bb.instructions {
+                if let Some(dest) = i.dest_mut() {
+                    widen(ns, dest);
+                }
+            }
+        }
+        f.return_type = f.return_type.widen_consts();
+    }
+
+    fn surviving_bool_const(ns: &CompilationState, f: &Function) -> Option<SsaId> {
+        let leaked = |tv: &TypedValue| tv.ty.ty.has_consts()
+            || ns.lookup_ssa_type(&tv.id).is_some_and(Type::has_consts);
+        f.params.iter()
+            .chain(f.blocks.iter().flat_map(|bb| bb.instructions.iter()).filter_map(|i| i.dest()))
+            .find(|tv| leaked(tv))
+            .map(|tv| tv.id)
+    }
+
+    /// **The applicator pass pipeline.**
     ///
-    /// This used to be written out twice: here (build time) and in
-    /// `CodeGen::runtime_specialize` (for clones minted during EXECUTION). The
-    /// two drifted three times — `Narrow` in SP1 c1, `lower_inferred_type` in
-    /// phase 1, and `normalize_operand_reps` would have been the third — and a
-    /// pass missing from the runtime copy is not a compile error but a silent
-    /// miscompile confined to runtime-minted clones, which is the hardest kind
-    /// to attribute. `one-abi-source-of-truth.md` §4.3 asked for this as PART
-    /// of fix (b) rather than after it; this is that.
-    ///
-    /// `abi` is the only thing the two paths ever legitimately disagreed
-    /// about: an `AllBoxed` clone needs a boxed return even when its body now
-    /// computes a native scalar, and no build-time function is `AllBoxed`.
+    /// Used by two call chains: 
+    ///  - here (build time) and in
+    ///  - `CodeGen::runtime_specialize` (for clones minted during EXECUTION). 
     pub fn run_pipeline(
         ns: &mut CompilationState,
         nss: &Namespaces,
@@ -1220,7 +1318,9 @@ impl TypeApplicator {
         abi: SpecAbi,
         spec_cache: &HashMap<SpecKey, FunctionId>,
     ) -> Result<()> {
+        Self::prune_decided_branches(ns, f);
         Self::rewrite_calls(ns, nss, f, spec_cache);
+        Self::widen_bool_consts(ns, f);
         Self::apply_types(ns, nss, f, abi);
         // Right after apply_types, which finalizes the types it reports: an
         // `(inferred-type e)` inside a lambda reached only through runtime
@@ -1238,6 +1338,9 @@ impl TypeApplicator {
         // The rep reconciliation does NOT belong here — see `finalize_reps`,
         // which must run as a second sweep once EVERY function has been
         // through this one.
+        if let Some(id) = Self::surviving_bool_const(ns, f) {
+            bail!("{}: a proved Bool survived the applicator on {id}", f.name);
+        }
         Ok(())
     }
 
@@ -1697,6 +1800,36 @@ mod lower_type_asserts_tests {
                 assert_eq!(*to, Type::Float);
             }
             other => panic!("expected Coerce, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn narrow_of_a_boxed_scalar_lowers_to_a_checked_unbox() {
+        // `(if m (g n m) 0)` where m is Int^Boxed (an AllBoxed clone's param, a
+        // record field, a `count` dest): the Narrow dest is Int in the canonical
+        // rep, so comparing canonical reps of the TYPES elided the narrow and
+        // aliased a boxed ptr into every use normalize_call_args had already
+        // judged native — the Tetris "ptr passed where the callee declares i1".
+        let mut ns = CompilationState::new();
+        ns.set_ssa_type_and_rep(SsaId(0), TypeRep::boxed(Type::Int));
+        ns.set_ssa_type(SsaId(1), Type::Int);
+
+        let mut f = one_block_fn(
+            vec![Instruction::Narrow { dest: tv(1, Type::Int), value: SsaId(0), truthy: true }],
+            SsaId(1),
+        );
+
+        TypeApplicator::lower_type_asserts(&mut ns, &mut f).unwrap();
+
+        let instrs = &f.blocks[0].instructions;
+        assert_eq!(instrs.len(), 1);
+        match &instrs[0] {
+            Instruction::Unbox { dest, value, expected_type } => {
+                assert_eq!(dest.id, SsaId(1));
+                assert_eq!(*value, SsaId(0));
+                assert_eq!(*expected_type, Type::Int);
+            }
+            other => panic!("expected Unbox, got {other:?}"),
         }
     }
 
