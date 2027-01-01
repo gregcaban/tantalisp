@@ -38,7 +38,7 @@ use crate::{macro_expander::MacroExpander, parser::SExpr};
 /// "Undefined variable" naming it — add the name (and its helpers) here.
 pub const MINIMAL_PRELUDE: &[&str] = &[
     // S0 — the base seq walk
-    "defn",
+    "defn", "swap!", "typed-atom",
     "map-helper", "map",
     "filter-helper", "filter",
     "reduce", "length", "sum",
@@ -344,6 +344,14 @@ impl<'l> Tantalisp<'l> {
         let sym = self.namespaces.resolve(name)?;
         match &self.backend {
             Backend::Jit { codegen, .. } => codegen.global_refcount(sym),
+            Backend::Interpreted(_) => None,
+        }
+    }
+
+    /// The element type behind a typed atom's header word.
+    pub(crate) fn atom_type(&self, witness: u32) -> Option<ir::ir_types::Type> {
+        match &self.backend {
+            Backend::Jit { cs, .. } => cs.atom_type(witness).cloned(),
             Backend::Interpreted(_) => None,
         }
     }

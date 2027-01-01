@@ -1,0 +1,153 @@
+;; Headless Tetris benchmark: a plain map in an untyped atom.
+;; Generated from samples/raylib_tetris_map.tlsp; the game logic is that file's, with a seeded
+;; generator in place of raylib's and a scripted player in place of the keyboard.
+;;
+;;   tantalisp --file benchmarks/atoms/tetris_map_untyped_atom.tlsp
+
+(def BOARD_W 10)
+(def BOARD_H 20)
+
+;; PIECES[type][rotation] = 4 [dx dy] cells within a 4x4 box
+(def PIECES
+  [[[[0 1] [1 1] [2 1] [3 1]] [[2 0] [2 1] [2 2] [2 3]] [[0 2] [1 2] [2 2] [3 2]] [[1 0] [1 1] [1 2] [1 3]]]
+   [[[1 0] [2 0] [1 1] [2 1]] [[1 0] [2 0] [1 1] [2 1]] [[1 0] [2 0] [1 1] [2 1]] [[1 0] [2 0] [1 1] [2 1]]]
+   [[[1 0] [0 1] [1 1] [2 1]] [[1 0] [1 1] [2 1] [1 2]] [[0 1] [1 1] [2 1] [1 2]] [[1 0] [0 1] [1 1] [1 2]]]
+   [[[1 0] [2 0] [0 1] [1 1]] [[1 0] [1 1] [2 1] [2 2]] [[1 1] [2 1] [0 2] [1 2]] [[0 0] [0 1] [1 1] [1 2]]]
+   [[[0 0] [1 0] [1 1] [2 1]] [[2 0] [1 1] [2 1] [1 2]] [[0 1] [1 1] [1 2] [2 2]] [[1 0] [0 1] [1 1] [0 2]]]
+   [[[0 0] [0 1] [1 1] [2 1]] [[1 0] [2 0] [1 1] [1 2]] [[0 1] [1 1] [2 1] [2 2]] [[1 0] [1 1] [0 2] [1 2]]]
+   [[[2 0] [0 1] [1 1] [2 1]] [[1 0] [1 1] [1 2] [2 2]] [[0 1] [1 1] [2 1] [0 2]] [[0 0] [1 0] [1 1] [1 2]]]])
+
+(defn piece-cells [ptype rot] (nth (nth PIECES ptype) rot))
+
+(defn empty-row [] (into [] (repeat BOARD_W 0)))
+(defn empty-board [] (into [] (repeat BOARD_H (empty-row))))
+
+(defn cell-at [board x y]
+  (if (or (< x 0) (>= x BOARD_W) (< y 0) (>= y BOARD_H)) -1 (nth (nth board y) x)))
+
+(defn check-cell-fit [board px py c]
+  (let [x (+ px (nth c 0)) y (+ py (nth c 1))]
+    (and (>= x 0) (< x BOARD_W) (< y BOARD_H) (= (cell-at board x y) 0))))
+
+(defn fits? [board ptype rot px py]
+  (every? (fn [c] (check-cell-fit board px py c)) (piece-cells ptype rot)))
+
+(defn lock-cell [board px py c color]
+  (let [x (+ px (nth c 0)) y (+ py (nth c 1))]
+    (assoc board y (assoc (nth board y) x color))))
+
+(defn lock-piece [board ptype rot px py]
+  (reduce (fn [b c] (lock-cell b px py c (+ ptype 1))) board (piece-cells ptype rot)))
+
+(defn row-full? [row] (every? (fn [v] (> v 0)) row))
+(defn kept-rows [board] (filter (fn [row] (not (row-full? row))) board))
+(defn cleared-count [board] (- BOARD_H (count (kept-rows board))))
+(defn cleared-board [board]
+  (let [kept (kept-rows board)
+        cleared (- BOARD_H (count kept))
+        fresh (into [] (repeat cleared (empty-row)))]
+    (into [] (append fresh kept))))
+
+(def SPAWN_X 3)
+(def SPAWN_Y 0)
+
+(defn line-score [n] (nth [0 100 300 500 800] n))
+(defn fall-frames [lines] (max2 6 (- 24 (* (quot lines 5) 2))))
+(def seed (typed-atom 12345 Int))
+(defn rand-piece []
+  (mod (quot (reset! seed (mod (+ (* @seed 1103515245) 12345) 2147483648)) 65536) 7))
+
+(defn drop-y [board ptype rot px py]
+  (if (fits? board ptype rot px (+ py 1)) (drop-y board ptype rot px (+ py 1)) py))
+
+;; ---- state ----
+
+(defn new-game []
+  {:board (empty-board) :ptype (rand-piece) :rot 0 :px SPAWN_X :py SPAWN_Y
+   :ntype (rand-piece) :score 0 :lines 0 :drop-timer 0 :game-over false})
+
+(def state (atom (new-game)))
+
+;; ---- pure transitions: each takes and returns the state map ----
+
+(defn piece-fits? [s rot px py]
+  (fits? (get s :board) (get s :ptype) rot px py))
+
+(defn apply-rotate [s]
+  (let [px (get s :px) py (get s :py)
+        nrot (mod (+ (get s :rot) 1) 4)]
+    (cond
+      (piece-fits? s nrot px py)       (assoc s :rot nrot)
+      (piece-fits? s nrot (- px 1) py) (-> s (assoc :rot nrot) (assoc :px (- px 1)))
+      (piece-fits? s nrot (+ px 1) py) (-> s (assoc :rot nrot) (assoc :px (+ px 1)))
+      :else s)))
+
+(defn apply-move [s dx]
+  (let [px (+ (get s :px) dx)]
+    (if (piece-fits? s (get s :rot) px (get s :py)) (assoc s :px px) s)))
+
+(defn spawn-after-lock [s board]
+  (let [nb (cleared-board board)
+        c (cleared-count board)
+        ntype (get s :ntype)]
+    {:board nb :ptype ntype :rot 0 :px SPAWN_X :py SPAWN_Y :ntype (rand-piece)
+     :score (+ (get s :score) (line-score c)) :lines (+ (get s :lines) c)
+     :drop-timer 0 :game-over (not (fits? nb ntype 0 SPAWN_X SPAWN_Y))}))
+
+(defn lock-at [s py]
+  (spawn-after-lock s (lock-piece (get s :board) (get s :ptype) (get s :rot) (get s :px) py)))
+
+(defn hard-drop [s]
+  (lock-at s (drop-y (get s :board) (get s :ptype) (get s :rot) (get s :px) (get s :py))))
+
+(defn tick-gravity [s]
+  (let [py (get s :py)]
+    (if (piece-fits? s (get s :rot) (get s :px) (+ py 1))
+      (-> s (assoc :py (+ py 1)) (assoc :drop-timer 0))
+      (lock-at s py))))
+
+;; One frame of falling: soft-drop shortens the wait.
+(defn fall [s soft]
+  (let [dt (+ (get s :drop-timer) 1)]
+    (if (>= dt (if soft 3 (fall-frames (get s :lines))))
+      (tick-gravity s)
+      (assoc s :drop-timer dt))))
+
+;; ---- input: each key is one change to the atom ----
+
+(defn update! []
+  (if (get @state :game-over)
+    (when (IsKeyPressed KEY_R) (reset! state (new-game)))
+    (do (when (IsKeyPressed KEY_UP) (swap! state apply-rotate))
+        (when (IsKeyPressed KEY_LEFT) (swap! state apply-move -1))
+        (when (IsKeyPressed KEY_RIGHT) (swap! state apply-move 1))
+        (if (IsKeyPressed KEY_SPACE)
+          (swap! state hard-drop)
+          (swap! state fall (IsKeyDown KEY_DOWN))))))
+
+
+;; ---- scripted player ----
+
+(defn tick! [i]
+  (if (get @state :game-over)
+    (reset! state (new-game))
+    (do (when (= (mod i 11) 0) (swap! state apply-rotate))
+        (when (= (mod i 7) 0) (swap! state apply-move -1))
+        (when (= (mod i 5) 0) (swap! state apply-move 1))
+        (if (= (mod i 40) 0)
+          (swap! state hard-drop)
+          (swap! state fall false)))))
+
+(defn play [i n]
+  (if (>= i n) nil (do (tick! i) (play (+ i 1) n))))
+
+(defn restart! []
+  (reset! seed 12345)
+  (reset! state (new-game)))
+
+(play 0 2000)
+(restart!)
+(def T0 (nano-time))
+(play 0 200000)
+(def MS (quot (- (nano-time) T0) 1000000))
+(println (str "RESULT score=" (get @state :score) " lines=" (get @state :lines) " px=" (get @state :px) " cells=" (reduce + 0 (map (fn [row] (count (filter (fn [v] (> v 0)) row))) (get @state :board))) " ms=" MS))

@@ -1798,6 +1798,20 @@ mod codegen_test {
     // ============================================================================
 
     #[test]
+    fn a_malformed_or_stray_at_sign_is_a_compile_error() {
+        for source in ["(@ 5)", "(@)", "(@ 5 Int 6)"] {
+            let err = new_bare().eval(source).unwrap_err().to_string();
+            assert!(err.contains("a type annotation takes a form and a type"), "{source}: {err}");
+        }
+        for source in ["(+ 1 @ Int)", "(let [x 5] x@ Int)", "@"] {
+            let err = new_bare().eval(source).unwrap_err().to_string();
+            assert!(err.contains("a stray `@`"), "{source}: {err}");
+        }
+        assert!(new_bare().eval("(@ 5 1)").is_err());
+        assert_result("(@ 5 Int)", "5");
+    }
+
+    #[test]
     fn test_annot_param_single() {
         // Annotated param on an inline lambda, called on the same form.
         assert_result("((fn [x@Int] (+ x 1)) 41)", "42");
@@ -6953,5 +6967,409 @@ mod codegen_test {
         lisp.eval("(def spin (fn [n] (if (> n 0) (do (first '()) (aset! hits 0 (+ (aget hits 0) 1)) (spin (- n 1))) nil)))").unwrap();
         assert!(lisp.eval("(spin 100000000)").is_err());
         assert_eq!(lisp.eval("(aget hits 0)").unwrap(), "0");
+    }
+
+    // ===== Atoms =====
+
+    #[test]
+    fn an_atom_holds_a_value_across_repl_lines() {
+        let mut lisp = new_bare();
+        lisp.eval("(def a (atom 1))").unwrap();
+        assert_eq!(lisp.eval("@a").unwrap(), "1");
+        assert_eq!(lisp.eval("(reset! a 2)").unwrap(), "2");
+        assert_eq!(lisp.eval("(deref a)").unwrap(), "2");
+        assert_eq!(lisp.eval("a").unwrap(), "#<atom 2>");
+    }
+
+    #[test]
+    fn an_unannotated_atom_takes_any_value() {
+        let mut lisp = new_bare();
+        lisp.eval("(deftype P [x@Int])").unwrap();
+        lisp.eval("(def a (atom nil))").unwrap();
+        assert_eq!(lisp.eval("@a").unwrap(), "nil");
+        assert_eq!(lisp.eval("(do (reset! a 1) @a)").unwrap(), "1");
+        assert_eq!(lisp.eval("(+ @a 1)").unwrap(), "2");
+        assert_eq!(lisp.eval(r#"(do (reset! a "s") @a)"#).unwrap(), "s");
+        assert_eq!(lisp.eval("(do (reset! a (P. 7)) (.x @a))").unwrap(), "7");
+        assert_eq!(lisp.eval("(do (reset! a [1 2]) (count @a))").unwrap(), "2");
+    }
+
+    #[test]
+    fn an_atom_is_compared_by_identity_and_is_truthy() {
+        let mut lisp = new_bare();
+        lisp.eval("(def a (atom 1))").unwrap();
+        assert_eq!(lisp.eval("(= a a)").unwrap(), "true");
+        assert_eq!(lisp.eval("(= (atom 1) (atom 1))").unwrap(), "false");
+        assert_eq!(lisp.eval("(type a)").unwrap(), ":Atom");
+        assert_eq!(lisp.eval("(if (atom nil) 1 2)").unwrap(), "1");
+        assert_eq!(lisp.eval("(let [b a] (reset! b 5) @a)").unwrap(), "5");
+    }
+
+    #[test]
+    fn a_deref_survives_a_later_reset() {
+        let mut lisp = new_bare();
+        lisp.eval(r#"(def a (atom (str "a" "b")))"#).unwrap();
+        assert_eq!(lisp.eval(r#"(let [v @a] (reset! a "x") v)"#).unwrap(), "ab");
+        assert_eq!(lisp.eval("@a").unwrap(), "x");
+    }
+
+    #[test]
+    fn swap_applies_a_function_to_the_current_value() {
+        let mut lisp = new_lisp();
+        lisp.eval("(def a (atom 1))").unwrap();
+        assert_eq!(lisp.eval("(swap! a inc)").unwrap(), "2");
+        assert_eq!(lisp.eval("(swap! a + 10 20)").unwrap(), "32");
+        lisp.eval("(def m (atom {:score 0}))").unwrap();
+        lisp.eval("(swap! m assoc :score 10)").unwrap();
+        assert_eq!(lisp.eval("(get @m :score)").unwrap(), "10");
+    }
+
+    #[test]
+    fn swap_evaluates_its_atom_expression_once() {
+        let mut lisp = new_lisp();
+        lisp.eval("(def a (atom 0))").unwrap();
+        lisp.eval("(def picks (atom 0))").unwrap();
+        lisp.eval("(defn pick [] (do (reset! picks (+ @picks 1)) a))").unwrap();
+        lisp.eval("(swap! (pick) inc)").unwrap();
+        assert_eq!(lisp.eval("@picks").unwrap(), "1");
+        assert_eq!(lisp.eval("@a").unwrap(), "1");
+    }
+
+    #[test]
+    fn an_atom_captured_by_a_closure_is_shared_with_it() {
+        let mut lisp = new_lisp();
+        lisp.eval("(def counter (let [n (atom 0)] (fn [] (swap! n inc))))").unwrap();
+        lisp.eval("(counter)").unwrap();
+        lisp.eval("(counter)").unwrap();
+        assert_eq!(lisp.eval("(counter)").unwrap(), "3");
+        lisp.eval("(def a (atom 1))").unwrap();
+        lisp.eval("(def bump (fn [] (reset! a (+ @a 1))))").unwrap();
+        lisp.eval("(bump)").unwrap();
+        assert_eq!(lisp.eval("@a").unwrap(), "2");
+    }
+
+    #[test]
+    fn atoms_work_through_functions_loops_and_hofs() {
+        let mut lisp = new_lisp();
+        lisp.eval("(defn lp [c n] (if (> n 0) (do (swap! c + n) (lp c (- n 1))) @c))").unwrap();
+        assert_eq!(lisp.eval("(lp (atom 0) 100000)").unwrap(), "5000050000");
+        assert_eq!(lisp.eval("(map deref (list (atom 1) (atom 2)))").unwrap(), "(1 2)");
+        assert_eq!(lisp.eval("(map (fn [a] (reset! a 9)) (list (atom 1)))").unwrap(), "(9)");
+        assert_eq!(lisp.eval("(deref (first (map atom (list 4))))").unwrap(), "4");
+        assert_eq!(lisp.eval("(loop [i 0 a (atom 0)] (if (< i 10) (do (swap! a + i) (recur (+ i 1) a)) @a))").unwrap(), "45");
+    }
+
+    #[test]
+    fn swap_steps_a_record_held_in_an_atom() {
+        let mut lisp = new_lisp();
+        lisp.eval("(deftype P [x@Int])").unwrap();
+        lisp.eval("(def s (atom (P. 1)))").unwrap();
+        lisp.eval("(defn step [p@P] (P. (+ (.x p) 1)))").unwrap();
+        lisp.eval("(swap! s step)").unwrap();
+        lisp.eval("(swap! s step)").unwrap();
+        assert_eq!(lisp.eval("(.x @s)").unwrap(), "3");
+    }
+
+    #[test]
+    fn deref_and_reset_reject_a_non_atom() {
+        let mut lisp = new_bare();
+        let err = lisp.eval("(deref 5)").unwrap_err().to_string();
+        assert!(err.contains("deref") && err.contains("Atom"), "{err}");
+        let err = lisp.eval("(reset! [1] 2)").unwrap_err().to_string();
+        assert!(err.contains("reset!") && err.contains("Atom"), "{err}");
+        assert_eq!(lisp.eval("(+ 1 2)").unwrap(), "3");
+    }
+
+    #[test]
+    fn a_trap_leaves_an_atom_at_its_last_completed_store() {
+        let mut lisp = new_lisp();
+        lisp.eval("(def a (atom 1))").unwrap();
+        assert!(lisp.eval("(do (reset! a 2) (first '()) (reset! a 3))").is_err());
+        assert_eq!(lisp.eval("@a").unwrap(), "2");
+        assert!(lisp.eval("(swap! a (fn [v] (first '())))").is_err());
+        assert_eq!(lisp.eval("@a").unwrap(), "2");
+    }
+
+    #[test]
+    fn atom_operations_do_not_leak_or_drop_a_reference() {
+        let mut lisp = new_lisp();
+        lisp.eval(r#"(def s (str "a" "b"))"#).unwrap();
+        lisp.eval(r#"(def t (str "c" "d"))"#).unwrap();
+        let s0 = lisp.global_refcount("s").unwrap();
+        let t0 = lisp.global_refcount("t").unwrap();
+        lisp.eval("(def a (atom s))").unwrap();
+        assert_eq!(lisp.global_refcount("s").unwrap(), s0 + 1, "the cell holds one reference");
+        for form in ["@a", "(deref a)", "(reset! a s)", "(count @a)", "(= @a s)",
+                     "(let [v @a] (reset! a s) v)", "(swap! a (fn [v] v))",
+                     "(do (reset! a t) (reset! a s))", "(str a)", "(println a)", "(type a)",
+                     "(deref (atom s))", "(reset! (atom t) s)"] {
+            for _ in 0..3 {
+                lisp.eval(form).unwrap();
+            }
+            assert_eq!(lisp.global_refcount("s").unwrap(), s0 + 1, "{form} moved s's refcount");
+            assert_eq!(lisp.global_refcount("t").unwrap(), t0, "{form} moved t's refcount");
+        }
+        lisp.eval("(reset! a t)").unwrap();
+        assert_eq!(lisp.global_refcount("s").unwrap(), s0, "the old value is released on reset!");
+        assert_eq!(lisp.global_refcount("t").unwrap(), t0 + 1);
+        lisp.eval("(def a nil)").unwrap();
+        assert_eq!(lisp.global_refcount("t").unwrap(), t0, "freeing the cell releases what it held");
+    }
+
+    // ===== Typed atoms and (Atom T) views =====
+
+    #[test]
+    fn an_atom_annotated_where_it_is_created_is_a_typed_cell() {
+        let mut lisp = new_lisp();
+        lisp.eval("(def a (atom 1)@(Atom Int))").unwrap();
+        assert_eq!(itype(&mut lisp, "a"), "Atom<Int>^Boxed");
+        assert_eq!(itype(&mut lisp, "@a"), "Int^Boxed");
+        assert_eq!(lisp.eval("(+ @a 1)").unwrap(), "2");
+        assert_eq!(lisp.eval("(do (reset! a 5) @a)").unwrap(), "5");
+        let err = lisp.eval(r#"(reset! a "s")"#).unwrap_err().to_string();
+        assert!(err.contains("cannot store a String into an (Atom Int)"), "{err}");
+        assert_eq!(lisp.eval("@a").unwrap(), "5");
+        // The prefix spelling and the macro are the same thing.
+        lisp.eval("(def b (@ (atom 1) (Atom Int)))").unwrap();
+        lisp.eval("(def c (typed-atom 1 Int))").unwrap();
+        assert_eq!(itype(&mut lisp, "b"), "Atom<Int>^Boxed");
+        assert_eq!(itype(&mut lisp, "c"), "Atom<Int>^Boxed");
+    }
+
+    #[test]
+    fn a_typed_atom_rejects_an_initial_value_of_the_wrong_type() {
+        let mut lisp = new_lisp();
+        let err = lisp.eval(r#"(atom "s")@(Atom Int)"#).unwrap_err().to_string();
+        assert!(err.contains("cannot create an (Atom Int) holding a String"), "{err}");
+        let err = lisp.eval(r#"(typed-atom "s" Int)"#).unwrap_err().to_string();
+        assert!(err.contains("cannot create an (Atom Int) holding a String"), "{err}");
+        assert_eq!(lisp.eval("(+ 1 2)").unwrap(), "3");
+    }
+
+    #[test]
+    fn an_annotation_on_a_later_use_types_the_creation() {
+        let mut lisp = new_bare();
+        // `a` and `b` are one cell, so the String store is rejected at compile
+        // time — also when it is written before the annotation.
+        let err = lisp.eval(r#"(let [a (atom 1) b (@ a (Atom Int))] (reset! a "s") (+ @b 1))"#)
+            .unwrap_err().to_string();
+        assert!(err.contains("cannot store a String into an (Atom Int)"), "{err}");
+        let err = lisp.eval(r#"(let [a (atom 1)] (reset! a "s") (let [b (@ a (Atom Int))] @b))"#)
+            .unwrap_err().to_string();
+        assert!(err.contains("cannot store a String into an (Atom Int)"), "{err}");
+        assert_eq!(lisp.eval("(let [a (atom 1) b (@ a (Atom Int))] (reset! a 4) (+ @b 1))").unwrap(), "5");
+        // Without the annotation the same store is fine: the cell is dynamic.
+        assert_eq!(lisp.eval(r#"(let [a (atom 1)] (reset! a "s") @a)"#).unwrap(), "s");
+    }
+
+    #[test]
+    fn one_cell_cannot_be_annotated_with_two_types() {
+        let mut lisp = new_bare();
+        let err = lisp.eval("(let [c (atom 0)] (@ c (Atom Int)) (@ c (Atom String)))")
+            .unwrap_err().to_string();
+        assert!(err.contains("annotated both (Atom Int) and (Atom String)"), "{err}");
+    }
+
+    #[test]
+    fn a_typed_atom_may_be_wider_than_its_initial_value() {
+        let mut lisp = new_lisp();
+        lisp.eval("(def n (atom nil)@(Atom (? Int)))").unwrap();
+        assert_eq!(lisp.eval("@n").unwrap(), "nil");
+        assert_eq!(lisp.eval("(do (reset! n 3) @n)").unwrap(), "3");
+        assert_eq!(lisp.eval("(do (reset! n nil) @n)").unwrap(), "nil");
+        assert!(lisp.eval(r#"(reset! n "x")"#).is_err());
+        lisp.eval("(deftype P [x@Int])").unwrap();
+        lisp.eval("(def slot (typed-atom nil (? P)))").unwrap();
+        assert_eq!(lisp.eval("(do (reset! slot (P. 4)) (.x @slot))").unwrap(), "4");
+    }
+
+    #[test]
+    fn an_int_stored_into_a_float_atom_is_widened() {
+        let mut lisp = new_lisp();
+        lisp.eval("(def f (typed-atom 1.5 Float))").unwrap();
+        assert_eq!(lisp.eval("(reset! f 2)").unwrap(), "2.0");
+        assert_eq!(lisp.eval("@f").unwrap(), "2.0");
+        assert_eq!(lisp.eval("(+ @f 0.5)").unwrap(), "2.5");
+    }
+
+    #[test]
+    fn a_typed_atom_keeps_calls_on_its_value_static() {
+        let mut lisp = new_lisp();
+        lisp.eval("(deftype P [x@Int])").unwrap();
+        lisp.eval("(defn step [p@P] (P. (+ (.x p) 1)))").unwrap();
+        lisp.eval("(def tp (typed-atom (P. 1) P))").unwrap();
+        assert_eq!(itype(&mut lisp, "@tp"), "P^Boxed");
+        lisp.eval("(defn tick [] (swap! tp step))").unwrap();
+        lisp.eval("(tick)").unwrap();
+        assert_eq!(lisp.eval("(.x @tp)").unwrap(), "2");
+        let err = lisp.eval("(reset! tp 5)").unwrap_err().to_string();
+        assert!(err.contains("cannot store an Int into an (Atom P)"), "{err}");
+        assert_eq!(lisp.eval("(get (get (first (get (fn-type tick) :specializations)) :calls) :indirect)").unwrap(), "0");
+        // The same loop over a dynamic atom calls `step` through runtime
+        // dispatch — the difference the annotation buys.
+        lisp.eval("(def dp (atom (P. 1)))").unwrap();
+        lisp.eval("(defn dtick [] (swap! dp step))").unwrap();
+        lisp.eval("(dtick)").unwrap();
+        assert_eq!(lisp.eval("(.x @dp)").unwrap(), "2");
+        assert_eq!(lisp.eval("(get (get (first (get (fn-type dtick) :specializations)) :calls) :indirect)").unwrap(), "1");
+    }
+
+    #[test]
+    fn an_annotated_parameter_is_a_view_that_leaves_the_callers_atom_dynamic() {
+        let mut lisp = new_lisp();
+        lisp.eval("(defn foo [s@(Atom Int)] (+ @s 1))").unwrap();
+        lisp.eval("(def s (atom 1))").unwrap();
+        assert_eq!(lisp.eval("(foo s)").unwrap(), "2");
+        assert_eq!(itype(&mut lisp, "s"), "Atom<Any>^Boxed");
+        // Still dynamic for its owner.
+        assert_eq!(lisp.eval(r#"(reset! s "x")"#).unwrap(), "x");
+        // The view is checked at the read, where the value is not an Int.
+        let err = lisp.eval("(foo s)").unwrap_err().to_string();
+        assert!(err.contains("reads the atom as an (Atom Int), but it holds a String"), "{err}");
+        assert_eq!(lisp.eval("(do (reset! s 41) (foo s))").unwrap(), "42");
+    }
+
+    #[test]
+    fn a_view_types_its_reads_and_checks_its_writes() {
+        let mut lisp = new_lisp();
+        lisp.eval("(def s (atom 1))").unwrap();
+        lisp.eval("(defn put [c@(Atom Int)] (reset! c 7))").unwrap();
+        assert_eq!(lisp.eval("(do (put s) @s)").unwrap(), "7");
+        lisp.eval(r#"(defn bad [c@(Atom Int)] (reset! c "no"))"#).unwrap();
+        let err = lisp.eval("(bad s)").unwrap_err().to_string();
+        assert!(err.contains("cannot store a String into an (Atom Int)"), "{err}");
+        assert_eq!(lisp.eval("@s").unwrap(), "7");
+        lisp.eval("(defn rd [c@(Atom Int)] @c)").unwrap();
+        assert_eq!(lisp.eval("(rd s)").unwrap(), "7");
+        assert_eq!(lisp.eval("(get (get (first (get (fn-type rd) :specializations)) :returns) :type)").unwrap(), "Int");
+    }
+
+    #[test]
+    fn a_view_of_a_global_outlives_the_form_that_made_it() {
+        let mut lisp = new_bare();
+        lisp.eval("(def a (atom 1))").unwrap();
+        lisp.eval("(def b (@ a (Atom Int)))").unwrap();
+        assert_eq!(itype(&mut lisp, "a"), "Atom<Any>^Boxed");
+        assert_eq!(itype(&mut lisp, "b"), "Atom<Int>^Boxed");
+        assert_eq!(lisp.eval("(+ @b 1)").unwrap(), "2");
+        assert_eq!(lisp.eval(r#"(reset! a "s")"#).unwrap(), "s");
+        let err = lisp.eval("@b").unwrap_err().to_string();
+        assert!(err.contains("reads the atom as an (Atom Int), but it holds a String"), "{err}");
+    }
+
+    #[test]
+    fn a_view_need_not_match_the_cells_own_type() {
+        let mut lisp = new_lisp();
+        lisp.eval("(def n (typed-atom nil (? Int)))").unwrap();
+        lisp.eval("(defn rd [c@(Atom Int)] (+ @c 1))").unwrap();
+        lisp.eval("(reset! n 4)").unwrap();
+        assert_eq!(lisp.eval("(rd n)").unwrap(), "5");
+        lisp.eval("(reset! n nil)").unwrap();
+        let err = lisp.eval("(rd n)").unwrap_err().to_string();
+        assert!(err.contains("reads the atom as an (Atom Int), but it holds a Nil"), "{err}");
+    }
+
+    #[test]
+    fn statically_contradictory_views_are_a_compile_error() {
+        let mut lisp = new_lisp();
+        lisp.eval("(defn two [x@(Atom Int)] @x)").unwrap();
+        lisp.eval("(defn pass [y@(Atom String)] (two y))").unwrap();
+        let err = lisp.eval(r#"(pass (atom "q"))"#).unwrap_err().to_string();
+        assert!(err.contains("declares parameter 0 as Atom<Int>, cannot be called with Atom<String>"), "{err}");
+    }
+
+    #[test]
+    fn a_typed_cell_checks_a_store_from_code_that_knows_nothing_about_it() {
+        let mut lisp = new_lisp();
+        lisp.eval("(def ta (typed-atom 5 Int))").unwrap();
+        lisp.eval("(def s (atom 5))").unwrap();
+        // A lambda pulled out of a list is called dynamically, so its `c` is
+        // typed from the runtime tag alone: an atom of unknown contents.
+        lisp.eval(r#"(def fs (list (fn [c] (reset! c "str")) 1))"#).unwrap();
+        let err = lisp.eval("((first fs) ta)").unwrap_err().to_string();
+        assert!(err.contains("cannot reset! an (Atom Int) to a String"), "{err}");
+        assert_eq!(lisp.eval("@ta").unwrap(), "5");
+        // The same code stores into a dynamic atom without complaint.
+        assert_eq!(lisp.eval("((first fs) s)").unwrap(), "str");
+        // Reading a typed cell through such code works.
+        lisp.eval("(def gs (list (fn [c] (+ @c 1)) 1))").unwrap();
+        assert_eq!(lisp.eval("((first gs) ta)").unwrap(), "6");
+    }
+
+    #[test]
+    fn atom_is_a_type_in_every_annotation_position() {
+        let mut lisp = new_lisp();
+        lisp.eval("(deftype W [score@(Atom Int)])").unwrap();
+        lisp.eval("(def w (W. (typed-atom 0 Int)))").unwrap();
+        assert_eq!(lisp.eval("(swap! (.score w) + 5)").unwrap(), "5");
+        assert_eq!(itype(&mut lisp, "@(.score w)"), "Int^Boxed");
+        lisp.eval("(def v [(typed-atom 1 Int) (typed-atom 2 Int)])").unwrap();
+        assert_eq!(itype(&mut lisp, "v"), "Vector<Atom<Int>>^Boxed");
+        assert_eq!(lisp.eval("(+ @(nth v 0) @(nth v 1))").unwrap(), "3");
+        assert_eq!(lisp.eval("(let [c@(Atom Int) (atom 3)] (+ @c 1))").unwrap(), "4");
+        lisp.eval("(defn mk [n@Int] (typed-atom n Int))").unwrap();
+        assert_eq!(itype(&mut lisp, "(mk 9)"), "Atom<Int>^Boxed");
+        assert_eq!(lisp.eval("(+ @(mk 9) 1)").unwrap(), "10");
+        // `(Atom Any)` may be written out and is the dynamic cell.
+        assert_eq!(lisp.eval(r#"(let [d (atom 1)@(Atom Any)] (reset! d "s") @d)"#).unwrap(), "s");
+    }
+
+    #[test]
+    fn a_read_site_annotation_types_one_deref_of_a_dynamic_atom() {
+        let mut lisp = new_bare();
+        lisp.eval("(def s (atom 1))").unwrap();
+        assert_eq!(lisp.eval("(let [g@Int @s] (+ g 1))").unwrap(), "2");
+        assert_eq!(lisp.eval("(+ @s@Int 1)").unwrap(), "2");
+        lisp.eval(r#"(reset! s "x")"#).unwrap();
+        assert!(lisp.eval("(+ @s@Int 1)").is_err());
+    }
+    // ===== Atom diagnostics and protocol dispatch =====
+
+    #[test]
+    fn an_atom_used_as_a_condition_warns_that_it_is_always_truthy() {
+        let mut lisp = new_bare();
+        lisp.eval("(def a (atom nil))").unwrap();
+        lisp.take_warnings();
+        assert_eq!(lisp.eval("(if a 1 2)").unwrap(), "1");
+        let warns = lisp.take_warnings();
+        assert!(warns.iter().any(|w| w.contains("always truthy") && w.contains("@a")), "{warns:?}");
+        // The deref'd spelling asks the question the author meant, quietly.
+        assert_eq!(lisp.eval("(if @a 1 2)").unwrap(), "2");
+        assert_eq!(lisp.take_warnings(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn an_atom_used_as_an_operand_is_told_to_deref() {
+        let mut lisp = new_lisp();
+        lisp.eval("(def a (atom 1))").unwrap();
+        let err = lisp.eval("(+ a 1)").unwrap_err().to_string();
+        assert!(err.contains("no method") && err.contains("deref it with `@`"), "{err}");
+        let err = lisp.eval("(count a)").unwrap_err().to_string();
+        assert!(err.contains("deref it with `@`"), "{err}");
+        // No hint where no atom is involved.
+        let err = lisp.eval(r#"(+ "s" 1)"#).unwrap_err().to_string();
+        assert!(!err.contains("deref"), "{err}");
+    }
+
+    #[test]
+    fn an_atom_returned_from_a_macro_is_a_clean_error() {
+        let mut lisp = new_bare();
+        lisp.eval("(defmacro leak [] (atom 1))").unwrap();
+        let err = lisp.eval("(leak)").unwrap_err().to_string();
+        assert!(err.contains("a macro returned an atom"), "{err}");
+        assert_eq!(lisp.eval("(+ 1 2)").unwrap(), "3");
+    }
+
+    #[test]
+    fn a_protocol_can_be_extended_to_atoms() {
+        let mut lisp = new_lisp();
+        lisp.eval("(defprotocol Peek (peek [x]))").unwrap();
+        lisp.eval("(extend-type Atom Peek (peek [x] (deref x)))").unwrap();
+        lisp.eval("(def a (atom 1))").unwrap();
+        assert_eq!(lisp.eval("(peek a)").unwrap(), "1");
+        assert_eq!(lisp.eval("(peek (typed-atom 4 Int))").unwrap(), "4");
+        assert_eq!(lisp.eval("(satisfies? Peek a)").unwrap(), "true");
+        assert_eq!(lisp.eval("(satisfies? Peek 5)").unwrap(), "false");
+        assert_eq!(lisp.eval("(map peek (list (atom 7) (atom 8)))").unwrap(), "(7 8)");
     }
 }

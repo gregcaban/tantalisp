@@ -18,7 +18,10 @@ pub const TAG_SYMBOL: u8 =  9;
 pub const TAG_KEYWORD: u8 =  10;
 pub const TAG_FLOAT: u8 = 11;
 pub const TAG_PTR: u8 = 12;
-// 13 reserved for FFI (Ptr/CStruct, ffi.md — not landed).
+/// A mutable cell (`(atom v)`): `data` is the current value's
+/// `*mut LispValLayout`, which the cell owns one reference to. `type_id` is
+/// zero for a dynamic cell.
+pub const TAG_ATOM: u8 = 13;
 /// Native array (native-arrays.md): fixed-length contiguous MUTABLE buffer
 /// of unboxed scalars — claims the slot ffi.md reserved for TAG_CARRAY
 /// because they are the same object. Payload is `*mut ArrayLayout`.
@@ -261,6 +264,7 @@ unsafe fn value_fits_type(val: *mut LispValLayout, ty: &Type) -> bool {
         Type::Map(_, _) => tag == TAG_MAP,
         Type::Set(_) => tag == TAG_SET,
         Type::Function { .. } => tag == TAG_LAMBDA,
+        Type::Atom(_) => tag == TAG_ATOM,
         Type::Array(elem) => tag == TAG_ARRAY && {
             let elem_tag = unsafe { (*((*val).data as *const ArrayLayout)).elem_tag };
             match elem.as_ref() {
@@ -276,6 +280,46 @@ unsafe fn value_fits_type(val: *mut LispValLayout, ty: &Type) -> bool {
         Type::Union(members) => members.iter().any(|m| unsafe { value_fits_type(val, m) }),
         _ => true,
     }
+}
+
+fn with_article(name: &str) -> String {
+    let article = if name.starts_with(['A', 'E', 'I', 'O', 'U']) { "an" } else { "a" };
+    format!("{article} {name}")
+}
+
+/// A type as an error message names it: a record by its `deftype` name.
+fn type_display_name(ty: &Type) -> String {
+    match ty {
+        Type::Record { tid, .. } => type_def_name(*tid).unwrap_or_else(|| ty.to_string()),
+        Type::Atom(elem) => format!("(Atom {})", type_display_name(elem)),
+        _ => ty.to_string(),
+    }
+}
+
+/// What a value is, for an error message: its record name or runtime tag.
+unsafe fn value_type_name(val: *mut LispValLayout) -> String {
+    if val.is_null() {
+        return "Nil".to_string();
+    }
+    match unsafe { (*val).tag } {
+        TAG_RECORD => record_type_name(val).unwrap_or_else(|| "Record".to_string()),
+        TAG_ARRAY => format!("Array<{}>", tag_name(unsafe { (*((*val).data as *const ArrayLayout)).elem_tag })),
+        tag => tag_name(tag).to_string(),
+    }
+}
+
+/// The element type a typed atom's header word stands for. `None` for a
+/// dynamic cell, and outside an execution window.
+fn atom_witness_type(witness: u32) -> Option<Type> {
+    if witness == 0 {
+        return None;
+    }
+    let ptr = ACTIVE_TANTALISP.with(|slot| slot.get());
+    if ptr.is_null() {
+        return None;
+    }
+    let tantalisp = unsafe { &*(ptr as *const Tantalisp<'_>) };
+    tantalisp.atom_type(witness)
 }
 
 unsafe fn assoc_field_type_error(type_id: u32, key: *mut LispValLayout, val: *mut LispValLayout, declared: &Type) -> String {
@@ -520,7 +564,7 @@ fn receiver_tag_ok(op: &str, ptr: *mut LispValLayout, expected: u8) -> bool {
     let found = actual.map_or("null", tag_name);
     // No "Error: " prefix — the REPL adds one, and `68dccda` shipped these
     // reading "Error: Error: keys: …".
-    trap(format!("{op}: expected a {}, found {found}", tag_name(expected)));
+    trap(format!("{op}: expected {}, found {found}", with_article(tag_name(expected))));
     false
 }
 
@@ -1825,6 +1869,7 @@ fn lisp_val_equal(a: *mut LispValLayout, b: *mut LispValLayout) -> bool {
             // value breaks on the next write (Clojure's arrays agree).
             // Elementwise compare explicitly via (= (vec a) (vec b)).
             (TAG_ARRAY, TAG_ARRAY) => (*a).data == (*b).data,
+            (TAG_ATOM, TAG_ATOM) => a == b,
             (TAG_PTR, TAG_PTR) => (*a).data == (*b).data,
             (TAG_SYMBOL, TAG_SYMBOL) =>  lisp_val_data_as_string(a) == lisp_val_data_as_string(b),
             (TAG_KEYWORD, TAG_KEYWORD) =>  lisp_val_data_as_string(a) == lisp_val_data_as_string(b),
@@ -3034,6 +3079,7 @@ pub(crate) fn tag_name(tag: u8) -> &'static str {
         TAG_SET => "Set",
         TAG_NIL => "Nil",
         TAG_ARRAY => "Array",
+        TAG_ATOM => "Atom",
         TAG_PTR => "Ptr",
         TAG_RECORD => "Record",
         TAG_LAMBDA => "Function",
@@ -3041,6 +3087,85 @@ pub(crate) fn tag_name(tag: u8) -> &'static str {
         TAG_KEYWORD => "Keyword",
         _ => "?",
     }
+}
+
+/// An absent value at the ABI boundary is nil; a cell always holds a box.
+fn atom_value(val: *mut LispValLayout) -> *mut LispValLayout {
+    if val.is_null() {
+        alloc_lisp_val()
+    } else {
+        lisp_val_incref(val);
+        val
+    }
+}
+
+/// `(atom v)`: a new cell holding `v`. Borrows `v`; the result is owned.
+#[unsafe(no_mangle)]
+pub extern "C" fn runtime_atom_new(val: *mut LispValLayout, witness: u32) -> *mut LispValLayout {
+    if let Some(elem) = atom_witness_type(witness) {
+        if !unsafe { value_fits_type(val, &elem) } {
+            trap(format!("atom: cannot create an (Atom {}) holding {}",
+                type_display_name(&elem), with_article(&unsafe { value_type_name(val) })));
+            return alloc_lisp_val();
+        }
+    }
+    let cell = alloc_lisp_val();
+    unsafe {
+        (*cell).tag = TAG_ATOM;
+        (*cell).type_id = witness;
+        (*cell).data = atom_value(val) as i64;
+    }
+    cell
+}
+
+/// `(deref a)`: the current value, as an owned reference — a later `reset!`
+/// may drop the cell's own reference while the caller still holds this one.
+#[unsafe(no_mangle)]
+pub extern "C" fn runtime_atom_deref(atom: *mut LispValLayout) -> *mut LispValLayout {
+    if !receiver_tag_ok("deref", atom, TAG_ATOM) { return alloc_lisp_val(); }
+    let val = unsafe { (*atom).data } as *mut LispValLayout;
+    lisp_val_incref(val);
+    val
+}
+
+/// `(deref a)` through an `(Atom T)` view: the code that follows was compiled
+/// for a `T`, so the value is checked before it is handed over. The cell's own
+/// type is not consulted — a dynamic cell holding a `T` is as good as a typed
+/// one.
+#[unsafe(no_mangle)]
+pub extern "C" fn runtime_atom_deref_as(atom: *mut LispValLayout, witness: u32) -> *mut LispValLayout {
+    if !receiver_tag_ok("deref", atom, TAG_ATOM) { return alloc_lisp_val(); }
+    let val = unsafe { (*atom).data } as *mut LispValLayout;
+    if let Some(elem) = atom_witness_type(witness) {
+        if !unsafe { value_fits_type(val, &elem) } {
+            trap(format!("deref: this code reads the atom as an (Atom {}), but it holds {}",
+                type_display_name(&elem), with_article(&unsafe { value_type_name(val) })));
+            return alloc_lisp_val();
+        }
+    }
+    lisp_val_incref(val);
+    val
+}
+
+/// `(reset! a v)`: store `v` and answer it. Borrows both; the result is owned.
+#[unsafe(no_mangle)]
+pub extern "C" fn runtime_atom_reset(atom: *mut LispValLayout, val: *mut LispValLayout) -> *mut LispValLayout {
+    if !receiver_tag_ok("reset!", atom, TAG_ATOM) { return alloc_lisp_val(); }
+    if let Some(elem) = atom_witness_type(unsafe { (*atom).type_id }) {
+        if !unsafe { value_fits_type(val, &elem) } {
+            trap(format!("cannot reset! an (Atom {}) to {}",
+                type_display_name(&elem), with_article(&unsafe { value_type_name(val) })));
+            return alloc_lisp_val();
+        }
+    }
+    let stored = atom_value(val);
+    unsafe {
+        let old = (*atom).data as *mut LispValLayout;
+        (*atom).data = stored as i64;
+        lisp_val_decref(old);
+    }
+    lisp_val_incref(stored);
+    stored
 }
 
 /// `(type x)` — the RUNTIME tag of a value, as a keyword (`:Int`, `:List`,
@@ -3354,6 +3479,8 @@ pub fn lisp_val_to_display_string(val: *mut LispValLayout) -> String {
                 format!("#array<{}>[{}{} : {}]",
                     tag_name((*layout).elem_tag), elems.join(" "), ellipsis, len)
             }
+            TAG_ATOM => format!("#<atom {}>",
+                lisp_val_to_display_string((*val).data as *mut LispValLayout)),
             TAG_PTR => match lisp_val_type_id(val).and_then(type_def_name) {
                 Some(name) => format!("#<{name} {:#x}>", (*val).data),
                 None => format!("#<ptr {:#x}>", (*val).data),
@@ -3486,6 +3613,7 @@ fn free_lisp_val(val: *mut LispValLayout) {
                 drop(Box::from_raw(layout));
             }
         }
+        TAG_ATOM => lisp_val_decref(unsafe { (*val).data } as *mut LispValLayout),
         TAG_INT | TAG_FLOAT | TAG_CHAR | TAG_BOOL | TAG_NIL => {
             // No internal data to free
             // Note: LispVal wrapper is freed by caller (lisp_val_decref)

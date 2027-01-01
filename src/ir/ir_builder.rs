@@ -66,6 +66,10 @@ impl FunctionIrBuilder {
         self.current_block
     }
 
+    pub fn blocks_mut(&mut self) -> &mut [BasicBlock] {
+        &mut self.blocks
+    }
+
     pub fn current_block_mut(&mut self) -> Option<&mut BasicBlock> {
         self.blocks
             .iter_mut()
@@ -310,6 +314,8 @@ impl<'n> IrLoweringContext<'n> {
                 let id = self.emit_type_assert(id, &ty)?;
                 Ok(id)
             }
+            [op, ..] if is_at_op(op) =>
+                bail!("a type annotation takes a form and a type: `x@T` or `(@ x T)`, found {}", SExpr::List(items.to_vec())),
             [e, sexpr] if is_quote(e)=> self.emit_quoted(sexpr),
             [e, pred, truthy_exprs, falsy_exprs] if is_if(e) => self.emit_if(pred, truthy_exprs, falsy_exprs),
             [e, SExpr::Vector(params), body @ ..] if is_fn(e) => self.emit_lambda(None, params, body),
@@ -729,6 +735,8 @@ impl<'n> IrLoweringContext<'n> {
             SExpr::Keyword(ns, k) => self.emit_constant(Type::Any, Constant::Keyword(self.keyword_fqn(ns, k))),
             e if is_nil(e) => self.emit_nil(),
             e if is_null_ptr(e) => self.emit_constant(Type::CPtr(None), Constant::NullPtr),
+            e if is_at_op(e) =>
+                bail!("a stray `@`: write a type annotation as `x@T` or `(@ x T)`, and a deref as `@x`"),
             SExpr::Symbol(ns, sym) => self.lower_get_var(ns,  sym),
             SExpr::List(args) => self.lower_list(args),
             SExpr::Vector(sexprs) => emit_collection!(self, vector, MakeVector, &sexprs),
@@ -755,6 +763,7 @@ impl<'n> IrLoweringContext<'n> {
             },
             SExpr::Set(elems) => emit_collection!(self, set, MakeSet, &elems),
             SExpr::BuiltinFn(_, _) => bail!("BuiltinFn is only used in Interpreted mode!"),
+            SExpr::Atom(_) => bail!("an atom value is only used in Interpreted mode!"),
         }
     }
 
@@ -2240,7 +2249,38 @@ impl<'n> IrLoweringContext<'n> {
         self.emit_constant(Type::list(Type::Bottom), Constant::EmptyList)
     }
 
+    /// An `(Atom T)` annotation on an atom this function creates types the
+    /// cell itself: the `atom` instruction's declared dest becomes `Atom<T>`
+    /// and the annotated value IS that instruction's value, so every use of
+    /// the atom in this function, before or after the annotation, sees a
+    /// typed cell. Answers false for an atom the function was handed.
+    fn type_atom_creation(&mut self, value: SsaId, ty: &Type) -> Result<bool> {
+        let Type::Atom(elem) = ty else { return Ok(false) };
+        if **elem == Type::Any {
+            return Ok(false);
+        }
+        for bb in self.builder.blocks_mut() {
+            for instr in bb.instructions.iter_mut() {
+                if let Instruction::PrimOp { dest, op: Operator::AtomNew, .. } = instr {
+                    if dest.id != value {
+                        continue;
+                    }
+                    match &dest.ty.ty {
+                        Type::Atom(declared) if **declared != Type::Any && declared != elem =>
+                            bail!("atom: this cell is annotated both (Atom {declared}) and (Atom {elem})"),
+                        _ => dest.ty.ty = ty.clone(),
+                    }
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
     fn emit_type_assert(&mut self, value: SsaId, ty: &Type) -> Result<SsaId> {
+        if self.type_atom_creation(value, ty)? {
+            return Ok(value);
+        }
         let dest = self.builder.fresh_ssa(&mut self.compilation_state.next_ssa_id, ty.clone());
         let dest_id = dest.id;
         let bb = self.current_block()?;

@@ -281,6 +281,7 @@ fn builtin_eq(args: &[SExpr]) -> Result<SExpr> {
     }
 
     match &args[0] {
+        first @ SExpr::Atom(_) => Ok(SExpr::Bool(args[1..].iter().all(|a| a == first))),
         SExpr::Int(first) => {
             for arg in &args[1..] {
                 match arg {
@@ -292,6 +293,34 @@ fn builtin_eq(args: &[SExpr]) -> Result<SExpr> {
             Ok(SExpr::Bool(true))
         }
         _ => bail!("= expects integers, got: {:?}", args[0]),
+    }
+}
+
+/// `(atom v)` — every interpreter atom is dynamic: the walker is untyped, so
+/// an `(Atom T)` annotation is dropped like any other.
+fn builtin_atom(args: &[SExpr]) -> Result<SExpr> {
+    match args {
+        [v] => Ok(SExpr::Atom(std::rc::Rc::new(std::cell::RefCell::new(v.clone())))),
+        _ => bail!("atom takes 1 argument, got {}", args.len()),
+    }
+}
+
+fn builtin_deref(args: &[SExpr]) -> Result<SExpr> {
+    match args {
+        [SExpr::Atom(cell)] => Ok(cell.borrow().clone()),
+        [other] => bail!("deref: expected an Atom, found {}", other),
+        _ => bail!("deref takes 1 argument, got {}", args.len()),
+    }
+}
+
+fn builtin_reset(args: &[SExpr]) -> Result<SExpr> {
+    match args {
+        [SExpr::Atom(cell), v] => {
+            *cell.borrow_mut() = v.clone();
+            Ok(v.clone())
+        }
+        [other, _] => bail!("reset!: expected an Atom, found {}", other),
+        _ => bail!("reset! takes 2 arguments, got {}", args.len()),
     }
 }
 
@@ -463,6 +492,9 @@ impl Interpreter {
             ("map?", builtin_is_map),
             ("vector?", builtin_is_vector),
             ("set?", builtin_is_set),
+            ("atom", builtin_atom),
+            ("deref", builtin_deref),
+            ("reset!", builtin_reset),
         ] {
             self.define_global(ns, core, name, SExpr::BuiltinFn(name.to_string(), func));
         }
@@ -504,6 +536,7 @@ impl Interpreter {
                 Ok(SExpr::Set(evaled?))
             }
             SExpr::BuiltinFn(name, func) => Ok(SExpr::BuiltinFn(name, func)),
+            SExpr::Atom(cell) => Ok(SExpr::Atom(cell)),
             SExpr::List(sexprs) => {
                 if sexprs.is_empty() {
                     // `()` is a value since phase 2 — a truthy empty list,
@@ -557,6 +590,10 @@ impl Interpreter {
     fn eval_list(&mut self, ns: &mut Namespaces, locals: &mut Locals, items: Vec<SExpr>) -> Result<SExpr> {
         match &items[..] {
             [e, inner] if is_quote(e) => Ok(inner.clone()),
+            // (@ expr T) in expression position: the walker is untyped, so
+            // the annotation is dropped, as it is on a binding.
+            [SExpr::Symbol(_, at), inner, _] if at == AT_OP =>
+                self.eval_expr(ns, locals, inner.clone()),
             [SExpr::Symbol(_, if_sym), pred, then_, else_] if if_sym == IF => {
                 self.eval_if(ns, locals, pred.clone(), then_.clone(), else_.clone())
             }
@@ -908,6 +945,51 @@ mod evaluator_tests {
         let mut i = Interpreter::new(&mut ns);
         assert_eq!(i.eval(&mut ns, ast).unwrap(), SExpr::Int(42));
         assert!(ns.is_current("scratch"), "in-ns must switch the current namespace");
+    }
+
+    #[test]
+    fn eval_atom_holds_and_replaces_a_value() {
+        assert_eq!(eval_display("(def a (atom 1)) (deref a)"), "1");
+        assert_eq!(eval_display("(def a (atom 1)) @a"), "1");
+        assert_eq!(eval_display("(def a (atom 1)) (reset! a 2)"), "2");
+        assert_eq!(eval_display("(def a (atom 1)) (reset! a 2) @a"), "2");
+        assert_eq!(eval_display("(def a (atom 1)) (reset! a (list 1 2)) @a"), "(1 2)");
+        assert_eq!(eval_display("(atom 5)"), "#<atom 5>");
+    }
+
+    #[test]
+    fn eval_atom_is_shared_through_every_name_for_it() {
+        assert_eq!(eval_display("(def a (atom 1)) (let [b a] (reset! b 7)) @a"), "7");
+        assert_eq!(eval_display("(def a (atom 1)) (def f (fn [c] (reset! c 9))) (f a) @a"), "9");
+        assert_eq!(eval_display("(def a (atom 1)) (let [v @a] (do (reset! a 2) v))"), "1");
+    }
+
+    #[test]
+    fn eval_atoms_compare_by_identity() {
+        assert_eq!(eval_display("(def a (atom 1)) (= a a)"), "true");
+        assert_eq!(eval_display("(= (atom 1) (atom 1))"), "false");
+        assert_eq!(eval_display("(if (atom nil) 1 2)"), "1");
+    }
+
+    #[test]
+    fn eval_deref_and_reset_reject_a_non_atom() {
+        assert!(eval_str("(deref 5)").unwrap_err().to_string().contains("expected an Atom"));
+        assert!(eval_str("(reset! 5 1)").unwrap_err().to_string().contains("expected an Atom"));
+    }
+
+    #[test]
+    fn eval_an_annotation_in_expression_position_is_dropped() {
+        assert_eq!(eval_display("(@ 5 Int)"), "5");
+        assert_eq!(eval_display("(+ 5@Int 1)"), "6");
+        assert_eq!(eval_display("(deref (atom 3)@(Atom Int))"), "3");
+    }
+
+    #[test]
+    fn interpreter_mode_runs_swap_from_the_prelude() {
+        let mut lisp = crate::Tantalisp::new(false, true, false).unwrap();
+        lisp.eval("(def a (atom 1))").unwrap();
+        assert_eq!(lisp.eval("(swap! a + 10 20)").unwrap(), "31");
+        assert_eq!(lisp.eval("@a").unwrap(), "31");
     }
 
     #[test]

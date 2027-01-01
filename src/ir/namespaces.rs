@@ -449,8 +449,16 @@ impl Namespaces {
 
     /// `Display` for types that can name records — bare `Display` prints
     /// `#<record:N>` because it cannot see the def table.
+    /// `display_type` with its indefinite article: "an Int", "a String".
+    pub fn display_type_with_article(&self, ty: &Type) -> String {
+        let name = self.display_type(ty);
+        let article = if name.starts_with(['A', 'E', 'I', 'O', 'U']) { "an" } else { "a" };
+        format!("{article} {name}")
+    }
+
     pub fn display_type(&self, ty: &Type) -> String {
         match ty {
+            Type::Atom(elem) => format!("Atom<{}>", self.display_type(elem)),
             Type::Record { tid, .. } => self.type_def(*tid)
                 .map(|d| d.name().to_string())
                 .unwrap_or_else(|| format!("#<record:{}>", tid.0)),
