@@ -701,6 +701,39 @@ impl<'n> AbstractInterpreter<'n> {
         op.result_type(arg_types)
     }
 
+    /// `call-with-prompt` answers what its thunk returns or what its handler
+    /// returns; `unwind-protect` answers what its thunk returns.
+    fn prompt_result_type(&mut self, op: &Operator, args: &[SsaId]) -> Result<Option<Type>> {
+        let ty = match (op, args) {
+            (Operator::CallWithPrompt, [_, thunk, handler]) => {
+                let returned = self.function_value_result_type(thunk, &[])?;
+                let handled = self.function_value_result_type(handler, &[Type::Any])?;
+                returned.join(&handled)
+            }
+            (Operator::UnwindProtect, [thunk, _]) => self.function_value_result_type(thunk, &[])?,
+            _ => return Ok(None),
+        };
+        Ok(Some(match ty.widen_consts() {
+            Type::Numeric => Type::Any,
+            ty => ty,
+        }))
+    }
+
+    /// What a function value answers when the runtime calls it with
+    /// arguments of these types.
+    fn function_value_result_type(&mut self, func: &SsaId, param_types: &[Type]) -> Result<Type> {
+        let known = self.cs.lookup_ssa_info(func).and_then(|i| i.function_id)
+            .filter(|f_id| self.cs.functions.get(&self.cs.original_of(*f_id))
+                .is_some_and(|f| !f.variadic && f.params.len() == param_types.len()));
+        match known {
+            Some(f_id) => self.analyze_function(f_id, param_types, &vec![None; param_types.len()], SpecAbi::Canonical),
+            None => Ok(match self.cs.lookup_ssa_type(func) {
+                Some(Type::Function { return_type, .. }) => return_type.widen_consts(),
+                _ => Type::Any,
+            }),
+        }
+    }
+
     fn infer_instruction(&mut self, f: &Function, i: &Instruction, bb: &BasicBlock) -> Result<TypeRep> {
         let ty = self.infer_instruction_type(f, i, bb)?;
         // A proved Bool is a fact about ONE value. Only a value that is that
@@ -766,6 +799,9 @@ impl<'n> AbstractInterpreter<'n> {
                     }
                     _ => {}
                 }
+                if let Some(ty) = self.prompt_result_type(op, args)? {
+                    return Ok(ty);
+                }
                 Ok(self.method_result_type(op, &arg_types))
             },
             Instruction::LoadGlobal { late_bound: true, .. } => Ok(Type::Any),
@@ -816,7 +852,11 @@ impl<'n> AbstractInterpreter<'n> {
                             self.analyze_function(fid, &arg_types, &arg_fn_ids, SpecAbi::Canonical)
                         }
                         crate::ir::method_table::MethodBody::Intrinsic(op) => {
-                            Ok(self.method_result_type(op, &arg_types))
+                            let op = *op;
+                            match self.prompt_result_type(&op, args)? {
+                                Some(ty) => Ok(ty),
+                                None => Ok(self.method_result_type(&op, &arg_types)),
+                            }
                         }
                     },
                     // The Top-type impl (`extend-type Any …`, the fallback

@@ -3,7 +3,7 @@ use std::{alloc::{Layout, alloc, dealloc}, cell::RefCell, collections::HashMap, 
 use crate::{Tantalisp, codegen::codegen::lisp_val_to_sexpr, ir::{ir_types::{SymbolId, Type, TypeId}, namespaces::TypeDef}, parser::SExpr};
 pub mod garbage_collector;
 pub mod trap;
-use trap::{Trapped, fail, protected, raise, trap};
+use trap::{Trapped, fail, fail_kind, protected, raise, trap, trap_kind};
 
 pub const TAG_INT: u8 = 0;
 pub const TAG_BOOL: u8 = 1;
@@ -193,11 +193,53 @@ unsafe impl Send for TlSet {}
 // errors from one JIT instance leaked into another thread's `take_runtime_error`.
 // Production REPL is single-threaded so behavior is unchanged.
 thread_local! {
-    static RUNTIME_ERROR: RefCell<Option<String>> = const { RefCell::new(None) };
+    static EXIT: RefCell<Option<Exit>> = const { RefCell::new(None) };
 }
 
+/// The non-local exit in progress: what was raised and has not yet reached
+/// the frame that takes it.
+pub(crate) enum Exit {
+    /// A runtime error. `data` is owned, or null.
+    Trap { kind: String, message: String, data: *mut LispValLayout },
+    /// `(abort-to-prompt tag value)`. Both are owned.
+    Abort { tag: *mut LispValLayout, value: *mut LispValLayout },
+}
+
+impl Exit {
+    fn release(self) {
+        match self {
+            Exit::Trap { data, .. } => {
+                if !data.is_null() {
+                    lisp_val_decref(data);
+                }
+            }
+            Exit::Abort { tag, value } => {
+                lisp_val_decref(tag);
+                lisp_val_decref(value);
+            }
+        }
+    }
+}
+
+fn take_exit() -> Option<Exit> {
+    EXIT.with(|slot| slot.borrow_mut().take())
+}
+
+fn set_exit(exit: Option<Exit>) {
+    if let Some(old) = EXIT.with(|slot| slot.replace(exit)) {
+        old.release();
+    }
+}
+
+/// The message of the exit that reached the top level, which ends it.
 pub fn take_runtime_error() -> Option<String> {
-    RUNTIME_ERROR.with(|slot| slot.borrow_mut().take())
+    let exit = take_exit()?;
+    let message = match &exit {
+        Exit::Trap { message, .. } => message.clone(),
+        Exit::Abort { tag, .. } => format!("abort-to-prompt: no prompt for {} is open", lisp_val_to_display_string(*tag)),
+    };
+    exit.release();
+    Some(message)
 }
 
 // The Tantalisp instance active during a JIT execution window, mirrored from
@@ -423,7 +465,7 @@ fn record_show_string(val: *mut LispValLayout) -> Option<String> {
 
     // A failure inside show must neither clobber an error already pending in
     // this execution nor leave its own error to poison the NEXT eval's check.
-    let prior_error = take_runtime_error();
+    let prior_exit = take_exit();
     let args = [val];
     let result = unsafe {
         method_dispatch(
@@ -436,8 +478,8 @@ fn record_show_string(val: *mut LispValLayout) -> Option<String> {
     }
     .unwrap_or(std::ptr::null_mut());
     let show_error = take_runtime_error();
-    if let Some(e) = prior_error {
-        set_runtime_error(e);
+    if prior_exit.is_some() {
+        set_exit(prior_exit);
     }
     if let Some(e) = show_error {
         eprintln!("show impl for record type {type_id} failed: {e}");
@@ -485,19 +527,20 @@ pub extern "C" fn runtime_satisfies(protocol_id: u32, value: *mut LispValLayout)
     alloc_bool_lisp_val(answer)
 }
 
-pub(crate) fn set_runtime_error(msg: String) {
-    RUNTIME_ERROR.with(|slot| *slot.borrow_mut() = Some(msg));
-}
 
 /// Set a runtime error only if none is pending. Used by guards downstream of the
 /// original fault so the first, most specific message survives — e.g. calling an
 /// undefined function: `runtime_get_var` already set "undefined variable …", and
 /// the not-callable guard shouldn't clobber it with a vaguer message.
 pub(crate) fn set_runtime_error_if_unset(msg: String) {
-    RUNTIME_ERROR.with(|slot| {
+    set_trap_if_unset("runtime", msg);
+}
+
+pub(crate) fn set_trap_if_unset(kind: &str, message: String) {
+    EXIT.with(|slot| {
         let mut slot = slot.borrow_mut();
         if slot.is_none() {
-            *slot = Some(msg);
+            *slot = Some(Exit::Trap { kind: kind.to_string(), message, data: std::ptr::null_mut() });
         }
     });
 }
@@ -509,7 +552,7 @@ pub(crate) fn set_runtime_error_if_unset(msg: String) {
 /// error via `take_runtime_error` once control returns to the REPL.
 #[unsafe(no_mangle)]
 pub extern "C" fn value_not_a_function_error_handler(tag: u8) -> *mut LispValLayout {
-    trap(format!("Error: cannot call a value of type {} — it is not a function", tag_name(tag)));
+    trap_kind("not-callable", format!("Error: cannot call a value of type {} — it is not a function", tag_name(tag)));
     alloc_lisp_val()
 }
 
@@ -524,7 +567,7 @@ pub extern "C" fn record_type_error_handler(actual_id: u32, expected_id: u32) {
     let msg = format!(
         "Runtime type error: expected record {}, found {}",
         name(expected_id), name(actual_id));
-    trap(msg);
+    trap_kind("type", msg);
 }
 
 /// `match`'s fallthrough when no variant arm (and no `_`) matched the
@@ -534,7 +577,7 @@ pub extern "C" fn record_type_error_handler(actual_id: u32, expected_id: u32) {
 #[unsafe(no_mangle)]
 pub extern "C" fn match_no_variant_error_handler(val: *mut LispValLayout) -> *mut LispValLayout {
     let msg = format!("match: no matching variant for {}", match_scrutinee_description(val));
-    trap(msg);
+    trap_kind("no-match", msg);
     alloc_nil()
 }
 
@@ -555,7 +598,7 @@ fn match_scrutinee_description(val: *mut LispValLayout) -> String {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn type_assert_error_handler(actual_tag: u8, expected_tag: u8) {
-    trap(format!("Error: type assertion failed — value has tag {actual_tag}, expected tag {expected_tag}"));
+    trap_kind("type", format!("Error: type assertion failed — value has tag {actual_tag}, expected tag {expected_tag}"));
 }
 
 /// Tag guard for the map-only and set-only primops (core-stdlib.md §9.2h).
@@ -571,7 +614,7 @@ fn receiver_tag_ok(op: &str, ptr: *mut LispValLayout, expected: u8) -> bool {
     let found = actual.map_or("null", tag_name);
     // No "Error: " prefix — the REPL adds one, and `68dccda` shipped these
     // reading "Error: Error: keys: …".
-    trap(format!("{op}: expected {}, found {found}", with_article(tag_name(expected))));
+    trap_kind("type", format!("{op}: expected {}, found {found}", with_article(tag_name(expected))));
     false
 }
 
@@ -588,8 +631,8 @@ fn receiver_tag_ok(op: &str, ptr: *mut LispValLayout, expected: u8) -> bool {
 /// REPL surface it after the call returns. Not a process abort — a nil
 /// flowing into a concrete dest may trip the checked unbox first, but the
 /// FIRST error recorded is this one, and that is what gets reported.
-fn access_miss(msg: String) -> *mut LispValLayout {
-    trap(msg);
+fn access_miss(kind: &str, msg: String) -> *mut LispValLayout {
+    trap_kind(kind, msg);
     alloc_lisp_val()
 }
 
@@ -618,7 +661,7 @@ pub extern "C" fn runtime_get_var(
         if let Some(val) = slots.get(symbol_id as usize) {
             let result = *val;
             if result.is_null() {
-                trap(undefined_variable_message(symbol_id));
+                trap_kind("undefined", undefined_variable_message(symbol_id));
                 // return nil (default tag)
                 return alloc_lisp_val();
             }
@@ -627,7 +670,7 @@ pub extern "C" fn runtime_get_var(
           //  eprintln!("  found: {:?}", result);
             result
         } else {
-            trap(undefined_variable_message(symbol_id));
+            trap_kind("undefined", undefined_variable_message(symbol_id));
             // return nil (default tag)
             alloc_lisp_val()
         }
@@ -669,7 +712,7 @@ pub extern "C" fn runtime_get_var_checked(
                 tag => tag_name(tag).to_string(),
             };
             lisp_val_decref(val);
-            trap(format!(
+            trap_kind("type", format!(
                 "{name} now holds a value of type {now}, and this code was compiled when it held another type of value. \
                  Redefine the functions that read {name} after redefining it"));
             return alloc_lisp_val();
@@ -899,7 +942,7 @@ unsafe fn method_dispatch(
         };
 
         if fn_ptr.is_null() {
-            return fail(format!("no method (id {method_id}) for the runtime argument types"));
+            return fail_kind("no-method", format!("no method (id {method_id}) for the runtime argument types"));
         }
         if count > 4 {
             return fail(format!("dynamic method dispatch supports up to 4 arguments, got {count}"));
@@ -999,7 +1042,7 @@ unsafe fn specialize_and_call(
                 Some(fixed) => {
                     let fixed = fixed as usize;
                     if raw_count < fixed {
-                        return fail(format!(
+                        return fail_kind("arity", format!(
                             "variadic function (id {function_id}) takes at least {fixed} argument(s), got {raw_count}"));
                     }
                     // Build the rest list right-to-left. Empty rest ⇒ `()`,
@@ -1050,7 +1093,7 @@ unsafe fn specialize_and_call(
         } else {
             if let Some(arity) = dispatch_cache.arity(function_id) {
                 if arity as usize != raw_count {
-                    return fail(format!(
+                    return fail_kind("arity", format!(
                         "function (id {function_id}) takes {arity} argument(s), got {raw_count}"));
                 }
             }
@@ -1414,7 +1457,7 @@ unsafe fn record_get_dyn(
         };
 
         if rec.is_null() || (*rec).tag != TAG_RECORD {
-            return fail(format!("field access .{name} on a non-record value"));
+            return fail_kind("type", format!("field access .{name} on a non-record value"));
         }
 
         let layout = (*rec).data as *const RecordLayout;
@@ -1445,7 +1488,7 @@ unsafe fn record_get_dyn(
                     .type_def(TypeId(type_id))
                     .map(|d| d.name().to_string())
                     .unwrap_or_else(|| format!("#<record:{type_id}>"));
-                fail(format!("no field :{name} on {type_name}"))
+                fail_kind("type", format!("no field :{name} on {type_name}"))
             }
         }
     }
@@ -1563,7 +1606,7 @@ fn list_concat(lists: *const *mut LispValLayout, count: u64) -> Result<*mut Lisp
                 break;
             }
             if tag != TAG_LIST {
-                return fail(format!("concat: expected a collection or a sequence, found {}", tag_name(tag)));
+                return fail_kind("type", format!("concat: expected a collection or a sequence, found {}", tag_name(tag)));
             }
             let cons = unsafe { (*current).data as *mut ConsCellLayout };
             if cons.is_null() {
@@ -1663,7 +1706,7 @@ fn key_ok(op: &str, role: &str, val: *mut LispValLayout) -> bool {
     if matches!(tag, Some(TAG_INT | TAG_BOOL | TAG_CHAR | TAG_STRING | TAG_KEYWORD | TAG_SYMBOL)) {
         return true;
     }
-    trap(format!("{op}: {} cannot be a {role}", with_article(tag.map_or("null", tag_name))));
+    trap_kind("type", format!("{op}: {} cannot be a {role}", with_article(tag.map_or("null", tag_name))));
     false
 }
 
@@ -2445,7 +2488,7 @@ fn poly_first_opt(coll: *mut LispValLayout) -> Option<*mut LispValLayout> {
 pub extern "C" fn runtime_poly_first(coll: *mut LispValLayout) -> *mut LispValLayout {
     poly_first_opt(coll).unwrap_or_else(|| {
         let what = if coll.is_null() { "null" } else { tag_name(unsafe { (*coll).tag }) };
-        access_miss(format!("first: empty collection ({what}) has no first element"))
+        access_miss("empty", format!("first: empty collection ({what}) has no first element"))
     })
 }
 
@@ -2732,7 +2775,7 @@ pub extern "C" fn runtime_poly_nth(coll: *mut LispValLayout, index: *mut LispVal
     poly_nth_opt(coll, index).unwrap_or_else(|| {
         let idx = if index.is_null() { 0 } else { unsafe { (*index).data } };
         let what = if coll.is_null() { "null" } else { tag_name(unsafe { (*coll).tag }) };
-        access_miss(format!(
+        access_miss("index", format!(
             "nth: index {idx} out of range for {what} of length {}", receiver_len(coll)))
     })
 }
@@ -3213,7 +3256,7 @@ fn boxed_char(c: char) -> *mut LispValLayout {
 pub extern "C" fn runtime_char_at(s: *mut LispValLayout, index: *mut LispValLayout) -> *mut LispValLayout {
     char_at_opt(s, index).map(boxed_char).unwrap_or_else(|| {
         let idx = if index.is_null() { 0 } else { unsafe { (*index).data } };
-        access_miss(format!(
+        access_miss("index", format!(
             "char-at: byte offset {idx} is past the end of the string, or not a char boundary"))
     })
 }
@@ -3288,12 +3331,12 @@ pub extern "C" fn runtime_array_new(elem_tag: u8, len: i64) -> *mut LispValLayou
 /// a dummy value and the REPL surfaces the error after the call.
 #[unsafe(no_mangle)]
 pub extern "C" fn array_bounds_error_handler(idx: i64, len: i64) {
-    trap(format!("array index out of bounds: index {idx}, length {len}"));
+    trap_kind("index", format!("array index out of bounds: index {idx}, length {len}"));
 }
 
 pub extern "C" fn null_pointer_error_handler(op: *const std::os::raw::c_char) {
     let msg = format!("{}: NULL pointer", unsafe { std::ffi::CStr::from_ptr(op) }.to_string_lossy());
-    trap(msg);
+    trap_kind("null-pointer", msg);
 }
 
 // ---- the import-native primitives (proposals/ffi-import-native.md) ----
@@ -3450,8 +3493,204 @@ fn symbol_vector(names: &[String]) -> *mut LispValLayout {
 
 /// `(error msg)` — abandon the form with a runtime error.
 pub extern "C" fn runtime_error(msg: *mut LispValLayout) -> *mut LispValLayout {
-    trap(text_of(msg).unwrap_or_else(|| lisp_val_to_display_string(msg)));
+    trap_kind("error", text_of(msg).unwrap_or_else(|| lisp_val_to_display_string(msg)));
     alloc_nil()
+}
+
+/// `(error msg data)` — `data` rides in the trap.
+pub extern "C" fn runtime_error_with_data(msg: *mut LispValLayout, data: *mut LispValLayout) -> *mut LispValLayout {
+    lisp_val_incref(data);
+    set_exit(Some(Exit::Trap {
+        kind: "error".to_string(),
+        message: text_of(msg).unwrap_or_else(|| lisp_val_to_display_string(msg)),
+        data,
+    }));
+    raise();
+    alloc_nil()
+}
+
+const TRAP_TAG: &str = "core/trap";
+
+fn is_trap_tag(tag: *mut LispValLayout) -> bool {
+    !tag.is_null()
+        && unsafe { (*tag).tag } == TAG_KEYWORD
+        && lisp_val_data_as_string(tag).as_deref() == Some(TRAP_TAG)
+}
+
+fn trap_record_type_id() -> Option<u32> {
+    let ptr = ACTIVE_TANTALISP.with(|slot| slot.get());
+    if ptr.is_null() {
+        return None;
+    }
+    let tantalisp = unsafe { &*(ptr as *const Tantalisp<'_>) };
+    match tantalisp.namespaces.resolve_type_fqn(crate::ir::namespaces::CORE_NAMESPACE_NAME, "Trap") {
+        Some(Type::Record { tid, .. }) => Some(tid.0),
+        _ => None,
+    }
+}
+
+/// A trap as the value a `:core/trap` handler receives: a `core/Trap`
+/// record. Owned by the caller. Takes over `data`.
+fn trap_record(kind: &str, message: &str, data: *mut LispValLayout) -> *mut LispValLayout {
+    let data = if data.is_null() { alloc_nil() } else { data };
+    let fields = [lisp_text(TAG_KEYWORD, kind), lisp_text(TAG_STRING, message), data];
+    let record = match trap_record_type_id() {
+        Some(tid) => runtime_record_new(tid, 3, fields.as_ptr()),
+        None => runtime_vector_new(fields.as_ptr(), 3),
+    };
+    for f in fields {
+        lisp_val_decref(f);
+    }
+    record
+}
+
+/// The exit a `core/Trap` record stands for, when it is raised again.
+fn exit_of_thrown(value: *mut LispValLayout) -> Exit {
+    unsafe {
+        if (*value).tag == TAG_RECORD && Some(runtime_record_type_id(value)) == trap_record_type_id() {
+            let rec = (*value).data as *const RecordLayout;
+            let fields = (*rec).fields.as_ptr();
+            let (kind, message, data) = (*fields, *fields.add(1), *fields.add(2));
+            let data = if (*data).tag == TAG_NIL {
+                std::ptr::null_mut()
+            } else {
+                lisp_val_incref(data);
+                data
+            };
+            return Exit::Trap {
+                kind: lisp_val_data_as_string(kind).unwrap_or_else(|| "runtime".to_string()),
+                message: text_of(message).unwrap_or_else(|| lisp_val_to_display_string(message)),
+                data,
+            };
+        }
+    }
+    lisp_val_incref(value);
+    Exit::Trap { kind: "thrown".to_string(), message: lisp_val_to_display_string(value), data: value }
+}
+
+/// What the prompt for `tag` receives from the exit in progress, if that
+/// exit is its own. Owned by the caller; the exit is over.
+fn take_exit_for(tag: *mut LispValLayout) -> Option<*mut LispValLayout> {
+    let exit = take_exit();
+    match exit {
+        Some(Exit::Abort { tag: target, value }) if lisp_val_equal(target, tag) => {
+            lisp_val_decref(target);
+            Some(value)
+        }
+        Some(Exit::Trap { kind, message, data }) if is_trap_tag(tag) => Some(trap_record(&kind, &message, data)),
+        None if is_trap_tag(tag) =>
+            Some(trap_record("runtime", "runtime trap without a recorded error", std::ptr::null_mut())),
+        other => {
+            set_exit(other);
+            None
+        }
+    }
+}
+
+/// Call a function value with boxed arguments, as an indirect call does.
+unsafe fn call_function_value(
+    dispatch_cache_ptr: *mut std::ffi::c_void,
+    fn_table_ptr: *mut std::ffi::c_void,
+    compiler_handle_ptr: *mut std::ffi::c_void,
+    f: *mut LispValLayout,
+    args: &[*mut LispValLayout],
+) -> Result<*mut LispValLayout, Trapped> {
+    unsafe {
+        if f.is_null() || (*f).tag != TAG_LAMBDA {
+            let tag = if f.is_null() { TAG_NIL } else { (*f).tag };
+            return fail_kind("not-callable",
+                format!("Error: cannot call a value of type {} — it is not a function", tag_name(tag)));
+        }
+        let closure = (*f).data as *mut ClosureLayout;
+        specialize_and_call(dispatch_cache_ptr, fn_table_ptr, compiler_handle_ptr,
+            closure as *mut std::ffi::c_void, (*closure).function_id, args.as_ptr(), args.len() as u32)
+    }
+}
+
+/// `(call-with-prompt tag thunk handler)`.
+#[unsafe(no_mangle)]
+pub extern "C" fn runtime_call_with_prompt(
+    dispatch_cache_ptr: *mut std::ffi::c_void,
+    fn_table_ptr: *mut std::ffi::c_void,
+    compiler_handle_ptr: *mut std::ffi::c_void,
+    tag: *mut LispValLayout,
+    thunk: *mut LispValLayout,
+    handler: *mut LispValLayout,
+) -> *mut LispValLayout {
+    or_raise(unsafe {
+        let depth = trap::push_prompt(tag);
+        let returned = call_function_value(dispatch_cache_ptr, fn_table_ptr, compiler_handle_ptr, thunk, &[]);
+        trap::truncate_prompts(depth);
+        match returned {
+            Ok(value) => Ok(value),
+            Err(Trapped) => match take_exit_for(tag) {
+                Some(value) => {
+                    let handled = call_function_value(
+                        dispatch_cache_ptr, fn_table_ptr, compiler_handle_ptr, handler, &[value]);
+                    lisp_val_decref(value);
+                    handled
+                }
+                None => Err(Trapped),
+            },
+        }
+    })
+}
+
+/// `(abort-to-prompt tag value)`.
+#[unsafe(no_mangle)]
+pub extern "C" fn runtime_abort_to_prompt(tag: *mut LispValLayout, value: *mut LispValLayout) -> *mut LispValLayout {
+    if trap::has_prompt(tag) {
+        lisp_val_incref(tag);
+        lisp_val_incref(value);
+        set_exit(Some(Exit::Abort { tag, value }));
+    } else if is_trap_tag(tag) {
+        set_exit(Some(exit_of_thrown(value)));
+    } else {
+        set_exit(Some(Exit::Trap {
+            kind: "no-prompt".to_string(),
+            message: format!("abort-to-prompt: no prompt for {} is open", lisp_val_to_display_string(tag)),
+            data: std::ptr::null_mut(),
+        }));
+    }
+    raise();
+    alloc_nil()
+}
+
+/// `(unwind-protect thunk cleanup)`.
+#[unsafe(no_mangle)]
+pub extern "C" fn runtime_unwind_protect(
+    dispatch_cache_ptr: *mut std::ffi::c_void,
+    fn_table_ptr: *mut std::ffi::c_void,
+    compiler_handle_ptr: *mut std::ffi::c_void,
+    thunk: *mut LispValLayout,
+    cleanup: *mut LispValLayout,
+) -> *mut LispValLayout {
+    or_raise(unsafe {
+        let returned = call_function_value(dispatch_cache_ptr, fn_table_ptr, compiler_handle_ptr, thunk, &[]);
+        let pending = if returned.is_err() { take_exit() } else { None };
+        let cleaned = call_function_value(dispatch_cache_ptr, fn_table_ptr, compiler_handle_ptr, cleanup, &[]);
+        match (returned, cleaned) {
+            (Ok(value), Ok(ignored)) => {
+                lisp_val_decref(ignored);
+                Ok(value)
+            }
+            (Ok(value), Err(Trapped)) => {
+                lisp_val_decref(value);
+                Err(Trapped)
+            }
+            (Err(Trapped), Ok(ignored)) => {
+                lisp_val_decref(ignored);
+                set_exit(pending);
+                Err(Trapped)
+            }
+            (Err(Trapped), Err(Trapped)) => {
+                if let Some(replaced) = pending {
+                    replaced.release();
+                }
+                Err(Trapped)
+            }
+        }
+    })
 }
 
 static GENSYM_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -3617,7 +3856,7 @@ unsafe fn array_elem_boxed(layout: *const ArrayLayout, i: usize) -> *mut LispVal
 pub extern "C" fn runtime_array_get(arr: *mut LispValLayout, idx: *mut LispValLayout) -> *mut LispValLayout {
     unsafe {
         if arr.is_null() || (*arr).tag != TAG_ARRAY {
-            trap("aget: not an array".to_string());
+            trap_kind("type", "aget: not an array".to_string());
             return alloc_lisp_val();
         }
         let layout = (*arr).data as *const ArrayLayout;
@@ -3652,7 +3891,7 @@ unsafe fn array_store_value(layout: *mut ArrayLayout, i: usize, val: *mut LispVa
 pub extern "C" fn runtime_array_set(arr: *mut LispValLayout, idx: *mut LispValLayout, val: *mut LispValLayout) -> *mut LispValLayout {
     unsafe {
         if arr.is_null() || (*arr).tag != TAG_ARRAY {
-            trap("aset!: not an array".to_string());
+            trap_kind("type", "aset!: not an array".to_string());
             return alloc_lisp_val();
         }
         let layout = (*arr).data as *mut ArrayLayout;
@@ -3677,7 +3916,7 @@ pub extern "C" fn runtime_array_set(arr: *mut LispValLayout, idx: *mut LispValLa
 pub extern "C" fn runtime_array_len(arr: *mut LispValLayout) -> i64 {
     unsafe {
         if arr.is_null() || (*arr).tag != TAG_ARRAY {
-            trap("alength: not an array".to_string());
+            trap_kind("type", "alength: not an array".to_string());
             return 0;
         }
         (*((*arr).data as *const ArrayLayout)).len as i64
@@ -3722,7 +3961,7 @@ fn atom_value(val: *mut LispValLayout) -> *mut LispValLayout {
 pub extern "C" fn runtime_atom_new(val: *mut LispValLayout, witness: u32) -> *mut LispValLayout {
     if let Some(elem) = atom_witness_type(witness) {
         if !unsafe { value_fits_type(val, &elem) } {
-            trap(format!("atom: cannot create an (Atom {}) holding {}",
+            trap_kind("type", format!("atom: cannot create an (Atom {}) holding {}",
                 type_display_name(&elem), with_article(&unsafe { value_type_name(val) })));
             return alloc_lisp_val();
         }
@@ -3756,7 +3995,7 @@ pub extern "C" fn runtime_atom_deref_as(atom: *mut LispValLayout, witness: u32) 
     let val = unsafe { (*atom).data } as *mut LispValLayout;
     if let Some(elem) = atom_witness_type(witness) {
         if !unsafe { value_fits_type(val, &elem) } {
-            trap(format!("deref: this code reads the atom as an (Atom {}), but it holds {}",
+            trap_kind("type", format!("deref: this code reads the atom as an (Atom {}), but it holds {}",
                 type_display_name(&elem), with_article(&unsafe { value_type_name(val) })));
             return alloc_lisp_val();
         }
@@ -3771,7 +4010,7 @@ pub extern "C" fn runtime_atom_reset(atom: *mut LispValLayout, val: *mut LispVal
     if !receiver_tag_ok("reset!", atom, TAG_ATOM) { return alloc_lisp_val(); }
     if let Some(elem) = atom_witness_type(unsafe { (*atom).type_id }) {
         if !unsafe { value_fits_type(val, &elem) } {
-            trap(format!("cannot reset! an (Atom {}) to {}",
+            trap_kind("type", format!("cannot reset! an (Atom {}) to {}",
                 type_display_name(&elem), with_article(&unsafe { value_type_name(val) })));
             return alloc_lisp_val();
         }
@@ -3850,7 +4089,7 @@ pub extern "C" fn cstruct_type_error_handler(actual: u32, expected: u32) {
         .and_then(|t| type_def_name(TypeId(t)))
         .unwrap_or_else(|| format!("#<struct:{raw}>"));
     let msg = format!("Runtime type error: expected a {}, found a {}", name(expected), name(actual));
-    trap(msg);
+    trap_kind("type", msg);
 }
 
 pub(crate) fn header_type_id(tid: TypeId) -> u32 {

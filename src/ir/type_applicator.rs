@@ -1001,7 +1001,9 @@ impl TypeApplicator {
                     }
                 }
             }
-            f.return_type = return_type.clone();
+            // A function that never returns (every path traps or aborts)
+            // still has a signature: the boxed value nothing reads.
+            f.return_type = if return_type == Type::Bottom { Type::Any } else { return_type.clone() };
 
             // `Function::return_type` is a bare `Type`, so codegen derives the
             // LLVM return ABI with `Rep::canonical` (`compute_fn_signature`).

@@ -1289,6 +1289,11 @@ pub enum Operator {
         // (gensym "t") — a fresh symbol `t__N`
         Gensym,
         Error,
+        // (call-with-prompt tag thunk handler), (abort-to-prompt tag value),
+        // (unwind-protect thunk cleanup): proposals/non-local-exit.md
+        CallWithPrompt,
+        AbortToPrompt,
+        UnwindProtect,
         Spit,
         // require ns
         Require,
@@ -1372,6 +1377,9 @@ pub(crate) const PRIMOP_NAMES: &[(&str, Operator)] = &[
     ("ptr+", Operator::PtrAdd),
     ("native-decls", Operator::NativeDecls),
     ("error", Operator::Error),
+    ("call-with-prompt", Operator::CallWithPrompt),
+    ("abort-to-prompt", Operator::AbortToPrompt),
+    ("unwind-protect", Operator::UnwindProtect),
     ("gensym", Operator::Gensym),
     ("spit", Operator::Spit),
     // require ns
@@ -1542,6 +1550,8 @@ impl Operator {
             NativeDecls => vec![Type::Any, Type::Any, Type::Any],
             Spit => vec![Type::Any, Type::Any],
             Error => vec![Type::Any],
+            CallWithPrompt => vec![Type::Any, Type::Any, Type::Any],
+            AbortToPrompt | UnwindProtect => vec![Type::Any, Type::Any],
             Gensym => vec![Type::String],
             Require => vec![Type::Any],
             RecordGetDyn => vec![Type::Any, Type::String],
@@ -1564,6 +1574,7 @@ impl Operator {
         use Operator::*;
         match self {
             Nth | Get | CharAt => Some(3),
+            Error => Some(2),
             // `first` is deliberately ABSENT. Its defaulted arity cannot be a
             // dispatch row: it is the one member of the family with real user
             // impls (`VecSeq`, `StrSeq`, `String` in core.tlsp), and an
@@ -1698,6 +1709,9 @@ impl Operator {
             "ptr+" => Some(Operator::PtrAdd),
             "native-decls" => Some(Operator::NativeDecls),
             "error" => Some(Operator::Error),
+            "call-with-prompt" => Some(Operator::CallWithPrompt),
+            "abort-to-prompt" => Some(Operator::AbortToPrompt),
+            "unwind-protect" => Some(Operator::UnwindProtect),
             "gensym" => Some(Operator::Gensym),
             "spit" => Some(Operator::Spit),
             // require ns
@@ -1941,7 +1955,9 @@ impl Operator {
             IsNull => Type::Bool,
             Truthy => Type::Bool,
             PtrAdd => Type::CPtr(None),
-            NativeDecls | Error | Spit | Gensym => Type::Any,
+            NativeDecls | Spit | Gensym => Type::Any,
+            Error | AbortToPrompt => Type::Bottom,
+            CallWithPrompt | UnwindProtect => Type::Any,
             Require => Type::Any, // returns nil
             RecordGetDyn => Type::Any, // unknown field of an unknown record
         }
@@ -1953,7 +1969,8 @@ impl Operator {
             // -> *mut LispValLayout
             Count | First | Rest | Seq | Get | Nth | Conj | ConjOwned | ContainsQ
             | ListHead | RecordGetDyn | CharAt | TypeName
-            | AtomNew | AtomDeref | AtomReset => Rep::Boxed,
+            | AtomNew | AtomDeref | AtomReset
+            | CallWithPrompt | UnwindProtect => Rep::Boxed,
             // everything else: rep follows the type
             _ => Rep::canonical(ty),
         }
