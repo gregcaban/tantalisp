@@ -122,8 +122,11 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/it"
           rc=0
-          for t in tests/*.rs; do basename "$t" .rs; done |
-            xargs -P 4 -I{} sh -c 'cargo test --test {} -- --test-threads=1 > "$RUNNER_TEMP/it/{}.log" 2>&1 || { echo "FAILED: {}"; exit 1; }' || rc=1
+          # not `cargo test` in parallel: on macOS each one deletes and re-copies the tantalisp binary the others are running
+          cargo test --test '*' --no-run --message-format=json |
+            jq -r 'select(.executable != null and (.target.kind | index("test"))) | "\(.target.name) \(.executable)"' > "$RUNNER_TEMP/it.txt"
+          [ "$(wc -l < "$RUNNER_TEMP/it.txt")" -eq "$(ls tests/*.rs | wc -l)" ] || { echo "not every test binary was found"; exit 1; }
+          xargs -P 4 -L 1 sh -c '"$1" --test-threads=1 > "$RUNNER_TEMP/it/$0.log" 2>&1 || { echo "FAILED: $0"; exit 1; }' < "$RUNNER_TEMP/it.txt" || rc=1
           for f in "$RUNNER_TEMP"/it/*.log; do echo "::group::$(basename "$f" .log)"; cat "$f"; echo "::endgroup::"; done
           grep -h '^test result' "$RUNNER_TEMP"/it/*.log
           exit $rc
